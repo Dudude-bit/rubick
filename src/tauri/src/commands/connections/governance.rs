@@ -19,6 +19,7 @@ pub(crate) fn autoscaler_ref(hpa: &HorizontalPodAutoscaler, ns: &str) -> ObjectR
         Existence::Present,
     )
     .with_facts(ObjectFacts::Autoscaler {
+        uid: hpa.uid().unwrap_or_default(),
         // The API server defaults an absent `minReplicas` to 1, and the
         // reader is looking at a range: leaving it null would draw "— to 5".
         min_replicas: spec.and_then(|s| s.min_replicas).unwrap_or(1),

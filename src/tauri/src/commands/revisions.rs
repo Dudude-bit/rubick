@@ -35,6 +35,7 @@ const CHANGE_CAUSE: &str = "kubernetes.io/change-cause";
 #[serde(rename_all = "camelCase")]
 pub struct ControllerRevisionInfo {
     pub name: String,
+    pub owner_uid: String,
     pub revision: i64,
     /// The revision the controller is rolling out or has rolled out.
     pub current: bool,
@@ -79,6 +80,7 @@ async fn controller_revisions(
     crate::validation::validate_dns_subdomain(&name)?;
     let ctx = ResourceContext::for_command(state, namespace)?;
     let History {
+        owner_uid,
         update_revision,
         owned,
         ..
@@ -101,6 +103,7 @@ async fn controller_revisions(
                 .unwrap_or_default();
             ControllerRevisionInfo {
                 name: cr.name_any(),
+                owner_uid: owner_uid.clone(),
                 revision: cr.revision,
                 current: match &update_revision {
                     Some(update) => cr.name_any() == *update,
@@ -129,6 +132,7 @@ async fn controller_revisions(
 /// What a `StatefulSet` or `DaemonSet` is running now and every revision it
 /// owns, by controller reference.
 struct History {
+    owner_uid: String,
     workload: Api<DynamicObject>,
     update_revision: Option<String>,
     template: Option<Value>,
@@ -184,6 +188,7 @@ async fn controller_history(
         })
         .collect();
     Ok(History {
+        owner_uid: uid,
         workload,
         update_revision,
         template,
@@ -773,6 +778,8 @@ mod tests {
         )
         .await
         .expect("revisions");
+        let wire = serde_json::to_value(&revisions[0]).expect("revision on the wire");
+        assert_eq!(wire["ownerUid"], "db-uid");
         assert!(revisions[0].template_read);
         let shown = revisions[0].template.as_ref().expect("a template");
         assert_eq!(shown["spec"]["hostnameOverride"], "main");

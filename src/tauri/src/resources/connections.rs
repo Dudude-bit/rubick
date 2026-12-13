@@ -191,6 +191,8 @@ pub enum ObjectFacts {
     /// as the healthy steady state while it does. Under another reason the
     /// same condition is the floor or the scale rate.
     Autoscaler {
+        #[serde(default)]
+        uid: String,
         /// `spec.minReplicas` defaults to 1 when it is left out.
         #[serde(rename = "minReplicas")]
         min_replicas: i32,
