@@ -127,6 +127,7 @@ export interface DebugResult {
 
 export interface DebugOperation {
   id: string;
+  context: string;
   operationType: DebugOperationType;
   podName: string;
   podUid: string;
@@ -2199,6 +2200,7 @@ export interface CopyWith {
 
 export interface ControllerRevisionInfo {
   name: string;
+  ownerUid: string;
   revision: number;
   current: boolean;
   changeCause: string | null;
@@ -3106,6 +3108,7 @@ export type ObjectFacts =
     }
   | {
       kind: "autoscaler";
+      uid: string;
       minReplicas: number;
       maxReplicas: number;
       currentReplicas: number;

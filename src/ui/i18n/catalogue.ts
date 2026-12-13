@@ -930,7 +930,6 @@ export const en = {
       "none: the latest missed run still starts, however late",
     emptyList: "empty list",
     emptyObject: "empty object",
-    nameDeleted: "{name} has been deleted.",
     blocksDeletion: "blocks deletion until cleared",
     willBeRemovedIrreversible:
       "“{name}” will be removed from the cluster. This cannot be undone.",
@@ -1266,6 +1265,15 @@ export const en = {
     debugContainerReady: "Debug container ready",
     debugContainerReadyDetail:
       'Container "{container}" is ready in pod "{pod}"',
+    debugCheckPods:
+      "{reason}. Check Pods in {location} for a debug Pod for {target}",
+    debugCheckEphemeral:
+      "{reason}. Check the ephemeral containers on Pod {target} in {location}",
+    debugLocation: "{context} · {pod}",
+    debugStatusUnread: "Could not check the debug Pod",
+    debugReleaseFailed: "Could not stop tracking the debug Pod",
+    debugCleanupUnconfirmed:
+      "Could not confirm deletion of Pod {pod} in {context}. {reason}",
     debugFailed: "Debug failed",
     debugPodRemoved: "Its pod {pod} was deleted.",
     debugPodLeft:
@@ -1388,8 +1396,7 @@ export const en = {
     chooseFile: "Choose a file…",
     lookAgain: "Look again",
     error: "Error",
-    kindDeleted: "{kind} deleted",
-    kindDeletedDetail: "{kind} {name} has been deleted.",
+    kindDeletionRequested: "{kind} deletion request accepted",
     deleteFailed: "Could not delete {kind} {name}",
     resourceNoun: "resource",
     deleteKindQuestion: "Delete {kind}?",
@@ -1453,6 +1460,8 @@ export const en = {
       "Nothing arrives while the stream is stopped. Click to read again and follow the newest line",
     followPreviousRunHint:
       "The run before the current one is read whole, not followed. Turn Previous run off to follow the current one",
+    followRefusedHint:
+      "The cluster denied access to logs. Click to go to the newest line",
     followEndedHint:
       "Nothing here can be followed again: every stream has ended or its log is gone. Click to go to the newest line",
     keepLines: "Keep {n}",
@@ -1809,6 +1818,8 @@ export const en = {
     shellEndedOnLeaveBody:
       "The shell in {target} was ended because its tab moved to another page.",
     readingTerminals: "Reading the open shells",
+    terminalsStale:
+      "Could not refresh the open shells. The last list may be out of date.",
     terminalsUnread: "Could not read the open shells",
     forwardsUnread: "Could not read the saved port forwards.",
     endShellFailed: "Could not end the shell",
@@ -5074,6 +5085,10 @@ export const en = {
     delMayUndo: "A delivery controller may undo this change",
     delVendorWillUndo: "{verb}: {vendor} will undo this",
     delVendorWillUndoDetail: "{vendor} will undo this.",
+    delApplyUnlisted:
+      "The {vendor} label names {kind} {claim}, whose inventory does not list it. This apply stands. Editing that repository would not update this object.",
+    delApplyMissingOwner:
+      "The {vendor} label names {kind} {claim}, but no {kind} by that name exists. This apply stands. The label points to no repository where you could make the change.",
     delApplyLabelNotHonoured:
       "Apply: this object's delivery label is not honoured",
     delApplyLabelDetail:

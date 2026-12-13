@@ -145,7 +145,7 @@ describe("ending a shell that the backend will not hang up", () => {
     closeTerminal.mockImplementationOnce(
       () =>
         new Promise((resolve) => {
-          release = resolve;
+          release = () => resolve(undefined);
         })
     );
     const closing = endShell(kept.id);

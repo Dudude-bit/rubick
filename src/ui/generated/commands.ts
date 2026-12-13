@@ -1331,8 +1331,8 @@ export async function listContainerFiles(
   });
 }
 
-export async function filesSubscribed(streamId: string): Promise<void> {
-  return invoke<void>("files_subscribed", { streamId });
+export async function filesSubscribed(streamId: string): Promise<boolean> {
+  return invoke<boolean>("files_subscribed", { streamId });
 }
 
 export async function stopFilesListing(streamId: string): Promise<void> {
@@ -1699,13 +1699,15 @@ export async function setAutoscalerBounds(
   name: string,
   namespace: string | null,
   minReplicas: number,
-  maxReplicas: number
+  maxReplicas: number,
+  expectedUid: string
 ): Promise<void> {
   return invoke<void>("set_autoscaler_bounds", {
     name,
     namespace,
     minReplicas,
     maxReplicas,
+    expectedUid,
   });
 }
 
@@ -2204,8 +2206,18 @@ export async function extendDebugTimeout(
   });
 }
 
-export async function cancelDebugOperation(operationId: string): Promise<void> {
-  return invoke<void>("cancel_debug_operation", { operationId });
+export async function releaseDebugOperation(
+  operationId: string,
+  expectedUid: string
+): Promise<void> {
+  return invoke<void>("release_debug_operation", { operationId, expectedUid });
+}
+
+export async function cancelDebugOperation(
+  operationId: string,
+  expectedUid: string
+): Promise<void> {
+  return invoke<void>("cancel_debug_operation", { operationId, expectedUid });
 }
 
 export async function listAutoscalersIn(

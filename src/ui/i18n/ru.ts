@@ -923,7 +923,6 @@ export const ru: Catalogue = {
       "нет: последний пропущенный запуск всё равно стартует, с любым опозданием",
     emptyList: "пустой список",
     emptyObject: "пустой объект",
-    nameDeleted: "{name} удалён.",
     blocksDeletion: "блокирует удаление, пока не снят",
     willBeRemovedIrreversible:
       "«{name}» будет удалён из кластера. Отменить это нельзя.",
@@ -1272,6 +1271,15 @@ export const ru: Catalogue = {
     chooseDifferentFile: "Выбрать другой файл…",
     debugContainerReady: "Контейнер для отладки готов",
     debugContainerReadyDetail: "Контейнер «{container}» готов в поде «{pod}»",
+    debugCheckPods:
+      "{reason}. Проверьте в списке Pods в {location}, появился ли Pod отладки для {target}",
+    debugCheckEphemeral:
+      "{reason}. Проверьте временные контейнеры Pod {target} в {location}",
+    debugLocation: "{context} · {pod}",
+    debugStatusUnread: "Не удалось проверить Pod отладки",
+    debugReleaseFailed: "Не удалось прекратить наблюдение за Pod отладки",
+    debugCleanupUnconfirmed:
+      "Не удалось подтвердить удаление Pod {pod} в кластере {context}. {reason}",
     debugFailed: "Отладка не удалась",
     debugPodRemoved: "Созданный для неё Pod {pod} удалён.",
     debugPodLeft:
@@ -1396,8 +1404,7 @@ export const ru: Catalogue = {
     chooseFile: "Выбрать файл…",
     lookAgain: "Искать снова",
     error: "Ошибка",
-    kindDeleted: "{kind} удалён",
-    kindDeletedDetail: "{kind} {name} удалён.",
+    kindDeletionRequested: "Запрос на удаление {kind} принят",
     deleteFailed: "Не удалось удалить {kind} {name}",
     resourceNoun: "ресурс",
     deleteKindQuestion: "Удалить {kind}?",
@@ -1461,6 +1468,8 @@ export const ru: Catalogue = {
       "Пока поток остановлен, новых строк нет. Нажмите, чтобы снова читать и следовать за последней строкой",
     followPreviousRunHint:
       "Предыдущий запуск читается целиком, за ним не следят. Выключите «Предыдущий запуск», чтобы следить за текущим",
+    followRefusedHint:
+      "Кластер отказал в доступе к логам. Нажмите, чтобы перейти к последней строке",
     followEndedHint:
       "Здесь больше не за чем следить: все потоки закончились или их лог пропал. Нажмите, чтобы перейти к последней строке",
     keepLines: "Хранить {n}",
@@ -1839,6 +1848,8 @@ export const ru: Catalogue = {
     shellEndedOnLeaveBody:
       "Оболочка в {target} завершена, потому что её вкладка перешла на другую страницу.",
     readingTerminals: "Читается список открытых оболочек",
+    terminalsStale:
+      "Не удалось обновить список открытых оболочек. Последние данные могли устареть.",
     terminalsUnread: "Не удалось прочитать список открытых оболочек",
     forwardsUnread: "Не удалось прочитать сохранённые пробросы портов.",
     endShellFailed: "Не удалось завершить оболочку",
@@ -5660,6 +5671,10 @@ export const ru: Catalogue = {
     delMayUndo: "Контроллер доставки может отменить изменение",
     delVendorWillUndo: "{verb}: {vendor} это отменит",
     delVendorWillUndoDetail: "{vendor} это отменит.",
+    delApplyUnlisted:
+      "В метке {vendor} указан {kind} {claim}, который не перечисляет этот объект в своей описи. Изменение сохранится. Правка в его репозитории не обновит этот объект.",
+    delApplyMissingOwner:
+      "В метке {vendor} указан {kind} {claim}, но такой {kind} не найден. Изменение сохранится. Метка не указывает на репозиторий, где можно внести правку.",
     delApplyLabelNotHonoured:
       "Применить: метка доставки этого объекта не действует",
     delApplyLabelDetail:
