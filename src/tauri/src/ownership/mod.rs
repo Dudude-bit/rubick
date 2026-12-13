@@ -13,7 +13,7 @@
 //! does not exist.
 
 mod graph;
-mod slots;
+pub(crate) mod slots;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -24,7 +24,7 @@ use kube::discovery::ApiResource;
 use kube::Client;
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
-use tokio::sync::Semaphore;
+use tokio::sync::{mpsc, Semaphore};
 use tokio_util::sync::CancellationToken;
 
 use crate::client::served::Served;
@@ -32,8 +32,8 @@ use crate::commands::catalog::{CatalogEntry, UnreadGroup};
 use crate::error::Result;
 use crate::state::AppState;
 
-pub use graph::{Dependent, KindCount, KindKey, DEPENDENTS_PAGE};
-use graph::{Graph, SlotKey};
+use graph::Graph;
+pub use graph::{Dependent, KindCount, KindKey, Node, SlotKey, DEPENDENTS_PAGE};
 
 /// Watches nobody has asked anything of for this long are stopped.
 const IDLE_AFTER: Duration = Duration::from_mins(3);
@@ -75,11 +75,11 @@ const TURN_PAUSE: Duration = Duration::from_millis(250);
 const RELIST_EVERY: Duration = Duration::from_secs(30);
 
 /// How old such a list may be and still be the kind as it is: three turns.
-const LISTED_FOR: Duration = RELIST_EVERY.saturating_mul(3);
+pub(crate) const LISTED_FOR: Duration = RELIST_EVERY.saturating_mul(3);
 
 /// How one kind is being read, across the cluster or in one namespace.
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum SlotState {
+pub(crate) enum SlotState {
     /// No watch is free, and its first turn to be listed has not come.
     Queued,
     Syncing,
@@ -243,6 +243,47 @@ pub struct ClusterIndex {
     turns: Arc<Semaphore>,
     /// When the cluster's groups were last held against the ones read here.
     regrouped: Mutex<Instant>,
+    /// The one reader told of each object and state as the index sees it.
+    news: Mutex<Option<mpsc::UnboundedSender<News>>>,
+}
+
+/// How an object came to be seen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Sight {
+    /// In a slot's first list, or already held when the reader joined.
+    First,
+    /// In a list after a break, or a list turn: it may have changed unseen.
+    Relist,
+    Watched,
+}
+
+/// What the index saw, as its reader is told it.
+#[derive(Debug, Clone)]
+pub(crate) enum News {
+    Seen {
+        uid: String,
+        node: Node,
+        sight: Sight,
+    },
+    /// Deleted, or absent from a list after a break.
+    Gone {
+        uid: String,
+        relisted: bool,
+    },
+    State {
+        slot: SlotKey,
+        state: SlotState,
+    },
+    /// The cluster stopped serving the kind.
+    Retired {
+        kind: KindKey,
+    },
+    /// No longer read: the window's namespaces moved off it, or it was
+    /// refused or retired. What it held is neither gone nor seen.
+    Dropped {
+        slot: SlotKey,
+        uids: Vec<String>,
+    },
 }
 
 /// Slots the cluster refused on one connection, and its words for it.
@@ -332,6 +373,7 @@ impl OwnershipIndexes {
             watches: self.watches.clone(),
             turns: self.turns.clone(),
             regrouped: Mutex::new(Instant::now()),
+            news: Mutex::new(None),
         });
         let index = self
             .clusters
@@ -394,6 +436,12 @@ impl OwnershipIndexes {
         });
     }
 
+    /// The watches and list turns every index shares, for another reader
+    /// that holds watches of its own.
+    pub(crate) fn budget(&self) -> (Arc<Semaphore>, Arc<Semaphore>) {
+        (self.watches.clone(), self.turns.clone())
+    }
+
     /// A context's index where one is already running; none is started.
     #[must_use]
     pub fn running(&self, context: &str) -> Option<Arc<ClusterIndex>> {
@@ -436,6 +484,41 @@ fn spawn_reaper(
             }
         }
     });
+}
+
+impl ClusterIndex {
+    /// Hands `tx` every slot's state and every object held, then each
+    /// change from now on, under the locks every change is made under.
+    pub(crate) fn listen(&self, tx: mpsc::UnboundedSender<News>) {
+        let slots = self.slots.lock();
+        let graph = self.graph.read();
+        for (slot, state) in slots.iter() {
+            let _ = tx.send(News::State {
+                slot: slot.clone(),
+                state: state.clone(),
+            });
+        }
+        for (uid, node) in graph.each() {
+            let _ = tx.send(News::Seen {
+                uid: uid.clone(),
+                node: node.clone(),
+                sight: Sight::First,
+            });
+        }
+        *self.news.lock() = Some(tx);
+    }
+
+    /// Whether a reader is still told what the index sees.
+    #[must_use]
+    pub fn listened(&self) -> bool {
+        self.news.lock().as_ref().is_some_and(|tx| !tx.is_closed())
+    }
+
+    fn tell(&self, news: News) {
+        if let Some(tx) = self.news.lock().as_ref() {
+            let _ = tx.send(news);
+        }
+    }
 }
 
 impl ClusterIndex {
@@ -731,7 +814,11 @@ impl ClusterIndex {
                     if let Some(stop) = stops.remove(slot) {
                         stop.cancel();
                     }
-                    graph.drop_slot(slot);
+                    let uids = graph.drop_slot(slot);
+                    self.tell(News::Dropped {
+                        slot: slot.clone(),
+                        uids,
+                    });
                 }
                 kept
             });
@@ -772,6 +859,55 @@ impl ClusterIndex {
     }
 }
 
+/// One object the index holds: what it is, and the uid of its controller.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Held {
+    pub uid: String,
+    pub kind: String,
+    pub name: String,
+    pub namespace: Option<String>,
+    pub controller: Option<String>,
+}
+
+impl Held {
+    fn of(uid: &str, node: &graph::Node) -> Self {
+        Self {
+            uid: uid.to_string(),
+            kind: node.kind.clone(),
+            name: node.name.clone(),
+            namespace: node.namespace.clone(),
+            controller: node
+                .owners
+                .iter()
+                .find(|owner| owner.controller)
+                .map(|owner| owner.uid.clone()),
+        }
+    }
+}
+
+/// What other readers of the index ask of it, without changing it.
+impl ClusterIndex {
+    /// Every object of `kind` the index holds, wherever it read it.
+    pub(crate) fn held(&self, kind: &KindKey) -> Vec<Held> {
+        let graph = self.graph.read();
+        graph
+            .of_kind(kind)
+            .iter()
+            .filter_map(|uid| graph.node(uid).map(|node| Held::of(uid, node)))
+            .collect()
+    }
+
+    /// The object `uid`, where the index holds it.
+    pub(crate) fn held_one(&self, uid: &str) -> Option<Held> {
+        self.graph.read().node(uid).map(|node| Held::of(uid, node))
+    }
+
+    /// How every slot reads now.
+    pub(crate) fn slot_states(&self) -> BTreeMap<SlotKey, SlotState> {
+        self.slots_now()
+    }
+}
+
 #[cfg(test)]
 impl ClusterIndex {
     /// An index watching `kinds`, each still listing, with no watch behind it.
@@ -797,6 +933,7 @@ impl ClusterIndex {
             watches: Arc::new(Semaphore::new(MAX_WATCHES)),
             turns: Arc::new(Semaphore::new(LISTS_AT_ONCE)),
             regrouped: Mutex::new(Instant::now()),
+            news: Mutex::new(None),
         };
         for (kind, key) in kinds {
             let resource = ApiResource {
@@ -828,6 +965,42 @@ impl ClusterIndex {
         Arc::new(index)
     }
 
+    /// One object held as the watch of `key` across the cluster holds it,
+    /// controlled by `controller` where one is given.
+    pub(crate) fn hold(
+        &self,
+        key: &KindKey,
+        kind: &str,
+        uid: &str,
+        (name, namespace): (&str, Option<&str>),
+        controller: Option<&str>,
+    ) {
+        let slot = SlotKey {
+            kind: key.clone(),
+            namespace: None,
+        };
+        self.graph.write().apply(
+            &slot,
+            uid.to_string(),
+            graph::Node {
+                key: key.clone(),
+                kind: kind.to_string(),
+                version: "v1".to_string(),
+                name: name.to_string(),
+                namespace: namespace.map(str::to_string),
+                owners: controller
+                    .map(|uid| graph::OwnerLink {
+                        uid: uid.to_string(),
+                        controller: true,
+                    })
+                    .into_iter()
+                    .collect(),
+                generation: None,
+            },
+        );
+        self.slots.lock().insert(slot, SlotState::Live);
+    }
+
     /// One watched kind done listing, holding `names`.
     pub(crate) fn go_live(&self, key: &KindKey, names: &[(&str, Option<&str>)]) {
         let slot = SlotKey {
@@ -845,6 +1018,7 @@ impl ClusterIndex {
                     name: (*name).to_string(),
                     namespace: namespace.map(str::to_string),
                     owners: Vec::new(),
+                    generation: None,
                 },
             );
         }
@@ -1201,6 +1375,7 @@ mod tests {
                 name: name.to_string(),
                 namespace: ns.map(str::to_string),
                 owners: Vec::new(),
+                generation: None,
             },
         );
     }
@@ -1425,7 +1600,8 @@ mod tests {
     /// A developer refused pods across the cluster flicked through their
     /// namespaces, and every one they ever picked kept a watch per refused
     /// kind until the index idled: hundreds of connections, never fewer.
-    /// Fails if a namespace that left the scope is still read.
+    /// Fails if a namespace that left the scope is still read, or a listener
+    /// is not told what was let go there.
     #[tokio::test]
     async fn a_namespace_that_leaves_the_scope_is_no_longer_read() {
         use crate::client::served::test_server::{answering, failure};
@@ -1466,9 +1642,22 @@ mod tests {
         }
         assert_eq!(reading(), both);
 
+        let (tx, mut news) = tokio::sync::mpsc::unbounded_channel();
+        index.listen(tx);
         index.rescope(Some(vec!["shop".to_string()]));
         tokio::time::sleep(Duration::from_millis(200)).await;
         let asked = web();
+        let mut dropped = Vec::new();
+        while let Ok(told) = news.try_recv() {
+            if let News::Dropped { slot, uids } = told {
+                dropped.push((slot.namespace, uids));
+            }
+        }
+        assert_eq!(
+            dropped,
+            [(Some("web".to_string()), vec!["web-api".to_string()])],
+            "a listener is not told what the index stopped reading"
+        );
         tokio::time::sleep(Duration::from_millis(400)).await;
 
         assert_eq!(

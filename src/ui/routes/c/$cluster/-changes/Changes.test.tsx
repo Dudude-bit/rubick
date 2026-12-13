@@ -1,16 +1,35 @@
-import { describe, expect, it, vi } from "vite-plus/test";
-import { screen, waitFor } from "@testing-library/react";
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from "vite-plus/test";
+import { act, screen, waitFor } from "@testing-library/react";
+import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 
 import {
   ScreenShareProvider,
   useScreenSections,
 } from "@/components/share/screen-share";
-import { useChangeJournalStore } from "@/stores/changeJournalStore";
+import type {
+  TimelinePage,
+  TimelineQuery,
+  TimelineRow,
+} from "@/generated/types";
+import type { SpanLike } from "@/lib/changes";
+import { forgetChannels } from "@/lib/events";
+import { layOutVirtualLists } from "@/test/virtual-layout";
 import { useClusterStore } from "@/stores/clusterStore";
 import { useLocaleStore } from "@/stores/localeStore";
 import { formatWhen } from "@/lib/utils";
 import { renderWithRouter } from "@/test/render";
-import { JOURNAL_KINDS } from "@/hooks/useChangeJournal";
+vi.mock("@/lib/changes", async (original) => {
+  const real = await original<typeof import("@/lib/changes")>();
+  return { ...real, timelineOf: vi.fn(real.timelineOf) };
+});
 vi.mock("@/components/share/ShareAction", async (original) =>
   (await import("@/test/shared-scope")).withSharedScope(original as never)
 );
@@ -18,6 +37,148 @@ vi.mock("@/components/share/ShareAction", async (original) =>
 import { Changes } from "./Changes";
 
 const NOW = Date.now();
+
+/** The kinds the backend's spans say they followed, as the recorder writes them. */
+const JOURNAL_KINDS = ["Deployment", "StatefulSet", "DaemonSet"];
+
+/** A change as these cases were written: one field of one workload. */
+interface Entry {
+  id: string;
+  context: string;
+  kind: string;
+  namespace: string;
+  name: string;
+  at: number;
+  field: "replicas" | "image";
+  key: string | null;
+  from: string;
+  to: string;
+}
+
+let held: {
+  entries: Entry[];
+  spans: SpanLike[];
+  meta?: SpanLike[];
+  vouched?: TimelinePage["vouched"];
+  down?: TimelinePage["down"];
+} = {
+  entries: [],
+  spans: [],
+};
+let announce: ((event: { payload: unknown }) => void) | null = null;
+
+function rowOf(entry: Entry, seq: number): TimelineRow {
+  return {
+    id: entry.id,
+    seq,
+    at: entry.at,
+    kind: entry.kind,
+    group: "apps",
+    namespace: entry.namespace,
+    name: entry.name,
+    what: {
+      says: "changed",
+      fields: [
+        {
+          says: "moved",
+          path:
+            entry.field === "image"
+              ? `spec.template.spec.containers[${entry.key}].image`
+              : "spec.replicas",
+          from: entry.from,
+          to: entry.to,
+        },
+      ],
+      more: 0,
+      before: null,
+    },
+    atRelist: false,
+  };
+}
+
+/** What the backend recorded, answered as `timeline_read` would and announced as it would be. */
+function recorded(next: {
+  meta?: SpanLike[];
+  entries?: Entry[];
+  spans?: Record<string, SpanLike[]>;
+}) {
+  if (next.entries) held.entries = next.entries;
+  if (next.spans) held.spans = next.spans.prod ?? [];
+  if (next.meta) held.meta = next.meta;
+  act(() =>
+    announce?.({
+      payload: {
+        channel: "timeline-changed",
+        context: "prod",
+        rows: true,
+        spans: true,
+      },
+    })
+  );
+}
+
+function answer(query: TimelineQuery): TimelinePage {
+  const scope = query.scope ?? [];
+  const rows = held.entries
+    .map((entry, index) => rowOf(entry, index + 1))
+    .filter(
+      (row) =>
+        (scope.length === 0 || scope.includes(row.namespace ?? "")) &&
+        (query.after === null || row.seq > query.after)
+    )
+    .sort((a, b) => b.at - a.at);
+  return {
+    rows,
+    more: false,
+    newest: held.entries.length,
+    down: held.down ?? null,
+    spans: {
+      followed: held.spans.map((span) => ({
+        unwatched: [],
+        unwatchedIn: [],
+        scope: [],
+        kinds: JOURNAL_KINDS,
+        ...span,
+      })),
+      meta: (held.meta ?? []).map((span) => ({
+        unwatched: [],
+        unwatchedIn: [],
+        scope: [],
+        kinds: [],
+        ...span,
+      })),
+    },
+    letGo: { changes: null, warnings: null, normal: null },
+    keeping: { says: "kept" },
+    unreadable: 0,
+    epoch: 0,
+    identity: { says: "known" },
+    vouched: held.vouched ?? [{ first: 0, last: null }],
+    attribution: 0,
+  };
+}
+
+let unlaid = () => {};
+beforeEach(() => {
+  held = { entries: [], spans: [] };
+  forgetChannels();
+  vi.mocked(listen).mockImplementation(async (event, handler) => {
+    if (event === "timeline-changed") announce = handler as typeof announce;
+    return () => {};
+  });
+  vi.mocked(invoke).mockImplementation(async (command, args) =>
+    command === "timeline_read"
+      ? answer((args as { query: TimelineQuery }).query)
+      : command === "timeline_follow"
+        ? { anotherCluster: false }
+        : undefined
+  );
+  unlaid = layOutVirtualLists();
+});
+afterEach(() => {
+  announce = null;
+  unlaid();
+});
 
 async function mount() {
   let collect: ReturnType<typeof useScreenSections> = null;
@@ -32,6 +193,10 @@ async function mount() {
     </ScreenShareProvider>,
     { at: "/c/prod/changes", route: "/c/$cluster/changes" }
   );
+  // What was kept is read once the page is up.
+  await waitFor(() =>
+    expect(screen.queryByText("Reading what was kept…")).toBeNull()
+  );
   return () => collect!();
 }
 
@@ -43,29 +208,34 @@ describe("a watch that stopped", () => {
       currentContext: "prod",
       namespaceScope: [],
     });
-    useChangeJournalStore.setState({
-      entries: [],
-      spans: {
-        prod: [{ from: NOW - 60_000, seenAt: NOW - 30_000, to: NOW - 30_000 }],
-      },
-      down: { prod: { at: NOW - 30_000, why: "the server returned 500" } },
-      again: 0,
+    const at = NOW - 30_000;
+    held.down = { at, kind: "Deployment", message: "the server returned 500" };
+    recorded({
+      spans: { prod: [{ from: NOW - 60_000, seenAt: at, to: at }] },
     });
 
     const collect = await mount();
-    const said = `The watch stopped at ${formatWhen(NOW - 30_000, "clock")}: the server returned 500`;
-    expect(screen.getByTestId("changes-down")).toHaveTextContent(said);
-    const watched = collect().find(
-      (section) => section.id === "changes-watched"
+    const said = `The watch stopped at ${formatWhen(at, "clock")}: Deployment · the server returned 500`;
+    expect(await screen.findByText(said)).toBeInTheDocument();
+    const watched = () =>
+      collect().find((section) => section.id === "changes-watched");
+    expect(JSON.stringify(watched())).toMatch(
+      /The watch stopped at \d\d:\d\d UTC: Deployment · the server returned 500/
     );
-    expect(JSON.stringify(watched)).toMatch(
-      /The watch stopped at \d\d:\d\d[^:]*: the server returned 500/
+    act(() => screen.getByRole("button", { name: "Watch again" }).click());
+    await waitFor(() =>
+      expect(vi.mocked(invoke).mock.calls).toContainEqual([
+        "timeline_follow",
+        { scope: null, retry: true },
+      ])
     );
-    screen.getByRole("button", { name: "Watch again" }).click();
-    expect(useChangeJournalStore.getState().again).toBe(1);
+    expect(screen.getByText(said)).toBeInTheDocument();
 
-    useChangeJournalStore.getState().beginSpan("prod", NOW);
-    expect(useChangeJournalStore.getState().down.prod).toBeUndefined();
+    held.down = null;
+    recorded({ spans: { prod: [{ from: NOW, seenAt: NOW, to: null }] } });
+    await waitFor(() => expect(screen.queryByText(said)).toBeNull());
+    expect(screen.queryByRole("button", { name: "Watch again" })).toBeNull();
+    expect(JSON.stringify(watched())).not.toContain("the server returned 500");
   });
 });
 
@@ -83,7 +253,7 @@ describe("the stretches this app watched", () => {
       namespaceScope: ["lena-sandbox"],
     });
     const scope = ["lena-sandbox"];
-    useChangeJournalStore.setState({
+    recorded({
       entries: [],
       spans: {
         prod: [
@@ -135,7 +305,7 @@ describe("the stretches this app watched", () => {
       scope: ["team-checkout", "team-blind"],
       unwatchedIn: [`DaemonSet/${refusedIn}`],
     });
-    useChangeJournalStore.setState({
+    recorded({
       entries: [],
       spans: {
         prod: [
@@ -194,7 +364,7 @@ describe("the stretches this app watched", () => {
       from: "2",
       to: "3",
     });
-    useChangeJournalStore.setState({
+    recorded({
       entries: [scaled(44), scaled(24)],
       spans: {
         prod: [
@@ -243,7 +413,7 @@ describe("the stretches this app watched", () => {
         currentContext: "prod",
         namespaceScope: both,
       });
-      useChangeJournalStore.setState({
+      recorded({
         entries: [],
         spans: {
           prod: [
@@ -296,7 +466,7 @@ describe("a stretch that watched part of the scope", () => {
       to: to === null ? null : NOW - to * MIN,
       scope,
     });
-    useChangeJournalStore.setState({
+    recorded({
       entries: [],
       spans: {
         prod: [
@@ -323,6 +493,54 @@ describe("a stretch that watched part of the scope", () => {
   });
 });
 
+describe("rows no read placed", () => {
+  /**
+   * A reconnect to a cluster whose kube-system was refused, and a restart:
+   * the rows it recorded read as the cluster's own history, on the page and
+   * in Share. Fails if a row outside every vouched stretch is drawn or
+   * shared without saying so, or one inside is said to be unplaced.
+   */
+  it("says of each row no read placed that it may be another cluster's, on the page and in Share", async () => {
+    useClusterStore.setState({
+      isConnected: true,
+      currentContext: "prod",
+      namespaceScope: [],
+    });
+    const entry = (id: string, at: number, name: string): Entry => ({
+      id,
+      context: "prod",
+      kind: "Deployment",
+      namespace: "shop",
+      name,
+      at,
+      field: "replicas",
+      key: null,
+      from: "1",
+      to: "2",
+    });
+    held.vouched = [{ first: 2, last: null }];
+    recorded({
+      entries: [
+        entry("1", NOW - 120_000, "unplaced"),
+        entry("2", NOW - 60_000, "placed"),
+      ],
+      spans: { prod: [{ from: NOW - 3_600_000, seenAt: NOW, to: null }] },
+    });
+    const collect = await mount();
+    const aside =
+      /^Recorded under this name while which cluster this is could not be checked/;
+    expect(await screen.findAllByText(aside)).toHaveLength(1);
+    const section = collect().find((section) => section.id === "changes");
+    const shared =
+      section?.body.type === "changes"
+        ? section.body.changes.filter((row) =>
+            row.parts.some((part) => aside.test(part.text))
+          )
+        : [];
+    expect(shared.map((row) => row.ref?.stem)).toEqual(["unplaced"]);
+  });
+});
+
 describe("what the Changes page offers Share", () => {
   /** Deleting the object's ref on a journal row leaves a shared report of a
    *  cluster-wide timeline with no way to tell which workload a row is about. */
@@ -332,7 +550,7 @@ describe("what the Changes page offers Share", () => {
       currentContext: "prod",
       namespaceScope: [],
     });
-    useChangeJournalStore.setState({
+    recorded({
       entries: [
         {
           id: "1",
@@ -375,7 +593,7 @@ describe("what the Changes page offers Share", () => {
       currentContext: "prod",
       namespaceScope: [],
     });
-    useChangeJournalStore.setState({
+    recorded({
       entries: [],
       spans: {
         prod: [
@@ -407,7 +625,7 @@ describe("what the Changes page offers Share", () => {
       currentContext: "prod",
       namespaceScope: ["team-checkout"],
     });
-    useChangeJournalStore.setState({
+    recorded({
       entries: [],
       spans: {
         prod: [
@@ -476,13 +694,13 @@ describe("rows older than the running watch", () => {
       currentContext: "prod",
       namespaceScope: ["lena-sandbox"],
     });
-    useChangeJournalStore.setState({
+    recorded({
       entries: [lenaRow("a", 16), lenaRow("b", 6), lenaRow("c", 5)],
       spans: { prod: [allNamespaces, lenaSandbox] },
     });
 
     const collect = await mount();
-    const since = `Watching since ${formatWhen(allNamespaces.from, "clock")}`;
+    const since = `Watching since ${formatWhen(allNamespaces.from, "moment")}`;
     expect(screen.getByText(since)).toBeInTheDocument();
     expect(screen.queryByText(/were recorded by this app/)).toBeNull();
     const utc = new Intl.DateTimeFormat("en", {
@@ -505,7 +723,7 @@ describe("rows older than the running watch", () => {
       currentContext: "prod",
       namespaceScope: ["lena-sandbox"],
     });
-    useChangeJournalStore.setState({
+    recorded({
       entries: [lenaRow("a", 50), lenaRow("b", 5)],
       spans: {
         prod: [
@@ -517,11 +735,11 @@ describe("rows older than the running watch", () => {
 
     await mount();
     expect(
-      screen.getByText(`Watching since ${formatWhen(NOW - 30 * MIN, "clock")}`)
+      screen.getByText(`Watching since ${formatWhen(NOW - 30 * MIN, "moment")}`)
     ).toBeInTheDocument();
     expect(
       screen.getByText(
-        /^Rows before .+ were recorded by this app while it watched from .+ to .+$/
+        /^Changes before .+ were recorded by this app while it watched from .+ to .+; the events are the cluster's own record$/
       )
     ).toBeInTheDocument();
   });
@@ -539,7 +757,7 @@ describe("rows older than the running watch", () => {
       namespaceScope: [],
     });
     const shopRow = { ...lenaRow("shop", 11), namespace: "shop" };
-    useChangeJournalStore.setState({
+    recorded({
       entries: [lenaRow("a", 35.5), shopRow],
       spans: {
         prod: [
@@ -559,7 +777,7 @@ describe("rows older than the running watch", () => {
     const at = (ago: number) => formatWhen(NOW - ago * MIN, "moment");
     expect(
       screen.getByText(
-        `Rows before ${at(1)} were recorded by this app while it watched from ${at(36)} to ${at(1)}`
+        `Changes before ${at(1)} were recorded by this app while it watched from ${at(36)} to ${at(1)}; the events are the cluster's own record`
       )
     ).toBeInTheDocument();
     expect(
@@ -588,7 +806,7 @@ describe("rows older than the running watch", () => {
       currentContext: "prod",
       namespaceScope: ["lena-sandbox"],
     });
-    useChangeJournalStore.setState({
+    recorded({
       entries: [lenaRow("now", 0.5)],
       spans: { prod: [allNamespaces, lenaSandbox] },
     });
@@ -608,7 +826,7 @@ describe("a watch that has recorded nothing", () => {
     to: NOW - 20 * 60 * MIN,
   };
   const running = { from: watchingSince, seenAt: NOW, to: null };
-  const quiet = `No change recorded since ${formatWhen(watchingSince, "clock")}: of the Deployments, StatefulSets, and DaemonSets this app watches here, none was created, deleted, scaled or edited.`;
+  const quiet = `No change recorded since ${formatWhen(watchingSince, "moment")}: of the Deployments, StatefulSets, and DaemonSets this app watches here, none was created, deleted, scaled or edited.`;
 
   /**
    * Marco's Changes page showed only the "Not observed" box, never whether
@@ -621,7 +839,7 @@ describe("a watch that has recorded nothing", () => {
       currentContext: "prod",
       namespaceScope: [],
     });
-    useChangeJournalStore.setState({
+    recorded({
       entries: [],
       spans: { prod: [yesterday, running] },
     });
@@ -638,6 +856,27 @@ describe("a watch that has recorded nothing", () => {
   });
 
   /**
+   * After a restart, the rows under a "Not observed" stretch were the
+   * cluster's own events from those hours, beside a footer saying nothing is
+   * known of a gap. Fails if the footer stops excepting the events the
+   * cluster still held.
+   */
+  it("says a gap's only known rows are the events the cluster still held", async () => {
+    useClusterStore.setState({
+      isConnected: true,
+      currentContext: "prod",
+      namespaceScope: [],
+    });
+    recorded({ entries: [], spans: { prod: [yesterday, running] } });
+    await mount();
+    expect(
+      screen.getByText(
+        /no change made then is known, and its only events are those the cluster still held when this app looked again/
+      )
+    ).toBeInTheDocument();
+  });
+
+  /**
    * Dana read "no workload here was created, deleted, scaled or edited" while
    * cron-demo made and deleted a Job every five minutes: the journal follows
    * three kinds and the sentence spoke for all of them. Fails if the quiet
@@ -649,7 +888,7 @@ describe("a watch that has recorded nothing", () => {
       currentContext: "prod",
       namespaceScope: [],
     });
-    useChangeJournalStore.setState({ entries: [], spans: { prod: [running] } });
+    recorded({ entries: [], spans: { prod: [running] } });
 
     await mount();
     const said = screen.getByTestId("changes-quiet").textContent ?? "";
@@ -679,7 +918,7 @@ describe("a watch that has recorded nothing", () => {
       namespaceScope: ["shop", "ops"],
     });
     const scope = ["shop", "ops"];
-    useChangeJournalStore.setState({
+    recorded({
       entries: [],
       spans: {
         prod: [
@@ -727,14 +966,14 @@ describe("a watch that has recorded nothing", () => {
       from: "1",
       to: "0",
     });
-    useChangeJournalStore.setState({
+    recorded({
       entries: [row("before", NOW - 21 * 60 * MIN)],
       spans: { prod: [yesterday, running] },
     });
     await mount();
     expect(screen.getByTestId("changes-quiet").textContent).toBe(quiet);
 
-    useChangeJournalStore.setState({
+    recorded({
       entries: [row("before", NOW - 21 * 60 * MIN), row("now", NOW - MIN)],
     });
     await waitFor(() =>
@@ -743,11 +982,223 @@ describe("a watch that has recorded nothing", () => {
   });
 });
 
+describe("what the page computes on a render", () => {
+  /**
+   * Every render laid the week's rows out again: the read was a new object
+   * each time, so the memo over thousands of rows never held. Fails if a
+   * render that changes nothing the timeline reads lays it out again.
+   */
+  it("lays the rows out again only when what it reads changes", async () => {
+    useClusterStore.setState({
+      isConnected: true,
+      currentContext: "prod",
+      namespaceScope: [],
+    });
+    recorded({ entries: [], spans: { prod: [] } });
+    await mount();
+    const { timelineOf } = await import("@/lib/changes");
+    const before = vi.mocked(timelineOf).mock.calls.length;
+    act(() => useClusterStore.setState({ error: "unrelated" }));
+    act(() => useClusterStore.setState({ error: null }));
+    expect(vi.mocked(timelineOf).mock.calls.length).toBe(before);
+  });
+});
+
+describe("kinds a namespace-bound reader is refused", () => {
+  /**
+   * As audit-reader on audit-test the footer ended in ninety resource names,
+   * a third of the screen, and the header named sixteen kinds. Fails if past
+   * a handful they are named rather than counted, or the names cannot be
+   * reached, or Share loses them.
+   */
+  it("counts them on the page, names them on asking, and keeps every name in Share", async () => {
+    useClusterStore.setState({
+      isConnected: true,
+      currentContext: "prod",
+      namespaceScope: ["audit-test"],
+    });
+    const many = (n: number, kind: string) =>
+      Array.from({ length: n }, (_, i) => `${kind}${i}.demo.k8s-gui.io`);
+    const span = (unwatched: string[]) => ({
+      from: NOW - 60_000,
+      seenAt: NOW,
+      to: null,
+      scope: ["audit-test"],
+      unwatched,
+    });
+    recorded({
+      entries: [],
+      spans: { prod: [span(many(16, "Widget"))] },
+      meta: [span(many(90, "gadgets"))],
+    });
+    const collect = await mount();
+    expect(
+      screen.getByText(
+        "16 kinds not watched in audit-test: the cluster refused"
+      )
+    ).toBeInTheDocument();
+    const footer = screen.getByText(
+      /90 kinds not watched in audit-test: the cluster refused/
+    );
+    expect(footer.textContent).not.toContain("gadgets0.demo");
+    const [, shown] = screen.getAllByRole("button", { name: "Show" });
+    act(() => shown.click());
+    expect(
+      screen.getByText(/gadgets89\.demo\.k8s-gui\.io not watched in audit-test/)
+    ).toBeInTheDocument();
+    const watched = collect().find(
+      (section) => section.id === "changes-watched"
+    );
+    const text = watched?.body.type === "text" ? watched.body.text : "";
+    expect(text).toContain("Widget15.demo.k8s-gui.io");
+  });
+});
+
+describe("a timeline that could not be read", () => {
+  /**
+   * The page said the read failed, then "Not watching this cluster right
+   * now" over an empty clock, and the file sent on said the window held
+   * nothing. Fails if a failed read claims either.
+   */
+  it("says only that it could not be read, on the page and in Share", async () => {
+    useClusterStore.setState({
+      isConnected: true,
+      currentContext: "prod",
+      namespaceScope: [],
+    });
+    vi.mocked(invoke).mockImplementation(async (command) => {
+      if (command === "timeline_read") throw new Error("disk refused");
+      return undefined;
+    });
+    const collect = await mount();
+    await waitFor(() =>
+      expect(
+        screen.getByText(/^The timeline could not be read: /)
+      ).toBeInTheDocument()
+    );
+    expect(
+      screen.queryByText("Not watching this cluster right now.")
+    ).toBeNull();
+    expect(screen.queryByText(/^Not observed /)).toBeNull();
+    const texts = JSON.stringify(collect());
+    expect(texts).not.toContain("Nothing on this clock in the window.");
+    expect(texts).not.toContain("Not watching this cluster right now.");
+    expect(texts).toContain("The timeline could not be read: ");
+  });
+});
+
+describe("warnings only, where the Event watch was refused", () => {
+  const MIN = 60_000;
+  /**
+   * A ClusterRole without events, then a RoleBinding that grants them: under
+   * Warnings only the hour without events read "Watching since" its start
+   * and "No warning recorded in the window." Fails if a stretch the Event
+   * watch was refused is drawn as watched there.
+   */
+  it("draws the refused stretch as not observed and watches from where events were let in", async () => {
+    useClusterStore.setState({
+      isConnected: true,
+      currentContext: "prod",
+      namespaceScope: [],
+    });
+    const refused = {
+      from: NOW - 60 * MIN,
+      seenAt: NOW - 30 * MIN,
+      to: NOW - 30 * MIN,
+      unwatched: ["Event"],
+    };
+    const granted = { from: NOW - 30 * MIN, seenAt: NOW, to: null };
+    recorded({ entries: [], spans: { prod: [refused, granted] } });
+    await mount();
+    act(() => screen.getByRole("button", { name: "Warnings only" }).click());
+    await waitFor(() =>
+      expect(
+        screen.getByText(
+          `Watching since ${formatWhen(granted.from, "moment")}`,
+          { exact: false }
+        )
+      ).toBeInTheDocument()
+    );
+    const unobserved = screen.getByText(/^Not observed /).textContent ?? "";
+    expect(unobserved).toMatch(
+      new RegExp(` to ${formatWhen(refused.to, "moment")}$`)
+    );
+  });
+
+  /**
+   * "Watching since 22:47:36" stood beside "Nov 15 at 10:47 PM" for the same
+   * moment. Fails if the header and the stretch it follows write one moment
+   * in two formats.
+   */
+  it("writes the moment the watch began as the stretch before it ends", async () => {
+    useClusterStore.setState({
+      isConnected: true,
+      currentContext: "prod",
+      namespaceScope: [],
+    });
+    const began = NOW - 30 * MIN;
+    recorded({
+      entries: [],
+      spans: { prod: [{ from: began, seenAt: NOW, to: null }] },
+    });
+    await mount();
+    const said = formatWhen(began, "moment");
+    expect(screen.getByText(`Watching since ${said}`)).toBeInTheDocument();
+    expect(screen.getByText(/^Not observed /).textContent).toMatch(
+      new RegExp(` to ${said}$`)
+    );
+  });
+});
+
+describe("warnings only, while the Event watch is refused", () => {
+  /**
+   * The running span was refused the Event watch, and under Warnings only
+   * the page said "Watching since" over a list of warnings nobody could
+   * read. Fails if the header or Share call that watching, or stop naming
+   * the refusal.
+   */
+  it("says it is not watching and names the refusal, on the page and in Share", async () => {
+    useClusterStore.setState({
+      isConnected: true,
+      currentContext: "prod",
+      namespaceScope: [],
+    });
+    const refused = {
+      from: NOW - 30 * 60_000,
+      seenAt: NOW,
+      to: null,
+      unwatched: ["Event"],
+    };
+    recorded({ entries: [], spans: { prod: [refused] } });
+    const collect = await mount();
+    act(() => screen.getByRole("button", { name: /Warnings only/ }).click());
+    await waitFor(() =>
+      expect(
+        screen.getByText("Not watching this cluster right now.", {
+          exact: false,
+        })
+      ).toBeInTheDocument()
+    );
+    expect(screen.queryByText(/^Watching since/)).toBeNull();
+    expect(
+      screen.getByText(
+        /Event not watched across the cluster: the cluster refused/
+      )
+    ).toBeInTheDocument();
+    const watched = collect().find(
+      (section) => section.id === "changes-watched"
+    );
+    const text = watched?.body.type === "text" ? watched.body.text : "";
+    expect(text).toContain("Not watching this cluster right now.");
+    expect(text).toContain("Event not watched across the cluster");
+  });
+});
+
 describe("the Changes window toggle", () => {
   /** Russian read "24ч" and "7д" here and "24 ч" on every age beside it. Fails if the toggle stops using the locale's own units. */
   it("names its windows the way every age in the reader's language is written", async () => {
     useClusterStore.setState({ isConnected: true, currentContext: "prod" });
-    useChangeJournalStore.setState({ entries: [], spans: {} });
+    recorded({ entries: [], spans: {} });
     useLocaleStore.setState({ choice: "ru" });
     await mount();
     expect(screen.getByRole("button", { name: "24 ч" })).toBeInTheDocument();

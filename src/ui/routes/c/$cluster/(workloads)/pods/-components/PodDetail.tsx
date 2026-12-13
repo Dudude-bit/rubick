@@ -1,3 +1,4 @@
+import { changesTab } from "../../../-changes/changes-tab";
 import {
   useCallback,
   useEffect,
@@ -142,6 +143,8 @@ import type {
   PodInfo,
 } from "@/generated/types";
 import { useT } from "@/i18n/useT";
+import { auditTab } from "../../../-audit/audit-tab";
+import { useObjectAudit } from "../../../-audit/useAudit";
 import { toastError, toastWriteError } from "@/lib/toast-error";
 import { errorToShow } from "@/lib/error-utils";
 import { TONE_TEXT } from "@/lib/tone";
@@ -539,7 +542,12 @@ export function PodDetail() {
   const waiting = usePodWaiting(pod) && !warned;
   const notUpTone = waiting ? ("info" as const) : ("warn" as const);
 
-  const share = usePodShare(pod, podEvents.data ?? [], podEvents.error);
+  const audit = useObjectAudit(
+    name && namespace ? { kind: "Pod", namespace, name } : null,
+    pod ? pod.uid : null,
+    !!pod && !gone
+  );
+  const share = usePodShare(pod, podEvents.data ?? [], podEvents.error, audit);
   const nodeIsSpot = useNodePlacement(pod?.nodeName)?.spot ?? false;
   // The kubelet on this pod's node writes its status. If the node stopped
   // answering, everything below is the last thing it said, not the state now.
@@ -1305,7 +1313,19 @@ export function PodDetail() {
               </Section>
             ),
           },
+          auditTab(audit, t),
           eventsTab(podEvents, t, { kind: ResourceType.Pod, name: name ?? "" }),
+          changesTab(
+            pod
+              ? {
+                  kind: "Pod",
+                  name: pod.name,
+                  namespace: pod.namespace,
+                  createdAt: pod.createdAt,
+                }
+              : null,
+            t
+          ),
           yamlTab({
             yaml,
             onCopy: copyYaml,

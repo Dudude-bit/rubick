@@ -3,7 +3,7 @@ import { DeleteAction } from "../../../-object/DeleteAction";
 import { WorkloadPodsCause } from "../../../-object/CauseLine";
 import { keepPreviousData } from "@tanstack/react-query";
 import { useLiveQuery } from "@/hooks/useLiveQuery";
-import { AlignLeft, BadgeCheck, Info, Layers2, History } from "lucide-react";
+import { AlignLeft, BadgeCheck, Info, Layers2 } from "lucide-react";
 
 import { Unknown } from "@/components/ui/unknown";
 import { Section, SectionHeader } from "@/components/ui/section";
@@ -57,7 +57,7 @@ import {
   type DetailTab,
 } from "@/components/object/detail-tab";
 import { RevisionRows } from "../../../-object/child-rows";
-import { ChangesTab } from "../../-components/ChangesTab";
+import { changesTab } from "../../../-changes/changes-tab";
 import { useRollback } from "../../../-object/useRollback";
 import { revisionOfReplicaSet } from "@/lib/changes";
 import { ScaleControl } from "../../../-object/ScaleControl";
@@ -82,6 +82,7 @@ import {
   ReasonTip,
 } from "@/components/object/detail-blocks";
 import { WorkloadUsage } from "../../-components/workload-usage";
+import { WorkloadFlows } from "../../../-traffic/workload-traffic";
 import { serviceAccountRow } from "../../-components/identity-rows";
 import { KeyValueSection, type KeyValue } from "../../../-object/detail-kv";
 import { recordToKeyValues } from "@/components/object/key-values";
@@ -99,6 +100,8 @@ import { STALE_TIMES } from "@/lib/refresh";
 import { ResourceType, toPlural } from "@/lib/resource-registry";
 import type { DeploymentInfo } from "@/generated/types";
 import { useT } from "@/i18n/useT";
+import { auditTab } from "../../../-audit/audit-tab";
+import { useObjectAudit } from "../../../-audit/useAudit";
 
 function PodsAhead({ text, role }: { text: string; role: StatusRole }) {
   const Icon = ROLE_ICON[role];
@@ -385,11 +388,17 @@ export function DeploymentDetail() {
     refresh: "slow",
   });
 
+  const audit = useObjectAudit(
+    name && namespace ? { kind: "Deployment", namespace, name } : null,
+    deployment ? `${deployment.uid}/${deployment.generation ?? ""}` : null,
+    !!deployment
+  );
   const share = useDeploymentShare(
     deployment,
     revisionsError ? null : revisions,
     pods,
-    podsError
+    podsError,
+    audit
   );
 
   const replicas = deployment?.replicas;
@@ -506,6 +515,13 @@ export function DeploymentDetail() {
               />
             }
             traffic={<TrafficChain query={connections} />}
+            flows={
+              <WorkloadFlows
+                kind={ResourceType.Deployment}
+                namespace={namespace}
+                name={name}
+              />
+            }
             declared={
               <FactBlock title={t("nav", "howDeclared")} items={facts} />
             }
@@ -587,23 +603,19 @@ export function DeploymentDetail() {
         />
       ),
     },
-    {
-      id: "changes",
-      label: t("changes", "title"),
-      glyph: viewGlyph(History),
-      content: deployment ? (
-        <ChangesTab
-          subject={{
+    changesTab(
+      deployment
+        ? {
             kind: "Deployment",
             name: deployment.name,
             namespace: deployment.namespace,
             labels: deployment.labels,
             annotations: deployment.annotations,
             createdAt: deployment.createdAt,
-          }}
-        />
-      ) : null,
-    },
+          }
+        : null,
+      t
+    ),
     {
       id: "logs",
       label: t("action", "logs"),
@@ -649,6 +661,7 @@ export function DeploymentDetail() {
         </Section>
       ),
     },
+    auditTab(audit, t),
     eventsTab(events, t, { kind: ResourceType.Deployment, name: name ?? "" }),
     yamlTab({
       title: t("action", "kindYaml", { kind: "Deployment" }),

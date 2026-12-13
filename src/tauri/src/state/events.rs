@@ -392,6 +392,9 @@ pub enum AppEvent {
     /// the `kube::Client` it started with, so a renewal that only swapped the
     /// manager's copy would renew the session and kill the screens anyway.
     CredentialsRenewed { context: String },
+    /// The kubeconfig changed on disk, and these contexts' entries with it:
+    /// a server, a CA or credentials. Another cluster may be behind a name.
+    KubeconfigChanged { changed: Vec<String> },
     /// Auth terminal session created (for interactive exec auth)
     AuthTerminalSessionCreated {
         auth_session_id: String,
@@ -484,6 +487,48 @@ pub enum AppEvent {
         namespaces: Vec<String>,
         cluster: bool,
     },
+    /// Audit's watched kinds for `context` changed, and `revision` with them.
+    /// At most one a second, so the page reads again no faster than that.
+    AuditChanged { context: String, revision: u64 },
+    /// Changes to a cluster map, sized to the IPC target; never empty.
+    TopologyBatch {
+        stream_id: String,
+        pieces: Vec<crate::resources::topology::TopologyPiece>,
+    },
+    /// The scope has been drawn once whole; batches after it are changes.
+    TopologyReady { stream_id: String },
+    /// The stream ended; exactly one per stream, on every path.
+    TopologyEnded {
+        stream_id: String,
+        end: crate::resources::topology::TopologyEnd,
+    },
+    /// Live flows whose last minute changed, and the pairs it emptied. The
+    /// first after connecting names the relay; `lost` and `untracked` are
+    /// running counts of events Hubble dropped and pairs past the cap.
+    HubbleFlows {
+        stream_id: String,
+        pairs: Vec<crate::integrations::hubble::LivePair>,
+        gone: Vec<crate::integrations::hubble::LiveKey>,
+        relay: Option<crate::integrations::hubble::RelayAt>,
+        lost: u64,
+        untracked: u64,
+        /// Pairs the relay sent that wait for a read of their pods.
+        waiting: u64,
+        unreached: Vec<crate::integrations::hubble::UnreachedNode>,
+    },
+    /// A live stream ended; exactly one per stream, on every path.
+    HubbleFlowsEnded {
+        stream_id: String,
+        end: crate::integrations::hubble::LiveEnd,
+    },
+    /// `context`'s timeline recorded new rows, or its spans or what it keeps
+    /// changed. At most one a second per cluster; the window reads again
+    /// from the newest row it holds.
+    TimelineChanged {
+        context: String,
+        rows: bool,
+        spans: bool,
+    },
 }
 
 impl AppEvent {
@@ -506,6 +551,7 @@ impl AppEvent {
             AppEvent::AuthFlowCompleted { .. } => "auth-flow-completed",
             AppEvent::AuthFlowCancelled { .. } => "auth-flow-cancelled",
             AppEvent::CredentialsRenewed { .. } => "credentials-renewed",
+            AppEvent::KubeconfigChanged { .. } => "kubeconfig-changed",
             AppEvent::AuthTerminalSessionCreated { .. } => "auth-terminal-session-created",
             AppEvent::DrainProgress { .. } => "drain-progress",
             AppEvent::DrainFinished { .. } => "drain-finished",
@@ -517,6 +563,13 @@ impl AppEvent {
             AppEvent::PodRowsFailed { .. } => "pod-rows-failed",
             AppEvent::EventBridgeLagged { .. } => "event-bridge-lagged",
             AppEvent::OverviewChanged { .. } => "overview-changed",
+            AppEvent::AuditChanged { .. } => "audit-changed",
+            AppEvent::TopologyBatch { .. } => "topology-batch",
+            AppEvent::TopologyReady { .. } => "topology-ready",
+            AppEvent::TopologyEnded { .. } => "topology-ended",
+            AppEvent::HubbleFlows { .. } => "hubble-flows",
+            AppEvent::HubbleFlowsEnded { .. } => "hubble-flows-ended",
+            AppEvent::TimelineChanged { .. } => "timeline-changed",
         }
     }
 
@@ -701,10 +754,47 @@ mod tests {
                 namespaces: vec!["shop".into()],
                 cluster: false,
             },
+            AppEvent::AuditChanged {
+                context: "k3d-rubick".into(),
+                revision: 7,
+            },
             AppEvent::TerminalSessions { sessions: vec![] },
             AppEvent::LogRead {
                 stream_id: "log-1".into(),
                 lines: 2,
+            },
+            AppEvent::TopologyBatch {
+                stream_id: "map-1".into(),
+                pieces: vec![],
+            },
+            AppEvent::TopologyReady {
+                stream_id: "map-1".into(),
+            },
+            AppEvent::TopologyEnded {
+                stream_id: "map-1".into(),
+                end: crate::resources::topology::TopologyEnd::Closed,
+            },
+            AppEvent::HubbleFlows {
+                stream_id: "hubble-1".into(),
+                pairs: vec![],
+                gone: vec![],
+                relay: None,
+                lost: 0,
+                untracked: 0,
+                waiting: 0,
+                unreached: vec![],
+            },
+            AppEvent::HubbleFlowsEnded {
+                stream_id: "hubble-1".into(),
+                end: crate::integrations::hubble::LiveEnd::NotEnabled,
+            },
+            AppEvent::TimelineChanged {
+                context: "kind-rubick".into(),
+                rows: true,
+                spans: false,
+            },
+            AppEvent::KubeconfigChanged {
+                changed: vec!["kind-rubick".into()],
             },
         ]
     }
@@ -736,6 +826,14 @@ mod tests {
             AppEvent::TerminalSessions { .. } => 22,
             AppEvent::OverviewChanged { .. } => 23,
             AppEvent::LogRead { .. } => 24,
+            AppEvent::AuditChanged { .. } => 25,
+            AppEvent::TopologyBatch { .. } => 26,
+            AppEvent::TopologyReady { .. } => 27,
+            AppEvent::TopologyEnded { .. } => 28,
+            AppEvent::HubbleFlows { .. } => 29,
+            AppEvent::HubbleFlowsEnded { .. } => 30,
+            AppEvent::TimelineChanged { .. } => 31,
+            AppEvent::KubeconfigChanged { .. } => 32,
         }
     }
 
@@ -744,7 +842,7 @@ mod tests {
     fn every_variant_has_a_sample() {
         let mut seen: Vec<usize> = every_variant().iter().map(sample_index).collect();
         seen.sort_unstable();
-        assert_eq!(seen, (0..=24).collect::<Vec<_>>());
+        assert_eq!(seen, (0..=32).collect::<Vec<_>>());
     }
 
     /// Every `AppEvent` payload must be a flat object — no `type`

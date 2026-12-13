@@ -81,19 +81,108 @@ export function formatDecimal(
   value: number,
   fractionDigits: number,
   locale: string = currentLocale(),
-  trim = false
+  trim = false,
+  rounding: Rounding = "nearest"
 ): string {
-  const key = `${locale}|${fractionDigits}|${trim}`;
+  const key = `${locale}|${fractionDigits}|${trim}|${rounding}`;
   let format = decimalFormats.get(key);
   if (!format) {
     format = new Intl.NumberFormat(locale, {
       minimumFractionDigits: trim ? 0 : fractionDigits,
       maximumFractionDigits: fractionDigits,
       useGrouping: false,
+      ...roundingOf(rounding),
     });
     decimalFormats.set(key, format);
   }
   return format.format(value);
+}
+
+const amountFormats = new Map<string, Intl.NumberFormat>();
+
+/**
+ * Which way a figure is rounded: a bound is rounded away from what it
+ * bounds, so "at most" is never below the value and "at least" never above.
+ */
+export type Rounding = "nearest" | "up" | "down";
+// `roundingMode` is ES2023, past the `lib` this project compiles against.
+const roundingOf = (rounding: Rounding) =>
+  ({
+    roundingMode: { nearest: "halfExpand", up: "ceil", down: "floor" }[
+      rounding
+    ],
+  }) as Intl.NumberFormatOptions;
+
+/**
+ * An amount of money: whole above a hundred, to the cent above one, and
+ * three significant digits below, so a pod's 0.0042 an hour is not 0.00.
+ */
+export function formatAmount(
+  value: number,
+  locale: string = currentLocale(),
+  rounding: Rounding = "nearest"
+): string {
+  const abs = Math.abs(value);
+  const shape =
+    abs >= 100 || abs === 0 ? "whole" : abs >= 1 ? "cents" : "small";
+  const key = `${locale}|${shape}|${rounding}`;
+  let format = amountFormats.get(key);
+  if (!format) {
+    format = new Intl.NumberFormat(locale, {
+      ...(shape === "whole"
+        ? { maximumFractionDigits: 0 }
+        : shape === "cents"
+          ? { minimumFractionDigits: 2, maximumFractionDigits: 2 }
+          : { maximumSignificantDigits: 3 }),
+      ...roundingOf(rounding),
+    });
+    amountFormats.set(key, format);
+  }
+  return format.format(value);
+}
+
+const rateFormats = new Map<string, Intl.NumberFormat>();
+
+/** A rate to three significant digits, whole from a hundred up: 0.0042, 9.81, 1234. */
+export function formatRate(
+  value: number,
+  locale: string = currentLocale()
+): string {
+  const whole = Math.abs(value) >= 100;
+  const key = `${locale}|${whole}`;
+  let format = rateFormats.get(key);
+  if (!format) {
+    format = new Intl.NumberFormat(
+      locale,
+      whole
+        ? { maximumFractionDigits: 0, useGrouping: false }
+        : { maximumSignificantDigits: 3 }
+    );
+    rateFormats.set(key, format);
+  }
+  return format.format(value);
+}
+
+const percentFormats = new Map<string, Intl.NumberFormat>();
+
+/** A ratio as a per cent, with `fractionDigits` decimals at most. */
+export function formatPercent(
+  ratio: number,
+  fractionDigits: number,
+  locale: string = currentLocale(),
+  rounding: Rounding = "nearest"
+): string {
+  const key = `${locale}|${fractionDigits}|${rounding}`;
+  let format = percentFormats.get(key);
+  if (!format) {
+    format = new Intl.NumberFormat(locale, {
+      style: "percent",
+      maximumFractionDigits: fractionDigits,
+      ...roundingOf(rounding),
+    });
+    percentFormats.set(key, format);
+  }
+  return format.format(ratio);
 }
 
 /**

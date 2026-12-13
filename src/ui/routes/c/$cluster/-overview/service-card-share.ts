@@ -1,10 +1,24 @@
 import { Pin } from "lucide-react";
 
-import { journalWords, type JournalEntry } from "@/lib/changes";
+import {
+  isChange,
+  placedBy,
+  recordedNow,
+  rowWords,
+  type ChangeRow,
+} from "@/lib/changes";
+import type { TimelineRead } from "@/hooks/useTimeline";
+import type { LetGo } from "@/generated/types";
+import { errorToShow } from "@/lib/error-utils";
 import { iconSvg } from "@/lib/icon-svg";
 import { rolloutVerdict } from "@/lib/workload-status";
 import type { ReportValue } from "@/lib/report";
-import { ORDER, refOf, type PlacedSection } from "@/lib/report-parts";
+import {
+  ORDER,
+  refOf,
+  utcMoment,
+  type PlacedSection,
+} from "@/lib/report-parts";
 import {
   pinKey,
   waysVerdict,
@@ -18,6 +32,78 @@ import {
 import { ASK_SHORT, type Watch } from "@/lib/tell-me-when";
 import type { T } from "@/i18n/useT";
 import type { UnexploredKind } from "@/generated/types";
+
+/**
+ * The newest change a card names: its row; the let-go line where none is
+ * kept past what was let go or cleared, which may have held one; `null` for
+ * none seen; `undefined` where the timeline was not read.
+ */
+export type LastChange =
+  | ChangeRow
+  | LetGo
+  /** Kept rows that could not be read: one of them may be the last change. */
+  | { unreadable: number }
+  /** The last read failed: what changed since is not known. */
+  | { failed: string }
+  /** Rows kept under the name, and which cluster this is could not be checked. */
+  | { unchecked: string | null }
+  /** The newest change, and no read placed it: it may be another cluster's. */
+  | { unplaced: ChangeRow }
+  | null
+  | undefined;
+
+export function lastChangeOf(
+  read: Pick<
+    TimelineRead,
+    "read" | "rows" | "letGo" | "unreadable" | "identity" | "error" | "vouched"
+  >
+): LastChange {
+  if (!read.read)
+    return read.error ? { failed: errorToShow(read.error) } : undefined;
+  // Said of the row as the Changes page says it: one no read placed with
+  // its doubt, one the connection held now recorded as it is.
+  const latest = read.rows.find(isChange);
+  if (latest && !placedBy(latest, read.vouched)) return { unplaced: latest };
+  if (latest && recordedNow(latest, read.vouched)) return latest;
+  // The Changes page warns of the rest; the card does not name another
+  // cluster's row as this service's last change.
+  if (read.identity?.says === "unknown")
+    return { unchecked: read.identity.message };
+  if (read.identity?.says === "unsettled") return { unchecked: null };
+  if (latest) return latest;
+  if (read.error) return { failed: errorToShow(read.error) };
+  if (read.unreadable > 0) return { unreadable: read.unreadable };
+  return read.letGo?.changes ?? null;
+}
+
+/** The last change in words, the row's own aside, on the card and in its Share. */
+export function lastChangeWords(
+  latest: LastChange,
+  t: T,
+  clock: (ms: number) => string
+): string {
+  if (latest === undefined) return t("services", "notReadYet");
+  if (latest === null) return t("services", "nothingSeen");
+  if ("unchecked" in latest)
+    return latest.unchecked === null
+      ? t("services", "lastChangeUnsettled")
+      : t("services", "lastChangeUnchecked", { reason: latest.unchecked });
+  if ("unplaced" in latest)
+    return t("services", "lastChangeUnplaced", {
+      change: rowWords(latest.unplaced, t),
+    });
+  if ("failed" in latest)
+    return t("changes", "readFailed", { reason: latest.failed });
+  if ("unreadable" in latest)
+    return t("changes", "keptUnreadable", { n: latest.unreadable });
+  if ("before" in latest)
+    return t(
+      "services",
+      latest.cleared ? "nothingSeenSinceCleared" : "nothingSeenSinceLetGo",
+      { at: clock(latest.before) }
+    );
+  return rowWords(latest, t);
+}
 
 /** The card and its Share say the same word beside a way in. */
 export const WAY_WORDS: Record<WayState, (t: T) => string> = {
@@ -107,7 +193,7 @@ export function pinShare(
   state: ServiceState,
   ways: { entries: EntryPoint[]; known: boolean },
   unread: readonly UnexploredKind[],
-  latest: JournalEntry | null,
+  latest: LastChange,
   waiting: readonly Watch[],
   t: T
 ): PlacedSection {
@@ -136,7 +222,7 @@ export function pinShare(
       label: t("services", "lastChange"),
       values: [
         {
-          text: latest ? journalWords(latest, t) : t("services", "nothingSeen"),
+          text: lastChangeWords(latest, t, utcMoment),
         },
       ],
     },

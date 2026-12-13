@@ -1,5 +1,11 @@
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
@@ -16,6 +22,49 @@ const VIOLATIONS: Record<string, string> = {
   "type-scale": `export const c = "flex text-[11.5px]";`,
 };
 
+/** Rules that hold only inside a folder, each case written there. */
+const PLACED: Record<string, [string, string]> = {
+  "store-records-are-named": [
+    "stores",
+    `export interface S { lastUsed: Record<string, number>; marks: { [context: string]: number } }`,
+  ],
+};
+
+/**
+ * A store's records by the shape they are written in, at the path they are
+ * written to, and how many reports each is owed.
+ */
+const STORE_SHAPES: Record<string, [string, number]> = {
+  "stores/forwards/nested.ts": [
+    "export type Saved = Record<string, number>;",
+    1,
+  ],
+  "stores/union-index.ts": [
+    "export interface S { marks: { [context: string | symbol]: number } }",
+    1,
+  ],
+  "stores/union-record.ts": [
+    "export type Saved = Record<string | symbol, number>;",
+    1,
+  ],
+  "stores/heritage.ts": [
+    "export interface Saved extends Record<string, number> {}",
+    1,
+  ],
+  "stores/implements.ts": [
+    "export class Saved implements Record<string, number> { [key: symbol]: number }",
+    1,
+  ],
+  "stores/symbol-index.ts": [
+    "export interface S { tags: { [tag: symbol]: number } }",
+    0,
+  ],
+  "stores/forwards/nested.test.ts": [
+    "export type Fixture = Record<string, number>;",
+    0,
+  ],
+};
+
 const CLEAN = `
 import { useCapability } from "@/integrations";
 import { IntegrationPage } from "./integrations/-components/IntegrationPage";
@@ -24,6 +73,7 @@ export const b = <Badge status={code}>{t("ready")}</Badge>;
 export const s = <Select />;
 export const l = "overflow-y-auto scrollbar-lane [scrollbar-width:none]";
 export const cm = { scrollbarColor: "auto" };
+export type Outside = Record<string, number>;
 `;
 
 interface Diagnostic {
@@ -39,6 +89,14 @@ beforeAll(() => {
   dir = mkdtempSync(join(tmpdir(), "rubick-lint-"));
   for (const [rule, code] of Object.entries(VIOLATIONS))
     writeFileSync(join(dir, `${rule}.tsx`), code);
+  for (const [rule, [folder, code]] of Object.entries(PLACED)) {
+    mkdirSync(join(dir, folder), { recursive: true });
+    writeFileSync(join(dir, folder, `${rule}.tsx`), code);
+  }
+  for (const [path, [code]] of Object.entries(STORE_SHAPES)) {
+    mkdirSync(join(dir, path, ".."), { recursive: true });
+    writeFileSync(join(dir, path), code);
+  }
   writeFileSync(join(dir, "clean.tsx"), CLEAN);
   const run = spawnSync(
     "node_modules/.bin/vp",
@@ -60,11 +118,41 @@ describe("the project's own lint guards", () => {
    * The guards live in a local plugin the config has to load and switch on
    * by name; a rule dropped from the config fails nothing and guards nothing.
    */
-  it.each(Object.keys(VIOLATIONS))("refuse %s as an error", (rule) => {
-    expect(rubickIn(`${rule}.tsx`)).toContainEqual(
-      expect.objectContaining({ code: `rubick(${rule})`, severity: "error" })
-    );
+  it.each([...Object.keys(VIOLATIONS), ...Object.keys(PLACED)])(
+    "refuse %s as an error",
+    (rule) => {
+      expect(rubickIn(`${rule}.tsx`)).toContainEqual(
+        expect.objectContaining({ code: `rubick(${rule})`, severity: "error" })
+      );
+    }
+  );
+
+  /** Fails if a store's string-keyed record, either way it is spelled, passes: the guard counts both. */
+  it("refuse each string-keyed record in a store", () => {
+    expect(
+      rubickIn("store-records-are-named.tsx").filter(
+        (d) => d.code === "rubick(store-records-are-named)"
+      )
+    ).toHaveLength(2);
   });
+
+  /**
+   * A string-keyed record is refused in a store however it is written and
+   * wherever under `stores/` it lies; a store's test may still use one.
+   * Fails if a shape or a folder gets past the rule.
+   */
+  it.each(Object.entries(STORE_SHAPES))(
+    "count %s as the store rule's to refuse",
+    (path, [, owed]) => {
+      expect(
+        found.filter(
+          (d) =>
+            d.filename.endsWith(`/${path}`) &&
+            d.code === "rubick(store-records-are-named)"
+        )
+      ).toHaveLength(owed);
+    }
+  );
 
   /** Fails if a scrollbar width or colour reaches WebKit through a style object or a class built in a template, the two ways around the class name. */
   it("refuse an overlay scrollbar however it is spelled", () => {

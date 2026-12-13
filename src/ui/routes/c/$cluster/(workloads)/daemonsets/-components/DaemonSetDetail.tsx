@@ -3,7 +3,7 @@ import { DeleteAction } from "../../../-object/DeleteAction";
 import { keepPreviousData } from "@tanstack/react-query";
 import { useLiveQuery } from "@/hooks/useLiveQuery";
 import { useRefusal } from "@/hooks/useRefusals";
-import { AlignLeft, BadgeCheck, History, Info, Layers2 } from "lucide-react";
+import { AlignLeft, BadgeCheck, Info, Layers2 } from "lucide-react";
 
 import { LogViewer } from "../../../-logs/LogViewer";
 import { lanePodOf } from "../../../-logs/lanes";
@@ -39,7 +39,7 @@ import {
   viewGlyph,
 } from "@/components/object/detail-tab";
 import { ContainerRows } from "../../../-object/container-rows";
-import { ChangesTab } from "../../-components/ChangesTab";
+import { changesTab } from "../../../-changes/changes-tab";
 import { deliveryOfKind } from "@/lib/delivery";
 import {
   CountBlock,
@@ -53,6 +53,7 @@ import { useDeliveryIntercept } from "../../../-delivery/useDelivery";
 import { Composition, ConditionRows } from "@/components/object/detail-blocks";
 import { serviceAccountRow } from "../../-components/identity-rows";
 import { WorkloadUsage } from "../../-components/workload-usage";
+import { WorkloadFlows } from "../../../-traffic/workload-traffic";
 import { KeyValueSection, type KeyValue } from "../../../-object/detail-kv";
 import { recordToKeyValues } from "@/components/object/key-values";
 import { PinAction } from "../../-components/PinAction";
@@ -69,6 +70,8 @@ import { ResourceType, toPlural } from "@/lib/resource-registry";
 import type { DaemonSetDetailInfo, PodInfo } from "@/generated/types";
 import { controlledBy } from "@/lib/controlled-by";
 import { useT } from "@/i18n/useT";
+import { auditTab } from "../../../-audit/audit-tab";
+import { useObjectAudit } from "../../../-audit/useAudit";
 
 export function DaemonSetDetail() {
   const t = useT();
@@ -235,7 +238,12 @@ export function DaemonSetDetail() {
     refresh: "slow",
   });
 
-  const share = useDaemonSetShare(daemonSet, pods, podsError);
+  const audit = useObjectAudit(
+    name && namespace ? { kind: "DaemonSet", namespace, name } : null,
+    daemonSet ? daemonSet.uid : null,
+    !!daemonSet
+  );
+  const share = useDaemonSetShare(daemonSet, pods, podsError, audit);
 
   const tabs = useMemo(
     () => [
@@ -329,6 +337,13 @@ export function DaemonSetDetail() {
                 />
               }
               traffic={<TrafficChain query={connections} />}
+              flows={
+                <WorkloadFlows
+                  kind={ResourceType.DaemonSet}
+                  namespace={namespace}
+                  name={name}
+                />
+              }
               declared={
                 <FactBlock
                   title={t("action", "howDeclared")}
@@ -382,23 +397,19 @@ export function DaemonSetDetail() {
         glyph: viewGlyph(Layers2),
         content: <ContainerRows template={daemonSet} namespace={namespace} />,
       },
-      {
-        id: "changes",
-        label: t("changes", "title"),
-        glyph: viewGlyph(History),
-        content: daemonSet ? (
-          <ChangesTab
-            subject={{
+      changesTab(
+        daemonSet
+          ? {
               kind: "DaemonSet",
               name: daemonSet.name,
               namespace: daemonSet.namespace,
               labels: daemonSet.labels,
               annotations: daemonSet.annotations,
               createdAt: daemonSet.createdAt,
-            }}
-          />
-        ) : null,
-      },
+            }
+          : null,
+        t
+      ),
       {
         id: toPlural(ResourceType.Pod),
         label: t("columns", "pods"),
@@ -457,6 +468,7 @@ export function DaemonSetDetail() {
           </Section>
         ),
       },
+      auditTab(audit, t),
       eventsTab(events, t, { kind: ResourceType.DaemonSet, name: name ?? "" }),
       yamlTab({
         yaml,
@@ -468,6 +480,7 @@ export function DaemonSetDetail() {
       }),
     ],
     [
+      audit,
       events,
       daemonSet,
       pods,

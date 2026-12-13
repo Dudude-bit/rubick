@@ -4,6 +4,7 @@
  * Everything a detail page says about resource consumption lives here, so
  * the answer cannot drift between kinds.
  */
+import { AskAgain } from "../-supplier/AskAgain";
 import * as React from "react";
 import { Link } from "@tanstack/react-router";
 import { keepPreviousData, useQuery } from "@tanstack/react-query";
@@ -24,6 +25,7 @@ import {
 } from "./usage-chart";
 import { useUsageHistory } from "./useUsageHistory";
 import { useCapabilityState, USAGE_RANGES } from "@/integrations";
+import type { CapabilityState } from "@/integrations";
 import type {
   DeclaredHistory,
   NodeBasis,
@@ -268,7 +270,9 @@ export function UsageBlock({
         title={title ?? t("columns", "usage")}
         count={caption}
         actions={
-          available || past.status !== "absent" ? (
+          available ||
+          past.status === "ready" ||
+          past.status === "unreachable" ? (
             <RangePicker
               enabled={past.enabled}
               selected={past.range}
@@ -462,6 +466,12 @@ function HistoryNote({
           vendor: state.vendor,
           reason: state.reason,
         })}
+        {state.unreachable && (
+          <>
+            {" "}
+            <AskAgain power={state.unreachable} />
+          </>
+        )}
       </UsageNote>
     );
   }
@@ -536,8 +546,13 @@ function RangePicker({
 }
 
 interface RangedHistory {
-  /** Which of the three states the supplier is in. */
-  status: "absent" | "unreachable" | "ready";
+  /** Which state the supplier is in. */
+  status: "absent" | "reading" | "unreachable" | "ready";
+  /** The supplier's probe, where it is what did not answer. */
+  unreachable: Extract<
+    CapabilityState<"usage.history">,
+    { state: "unreachable" }
+  > | null;
   /** True only where a range could actually be asked for and drawn. */
   enabled: boolean;
   /** Whether the quiet offer is worth making — see {@link HistoryNote}. */
@@ -642,10 +657,11 @@ function useRangedHistory(
       ? "unreachable"
       : ready
         ? "ready"
-        : "absent";
+        : power.state;
 
   return {
     status,
+    unreachable: power.state === "unreachable" ? power : null,
     enabled,
     // Offered only where a scope exists to ask about: a block that cannot be
     // upgraded must not advertise an upgrade.
@@ -661,8 +677,8 @@ function useRangedHistory(
     switching: query.isPlaceholderData,
     traffic: range !== null ? (trafficQuery.data ?? null) : null,
     trafficError: range !== null ? trafficQuery.error : null,
-    endpoint: power.state === "absent" ? "" : power.endpoint,
-    vendor: power.state === "absent" ? "" : power.vendor,
+    endpoint: "endpoint" in power ? power.endpoint : "",
+    vendor: "vendor" in power ? power.vendor : "",
     reason:
       power.state === "unreachable"
         ? power.reason

@@ -60,6 +60,14 @@ pub(super) struct Snapshot {
     /// ordinarily attaches to a Gateway in another one, and a
     /// namespace-scoped list would call every such parent missing.
     pub(super) gateways: Option<Vec<crate::resources::GatewayInfo>>,
+    /// Every `ListenerSet`, read beside the Gateways: a route naming a set
+    /// resolves through the set's own parentRef. `None` where not read.
+    pub(super) listener_sets: Option<Vec<crate::resources::ListenerSetInfo>>,
+    /// Every `GatewayClass`, read by the reader the Gateways pages use: `Err`
+    /// with the cluster's words where the list was refused or failed, and
+    /// `None` where this caller does not ask about classes at all.
+    pub(super) gateway_classes:
+        Option<std::result::Result<Vec<crate::resources::GatewayClassInfo>, String>>,
     /// The Gateway API kinds whose list failed.
     pub(super) gateway_unread: Vec<UnexploredKind>,
 }
@@ -420,7 +428,8 @@ impl Snapshot {
             Ok(_) => Err("the slices answered".to_string()),
             Err(_) => read_live(ctx.namespaced_api::<Endpoints>().list(&params).await)?,
         };
-        let (gateway_routes, gateways, gateway_unread) = gateway_lists(ctx, gateway).await?;
+        let (gateway_routes, gateways, listener_sets, gateway_classes, gateway_unread) =
+            gateway_lists(ctx, gateway).await?;
         Ok(Self {
             pods: read_live(pods)?,
             services: read_live(services)?,
@@ -439,8 +448,65 @@ impl Snapshot {
             taken_at,
             gateway_routes,
             gateways,
+            listener_sets,
+            gateway_classes,
             gateway_unread,
         })
+    }
+
+    /// A namespace's lists as the cluster map holds them, and what the map
+    /// reads beside them. The `FailedCreate` refusals are the held Warnings
+    /// carrying that reason, the field selector [`Self::read`] asks for; the
+    /// legacy Endpoints are never held, so a refused slice list falls back to
+    /// the pods' readiness.
+    pub(super) fn from_stores(held: super::map::Held) -> (Self, super::map::Beside) {
+        let refusals = held.warnings.as_ref().map_err(Clone::clone).map(|events| {
+            events
+                .iter()
+                .filter(|event| event.reason.as_deref() == Some("FailedCreate"))
+                .cloned()
+                .collect()
+        });
+        let legacy = match &held.slices {
+            Ok(_) => Err("the slices answered".to_string()),
+            Err(said) => Err(said.clone()),
+        };
+        (
+            Self {
+                pods: held.pods,
+                services: held.services,
+                ingresses: held.ingresses,
+                claims: held.claims,
+                autoscalers: held.autoscalers,
+                budgets: held.budgets,
+                deployments: held.deployments,
+                stateful_sets: held.stateful_sets,
+                replica_sets: held.replica_sets,
+                refusals,
+                policies: held.policies,
+                others: held.others,
+                slices: held.slices,
+                legacy,
+                taken_at: held.taken_at,
+                gateway_routes: held.gateway_routes,
+                gateways: held.gateways,
+                listener_sets: held.listener_sets,
+                gateway_classes: None,
+                gateway_unread: held.gateway_unread,
+            },
+            super::map::Beside {
+                namespace: held.namespace,
+                daemon_sets: held.daemon_sets,
+                jobs: held.jobs,
+                cron_jobs: held.cron_jobs,
+                warnings: held.warnings,
+                config_maps: held.config_maps,
+                secrets: held.secrets,
+                accounts: held.accounts,
+                gateways_here: held.gateways_here,
+                routes_read: held.routes_read,
+            },
+        )
     }
 
     /// Whether any list failed, which makes the snapshot one caller's answer
@@ -554,12 +620,14 @@ pub(super) async fn gateway_lists(
 ) -> Result<(
     Vec<crate::resources::RouteInfo>,
     Option<Vec<crate::resources::GatewayInfo>>,
+    Option<Vec<crate::resources::ListenerSetInfo>>,
+    Option<std::result::Result<Vec<crate::resources::GatewayClassInfo>, String>>,
     Vec<UnexploredKind>,
 )> {
-    use crate::resources::{GatewayInfo, ListenerSetInfo, RouteInfo};
+    use crate::resources::{GatewayClassInfo, GatewayInfo, ListenerSetInfo, RouteInfo};
 
     let Some(detection) = gateway.filter(|d| d.installed) else {
-        return Ok((Vec::new(), None, Vec::new()));
+        return Ok((Vec::new(), None, None, None, Vec::new()));
     };
 
     let params = ListParams::default();
@@ -605,7 +673,16 @@ pub(super) async fn gateway_lists(
     // `None` until the kind answers: not having read the sets and having
     // found none are different facts, and the graph reports a route's
     // Gateway missing on the strength of the second.
-    let mut sets: Option<Vec<ListenerSetInfo>> = None;
+    // A cluster that serves no ListenerSet has none.
+    let mut sets: Option<Vec<ListenerSetInfo>> = (!detection
+        .kinds
+        .iter()
+        .any(|served| served.kind == "ListenerSet"))
+    .then(Vec::new);
+    // As the Routes page reads them: a cluster that serves no GatewayClass
+    // has none, and a list that was refused or failed is said so, never
+    // taken for "every class is claimed".
+    let mut classes: std::result::Result<Vec<GatewayClassInfo>, String> = Ok(Vec::new());
     let mut unread = Vec::new();
     for (kind, api_resource, list, here) in futures::future::join_all(fetches).await {
         let items = match (list, here) {
@@ -624,6 +701,9 @@ pub(super) async fn gateway_lists(
                 list.items
             }
             (Err(failed), _) => {
+                if kind == "GatewayClass" {
+                    classes = Err(failed.said());
+                }
                 unread.push(UnexploredKind::unanswered(
                     &kind,
                     &api_resource.api_version,
@@ -645,6 +725,9 @@ pub(super) async fn gateway_lists(
                         GatewayInfo::read(&crate::commands::gateway::with_types(obj, &api_resource))
                     }));
             }
+            "GatewayClass" => {
+                classes = Ok(items.iter().map(GatewayClassInfo::read).collect());
+            }
             "ListenerSet" => {
                 sets.get_or_insert_with(Vec::new)
                     .extend(items.into_iter().map(|obj| {
@@ -665,7 +748,7 @@ pub(super) async fn gateway_lists(
             gateway.merge_listener_sets(sets.as_deref());
         }
     }
-    Ok((routes, gateways, unread))
+    Ok((routes, gateways, sets, Some(classes), unread))
 }
 
 #[cfg(test)]
@@ -823,6 +906,8 @@ mod refused_list_tests {
             legacy: Err(REFUSED.to_string()),
             taken_at: chrono::Utc::now(),
             gateways: None,
+            listener_sets: None,
+            gateway_classes: None,
             gateway_routes: Vec::new(),
             gateway_unread: Vec::new(),
         }
@@ -1081,6 +1166,8 @@ mod refused_list_tests {
             taken_at: chrono::Utc::now(),
             gateway_routes: Vec::new(),
             gateways: None,
+            listener_sets: None,
+            gateway_classes: None,
             gateway_unread: Vec::new(),
         };
         assert_eq!(
@@ -1112,6 +1199,8 @@ mod refused_list_tests {
             taken_at: chrono::Utc::now(),
             gateway_routes: Vec::new(),
             gateways: None,
+            listener_sets: None,
+            gateway_classes: None,
             gateway_unread: Vec::new(),
         };
 

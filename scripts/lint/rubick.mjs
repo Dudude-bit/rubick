@@ -9,6 +9,8 @@ const OVERLAY_SCROLLBAR =
 const OFF_SCALE_TEXT =
   /(^|[^a-z0-9-])text-(\[[0-9.]+(px|rem)\]|sm|base|lg|[2-9]?xl)(?![a-z0-9-])/;
 const INTERVAL_KEY = /^refetchInterval(InBackground)?$/;
+const STORE_FILE =
+  /(^|[/\\])stores[/\\](?:[^/\\]+[/\\])*[^/\\]+(?<!\.test)\.tsx?$/;
 
 /** A rule that reports `message` on every node `test` accepts, for each node type listed. */
 function guard(types, test, message) {
@@ -41,6 +43,29 @@ const overlayScrollbar = (node) => {
 
 const sourceMatching = (pattern) => (node) =>
   node.source?.type === "Literal" && stringMatching(pattern)(node.source);
+
+/** A key type any string gets through: `string`, or a union holding it. */
+const takesString = (type) =>
+  type?.type === "TSStringKeyword" ||
+  (type?.type === "TSUnionType" && type.types.some(takesString));
+
+/** `Record<string, …>` named by `name` with `args`, however it is reached. */
+const recordOfString = (name, args) =>
+  name === "Record" && takesString(args?.params?.[0]);
+
+const keyedByString = (node) => {
+  const args = node.typeArguments ?? node.typeParameters;
+  switch (node.type) {
+    case "TSIndexSignature":
+      return takesString(node.parameters?.[0]?.typeAnnotation?.typeAnnotation);
+    // `interface S extends Record<string, …>`, or a class implementing one.
+    case "TSInterfaceHeritage":
+    case "TSClassImplements":
+      return recordOfString(node.expression?.name, args);
+    default:
+      return recordOfString(node.typeName?.name, args);
+  }
+};
 
 export default {
   meta: { name: "rubick" },
@@ -110,6 +135,31 @@ export default {
       },
       "Use the type scale from index.css: text-micro (10px), text-caption (11px), text-xs (12px), text-title (13px), text-display (15px)."
     ),
+    // `__proto__` and `constructor` are names a reader can give a context:
+    // assigned into a plain object the first sets its prototype, and read
+    // the second hands back Object. A store that persists one did both.
+    "store-records-are-named": {
+      meta: {
+        type: "problem",
+        messages: {
+          refused:
+            "A store's record keyed by a string is a Named<T> from @/lib/named, read and written through entryOf, withEntry and withoutEntry. A plain object answers `constructor` from its prototype, and assigning `__proto__` sets the prototype instead of an entry.",
+        },
+      },
+      create(context) {
+        if (!STORE_FILE.test(context.filename)) return {};
+        const check = (node) => {
+          if (keyedByString(node))
+            context.report({ node, messageId: "refused" });
+        };
+        return {
+          TSTypeReference: check,
+          TSIndexSignature: check,
+          TSInterfaceHeritage: check,
+          TSClassImplements: check,
+        };
+      },
+    },
     // The OS paints it: in a dark window it opens white. Reported an hour
     // after a release.
     "no-native-select": guard(

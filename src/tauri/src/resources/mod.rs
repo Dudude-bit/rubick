@@ -24,6 +24,7 @@ impl OptionTimeExt for Option<&Time> {
 }
 
 mod connections;
+pub mod disruption;
 mod gateway;
 mod helm;
 mod kinds;
@@ -35,6 +36,7 @@ mod selector;
 mod serialization;
 mod storage;
 mod tls;
+pub mod topology;
 mod types;
 mod workloads;
 

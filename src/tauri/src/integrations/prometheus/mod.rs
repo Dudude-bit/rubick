@@ -35,6 +35,9 @@ use crate::state::AppState;
 
 pub const ID: &str = "prometheus";
 
+pub mod by_workload;
+pub mod flows;
+
 // ---------------------------------------------------------------------------
 // What the webview is allowed to know
 // ---------------------------------------------------------------------------
@@ -113,7 +116,7 @@ pub struct PromSeries {
 // Config
 // ---------------------------------------------------------------------------
 
-fn context_of(state: &State<'_, AppState>) -> Result<String> {
+fn context_of(state: &AppState) -> Result<String> {
     state
         .get_current_context()
         .ok_or_else(|| Error::Config("No cluster is connected".to_string()))
@@ -309,11 +312,16 @@ fn unreachable(reason: String) -> Error {
     Error::Connection(reason)
 }
 
-fn configured(state: &State<'_, AppState>) -> Result<PrometheusEntry> {
-    let context = context_of(state)?;
-    let entry = entry_for(&context)?
+fn configured(state: &AppState) -> Result<PrometheusEntry> {
+    configured_in(state, &context_of(state)?)
+}
+
+/// The Prometheus of `context`: for a reader that also reads that cluster's
+/// pods, so both answers are of one cluster.
+pub(crate) fn configured_in(state: &AppState, context: &str) -> Result<PrometheusEntry> {
+    let entry = entry_for(context)?
         .ok_or_else(|| Error::Config("No Prometheus is configured for this cluster".into()))?;
-    super::own_tunnel(state, &context, &entry.url).map_err(Error::Connection)?;
+    super::own_tunnel(state, context, &entry.url).map_err(Error::Connection)?;
     Ok(entry)
 }
 
@@ -325,6 +333,38 @@ pub async fn prometheus_query(
 ) -> Result<Vec<PromSeries>> {
     let entry = configured(&state)?;
     let value = get_json(&entry, "/api/v1/query", &[("query", query)])
+        .await
+        .map_err(unreachable)?;
+    parse_result(&value)
+}
+
+/// This cluster's Prometheus as a backend reader reaches it: `None` where
+/// nobody configured one, and the refusal's words where its address is a
+/// tunnel into another cluster.
+///
+/// # Errors
+///
+/// The configuration could not be read.
+pub(crate) async fn connection_for(
+    context: &str,
+    sessions: &dashmap::DashMap<String, crate::state::PortForwardSession>,
+) -> Result<Option<std::result::Result<PrometheusEntry, String>>> {
+    let owned = context.to_string();
+    let entry = crate::commands::settings::read_config(move |config| {
+        config.integrations.prometheus.get(&owned).cloned()
+    })
+    .await?;
+    Ok(entry.map(|entry| super::own_tunnel_among(sessions, context, &entry.url).map(|()| entry)))
+}
+
+/// One instant query for a backend reader, through the same door as the
+/// webview's.
+///
+/// # Errors
+///
+/// The server did not answer, or refused the query, in its own words.
+pub(crate) async fn instant(entry: &PrometheusEntry, query: &str) -> Result<Vec<PromSeries>> {
+    let value = get_json(entry, "/api/v1/query", &[("query", query.to_string())])
         .await
         .map_err(unreachable)?;
     parse_result(&value)

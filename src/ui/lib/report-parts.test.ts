@@ -1,11 +1,12 @@
 import { describe, expect, it } from "vite-plus/test";
 
-import type { ResourceConnections } from "@/generated/types";
+import type { ResourceConnections, TimelineRow } from "@/generated/types";
 import type { T } from "@/i18n/useT";
-import { changesCount, timelineOf, type JournalEntry } from "./changes";
+import { changesCount, timelineOf, type ObservedSpan } from "./changes";
 import { VALUE_CLOSE, VALUE_OPEN } from "./report";
 import {
   changesSection,
+  changesTargets,
   conditionsSection,
   eventsSection,
   narrowedWords,
@@ -19,6 +20,10 @@ import {
 } from "./report-parts";
 import { graphSections } from "./report-graph";
 import { connectionCount } from "./connections";
+
+/** Every row placed by a read, for tests that are not about placing. */
+const PLACED = [{ first: 0, last: null }];
+const KNOWN = { says: "known" } as const;
 
 const t = ((section: string, key: string, values?: Record<string, unknown>) =>
   values
@@ -373,6 +378,49 @@ describe("what the graph says about objects it could not check", () => {
   });
 
   /**
+   * The Connections tab says a missing object the pod may start without is
+   * optional, in the warning tone. Fails if the file tags it red as broken,
+   * or drops the words.
+   */
+  it("tags a missing connection every use of which is optional as optional", () => {
+    const deployment = object("Deployment", "web");
+    const { sections } = graphSections(
+      {
+        data: {
+          subject: deployment,
+          edges: [
+            {
+              from: deployment,
+              to: object("Secret", "dex-tls", "missing"),
+              relation: {
+                verb: "uses",
+                usages: [{ how: "envFrom", container: "app", optional: true }],
+              },
+            },
+          ],
+          stops: [],
+          published: [],
+          notLookedAt: [],
+        } as unknown as ResourceConnections,
+        error: null,
+        isPending: false,
+      },
+      t,
+      true
+    );
+    const connections = sections.find((s) => s.id === "connections")!;
+    const [row] =
+      connections.body.type === "connections"
+        ? connections.body.groups.flatMap((group) => group.rows)
+        : [];
+    expect(row).toMatchObject({
+      existence: "nav.notInThisNamespace · readings.envRefOptional",
+      missing: true,
+      optional: true,
+    });
+  });
+
+  /**
    * On the page a certificate not read back yet is "reading…" for a moment;
    * in a file that moment is for good, and a hop drawn with no warning read
    * as a certificate that is fine.
@@ -508,53 +556,212 @@ describe("changesSection", () => {
   const at = Date.parse("2026-09-21T17:14:55Z");
   const AT = "2026-09-21T18:00:00Z";
   /** Watched the whole window, so no gap rows get in the way of the others. */
-  const WATCHED = [
+  const WATCHED: ObservedSpan[] = [
     {
       from: Date.parse(AT) - 8 * 24 * 60 * 60_000,
       seenAt: Date.parse(AT),
       to: null,
+      unwatched: [],
+      unwatchedIn: [],
+      scope: [],
+      kinds: ["Deployment", "DaemonSet"],
     },
   ];
-  const entry = (over: Partial<JournalEntry>): JournalEntry =>
-    ({
-      id: String(Math.random()),
-      at,
-      context: "prod-eu",
-      namespace: "shop",
-      kind: "Deployment",
-      name: "payments",
-      field: "image",
-      key: "app",
-      from: "a",
-      to: "b",
-      ...over,
-    }) as JournalEntry;
+  let seq = 0;
+  const row = (over: Partial<TimelineRow> = {}): TimelineRow => ({
+    id: String((seq += 1)),
+    seq,
+    at,
+    kind: "Deployment",
+    group: "apps",
+    namespace: "shop",
+    name: "payments",
+    what: {
+      says: "changed",
+      fields: [
+        {
+          says: "moved",
+          path: "spec.template.spec.containers[app].image",
+          from: "a",
+          to: "b",
+        },
+      ],
+      more: 0,
+      before: null,
+    },
+    atRelist: false,
+    ...over,
+  });
+  // The name-only reading ran beside the followed watches unless a case says otherwise.
+  const read = (
+    rows: TimelineRow[],
+    followed = WATCHED,
+    meta = followed.map((span) => ({ ...span, kinds: [] }))
+  ) => ({
+    rows,
+    vouched: PLACED,
+    identity: KNOWN,
+    spans: { followed, meta },
+    letGo: undefined,
+  });
+  const payments = [
+    { kind: "Deployment", name: "payments", namespace: "shop" },
+  ];
+  const podTargets = changesTargets(
+    { kind: "Pod", name: subject.name, namespace: "shop" },
+    owned.owners
+  );
 
   /**
-   * The journal is global. A session spent watching another cluster made it
-   * non-empty, and the hedge that says this app was never watching here
-   * disappeared.
+   * The timeline was cleared and nothing watched the object since: the file
+   * said only that it was not watching, and lost that its history was let
+   * go. Fails if the let-go line is dropped where nothing was watched.
    */
-  it("still says it was not watching when the journal is another cluster's", () => {
+  it("keeps the let-go line where nothing was watched", () => {
+    const before = Date.parse(AT) - 60 * 60_000;
     const section = changesSection(
-      { entries: [entry({ context: "staging-eu" })], spans: [] },
-      "prod-eu",
-      owned,
+      {
+        rows: [],
+        vouched: PLACED,
+        identity: KNOWN,
+        spans: { followed: [], meta: [] },
+        letGo: {
+          changes: { before, cleared: true },
+          warnings: null,
+          normal: null,
+        },
+      },
+      payments,
       AT,
       t
     );
+    const texts =
+      section?.body.type === "changes"
+        ? section.body.changes.map((change) => change.parts[0].text)
+        : [];
+    expect(texts).toEqual([
+      expect.stringMatching(/^changes\.letGoCleared\(/),
+      "share.journalEmpty",
+    ]);
+  });
+
+  /**
+   * The object's own history was read and its owner's not yet: the section
+   * dropped the rows it had and said only that it was still reading. Fails
+   * if a partial read loses what it read, or a read without the object's
+   * own spans draws a gap or an empty journal.
+   */
+  it("keeps the rows one read gave beside why the other gave none", () => {
+    const texts = (section: ReturnType<typeof changesSection>) =>
+      section?.body.type === "changes"
+        ? section.body.changes.map((change) => change.parts[0].text)
+        : [];
+    const ownRead = changesSection(
+      { ...read([row()]), unread: "share.stillReading" },
+      payments,
+      AT,
+      t
+    );
+    expect(ownRead?.unread).toBeUndefined();
+    expect(ownRead?.partial).toBe("share.stillReading");
+    expect(texts(ownRead)).toHaveLength(1);
+
+    const ownerOnly = changesSection(
+      {
+        rows: [row()],
+        vouched: PLACED,
+        identity: KNOWN,
+        spans: undefined,
+        letGo: undefined,
+        unread: "changes.readFailed",
+      },
+      payments,
+      AT,
+      t
+    );
+    expect(ownerOnly?.partial).toBe("changes.readFailed");
+    expect(texts(ownerOnly)).toHaveLength(1);
+    expect(texts(ownerOnly)).not.toContain("share.journalEmpty");
+
+    // Rows none of which are this object's change nothing: with its own
+    // spans not read, nothing says its journal is empty.
+    const noneOfIt = changesSection(
+      {
+        rows: [row({ name: "other" })],
+        vouched: PLACED,
+        identity: KNOWN,
+        spans: undefined,
+        letGo: undefined,
+        unread: "changes.readFailed",
+      },
+      payments,
+      AT,
+      t
+    );
+    expect(texts(noneOfIt)).not.toContain("share.journalEmpty");
+  });
+
+  /**
+   * A row a refused connection recorded went into the file as the object's
+   * history. Fails if a row no read placed is shared without saying so, or
+   * one a read placed is said to be unplaced.
+   */
+  it("says of each row no read placed that it may be another cluster's", () => {
+    const placed = row();
+    const unplaced = row({ at: at - 60_000 });
+    const section = changesSection(
+      {
+        ...read([placed, unplaced]),
+        vouched: [{ first: placed.seq, last: placed.seq }],
+      },
+      payments,
+      AT,
+      t
+    );
+    const rows = section?.body.type === "changes" ? section.body.changes : [];
+    const marked = rows.filter((change) =>
+      change.parts.some((part) => part.text === "changes.journalUnplaced")
+    );
+    expect(marked.map((change) => change.at)).toEqual([
+      new Date(at - 60_000).toISOString(),
+    ]);
+  });
+
+  /**
+   * The Changes page warned that the rows kept under the name may be another
+   * cluster's, and the file drew them with no word of it. Fails if the
+   * section does not say what the page says of the name, or says it of a
+   * name that was checked.
+   */
+  it("says of the name what the Changes page says, where it could not be checked", () => {
+    const partial = (
+      identity: Parameters<typeof changesSection>[0]["identity"]
+    ) =>
+      changesSection({ ...read([row()]), identity }, payments, AT, t)
+        ?.partial ?? "";
+    expect(partial({ says: "unknown", message: "forbidden" })).toContain(
+      "changes.identityUnknown"
+    );
+    expect(partial({ says: "unsettled" })).toContain(
+      "changes.identityUnsettled"
+    );
+    expect(partial(KNOWN)).not.toContain("changes.identity");
+  });
+
+  /** Nothing recorded and no span over the object is not "nothing changed". */
+  it("says it was not watching when nothing was recorded and nothing watched", () => {
+    const section = changesSection(read([], []), payments, AT, t);
     expect(section?.body).toMatchObject({
       type: "changes",
-      changes: [{ at: null }],
+      changes: [{ at: null, parts: [{ text: "share.journalEmpty" }] }],
     });
   });
 
   /** A span the cluster refused DaemonSets in watched no DaemonSet; drawn quiet, it hid that. */
   it("says it was not watching a kind the span was refused", () => {
     const section = changesSection(
-      { entries: [], spans: [{ ...WATCHED[0], unwatched: ["DaemonSet"] }] },
-      "prod-eu",
-      { kind: "DaemonSet", name: "agent", namespace: "shop", owners: [] },
+      read([], [{ ...WATCHED[0], unwatched: ["DaemonSet"] }]),
+      [{ kind: "DaemonSet", name: "agent", namespace: "shop" }],
       AT,
       t
     );
@@ -567,9 +774,8 @@ describe("changesSection", () => {
   /** Hours scoped to another namespace are not hours this object was watched. */
   it("says it was not watching an object outside the span's namespaces", () => {
     const section = changesSection(
-      { entries: [], spans: [{ ...WATCHED[0], scope: ["kube-system"] }] },
-      "prod-eu",
-      owned,
+      read([], [{ ...WATCHED[0], scope: ["kube-system"] }]),
+      podTargets,
       AT,
       t
     );
@@ -586,20 +792,20 @@ describe("changesSection", () => {
   it("says the app watched other namespaces while it watched only another one", () => {
     const end = Date.parse(AT);
     const section = changesSection(
-      {
-        entries: [],
-        spans: [
+      read(
+        [],
+        [
           { ...WATCHED[0], seenAt: end - 60 * 60_000, to: end - 60 * 60_000 },
           {
+            ...WATCHED[0],
             from: end - 60 * 60_000,
             seenAt: end,
             to: null,
             scope: ["kube-system"],
           },
-        ],
-      },
-      "prod-eu",
-      owned,
+        ]
+      ),
+      podTargets,
       AT,
       t
     );
@@ -609,24 +815,56 @@ describe("changesSection", () => {
   });
 
   /**
-   * One rollout wrote two journal rows with one stamp, and the file printed
-   * both with the full image reference twice: the tag that changed was the
-   * last twelve characters of a hundred.
+   * A CronJob's schedule edited at 03:00 while no timeline was open: no row,
+   * since only the name-only reading records it, and it was not running. Its
+   * Changes tab drew the gap. Fails if Share takes the followed watches,
+   * which ran all night, as having watched it.
+   */
+  it("takes a kind read by name only as watched only where that reading ran", () => {
+    const end = Date.parse(AT);
+    const night = { from: end - 6 * 60 * 60_000, to: end - 60 * 60_000 };
+    const section = changesSection(
+      read([], WATCHED, [
+        { ...WATCHED[0], kinds: [], seenAt: night.from, to: night.from },
+        { ...WATCHED[0], kinds: [], from: night.to },
+      ]),
+      [{ kind: "CronJob", name: "nightly", namespace: "shop" }],
+      AT,
+      t
+    );
+    const changes =
+      section?.body.type === "changes" ? section.body.changes : [];
+    expect(changes.map((change) => change.parts[0].text)).toContainEqual(
+      expect.stringMatching(/^changes\.notObserved\(/)
+    );
+  });
+
+  /**
+   * One rollout's image change printed the full reference twice: the tag
+   * that changed was the last twelve characters of a hundred. Fails if the
+   * moment splits, or the image is not cut to its tags.
    */
   it("puts one rollout under one time, the image first and only its tags", () => {
     const section = changesSection(
-      {
-        entries: [
-          entry({ field: "generation", key: null, from: "84", to: "86" }),
-          entry({
-            from: "registry.example/shop/payments:2.19.0",
-            to: "registry.example/shop/payments:2.21.0",
-          }),
-        ],
-        spans: WATCHED,
-      },
-      "prod-eu",
-      owned,
+      read([
+        row({
+          what: {
+            says: "changed",
+            fields: [
+              {
+                says: "moved",
+                path: "spec.template.spec.containers[app].image",
+                from: "registry.example/shop/payments:2.19.0",
+                to: "registry.example/shop/payments:2.21.0",
+              },
+            ],
+            more: 0,
+            before: "84",
+          },
+        }),
+        row({ what: { says: "generation", from: 84, to: 86 } }),
+      ]),
+      payments,
       AT,
       t
     );
@@ -638,8 +876,8 @@ describe("changesSection", () => {
       stem: "payments",
     });
     expect(changes[0].parts.map((part) => values(part.text))).toEqual([
-      "changes.journalImage(container=app,from=[2.19.0],to=[2.21.0])",
-      "changes.journalGeneration(from=[84],to=[86])",
+      "spec.template.spec.containers[app].image [2.19.0] → [2.21.0]",
+      "changes.nameOnlyGeneration(from=84,to=86)",
     ]);
   });
 
@@ -650,37 +888,20 @@ describe("changesSection", () => {
    * stops being the number of changes the tab says it saw.
    */
   it("counts the changes the Changes tab saw, not the moments they fell in", () => {
-    const entries = [
-      entry({ field: "generation", key: null, from: "1", to: "2" }),
-      entry({ field: "replicas", key: null, from: "1", to: "2" }),
-      entry({
-        at: at + 60_000,
-        field: "generation",
-        key: null,
-        from: "2",
-        to: "3",
-      }),
-      entry({
-        at: at + 60_000,
-        field: "replicas",
-        key: null,
-        from: "2",
-        to: "1",
-      }),
-      entry({ at: at + 120_000, field: "image" }),
+    const rows = [
+      row({ at: at + 120_000 }),
+      row({ at: at + 60_000 }),
+      row({ at: at + 60_000 }),
+      row(),
+      row(),
     ];
-    const section = changesSection(
-      { entries, spans: WATCHED },
-      "prod-eu",
-      { kind: "Deployment", name: "payments", namespace: "shop", owners: [] },
-      AT,
-      t
-    );
+    const section = changesSection(read(rows), payments, AT, t);
     const tab = timelineOf({
+      vouched: PLACED,
       revisions: [],
       deliveries: [],
       helm: [],
-      journal: entries,
+      journal: rows,
       spans: WATCHED,
       window: {
         from: Date.parse(AT) - 7 * 24 * 60 * 60_000,
@@ -688,40 +909,64 @@ describe("changesSection", () => {
       },
       createdAt: null,
     });
-    const rows = section?.body.type === "changes" ? section.body.changes : [];
-    expect(rows).toHaveLength(3);
+    const drawn = section?.body.type === "changes" ? section.body.changes : [];
+    expect(drawn).toHaveLength(3);
     expect(section?.count).toBe(5);
     expect(changesCount(tab, t)).toBe(
       "count.changesSeen(n=" + String(section?.count) + ")"
     );
   });
 
-  /** The object itself, not only what owns it: a Deployment's page shares its own journal. */
-  it("reads the subject's own entries when the subject is the watched kind", () => {
+  /** A ConfigMap is followed now: its own changes are its report's. */
+  it("reads the subject's own changes, whatever kind it is", () => {
     const section = changesSection(
-      { entries: [entry({})], spans: WATCHED },
-      "prod-eu",
-      { kind: "Deployment", name: "payments", namespace: "shop", owners: [] },
+      read([row({ kind: "ConfigMap", group: "", name: "settings" })]),
+      changesTargets(
+        { kind: "ConfigMap", name: "settings", namespace: "shop" },
+        []
+      ),
       AT,
       t
     );
     expect(section?.count).toBe(1);
   });
 
-  /**
-   * The journal watches three kinds. A ConfigMap's report said "What
-   * changed — Nothing here.", a claim about an object nobody was watching.
-   */
-  it("says nothing about changes to an object no watched workload owns", () => {
-    expect(
-      changesSection(
-        { entries: [entry({})], spans: WATCHED },
-        "prod-eu",
-        { kind: "ConfigMap", name: "payments", namespace: "shop", owners: [] },
-        AT,
-        t
-      )
-    ).toBeNull();
+  /** One of the cluster's events is the Events section's, not a change. */
+  it("leaves the cluster's events to their own section", () => {
+    const event = row({ what: { says: "created" } });
+    const section = changesSection(
+      read([
+        event,
+        {
+          ...row(),
+          what: {
+            says: "event",
+            event: {
+              name: "e",
+              namespace: "shop",
+              uid: "e",
+              type: "Warning",
+              reason: "BackOff",
+              message: null,
+              source: null,
+              involvedObject: {
+                kind: "Deployment",
+                name: "payments",
+                namespace: "shop",
+                uid: null,
+              },
+              count: 2,
+              firstTimestamp: null,
+              lastTimestamp: null,
+            },
+          },
+        },
+      ]),
+      payments,
+      AT,
+      t
+    );
+    expect(section?.count).toBe(1);
   });
 
   /**
@@ -731,20 +976,11 @@ describe("changesSection", () => {
    */
   it("reads the owner from ownerReferences, not from a name that starts the same", () => {
     const section = changesSection(
-      {
-        entries: [
-          entry({ name: "web", from: "web:1", to: "web:2" }),
-          entry({ name: "web-worker", from: "worker:1", to: "worker:2" }),
-        ],
-        spans: WATCHED,
-      },
-      "prod-eu",
-      {
-        kind: "Pod",
-        name: "web-worker-7d9f8b6c4-x2x9z",
-        namespace: "shop",
-        owners: [{ kind: "ReplicaSet", name: "web-worker-7d9f8b6c4" }],
-      },
+      read([row({ name: "web" }), row({ name: "web-worker" })]),
+      changesTargets(
+        { kind: "Pod", name: "web-worker-7d9f8b6c4-x2x9z", namespace: "shop" },
+        [{ kind: "ReplicaSet", name: "web-worker-7d9f8b6c4" }]
+      ),
       AT,
       t
     );
@@ -763,18 +999,18 @@ describe("changesSection", () => {
    */
   it("draws a stretch the app was not watching as a row of its own", () => {
     const section = changesSection(
-      {
-        entries: [entry({})],
-        spans: [
+      read(
+        [row()],
+        [
           {
+            ...WATCHED[0],
             from: Date.parse(AT) - 2 * 60 * 60_000,
             seenAt: Date.parse(AT) - 60 * 60_000,
             to: Date.parse(AT) - 60 * 60_000,
           },
-        ],
-      },
-      "prod-eu",
-      owned,
+        ]
+      ),
+      payments,
       AT,
       t
     );
@@ -785,6 +1021,32 @@ describe("changesSection", () => {
           )
         : [];
     expect(texts.some((text) => text.startsWith("changes.notObserved("))).toBe(
+      true
+    );
+  });
+
+  /** Changes let go at the bound are said in the file as on the tab: fails if their stretch reads as quiet. */
+  it("says where older changes were let go", () => {
+    const section = changesSection(
+      {
+        ...read([row()]),
+        letGo: {
+          changes: { before: at - 60_000, cleared: false },
+          warnings: null,
+          normal: null,
+        },
+      },
+      payments,
+      AT,
+      t
+    );
+    const texts =
+      section?.body.type === "changes"
+        ? section.body.changes.flatMap((change) =>
+            change.parts.map((part) => part.text)
+          )
+        : [];
+    expect(texts.some((text) => text.startsWith("changes.letGoChanges("))).toBe(
       true
     );
   });

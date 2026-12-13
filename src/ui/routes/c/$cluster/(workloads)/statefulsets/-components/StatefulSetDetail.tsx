@@ -3,7 +3,7 @@ import { DeleteAction } from "../../../-object/DeleteAction";
 import { keepPreviousData } from "@tanstack/react-query";
 import { useLiveQuery } from "@/hooks/useLiveQuery";
 import { useRefusal } from "@/hooks/useRefusals";
-import { AlignLeft, BadgeCheck, History, Info, Layers2 } from "lucide-react";
+import { AlignLeft, BadgeCheck, Info, Layers2 } from "lucide-react";
 
 import { LogViewer } from "../../../-logs/LogViewer";
 import { useAsk } from "../../../-object/useAsk";
@@ -31,7 +31,7 @@ import {
   viewGlyph,
 } from "@/components/object/detail-tab";
 import { ContainerRows } from "../../../-object/container-rows";
-import { ChangesTab } from "../../-components/ChangesTab";
+import { changesTab } from "../../../-changes/changes-tab";
 import { deliveryOfKind } from "@/lib/delivery";
 import { RestartAction } from "../../../-object/RestartDialog";
 import { readinessOf, restartedWords } from "@/lib/restart-plan";
@@ -42,6 +42,7 @@ import { ScaleControl } from "../../../-object/ScaleControl";
 import { scaleWarnings } from "@/lib/governance";
 import { serviceAccountRow } from "../../-components/identity-rows";
 import { WorkloadUsage } from "../../-components/workload-usage";
+import { WorkloadFlows } from "../../../-traffic/workload-traffic";
 import { ResourceRef } from "@/components/object/ResourceRef";
 import { KeyValueSection, type KeyValue } from "../../../-object/detail-kv";
 import { recordToKeyValues } from "@/components/object/key-values";
@@ -74,6 +75,8 @@ import {
   workloadRole,
 } from "@/lib/workload-status";
 import { useT } from "@/i18n/useT";
+import { auditTab } from "../../../-audit/audit-tab";
+import { useObjectAudit } from "../../../-audit/useAudit";
 
 export function StatefulSetDetail() {
   const t = useT();
@@ -263,7 +266,12 @@ export function StatefulSetDetail() {
     refresh: "slow",
   });
 
-  const share = useStatefulSetShare(statefulSet, pods, podsError);
+  const audit = useObjectAudit(
+    name && namespace ? { kind: "StatefulSet", namespace, name } : null,
+    statefulSet ? statefulSet.uid : null,
+    !!statefulSet
+  );
+  const share = useStatefulSetShare(statefulSet, pods, podsError, audit);
 
   const tabs = useMemo(
     () => [
@@ -334,6 +342,13 @@ export function StatefulSetDetail() {
                 />
               }
               traffic={<TrafficChain query={connections} />}
+              flows={
+                <WorkloadFlows
+                  kind={ResourceType.StatefulSet}
+                  namespace={namespace}
+                  name={name}
+                />
+              }
               declared={
                 <FactBlock
                   title={t("columns", "howDeclared")}
@@ -372,23 +387,19 @@ export function StatefulSetDetail() {
         glyph: viewGlyph(Layers2),
         content: <ContainerRows template={statefulSet} namespace={namespace} />,
       },
-      {
-        id: "changes",
-        label: t("changes", "title"),
-        glyph: viewGlyph(History),
-        content: statefulSet ? (
-          <ChangesTab
-            subject={{
+      changesTab(
+        statefulSet
+          ? {
               kind: "StatefulSet",
               name: statefulSet.name,
               namespace: statefulSet.namespace,
               labels: statefulSet.labels,
               annotations: statefulSet.annotations,
               createdAt: statefulSet.createdAt,
-            }}
-          />
-        ) : null,
-      },
+            }
+          : null,
+        t
+      ),
       {
         id: toPlural(ResourceType.Pod),
         label: t("columns", "pods"),
@@ -451,6 +462,7 @@ export function StatefulSetDetail() {
           </Section>
         ),
       },
+      auditTab(audit, t),
       eventsTab(events, t, {
         kind: ResourceType.StatefulSet,
         name: name ?? "",
@@ -465,6 +477,7 @@ export function StatefulSetDetail() {
       }),
     ],
     [
+      audit,
       events,
       t,
       statefulSet,

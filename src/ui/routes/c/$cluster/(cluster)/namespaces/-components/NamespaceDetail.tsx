@@ -6,6 +6,7 @@
  * in it along, and this page exists to be glanced at from a peek.
  */
 
+import { changesTab } from "../../../-changes/changes-tab";
 import { useCallback } from "react";
 import { Info } from "lucide-react";
 
@@ -29,6 +30,7 @@ import type { NamespaceInfo } from "@/generated/types";
 import { None } from "@/components/ui/none";
 import { Section, SectionHeader } from "@/components/ui/section";
 import { NamespaceContents } from "../../../-object/NamespaceContents";
+import { NamespaceCostLine } from "../../../-cost/cost-line";
 
 export function NamespaceDetail() {
   const t = useT();
@@ -85,6 +87,7 @@ export function NamespaceDetail() {
             items={facts}
             className="max-w-lg"
           />
+          {name && <NamespaceCostLine namespace={name} />}
           {name && (
             <Section className="max-w-lg">
               <NamespaceContents
@@ -103,6 +106,17 @@ export function NamespaceDetail() {
       ),
     },
     eventsTab(events, t, { kind: ResourceType.Namespace, name: name ?? "" }),
+    changesTab(
+      ns
+        ? {
+            kind: "Namespace",
+            name: ns.name,
+            namespace: null,
+            createdAt: ns.createdAt,
+          }
+        : null,
+      t
+    ),
     yamlTab({
       title: t("action", "kindYaml", { kind: ResourceType.Namespace }),
       yaml,

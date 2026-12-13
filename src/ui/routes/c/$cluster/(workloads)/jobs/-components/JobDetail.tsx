@@ -1,3 +1,4 @@
+import { changesTab } from "../../../-changes/changes-tab";
 import { useCallback, useMemo } from "react";
 import { DeleteAction } from "../../../-object/DeleteAction";
 import { keepPreviousData } from "@tanstack/react-query";
@@ -35,6 +36,7 @@ import { useDeliveryIntercept } from "../../../-delivery/useDelivery";
 import { Composition, ConditionRows } from "@/components/object/detail-blocks";
 import { serviceAccountRow } from "../../-components/identity-rows";
 import { WorkloadUsage } from "../../-components/workload-usage";
+import { WorkloadFlows } from "../../../-traffic/workload-traffic";
 import { KeyValueSection, type KeyValue } from "../../../-object/detail-kv";
 import { recordToKeyValues } from "@/components/object/key-values";
 import { useResourceDetail } from "@/hooks";
@@ -48,7 +50,10 @@ import { formatDate } from "@/lib/utils";
 import { jobEndRow, jobRanFor } from "../../../-object/job-end";
 import type { JobDetailInfo, PodInfo } from "@/generated/types";
 import { controlledBy } from "@/lib/controlled-by";
+import { cronJobOf } from "@/lib/cost";
 import { useT } from "@/i18n/useT";
+import { auditTab } from "../../../-audit/audit-tab";
+import { useObjectAudit } from "../../../-audit/useAudit";
 import { ownStatusWord } from "@/lib/status-words";
 
 export function JobDetail() {
@@ -139,7 +144,12 @@ export function JobDetail() {
     refresh: "slow",
   });
 
-  const share = useJobShare(job, pods, podsError);
+  const audit = useObjectAudit(
+    name && namespace ? { kind: "Job", namespace, name } : null,
+    job ? job.uid : null,
+    !!job
+  );
+  const share = useJobShare(job, pods, podsError, audit);
 
   const tabs = useMemo(
     () => [
@@ -216,6 +226,7 @@ export function JobDetail() {
               usage={
                 <WorkloadUsage
                   kind={ResourceType.Job}
+                  billedTo={cronJobOf(job)}
                   uid={job?.uid}
                   name={job?.name || name}
                   namespace={job?.namespace || namespace}
@@ -231,6 +242,14 @@ export function JobDetail() {
                         ? t("empty", "jobNoPodRunningFailed")
                         : t("empty", "jobNoPodRunning")
                   }
+                />
+              }
+              flows={
+                <WorkloadFlows
+                  kind={ResourceType.Job}
+                  namespace={namespace}
+                  name={name}
+                  owners={job?.ownerReferences}
                 />
               }
               declared={
@@ -322,7 +341,19 @@ export function JobDetail() {
           </Section>
         ),
       },
+      auditTab(audit, t),
       eventsTab(events, t, { kind: ResourceType.Job, name: name ?? "" }),
+      changesTab(
+        job
+          ? {
+              kind: "Job",
+              name: job.name,
+              namespace: job.namespace,
+              createdAt: job.createdAt,
+            }
+          : null,
+        t
+      ),
       yamlTab({
         yaml,
         onCopy: copyYaml,
@@ -333,6 +364,7 @@ export function JobDetail() {
       }),
     ],
     [
+      audit,
       events,
       t,
       job,

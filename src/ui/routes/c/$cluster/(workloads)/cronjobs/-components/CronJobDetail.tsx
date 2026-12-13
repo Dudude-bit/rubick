@@ -1,3 +1,4 @@
+import { changesTab } from "../../../-changes/changes-tab";
 import { useCallback, useMemo, useState } from "react";
 import { DeleteAction } from "../../../-object/DeleteAction";
 import {
@@ -62,6 +63,7 @@ import {
 import { AlertsAbout } from "../../../-object/AlertsAbout";
 import { serviceAccountRow } from "../../-components/identity-rows";
 import { WorkloadUsage } from "../../-components/workload-usage";
+import { WorkloadFlows } from "../../../-traffic/workload-traffic";
 import { KeyValueSection, type KeyValue } from "../../../-object/detail-kv";
 import { recordToKeyValues } from "@/components/object/key-values";
 import { PinAction } from "../../-components/PinAction";
@@ -79,6 +81,8 @@ import { toldRuns } from "@/lib/create-refusal";
 import type { JobStatus } from "@/lib/status-meaning";
 import { useT, type T } from "@/i18n/useT";
 import { errorToShow } from "@/lib/error-utils";
+import { auditTab } from "../../../-audit/audit-tab";
+import { useObjectAudit } from "../../../-audit/useAudit";
 import { toastWriteError } from "@/lib/toast-error";
 import { None } from "@/components/ui/none";
 
@@ -477,7 +481,12 @@ export function CronJobDetail() {
     refresh: "slow",
   });
 
-  const share = useCronJobShare(cronJob, told, jobsError);
+  const audit = useObjectAudit(
+    name && namespace ? { kind: "CronJob", namespace, name } : null,
+    cronJob ? cronJob.uid : null,
+    !!cronJob
+  );
+  const share = useCronJobShare(cronJob, told, jobsError, audit);
 
   const tabs = useMemo(
     () => [
@@ -565,6 +574,13 @@ export function CronJobDetail() {
                     Promise.all([refetchJobPods(), refetchJobs()])
                   }
                   idle={idle}
+                />
+              }
+              flows={
+                <WorkloadFlows
+                  kind={ResourceType.CronJob}
+                  namespace={namespace}
+                  name={name}
                 />
               }
               declared={
@@ -657,7 +673,19 @@ export function CronJobDetail() {
           </div>
         ),
       },
+      auditTab(audit, t),
       eventsTab(events, t, { kind: ResourceType.CronJob, name: name ?? "" }),
+      changesTab(
+        cronJob
+          ? {
+              kind: "CronJob",
+              name: cronJob.name,
+              namespace: cronJob.namespace,
+              createdAt: cronJob.createdAt,
+            }
+          : null,
+        t
+      ),
       yamlTab({
         yaml,
         onCopy: copyYaml,
@@ -668,6 +696,7 @@ export function CronJobDetail() {
       }),
     ],
     [
+      audit,
       events,
       cronJob,
       jobs,

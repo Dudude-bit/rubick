@@ -3,6 +3,12 @@ import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import { renderHook, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { RouterContextProvider } from "@tanstack/react-router";
+import type {
+  Identity,
+  SeqStretch,
+  TimelineQuery,
+  TimelineRow,
+} from "@/generated/types";
 
 const listEvents = vi.fn<(...args: unknown[]) => Promise<unknown[]>>(
   async () => []
@@ -19,6 +25,41 @@ const listNodes = vi.fn<(...args: unknown[]) => Promise<unknown[]>>(
 const getDeploymentReplicasets = vi.fn<
   (...args: unknown[]) => Promise<unknown[]>
 >(async () => []);
+/** What the timeline recorded, answered for the subject each read asks about. */
+let recorded: TimelineRow[] = [];
+/** Every question the timeline was asked, and what each read does instead of answering. */
+const timelineAsked: TimelineQuery[] = [];
+let timelineFails: Error | null = null;
+let timelineMore = false;
+let timelineVouched: SeqStretch[] = [{ first: 0, last: null }];
+let timelineIdentity: Identity = { says: "known" };
+/** Each subject's word on which rows are this cluster's, where a case gives one. */
+let wordOf: (
+  kind: string | undefined
+) => { vouched: SeqStretch[]; attribution: number } | null = () => null;
+const timelineRead = async (query: TimelineQuery) => {
+  timelineAsked.push(query);
+  if (timelineFails) throw timelineFails;
+  return timelineAnswer(query);
+};
+const timelineAnswer = (query: TimelineQuery) => ({
+  rows: recorded.filter(
+    (row) =>
+      row.kind === query.subject?.kind &&
+      row.name === query.subject.name &&
+      row.namespace === query.subject.namespace
+  ),
+  more: timelineMore,
+  newest: recorded.length,
+  spans: { followed: [], meta: [] },
+  letGo: { changes: null, warnings: null, normal: null },
+  keeping: { says: "kept" },
+  unreadable: 0,
+  vouched: timelineVouched,
+  identity: timelineIdentity,
+  attribution: 0,
+  ...wordOf(query.subject?.kind),
+});
 vi.mock("@/lib/commands", () => ({
   commands: {
     getAppInfo: vi.fn(async () => ({ version: "4.20.1" })),
@@ -27,6 +68,7 @@ vi.mock("@/lib/commands", () => ({
     getResourceConnections: (...args: unknown[]) =>
       getResourceConnections(...args),
     listNodes: (...args: unknown[]) => listNodes(...args),
+    timelineRead: (query: TimelineQuery) => timelineRead(query),
     getDeploymentReplicasets: (...args: unknown[]) =>
       getDeploymentReplicasets(...args),
   },
@@ -43,7 +85,6 @@ import {
   ScreenShareProvider,
   useShareCaveat,
 } from "@/components/share/screen-share";
-import { useChangeJournalStore } from "@/stores/changeJournalStore";
 import { useClusterStore } from "@/stores/clusterStore";
 import { useDisplaySettingsStore } from "@/stores/displaySettingsStore";
 import { testRouter } from "@/test/render";
@@ -209,6 +250,188 @@ describe("the report of any object", () => {
         "Could not read the events of its ReplicaSets, where a failure to create its pods is written. replicasets.apps is forbidden"
       )
     );
+  });
+
+  /**
+   * The timeline did not answer: the shared file's Changes section said
+   * nothing changed, with no word that it was not read. And a Deployment's
+   * history read without a group took in a custom namesake's. Fails if a
+   * failed read reads as an empty history, or a built-in is asked for in
+   * any group.
+   */
+  it("says the timeline could not be read, and asks for a built-in in its own group", async () => {
+    timelineFails = new Error("disk refused");
+    timelineAsked.length = 0;
+    const deployment = { kind: "Deployment", name: "api", namespace: "web" };
+    const { result } = renderHook(
+      () => useObjectReport(deployment, {}, undefined, true),
+      { wrapper }
+    );
+    await waitFor(() =>
+      expect(
+        result.current.report?.sections.find((s) => s.id === "changes")?.unread
+      ).toContain("disk refused")
+    );
+    expect(timelineAsked[0].subject?.group).toBe("apps");
+    timelineFails = null;
+  });
+
+  /**
+   * A change a refused connection recorded went into the object's file as
+   * its history. Fails if the report does not hand the timeline's word on
+   * which rows a read placed to the section, which then says it of none.
+   */
+  it("says of a change no read placed that it may be another cluster's", async () => {
+    const now = Date.now();
+    const change = (seq: number, at: number): TimelineRow => ({
+      id: `c${seq}`,
+      seq,
+      at,
+      kind: "Deployment",
+      group: "apps",
+      namespace: "web",
+      name: "api",
+      what: { says: "created" },
+      atRelist: false,
+    });
+    recorded = [change(2, now - 60_000), change(1, now - 120_000)];
+    timelineVouched = [{ first: 2, last: null }];
+    const deployment = { kind: "Deployment", name: "api", namespace: "web" };
+    const { result } = renderHook(
+      () => useObjectReport(deployment, {}, undefined, true),
+      { wrapper }
+    );
+    const unplaced = (): (string | null)[] => {
+      const section = result.current.report?.sections.find(
+        (s) => s.id === "changes"
+      );
+      return section?.body.type === "changes"
+        ? section.body.changes
+            .filter((row) =>
+              row.parts.some((part) =>
+                part.text.startsWith("Recorded under this name while")
+              )
+            )
+            .map((row) => row.at)
+        : [];
+    };
+    await waitFor(() =>
+      expect(unplaced()).toEqual([new Date(now - 120_000).toISOString()])
+    );
+    timelineVouched = [{ first: 0, last: null }];
+    recorded = [];
+  });
+
+  /**
+   * A restricted reader's file drew the rows kept under the name with no
+   * word that which cluster this is could not be checked. Fails if the
+   * report does not hand the timeline's word on the name to the section.
+   */
+  it("says what the Changes page says of a name that could not be checked", async () => {
+    timelineIdentity = { says: "unknown", message: "namespaces is forbidden" };
+    const deployment = { kind: "Deployment", name: "api", namespace: "web" };
+    const { result } = renderHook(
+      () => useObjectReport(deployment, {}, undefined, true),
+      { wrapper }
+    );
+    await waitFor(() =>
+      expect(
+        result.current.report?.sections.find((s) => s.id === "changes")?.partial
+      ).toContain(
+        "which cluster this is could not be checked (namespaces is forbidden)"
+      )
+    );
+    timelineIdentity = { says: "known" };
+  });
+
+  /**
+   * A pod's own read answered before a reconnect and its owner's after it:
+   * the file judged the owner's rows by the older word, and one the later
+   * answer left unplaced went out as this cluster's. Fails if the report
+   * places rows by a read older than the other.
+   */
+  it("judges every row by the later of its two reads", async () => {
+    const now = Date.now();
+    recorded = [
+      {
+        id: "s3",
+        seq: 3,
+        at: now - 60_000,
+        kind: "StatefulSet",
+        group: "apps",
+        namespace: "shop",
+        name: "web",
+        what: { says: "created" },
+        atRelist: false,
+      },
+    ];
+    wordOf = (kind) =>
+      kind === "Pod"
+        ? { vouched: [{ first: 0, last: null }], attribution: 1 }
+        : { vouched: [{ first: 5, last: null }], attribution: 2 };
+    const pod = { kind: "Pod", name: "web-0", namespace: "shop" };
+    const { result } = renderHook(
+      () =>
+        useObjectReport(
+          pod,
+          {
+            metadata: {
+              ownerReferences: [{ kind: "StatefulSet", name: "web" }],
+            },
+          },
+          undefined,
+          true
+        ),
+      { wrapper }
+    );
+    const marked = () => {
+      const section = result.current.report?.sections.find(
+        (s) => s.id === "changes"
+      );
+      return section?.body.type === "changes"
+        ? section.body.changes.some((row) =>
+            row.parts.some((part) =>
+              part.text.startsWith("Recorded under this name while")
+            )
+          )
+        : false;
+    };
+    await waitFor(() => expect(marked()).toBe(true));
+    wordOf = () => null;
+    recorded = [];
+  });
+
+  /**
+   * More rows than one page holds: the file drew the stretch below them as
+   * watched and quiet. Fails if rows not read are not said to be.
+   */
+  it("says the changes before the rows read were not read", async () => {
+    timelineMore = true;
+    recorded = [
+      {
+        id: "c1",
+        seq: 1,
+        at: Date.parse("2026-11-10T10:00:00Z"),
+        kind: "Deployment",
+        group: "apps",
+        namespace: "web",
+        name: "api",
+        what: { says: "created" },
+        atRelist: false,
+      },
+    ];
+    const deployment = { kind: "Deployment", name: "api", namespace: "web" };
+    const { result } = renderHook(
+      () => useObjectReport(deployment, {}, undefined, true),
+      { wrapper }
+    );
+    await waitFor(() =>
+      expect(
+        result.current.report?.sections.find((s) => s.id === "changes")?.partial
+      ).toMatch(/^Changes before .+ were not read for this file\.$/)
+    );
+    timelineMore = false;
+    recorded = [];
   });
 
   /**
@@ -545,29 +768,37 @@ describe("the report of any object", () => {
   });
 
   /**
-   * The journal is of the built-in workloads this app watches. Fails if an
-   * OpenKruise StatefulSet's report, or the report of a pod one owns, carries
-   * the changes of the built-in StatefulSet of the same name, or if a pod the
+   * A StatefulSet's changes are the built-in's. Fails if an OpenKruise
+   * StatefulSet's report, or the report of a pod one owns, carries the
+   * changes of the built-in StatefulSet of the same name, or if a pod the
    * built-in one owns loses them.
    */
   it("carries the changes of the built-in workload only, never a namesake's", async () => {
-    useChangeJournalStore.setState({
-      entries: [
-        {
-          id: "1",
-          context: "prod-eu",
-          kind: "StatefulSet",
-          namespace: "shop",
-          name: "web",
-          at: Date.now() - 60_000,
-          field: "image",
-          key: "app",
-          from: "web:1",
-          to: "web:2",
+    recorded = [
+      {
+        id: "1",
+        seq: 1,
+        at: Date.now() - 60_000,
+        kind: "StatefulSet",
+        group: "apps",
+        namespace: "shop",
+        name: "web",
+        what: {
+          says: "changed",
+          fields: [
+            {
+              says: "moved",
+              path: "spec.template.spec.containers[app].image",
+              from: "web:1",
+              to: "web:2",
+            },
+          ],
+          more: 0,
+          before: null,
         },
-      ],
-      spans: {},
-    });
+        atRelist: false,
+      },
+    ];
     const changesOf = async (
       subject: Parameters<typeof useObjectReport>[0],
       resource: unknown
@@ -599,9 +830,7 @@ describe("the report of any object", () => {
           { apiVersion: "apps.kruise.io/v1beta1" }
         )
       ).toBeNull();
-      expect(
-        await changesOf(pod, ownedBy("apps.kruise.io/v1beta1"))
-      ).toBeNull();
+      expect(await changesOf(pod, ownedBy("apps.kruise.io/v1beta1"))).toBe(0);
       expect(await changesOf(pod, ownedBy("apps/v1"))).toBe(1);
       expect(
         await changesOf(
@@ -610,7 +839,7 @@ describe("the report of any object", () => {
         )
       ).toBe(1);
     } finally {
-      useChangeJournalStore.setState({ entries: [], spans: {} });
+      recorded = [];
     }
   });
 

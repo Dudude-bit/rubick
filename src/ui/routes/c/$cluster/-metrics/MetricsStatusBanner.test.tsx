@@ -19,6 +19,7 @@ import { queryKeys } from "@/lib/query-keys";
 import { formatWhen } from "@/lib/utils";
 import { MetricsStatusBanner } from "./MetricsStatusBanner";
 import { LIST_NOTICE_WIDTH, ListEmpty, ListUnread } from "../-list/list-unread";
+import { named } from "@/lib/named";
 
 const available = { status: "available" as const, message: null };
 const notInstalled = {
@@ -31,7 +32,7 @@ const bannerOf = (title: string) =>
 
 beforeEach(() => {
   vi.mocked(commands.recheckMetrics).mockClear();
-  useMetricsNoticeStore.setState({ hidden: {} });
+  useMetricsNoticeStore.setState({ hidden: named() });
   useClusterStore.setState({ currentContext: "acme-staging" });
 });
 
@@ -236,7 +237,9 @@ describe("MetricsStatusBanner", () => {
    * metrics read can be hidden, or an old hidden mark still hides it.
    */
   it("cannot be put away while the metrics read is failing", async () => {
-    useMetricsNoticeStore.setState({ hidden: { "acme-staging": ["error"] } });
+    useMetricsNoticeStore.setState({
+      hidden: named({ "acme-staging": ["error"] }),
+    });
     await renderWithRouter(
       <MetricsStatusBanner status={{ status: "error", message: "502" }} />
     );

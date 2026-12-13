@@ -493,3 +493,39 @@
 .loading-fade.is-loading {
   opacity: 0.6;
 }
+
+/* A flow in motion: dashes stepping from its source to its target. Only the
+   flow open in the panel moves, and the one under the pointer on the
+   Traffic map: a moving SVG stroke repaints the map every frame it moves,
+   and fifteen of them held WebKit near 40% of a core with nothing changing.
+   Stepped, a third of a dash at a time; held still under reduced motion,
+   while the map is off screen and while the window is not focused. Set
+   in longhands: the shorthand resets the play state, and the hover rule
+   outranks the pause, so a hovered edge went on moving in a window that
+   had lost focus. */
+@keyframes map-flow {
+  to {
+    stroke-dashoffset: -12;
+  }
+}
+
+.map-flow,
+.traffic-map .react-flow__edge:hover .react-flow__edge-path {
+  stroke-dasharray: 6 6;
+  animation-name: map-flow;
+  animation-duration: 1.2s;
+  animation-timing-function: steps(3);
+  animation-iteration-count: infinite;
+}
+
+.map-canvas[data-paused] .react-flow__edge-path,
+.traffic-map[data-unfocused] .react-flow__edge-path {
+  animation-play-state: paused;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .map-flow,
+  .traffic-map .react-flow__edge:hover .react-flow__edge-path {
+    animation: none;
+  }
+}

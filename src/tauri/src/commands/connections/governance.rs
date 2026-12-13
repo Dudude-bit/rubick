@@ -39,13 +39,15 @@ pub(crate) fn autoscaler_ref(hpa: &HorizontalPodAutoscaler, ns: &str) -> ObjectR
             .map(|conditions| {
                 conditions
                     .iter()
-                    .map(|c| ConditionInfo {
-                        type_: c.type_.clone(),
-                        status: c.status.clone(),
-                        reason: c.reason.clone(),
-                        message: c.message.clone(),
-                        last_transition_time: c.last_transition_time.as_ref().map(Moment::moment),
-                        observed_generation: None,
+                    .map(|c| {
+                        ConditionInfo::new(
+                            c.type_.clone(),
+                            c.status.clone(),
+                            c.reason.clone(),
+                            c.message.clone(),
+                            c.last_transition_time.as_ref().map(Moment::moment),
+                            None,
+                        )
                     })
                     .collect()
             })
@@ -195,18 +197,23 @@ pub(super) fn budget_ref(pdb: &PodDisruptionBudget, ns: &str) -> ObjectRef {
         current_healthy: status.map_or(0, |s| s.current_healthy),
         desired_healthy: status.map_or(0, |s| s.desired_healthy),
         expected_pods: status.map_or(0, |s| s.expected_pods),
+        cannot_allow: status.map(|s| {
+            crate::resources::disruption::cannot_allow(s.desired_healthy, s.expected_pods)
+        }),
         conditions: status
             .and_then(|s| s.conditions.as_ref())
             .map(|conditions| {
                 conditions
                     .iter()
-                    .map(|c| ConditionInfo {
-                        type_: c.type_.clone(),
-                        status: c.status.clone(),
-                        reason: Some(c.reason.clone()).filter(|r| !r.is_empty()),
-                        message: Some(c.message.clone()).filter(|m| !m.is_empty()),
-                        last_transition_time: Some(c.last_transition_time.moment()),
-                        observed_generation: None,
+                    .map(|c| {
+                        ConditionInfo::new(
+                            c.type_.clone(),
+                            c.status.clone(),
+                            Some(c.reason.clone()).filter(|r| !r.is_empty()),
+                            Some(c.message.clone()).filter(|m| !m.is_empty()),
+                            Some(c.last_transition_time.moment()),
+                            None,
+                        )
                     })
                     .collect()
             })
@@ -430,6 +437,8 @@ mod refused_claim_tests {
             taken_at: chrono::Utc::now(),
             gateway_routes: Vec::new(),
             gateways: None,
+            listener_sets: None,
+            gateway_classes: None,
             gateway_unread: Vec::new(),
         };
 
@@ -490,6 +499,8 @@ mod refused_claim_tests {
             taken_at: chrono::Utc::now(),
             gateway_routes: Vec::new(),
             gateways: None,
+            listener_sets: None,
+            gateway_classes: None,
             gateway_unread: Vec::new(),
         };
         let unread = unanswered(&snapshot);
@@ -507,5 +518,37 @@ mod refused_claim_tests {
         assert_eq!(named.get("Service"), Some(&"v1"));
         assert_eq!(named.get("Ingress"), Some(&"networking.k8s.io/v1"));
         assert_eq!(named.get("PersistentVolumeClaim"), Some(&"v1"));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    /// A budget whose controller has not written a status cannot say whether
+    /// it allows an eviction. Fails if it reads as one that does, which the
+    /// map drew as a quiet budget.
+    #[test]
+    fn a_budget_with_no_status_cannot_say_whether_it_allows_an_eviction() {
+        let pdb = |status: serde_json::Value| -> PodDisruptionBudget {
+            let mut value = json!({
+                "metadata": { "name": "web", "namespace": "shop" },
+                "spec": { "minAvailable": 1 }
+            });
+            if !status.is_null() {
+                value["status"] = status;
+            }
+            serde_json::from_value(value).expect("a budget")
+        };
+        let said = |pdb: &PodDisruptionBudget| match budget_ref(pdb, "shop").facts {
+            Some(ObjectFacts::Budget { cannot_allow, .. }) => cannot_allow,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(said(&pdb(serde_json::Value::Null)), None);
+        let written = json!({ "disruptionsAllowed": 0, "currentHealthy": 1,
+            "desiredHealthy": 1, "expectedPods": 1, "observedGeneration": 1 });
+        assert_eq!(said(&pdb(written)), Some(true));
     }
 }

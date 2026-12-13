@@ -173,6 +173,16 @@ pub struct AppState {
     /// Which contexts' metrics API was not installed or refused, and when.
     pub metrics_unserved: crate::metrics::Unserved,
     pub ownership: Arc<crate::ownership::OwnershipIndexes>,
+    /// What this app saw happen on each cluster, and what it keeps of it.
+    pub timeline: Arc<crate::timeline::Timelines>,
+    /// One watch per cluster and kind, for every backend reader that follows one.
+    pub feeds: Arc<crate::feeds::Feeds>,
+    /// Audit's watches, held while the Audit page is on screen.
+    pub audit: Arc<crate::audit::AuditIndexes>,
+    /// Cluster maps being drawn.
+    pub topology_streams: streams::Streams,
+    /// Live flows from Hubble Relay, one stream per Traffic page.
+    pub hubble_streams: streams::Streams,
 }
 
 impl AppState {
@@ -182,6 +192,17 @@ impl AppState {
         // leave Tauri with no window. `load_or_recover` moves it aside instead.
         let config = AppConfig::load_or_recover();
         let (event_tx, _) = broadcast::channel(1000);
+        // A unit test's state keeps nothing in the reader's own folder.
+        let timeline_root = if cfg!(test) {
+            None
+        } else {
+            crate::timeline::Timelines::default_root()
+        };
+        let timeline = Arc::new(crate::timeline::Timelines::new(
+            timeline_root,
+            config.timeline.keep,
+            event_tx.clone(),
+        ));
 
         let client_manager = Arc::new(K8sClientManager::new());
 
@@ -189,6 +210,9 @@ impl AppState {
         let renew_manager = Arc::new(crate::auth::renew::RenewManager::new());
 
         let overview_cache = Arc::new(crate::overview::OverviewCache::announcing(event_tx.clone()));
+        let event_tx_audit = event_tx.clone();
+
+        let ownership = Arc::new(crate::ownership::OwnershipIndexes::default());
 
         let search_manager = Arc::new(crate::search::SearchManager::new(
             event_tx.clone(),
@@ -219,7 +243,12 @@ impl AppState {
             perf: Arc::new(perf::PerfCounters::default()),
             overview_cache,
             metrics_unserved: crate::metrics::Unserved::default(),
-            ownership: Arc::new(crate::ownership::OwnershipIndexes::default()),
+            feeds: Arc::new(crate::feeds::Feeds::new(ownership.budget())),
+            ownership,
+            audit: Arc::new(crate::audit::AuditIndexes::new(event_tx_audit)),
+            topology_streams: streams::Streams::default(),
+            hubble_streams: streams::Streams::default(),
+            timeline,
         })
     }
 
@@ -322,6 +351,17 @@ impl AppState {
         self.client_manager
             .get_client(context)
             .ok_or_else(|| crate::error::Error::NotConnected(context.to_string()))
+    }
+
+    /// Whether `client` is still the one held for `context`: a reconnect, a
+    /// renewal or another cluster put behind the name replaces it. What
+    /// learned something through an older client must not write it down as
+    /// the context's.
+    #[must_use]
+    pub fn still_holds(&self, context: &str, client: &Arc<kube::Client>) -> bool {
+        self.client_manager
+            .get_client(context)
+            .is_some_and(|held| Arc::ptr_eq(&held, client))
     }
 
     /// Where `plural` in `group` is served on the current cluster; `None`
@@ -429,8 +469,24 @@ impl AppState {
     /// overview's watches and the ownership index hold the client itself; a
     /// metrics refusal was an answer to its credentials.
     pub fn client_replaced(&self, context: &str) {
+        self.let_go_of_client(context);
+        self.audit.forget(context);
+        self.timeline.client_replaced(context);
+    }
+
+    /// A credential renewal: the same cluster under a new token. What was
+    /// read of it and holds no client, the releases Audit decoded, is kept,
+    /// or every renewal would fetch each release Secret again.
+    pub fn client_renewed(&self, context: &str) {
+        self.let_go_of_client(context);
+        self.audit.renewed(context);
+    }
+
+    fn let_go_of_client(&self, context: &str) {
         self.overview_cache.forget(context);
         self.ownership.forget(context);
+        self.feeds
+            .client_replaced(context, self.client_of(context).ok().map(|c| (*c).clone()));
         self.metrics_unserved.forget_refusals(context);
     }
 
@@ -466,6 +522,35 @@ impl Default for AppState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A reconnect put another cluster behind the name, which may not read
+    /// `kube-system`: the rows held went on reading as this cluster's, with
+    /// no word. Fails if a replaced client leaves them checked.
+    #[test]
+    fn a_replaced_client_leaves_what_the_timeline_holds_to_be_checked_again() {
+        use crate::timeline::{Cover, Identity, Show, Source, TimelineQuery};
+        let state = AppState::new().unwrap();
+        let context = "rubick-test-a-replaced-client";
+        let cluster = state.timeline.cluster(context);
+        cluster.seen_cluster("uid-a".into());
+        cluster.spans(|spans, now| spans.begin(Source::Followed, now, Cover::default()));
+        state.client_replaced(context);
+        cluster.not_identified("namespaces is forbidden".into());
+        let page = cluster.page(&TimelineQuery {
+            context: context.into(),
+            subject: None,
+            scope: None,
+            from: 0,
+            show: Show::All,
+            after: None,
+            before: None,
+        });
+        assert!(
+            matches!(page.identity, Identity::Unknown { .. }),
+            "{:?}",
+            page.identity
+        );
+    }
 
     #[test]
     fn test_session_management() {

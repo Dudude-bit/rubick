@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { translate } from "@/i18n";
 import type { T } from "@/i18n/useT";
 import { describe, expect, it } from "vite-plus/test";
@@ -14,6 +16,7 @@ import {
   boundsProblem,
   budgetFinding,
   budgets,
+  cannotAllowOf,
   drainBlockers,
   metricReadings,
   scaleWarnings,
@@ -86,18 +89,19 @@ const hpa = (
 const pdb = (
   name: string,
   over: Partial<Extract<ObjectFacts, { kind: "budget" }>> = {}
-): ObjectRef =>
-  ref("PodDisruptionBudget", name, {
+): ObjectRef => {
+  const counts = { desiredHealthy: 1, expectedPods: 2, ...over };
+  return ref("PodDisruptionBudget", name, {
     kind: "budget",
     minAvailable: "1",
     maxUnavailable: null,
     disruptionsAllowed: 1,
     currentHealthy: 2,
-    desiredHealthy: 1,
-    expectedPods: 2,
     conditions: [],
-    ...over,
+    cannotAllow: cannotAllowOf(counts.desiredHealthy, counts.expectedPods),
+    ...counts,
   });
+};
 
 const governs = (
   from: ObjectRef,
@@ -401,6 +405,22 @@ describe("the tone a disruption budget is allowed", () => {
   });
 
   /**
+   * Before its controller writes a status, a budget's counts are zeros
+   * nobody measured. Fails if they read as a budget exactly met.
+   */
+  it("says nothing of a budget whose status was never written", () => {
+    expect(
+      finding({
+        cannotAllow: null,
+        disruptionsAllowed: 0,
+        currentHealthy: 0,
+        desiredHealthy: 0,
+        expectedPods: 0,
+      })
+    ).toBeNull();
+  });
+
+  /**
    * The case `condition-health.ts` already calls advisory: one of three pods
    * restarting spends a budget of two, and the pod that comes back frees it.
    * Colouring it claims a fault the cluster never reported.
@@ -496,6 +516,25 @@ describe("what a drain is told", () => {
     expect(blockers).toHaveLength(1);
     expect(blockers[0].pods).toBe(2);
     expect(unread).toBeNull();
+  });
+
+  /**
+   * A budget no controller had written a status on was named a blocker,
+   * "0 healthy of 0", in a drain's confirmation. Fails if such a budget is
+   * a blocker, or is not named as not known.
+   */
+  it("names a budget with no status as not known, never as a blocker", () => {
+    const unwritten = pdb("pdb-new", {
+      disruptionsAllowed: 0,
+      currentHealthy: 0,
+      expectedPods: 0,
+      cannotAllow: null,
+    });
+    const { blockers, unknown } = drainBlockers(read([governs(unwritten)]), t);
+    expect(blockers).toEqual([]);
+    expect(unknown.map(({ budget }) => budget.object.name)).toEqual([
+      "pdb-new",
+    ]);
   });
 
   /**
@@ -798,5 +837,35 @@ describe("what the YAML editor's apply reads", () => {
       "The autoscaler hpa-busy",
       "Argo CD",
     ]);
+  });
+});
+
+describe("one budget verdict on both sides of the IPC boundary", () => {
+  /**
+   * The budget's own page reads its raw object here, and the drain dialog,
+   * the workload pages and Audit read the backend's. Fails when this one
+   * drifts from the corpus the backend's evaluator answers too.
+   */
+  it("answers every case in the shared corpus as the backend does", () => {
+    const corpus = JSON.parse(
+      readFileSync(
+        resolve(process.cwd(), "src/contracts/budget-verdict-conformance.json"),
+        "utf8"
+      )
+    ) as {
+      cases: {
+        name: string;
+        desiredHealthy: number;
+        expectedPods: number;
+        cannotAllow: boolean;
+      }[];
+    };
+    expect(corpus.cases.length).toBeGreaterThanOrEqual(6);
+    for (const each of corpus.cases) {
+      expect(
+        cannotAllowOf(each.desiredHealthy, each.expectedPods),
+        each.name
+      ).toBe(each.cannotAllow);
+    }
   });
 });

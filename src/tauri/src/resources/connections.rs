@@ -222,6 +222,10 @@ pub enum ObjectFacts {
         desired_healthy: i32,
         #[serde(rename = "expectedPods")]
         expected_pods: i32,
+        /// See [`crate::resources::disruption::cannot_allow`]; `None` before
+        /// the budget's controller has written a status.
+        #[serde(rename = "cannotAllow")]
+        cannot_allow: Option<bool>,
         conditions: Vec<ConditionInfo>,
     },
 }
@@ -269,7 +273,7 @@ pub enum Usage {
         volume: String,
         /// Reached through a `projected` volume rather than named directly.
         projected: bool,
-        /// `optional: true` where the volume names it: the pod starts without it.
+        /// `optional: true` on the source: the pod starts without the object.
         optional: bool,
     },
     /// A volume declared from this object that no container mounts. A real
@@ -291,7 +295,11 @@ pub enum Usage {
         key_present: Option<bool>,
     },
     /// Every key becomes an environment variable.
-    EnvFrom { container: String, optional: bool },
+    EnvFrom {
+        container: String,
+        /// `optional: true`: the pod starts without the object.
+        optional: bool,
+    },
     /// `spec.imagePullSecrets`.
     ImagePullSecret,
     /// `spec.serviceAccountName` — the identity the containers hold.
@@ -419,7 +427,12 @@ pub enum ChainStop {
     /// nothing else will say it.
     GatewayMissing {
         route: ObjectRef,
+        /// The Gateway, or the `ListenerSet` where the route named a set
+        /// that is not there.
         gateway: ObjectRef,
+        /// The set the route named, there, whose Gateway is the one missing.
+        #[serde(rename = "listenerSet", default)]
+        listener_set: Option<crate::resources::ObjectName>,
     },
     /// The controller wrote `Programmed: False`, or the legacy `Ready:
     /// False`, on the Gateway a route attaches to: nothing through it
@@ -432,6 +445,41 @@ pub enum ChainStop {
         #[serde(rename = "conditionReason")]
         condition_reason: Option<String>,
         message: Option<String>,
+    },
+    /// The Gateway names a `GatewayClass` the API server does not have: no
+    /// controller will ever program it, so nothing through it serves.
+    GatewayClassMissing {
+        route: ObjectRef,
+        gateway: ObjectRef,
+        class: String,
+    },
+    /// No controller has accepted the Gateway's class (`Accepted` is not
+    /// `True`): nothing claims it, so nothing through the Gateway serves.
+    /// The same rule as the Routes page's class step.
+    GatewayClassUnclaimed {
+        route: ObjectRef,
+        gateway: ObjectRef,
+        class: String,
+        /// `spec.controllerName`, the implementation that should claim it.
+        controller: String,
+        /// Whether a controller refused it (`Accepted: False`) rather than
+        /// nothing having answered at all.
+        refused: bool,
+        /// The refusing condition's reason and message, where it gave them.
+        #[serde(rename = "conditionReason")]
+        condition_reason: Option<String>,
+        message: Option<String>,
+    },
+    /// The Gateway's class could not be read (its list was refused or
+    /// failed): whether anything claims it is not known, so nothing through
+    /// the Gateway may be called serving. The Routes page's class step is
+    /// blind for the same reason.
+    GatewayClassUnread {
+        route: ObjectRef,
+        gateway: ObjectRef,
+        class: String,
+        /// The cluster's words for why the classes were not read.
+        said: String,
     },
     /// A Service's selector matches no pod in its namespace.
     ///
@@ -789,6 +837,45 @@ impl UnexploredKind {
     }
 }
 
+/// Whether every place the volume names `kind`/`name` says `optional: true`.
+/// One that does not keeps the pod waiting for it, however many others do.
+fn optional_in(volume: &Volume, kind: &str, name: &str) -> bool {
+    let sources = volume
+        .projected
+        .iter()
+        .flat_map(|p| p.sources.iter().flatten());
+    let says: Vec<Option<bool>> = match kind {
+        "ConfigMap" => volume
+            .config_map
+            .iter()
+            .map(|source| (source.name.as_str(), source.optional))
+            .chain(sources.filter_map(|source| {
+                source
+                    .config_map
+                    .as_ref()
+                    .map(|source| (source.name.as_str(), source.optional))
+            }))
+            .filter(|(named, _)| *named == name)
+            .map(|(_, optional)| optional)
+            .collect(),
+        "Secret" => volume
+            .secret
+            .iter()
+            .map(|source| (source.secret_name.as_deref().unwrap_or(""), source.optional))
+            .chain(sources.filter_map(|source| {
+                source
+                    .secret
+                    .as_ref()
+                    .map(|source| (source.name.as_str(), source.optional))
+            }))
+            .filter(|(named, _)| *named == name)
+            .map(|(_, optional)| optional)
+            .collect(),
+        _ => Vec::new(),
+    };
+    !says.is_empty() && says.iter().all(|optional| optional.unwrap_or(false))
+}
+
 /// Every way a pod spec draws on one named object.
 ///
 /// `target_kind` is `ConfigMap`, `Secret`, `PersistentVolumeClaim` or
@@ -905,36 +992,6 @@ pub fn usages_in_pod_spec(spec: &PodSpec, target_kind: &str, target_name: &str) 
     usages
 }
 
-/// Whether every source of `volume` naming the object says `optional: true`.
-/// A source with no such bit, a claim's, never does.
-fn optional_in(volume: &Volume, target_kind: &str, target_name: &str) -> bool {
-    if let Some(config_map) = &volume.config_map {
-        return config_map.optional == Some(true);
-    }
-    if let Some(secret) = &volume.secret {
-        return secret.optional == Some(true);
-    }
-    let named: Vec<Option<bool>> = volume
-        .projected
-        .iter()
-        .flat_map(|projected| projected.sources.iter().flatten())
-        .filter_map(|source| match target_kind {
-            "ConfigMap" => source
-                .config_map
-                .as_ref()
-                .filter(|c| c.name == target_name)
-                .map(|c| c.optional),
-            "Secret" => source
-                .secret
-                .as_ref()
-                .filter(|s| s.name == target_name)
-                .map(|s| s.optional),
-            _ => None,
-        })
-        .collect();
-    !named.is_empty() && named.iter().all(|optional| *optional == Some(true))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -981,6 +1038,83 @@ mod tests {
                 optional: false,
             }]
         );
+    }
+
+    /// Argo CD's optional Secrets were drawn red, "missing", on the map and
+    /// on the workload's Connections tab, while the pod ran without them.
+    /// Fails if a volume, a projected source or an env source that says
+    /// `optional: true` stops saying so, or one that does not claims to.
+    #[test]
+    fn an_optional_volume_or_env_source_says_it_is_optional() {
+        let spec: PodSpec = serde_json::from_value(serde_json::json!({
+            "volumes": [
+                { "name": "tls", "secret": { "secretName": "dex-tls", "optional": true } },
+                { "name": "mtls", "projected": { "sources": [
+                    { "secret": { "name": "repo-mtls", "optional": true } },
+                    { "secret": { "name": "repo-ca" } }
+                ] } }
+            ],
+            "containers": [{
+                "name": "dex",
+                "envFrom": [{ "secretRef": { "name": "dex-tls", "optional": true } }],
+                "volumeMounts": [
+                    { "name": "tls", "mountPath": "/tls" },
+                    { "name": "mtls", "mountPath": "/mtls" }
+                ]
+            }]
+        }))
+        .expect("spec");
+        let optional = |name: &str| -> Vec<bool> {
+            usages_in_pod_spec(&spec, "Secret", name)
+                .into_iter()
+                .map(|use_| match use_ {
+                    Usage::Mount { optional, .. }
+                    | Usage::Unmounted { optional, .. }
+                    | Usage::EnvFrom { optional, .. } => optional,
+                    other => panic!("{other:?}"),
+                })
+                .collect()
+        };
+        assert_eq!(optional("dex-tls"), vec![true, true]);
+        assert_eq!(optional("repo-mtls"), vec![true]);
+        assert_eq!(optional("repo-ca"), vec![false]);
+    }
+
+    /// A projected volume naming one Secret twice, once optional and once
+    /// not, read as optional: the pod waits for that Secret all the same.
+    /// Fails if any one optional reference makes the volume's use optional.
+    #[test]
+    fn a_volume_that_also_needs_a_source_does_not_call_it_optional() {
+        let spec: PodSpec = serde_json::from_value(serde_json::json!({
+            "volumes": [
+                { "name": "tls", "projected": { "sources": [
+                    { "secret": { "name": "dex-tls", "optional": true,
+                                  "items": [{ "key": "ca", "path": "ca" }] } },
+                    { "secret": { "name": "dex-tls", "optional": false,
+                                  "items": [{ "key": "crt", "path": "crt" }] } },
+                    { "configMap": { "name": "dex-conf", "optional": true } },
+                    { "configMap": { "name": "dex-conf" } }
+                ] } }
+            ],
+            "containers": [{
+                "name": "dex",
+                "volumeMounts": [{ "name": "tls", "mountPath": "/tls" }]
+            }]
+        }))
+        .expect("spec");
+        for (kind, name) in [("Secret", "dex-tls"), ("ConfigMap", "dex-conf")] {
+            let usages = usages_in_pod_spec(&spec, kind, name);
+            assert!(
+                matches!(
+                    usages.as_slice(),
+                    [Usage::Mount {
+                        optional: false,
+                        ..
+                    }]
+                ),
+                "{kind} {usages:?}"
+            );
+        }
     }
 
     #[test]

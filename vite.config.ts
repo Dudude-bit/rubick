@@ -116,6 +116,7 @@ export default defineConfig({
       "rubick/no-native-select": "error",
       "rubick/no-overlay-scrollbar": "error",
       "rubick/type-scale": "error",
+      "rubick/store-records-are-named": "error",
     },
     overrides: [
       {

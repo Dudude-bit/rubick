@@ -18,6 +18,7 @@ import { useLocaleStore } from "@/stores/localeStore";
 import type { NodeInfo } from "@/generated/types";
 import { vendorLink } from "@/lib/links";
 import { renderWithRouter } from "@/test/render";
+import { named } from "@/lib/named";
 
 const capability = vi.fn();
 
@@ -67,7 +68,7 @@ const T0 = 1_700_000_000_000;
 const GI = 1024 ** 3;
 
 const window: NodeUsageWindow = {
-  nodes: {
+  nodes: named({
     hot: {
       cpuMillicores: [
         { t: T0, v: 1000 },
@@ -79,8 +80,8 @@ const window: NodeUsageWindow = {
       cpuMillicores: [{ t: T0, v: 400 }],
       memoryBytes: [{ t: T0, v: 2 * GI }],
     },
-  },
-  newestAt: { fresh: T0 - 4 * 60_000 },
+  }),
+  newestAt: named({ fresh: T0 - 4 * 60_000 }),
   basis: "node",
   resolution: {
     key: "promBucketsMaxOver",
@@ -177,8 +178,8 @@ describe("NodeUtilisation", () => {
       vendor: "Prometheus",
       page: vendorLink("prometheus", { tab: "monitors" }),
       use: vi.fn(async () => ({
-        nodes: {},
-        newestAt: {},
+        nodes: named({}),
+        newestAt: named({}),
         newestKnown: true,
         basis: "pods",
         resolution: {
@@ -292,6 +293,17 @@ describe("NodeUtilisation", () => {
       /needs a Prometheus/
     );
   });
+
+  /** A Prometheus the reader configured is still being asked whether it
+   *  answers: offering to connect one then offers what was already done. */
+  it("does not offer a Prometheus while the configured one is still being asked", async () => {
+    capability.mockReturnValue({ state: "reading" });
+    await wrap(
+      <NodeUtilisation nodes={[node("calm")]} range="6h" onRange={() => {}} />
+    );
+    expect(screen.queryByText(/needs a Prometheus/)).toBeNull();
+    expect(screen.getByRole("status")).toHaveTextContent(/Reading/i);
+  });
 });
 
 describe("what the view offers Share", () => {
@@ -353,6 +365,29 @@ describe("what the view offers Share", () => {
     );
     await screen.findByText("peak 90% · avg 58%");
     expect(collect!().map((s) => s.id)).toContain("utilisation-basis");
+  });
+
+  /**
+   * The configured Prometheus still being probed: the view says Reading,
+   * and the file said this cluster needs a Prometheus connected. Fails if
+   * a supplier being asked is exported as none.
+   */
+  it("exports a supplier still being asked as reading, not as none", async () => {
+    capability.mockReturnValue({ state: "reading" });
+    let collect: ReturnType<typeof useScreenSections> = null;
+    function Probe() {
+      collect = useScreenSections();
+      return null;
+    }
+    await wrap(
+      <ScreenShareProvider>
+        <NodeUtilisation nodes={[node("hot")]} range="6h" onRange={() => {}} />
+        <Probe />
+      </ScreenShareProvider>
+    );
+    const section = collect!().find((s) => s.id === "utilisation")!;
+    expect(JSON.stringify(section)).not.toContain("needs a Prometheus");
+    expect(section.unread).toBe("Still being read when the report was made.");
   });
 
   /** A node list this token could not read must not leave the utilisation

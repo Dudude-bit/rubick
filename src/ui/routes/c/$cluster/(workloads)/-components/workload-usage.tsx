@@ -23,6 +23,7 @@ import { useObjectUnread } from "../../-object/object-unread";
 import { WaitsOnObject } from "../../-object/WaitsOnObject";
 import { UsageNote, UsageRowsSkeleton } from "../../-usage/usage-chart";
 import { UsageBlock } from "../../-usage/usage-block";
+import { WorkloadCostLine } from "../../-cost/cost-line";
 import { useCapabilityState } from "@/integrations";
 import { useMetrics } from "@/hooks/useMetrics";
 import { aggregatePodMetrics, mergePodsWithMetrics } from "@/lib/metrics";
@@ -31,6 +32,15 @@ import type { UsageScope } from "@/integrations";
 import { useT } from "@/i18n/useT";
 import type { PodInfo, ResourceConnections } from "@/generated/types";
 import type { WorkloadTemplate } from "./workload-ceiling";
+
+/** The API group of each kind this block is drawn for. */
+const WORKLOAD_GROUP: Record<string, string> = {
+  Deployment: "apps",
+  StatefulSet: "apps",
+  DaemonSet: "apps",
+  Job: "batch",
+  CronJob: "batch",
+};
 
 /**
  * A pod that has terminated is not using anything, and metrics-server has
@@ -77,6 +87,8 @@ export interface WorkloadUsageProps {
   idle: string;
   connections?: ResourceConnections | null;
   noLimitNote?: NoLimitNote;
+  /** The workload its pods' cost is billed to, where that is another. */
+  billedTo?: { group: string; kind: string; name: string } | null;
 }
 
 export function WorkloadUsage({
@@ -92,6 +104,7 @@ export function WorkloadUsage({
   idle,
   connections,
   noLimitNote,
+  billedTo = null,
 }: WorkloadUsageProps) {
   const t = useT();
   const unread = Boolean(podsError) && pods.length === 0;
@@ -207,7 +220,17 @@ export function WorkloadUsage({
       }}
       connections={connections}
       history={scope}
-    />
+    >
+      {name && namespace && (
+        <WorkloadCostLine
+          group={WORKLOAD_GROUP[kind] ?? ""}
+          kind={kind}
+          name={name}
+          namespace={namespace}
+          billedTo={billedTo}
+        />
+      )}
+    </UsageBlock>
   );
 }
 

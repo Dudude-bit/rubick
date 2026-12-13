@@ -223,6 +223,9 @@ fn land(state: &AppState, generation: u64, reached: Reached) -> Option<ClusterIn
     state
         .client_manager
         .set_credential_deadline(&info.context, deadline);
+    // Whatever was built between the connect's start and now, on a client
+    // taken before it, moves to this one.
+    state.client_replaced(&info.context);
     state.set_current_context(Some(info.context.clone()));
     state.create_session(&info);
     Some(info)
@@ -296,6 +299,8 @@ pub(crate) fn teardown_all(state: &AppState) {
     state.client_manager.disconnect_all();
     state.overview_cache.forget_all();
     state.ownership.forget_all();
+    state.feeds.forget_all();
+    state.audit.forget_all();
     state.metrics_unserved.forget_all();
     state.set_current_context(None);
 }
@@ -615,6 +620,25 @@ fn kubeconfig_candidates(
     vec![candidate(&default, "default")]
 }
 
+/// The kubeconfig files the app reads `context` from, joined as `KUBECONFIG`
+/// takes them: a command copied out of the app names them, or a terminal
+/// whose file names another cluster alike acts on that one.
+#[tauri::command]
+pub async fn cli_kubeconfig(state: State<'_, AppState>, context: String) -> Result<String> {
+    as_text(state.client_manager.cli_target(&context).await?.kubeconfig)
+}
+
+/// The files as the window can carry them: a path that is not UTF-8 would
+/// reach a copied command with its bytes replaced, naming another file.
+fn as_text(kubeconfig: std::ffi::OsString) -> Result<String> {
+    kubeconfig.into_string().map_err(|path| {
+        Error::Config(format!(
+            "The kubeconfig path {} is not text a command can carry; rename the file.",
+            std::path::Path::new(&path).display()
+        ))
+    })
+}
+
 /// Report the kubeconfig lookup and what it found.
 #[tauri::command]
 pub async fn get_kubeconfig_source(state: State<'_, AppState>) -> Result<KubeconfigSource> {
@@ -871,6 +895,72 @@ mod lifecycle_tests {
 
     fn current(state: &AppState) -> Option<String> {
         state.get_current_context()
+    }
+
+    /// The timeline read `kube-system` through a client, and the context was
+    /// reconnected to another cluster under the name before the answer came:
+    /// written down, the old cluster's uid wiped the new one's history.
+    /// Fails if a client the context no longer holds still counts as its own.
+    #[tokio::test]
+    async fn a_client_replaced_by_a_reconnect_is_no_longer_the_contexts() {
+        let state = AppState::new().expect("state");
+        hold(&state, "prod").await;
+        let taken = state.client_of("prod").expect("client");
+        assert!(state.still_holds("prod", &taken));
+        hold(&state, "prod").await;
+        assert!(!state.still_holds("prod", &taken));
+        assert!(!state.still_holds("staging", &taken));
+        let now = state.client_of("prod").expect("client");
+        assert!(state.still_holds("prod", &now));
+    }
+
+    /// The timeline read `kube-system` through a client; a reconnect put
+    /// another cluster behind the name and its own follow recorded it; then
+    /// the first answer was applied and wiped the new cluster's history.
+    /// Fails if an answer read through a replaced client names the cluster.
+    #[tokio::test]
+    async fn an_identity_read_through_a_replaced_client_names_nothing() {
+        let state = AppState::new().expect("state");
+        let context = "rubick-test-identify-after-a-reconnect";
+        hold(&state, context).await;
+        let old = state.client_of(context).expect("client");
+        let cluster = state.timeline.cluster(context);
+        cluster.seen_cluster("uid-b".into());
+        hold(&state, context).await;
+        let read = Ok(k8s_openapi::api::core::v1::Namespace {
+            metadata: kube::api::ObjectMeta {
+                uid: Some("uid-a".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        let applied = crate::commands::timeline::identify(&state, context, &old, &cluster, read);
+        assert_eq!(applied, None);
+        assert!(
+            !cluster.seen_cluster("uid-b".into()),
+            "the new cluster's history was wiped"
+        );
+    }
+
+    /// A reader that subscribed with a client taken before a reconnect began
+    /// builds the context's feeds in the gap; the landed client takes them
+    /// over. Fails if those feeds keep the old client, or another cluster
+    /// put behind the name, for the whole connection.
+    #[tokio::test]
+    async fn feeds_built_while_a_connect_is_out_move_to_the_client_it_lands() {
+        let state = AppState::new().expect("state");
+        hold(&state, "prod").await;
+        let taken = (*state.client_of("prod").expect("client")).clone();
+        let generation = begin(&state, "prod");
+        let _late = state
+            .feeds
+            .joined("prod", taken, &crate::audit::feed_ask(None));
+        let before = state.feeds.context("prod").expect("feeds").newest().id();
+
+        assert!(land(&state, generation, reached("prod").await).is_some());
+
+        let after = state.feeds.context("prod").expect("feeds").newest().id();
+        assert!(after > before, "the feeds kept the client taken before");
     }
 
     /// The thesis on a switch: the previous cluster stays alive for the way
@@ -1201,7 +1291,21 @@ mod failure_tests {
 
 #[cfg(test)]
 mod tests {
-    use super::{kubeconfig_candidates, pinned_files};
+    use super::{as_text, kubeconfig_candidates, pinned_files};
+
+    /// A kubeconfig path whose bytes are not UTF-8 is refused, not handed to
+    /// a copied command with its bytes replaced, which names another file.
+    #[cfg(unix)]
+    #[test]
+    fn a_kubeconfig_path_that_is_not_text_is_refused_not_mangled() {
+        use std::os::unix::ffi::OsStringExt;
+        let mangled = std::ffi::OsString::from_vec(b"/tmp/k\xffube.yaml".to_vec());
+        assert!(as_text(mangled).is_err());
+        assert_eq!(
+            as_text("/tmp/kube.yaml".into()).expect("text"),
+            "/tmp/kube.yaml"
+        );
+    }
 
     #[test]
     fn env_kubeconfig_lists_every_file_it_would_merge() {

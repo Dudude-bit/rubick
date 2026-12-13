@@ -38,6 +38,7 @@ import {
 
 import { translate } from "@/i18n";
 import type { T } from "@/i18n/useT";
+import { entryOf, named } from "@/lib/named";
 
 /** The English catalogue — what these expectations are written in. */
 const t: T = (section, key, values) => translate("en", section, key, values);
@@ -268,7 +269,9 @@ describe("opening", () => {
    */
   it("takes its cluster, and that cluster's scope, from its address", async () => {
     liveScope("prod", ["shop"]);
-    useClusterStore.setState({ savedScopes: { staging: ["web", "shop"] } });
+    useClusterStore.setState({
+      savedScopes: named({ staging: ["web", "shop"] }),
+    });
     await state().openTab({
       href: "/c/staging/pods/web/api-1",
       background: true,
@@ -484,7 +487,7 @@ describe("an activation the reader moved on from", () => {
       pendingContext: null,
       isAuthenticating: false,
       namespaceScope: [],
-      savedScopes: {},
+      savedScopes: named({}),
       live: ["prod", "staging"],
     });
     seed([
@@ -513,7 +516,7 @@ describe("an activation the reader moved on from", () => {
     const cluster = useClusterStore.getState();
     expect(cluster.currentContext).toBe("prod");
     expect(cluster.namespaceScope).toEqual(["prod-ns"]);
-    expect(cluster.savedScopes.prod).toEqual(["prod-ns"]);
+    expect(entryOf(cluster.savedScopes, "prod")).toEqual(["prod-ns"]);
   });
 
   /** Fails if a later tab on the same cluster loses its scope to the earlier one's connect. */
@@ -655,6 +658,16 @@ describe("titles", () => {
     expect(tabRouteLabel(href, t)).toBe(expected);
   });
 
+  /**
+   * A list segment is whatever plural discovery answers, `constructor`
+   * among them. Fails if such a segment finds a function every object has
+   * and the tab is named by what it returns.
+   */
+  it("names a list called like what every object has by its own name", () => {
+    for (const page of ["constructor", "toString", "__proto__", "valueOf"])
+      expect(tabRouteLabel(`/c/prod/${page}`, t)).toBe(page);
+  });
+
   /** A Russian strip read "overview" and "changes" beside a sidebar that
    *  said Обзор and Изменения. */
   it("names a page the way the sidebar does, in the reader's language", () => {
@@ -663,6 +676,27 @@ describe("titles", () => {
     expect(tabRouteLabel("/c/prod", ru)).toBe("Обзор");
     expect(tabRouteLabel("/c/prod/changes", ru)).toBe("Изменения");
     expect(tabRouteLabel("/c/prod/pods", ru)).toBe("Pods");
+  });
+
+  /**
+   * Topology, Traffic and Cost opened as "topology", "traffic" and "cost",
+   * the route's own segment, beside Changes and Audit named properly. Fails
+   * if any page under a cluster has no name but its segment.
+   */
+  it("names every page under a cluster by a word, not by its segment", () => {
+    const router = createRouter({
+      routeTree,
+      context: { queryClient: new QueryClient() },
+      history: createMemoryHistory(),
+    });
+    const pages = Object.keys(router.routesByPath)
+      .map((path) => /^\/c\/\$cluster\/([^/$]+)\/?$/.exec(path)?.[1])
+      .filter((page): page is string => page !== undefined);
+    expect(pages).toEqual(expect.arrayContaining(["topology", "cost", "helm"]));
+    const unnamed = pages.filter(
+      (page) => tabRouteLabel(`/c/prod/${page}`, t) === page
+    );
+    expect(unnamed).toEqual([]);
   });
 
   /** The registry's word stands; discovery names only what it does not hold, and the segment is the last resort. */

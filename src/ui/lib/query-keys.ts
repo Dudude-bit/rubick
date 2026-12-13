@@ -274,6 +274,35 @@ export const queryKeys = {
     scopeCacheKey(namespaces) ?? EVERY_NAMESPACE,
   ],
   everyOverview: (): string[] => ["cluster-overview"],
+  /** One page of the Audit page's answer for a scope. */
+  audit: (
+    context: string | null,
+    namespaces: readonly string[],
+    query: object
+  ): (string | null | object)[] => [
+    "audit",
+    context,
+    scopeCacheKey(namespaces) ?? EVERY_NAMESPACE,
+    query,
+  ],
+  /** One workload's or pod's findings, at the version of it the page holds. */
+  auditOf: (
+    context: string | null,
+    kind: string,
+    namespace: string | null | undefined,
+    name: string,
+    version: string | null
+  ): (string | null)[] => [
+    "audit",
+    context,
+    "object",
+    kind,
+    home(namespace),
+    name,
+    version,
+  ],
+  /** Everything Audit answered for a context, read again when its watches move. */
+  everyAudit: (context: string | null): (string | null)[] => ["audit", context],
   /** The Deployments an overview whose pods went unread follows by watch, where its pods went unread. */
   overviewDeployments: (
     context: string | null,
@@ -284,10 +313,48 @@ export const queryKeys = {
     scopeCacheKey(namespaces ?? []) ?? EVERY_NAMESPACE,
   ],
 
+  /**
+   * One timeline surface: the cluster's, or one object's, in a window and a
+   * filter. The context is the second element, as the overview's is.
+   */
+  timeline: (
+    context: string | null,
+    subject: { kind: string; namespace: string | null; name: string } | null,
+    namespaces: readonly string[],
+    windowMs: number,
+    show: string
+  ): (string | number | null)[] => [
+    "timeline",
+    context,
+    subject
+      ? `${subject.kind}/${home(subject.namespace) ?? ""}/${subject.name}`
+      : null,
+    scopeCacheKey(namespaces) ?? EVERY_NAMESPACE,
+    windowMs,
+    show,
+  ],
+  /** What is kept on disk, for Settings. */
+  timelineKept: (): string[] => ["timeline-kept"],
+  /** A timeline surface saying it is on screen. */
+  timelineHold: (context: string | null): (string | null)[] => [
+    "timeline-hold",
+    context,
+  ],
+
   appInfo: (): string[] => ["app-info"],
 
   // Contexts and what is bound to them
   contexts: (): string[] => ["contexts"],
+  // The kubeconfig files read, pinned or found, and where they came from.
+  kubeconfigPath: (): string[] => ["kubeconfig-path"],
+  kubeconfigPaths: (): string[] => ["kubeconfig-paths"],
+  kubeconfigSource: (): string[] => ["kubeconfig-source"],
+  // Under the source, so a change on disk reads it again.
+  cliKubeconfig: (context: string | null): (string | null)[] => [
+    "kubeconfig-source",
+    "cli",
+    context,
+  ],
   contextBindings: (): string[] => ["context-bindings"],
   contextBinding: (context: string | null): (string | null)[] => [
     "context-bindings",
@@ -538,6 +605,11 @@ export const queryKeys = {
   ],
   gatewayClasses: (): string[] =>
     queryKeys.resources(ResourceType.GatewayClass, null),
+  /** Every ListenerSet, under the Gateways' prefix so their mutations reach it. */
+  listenerSets: (): string[] => [
+    ...queryKeys.resources(ResourceType.Gateway, null),
+    "listener-sets",
+  ],
   /** RoleBindings across a scope of namespaces, `null` for the whole cluster. */
   roleBindings: (namespaces: readonly string[] | null): string[] => [
     "role-bindings",
@@ -573,6 +645,67 @@ export const queryKeys = {
     home(namespace),
     name,
   ],
+  /** What the scope holds that a price can be put on: `cost_basis`. */
+  costBasis: (
+    namespaces: readonly string[] | null,
+    heldOnNodes: boolean
+  ): string[] => [
+    "cost-basis",
+    (namespaces && scopeCacheKey(namespaces)) || EVERY_NAMESPACE,
+    heldOnNodes ? "held" : "not-held",
+  ],
+  /** A supplier's prices over the same scope, on the basis's own rows. */
+  costReading: (
+    namespaces: readonly string[] | null,
+    nodes: boolean,
+    supplier: string,
+    rows: string
+  ): string[] => [
+    "cost-reading",
+    (namespaces && scopeCacheKey(namespaces)) || EVERY_NAMESPACE,
+    nodes ? "nodes" : "no-nodes",
+    supplier,
+    rows,
+  ],
+  costTrend: (
+    namespaces: readonly string[] | null,
+    range: string,
+    prices: string,
+    supplier: string
+  ): string[] => [
+    "cost-trend",
+    (namespaces && scopeCacheKey(namespaces)) || EVERY_NAMESPACE,
+    range,
+    prices,
+    supplier,
+  ],
+  workloadUsage: (
+    namespaces: readonly string[] | null,
+    supplier: string,
+    rows: string
+  ): string[] => [
+    "workload-usage",
+    (namespaces && scopeCacheKey(namespaces)) || EVERY_NAMESPACE,
+    supplier,
+    rows,
+  ],
+  /** Which flow sources a supplier holds series for, asked once per address. */
+  trafficSources: (endpoint: string): string[] => ["traffic-sources", endpoint],
+  /** Flows over a scope and a window, or only a subject's, from one supplier's address: `prometheus_flows`. */
+  traffic: (
+    endpoint: string,
+    namespaces: readonly string[] | null,
+    window: string,
+    subject: string | null,
+    sources: string
+  ): string[] => [
+    "traffic",
+    endpoint,
+    (namespaces && scopeCacheKey(namespaces)) || EVERY_NAMESPACE,
+    window,
+    subject ?? "",
+    sources,
+  ],
   serviceBacking: (namespaces: readonly string[] | null): string[] => [
     "service-backing",
     (namespaces && scopeCacheKey(namespaces)) || EVERY_NAMESPACE,
@@ -602,6 +735,11 @@ export const queryKeys = {
     controller: string,
     namespaces: readonly string[]
   ): string[] => ["ingress-client-policies", controller, namespaces.join(",")],
+  /** The other engines' policy kinds in force in each of `namespaces`. */
+  otherPolicyKinds: (namespaces: readonly string[]): string[] => [
+    "other-policy-kinds",
+    [...namespaces].sort().join(","),
+  ],
   /** Sorted and deduplicated here, so every reader asks the same question. */
   tlsCertificates: (
     namespace: string | undefined,

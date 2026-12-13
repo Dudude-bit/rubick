@@ -1,4 +1,5 @@
 import { useAutoscalerPageClears } from "@/hooks/useAutoscalerPageClears";
+import { changesTab } from "../-changes/changes-tab";
 import { Info, Link2, Network } from "lucide-react";
 import { useMemo } from "react";
 
@@ -242,10 +243,11 @@ export function GenericObjectPage({
           },
         ]
       : [];
+  const hasObject = !!object.data;
   const subject = useMemo(
     () =>
-      object.data ? { kind, name, namespace: namespace ?? null, crd } : null,
-    [object.data, kind, name, namespace, crd]
+      hasObject ? { kind, name, namespace: namespace ?? null, crd } : null,
+    [hasObject, kind, name, namespace, crd]
   );
   const tabs: DetailTab[] = [
     overview,
@@ -261,6 +263,18 @@ export function GenericObjectPage({
         ]
       : []),
     eventsTab(events, t, { kind, name }),
+    changesTab(
+      object.data
+        ? {
+            kind: kind,
+            group: target.group,
+            name: name,
+            namespace: namespace ?? null,
+            createdAt: facets?.createdAt ?? null,
+          }
+        : null,
+      t
+    ),
     manifest,
   ];
 

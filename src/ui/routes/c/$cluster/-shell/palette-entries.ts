@@ -1,12 +1,17 @@
 import type { ReactNode } from "react";
 import {
+  ArrowRightLeft,
+  Coins,
+  History,
   LayoutDashboard,
   Library,
   Network,
   Package,
   Settings,
+  ShieldCheck,
   ShieldUser,
   SquareTerminal,
+  Waypoints,
 } from "lucide-react";
 
 import type { ActivityTab } from "@/stores/activityPanelStore";
@@ -110,6 +115,31 @@ const quickActions: Array<{
     words: "events",
     path: pageLink("events"),
   },
+  {
+    icon: History,
+    label: "goToChanges",
+    words: "changes",
+    path: pageLink("changes"),
+  },
+  {
+    icon: Waypoints,
+    label: "goToTopology",
+    words: "topology",
+    path: pageLink("topology"),
+  },
+  {
+    icon: ArrowRightLeft,
+    label: "goToTraffic",
+    words: "traffic",
+    path: pageLink("traffic"),
+  },
+  {
+    icon: ShieldCheck,
+    label: "goToAudit",
+    words: "audit",
+    path: pageLink("audit"),
+  },
+  { icon: Coins, label: "goToCost", words: "cost", path: pageLink("cost") },
   { icon: Package, label: "goToHelm", words: "helm", path: pageLink("helm") },
   {
     icon: Library,

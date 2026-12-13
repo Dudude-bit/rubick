@@ -1,4 +1,5 @@
 import { useMemo } from "react";
+import { changesTab } from "../../../-changes/changes-tab";
 import { keepPreviousData } from "@tanstack/react-query";
 import { useAttention } from "@/hooks/useAttention";
 import { problemOfItems } from "../../../-object/problem";
@@ -350,6 +351,17 @@ export function ReplicaSetDetail() {
       ),
     },
     eventsTab(events, t, { kind: ResourceType.ReplicaSet, name: name ?? "" }),
+    changesTab(
+      replicaSet
+        ? {
+            kind: "ReplicaSet",
+            name: replicaSet.name,
+            namespace: replicaSet.namespace,
+            createdAt: replicaSet.createdAt,
+          }
+        : null,
+      t
+    ),
     yamlTab({
       yaml,
       onCopy: copyYaml,

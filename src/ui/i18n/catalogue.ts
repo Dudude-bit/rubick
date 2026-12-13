@@ -36,7 +36,9 @@ export const en = {
   // come from `getDisplayPlural(kind)`, and a Kubernetes kind is a proper
   // noun that reads the same in every language: "Pods", not "Поды".
   nav: {
+    audit: "Audit",
     changes: "Changes",
+    cost: "Cost",
     apiResources: "API resources",
     myAccess: "Your access",
     selectsLabels: "selects {selector}",
@@ -62,7 +64,6 @@ export const en = {
     projectedInto: "projected into {path}",
     envReadsKey: "{env} reads {key}",
     keyNotInSubject: "key {key} is not in this {kind}",
-    optionalNotPresent: "optional · not present",
     keysSummaryOptional: "Keys referenced: {n}, absent: {absent}, all optional",
     keyNotInSubjectOptional:
       "key {key} is not in this {kind}; it is optional, so the pod still starts",
@@ -219,9 +220,6 @@ export const en = {
     stopRefUnresolvedTitle: "A reference this route makes did not resolve",
     stopRefsUnresolvedNote:
       "The controller answered ResolvedRefs: False{said}. The spec obliges the implementation to fail the affected traffic rather than route around it.",
-    stopGatewayMissingTitle: "Names a Gateway that does not exist",
-    stopGatewayMissingNote:
-      "{route} attaches to {gateway}, which the API server does not have. No controller will ever write status for that parent, so this is the one refusal the cluster cannot state itself.",
     stopGatewayNotProgrammedTitle: "{gateway} is not programmed",
     stopGatewayNotProgrammedNote:
       "The controller answered {condition}: False{said}.",
@@ -291,6 +289,7 @@ export const en = {
     howDeclared: "How it is declared",
     published: "Published",
     topology: "Topology",
+    traffic: "Traffic",
     routes: "Routes",
     map: "Map",
     controller: "Controller",
@@ -1055,6 +1054,7 @@ export const en = {
     filterIdentitiesPlaceholder: "Filter by identity, client id or pod…",
     filterHostsPlaceholder: "Filter by host or Service…",
     askAgain: "Ask again",
+    supplierConnection: "{vendor} connection",
     readTheLast: "Read the last {range}",
     readWhatVendorKept: "Read what {vendor} kept",
     connectOne: "connect one",
@@ -1284,9 +1284,14 @@ export const en = {
     goToConfigMaps: "Go to ConfigMaps",
     goToSecrets: "Go to Secrets",
     goToEvents: "Go to Events",
+    goToChanges: "Go to Changes",
+    goToCost: "Go to Cost",
     goToHelm: "Go to Helm",
+    goToTopology: "Go to Topology",
+    goToTraffic: "Go to Traffic",
     goToApiResources: "Go to API resources",
     goToMyAccess: "Go to your access",
+    goToAudit: "Go to Audit",
     goToSettings: "Go to Settings",
     paletteRecent: "Recent",
     paletteNavigation: "Navigation",
@@ -1393,9 +1398,9 @@ export const en = {
       "Not every pod is ready: {ready} of {desired}. A restart starts the same template again, so pods that crash or fail their probes will do so again. {pods}",
     restartSeeWhy: "See why on the Pods tab.",
     notPermitted:
-      "Your access does not allow this: the cluster answers no to kubectl auth can-i {check}.",
+      "Your access does not allow this: the cluster answers no to {check}.",
     notPermittedEither:
-      "Your access does not allow this: the cluster answers no to kubectl auth can-i {check} and to kubectl auth can-i {other}.",
+      "Your access does not allow this: the cluster answers no to {check} and to {other}.",
     notThroughKubectlProxy:
       "Not available in this session: it reaches the cluster through kubectl proxy, which refuses every exec and attach request whatever your access allows.",
     validationPassed: "Validation passed",
@@ -1604,6 +1609,7 @@ export const en = {
     remove: "Remove",
     rollBack: "Roll back",
     rollBackToThis: "Roll back to this revision",
+    rollBackBefore: "Roll back to before this",
     rollbackTitle: "Roll back {subject} to revision {n}?",
     rollbackBody:
       "Its pod template becomes the one revision {n} recorded, and the controller rolls that out like any other change.",
@@ -1858,14 +1864,465 @@ export const en = {
     runsAsExec:
       "Run is an exec into {container}, as kubectl exec is: it creates nothing in the cluster.",
   },
+  topology: {
+    title: "Topology",
+    canvasLabel: "The cluster map",
+    litEdges: "The lines from {name}",
+    layoutFailed:
+      "The map could not be laid out, so what is drawn may be missing objects: {said}",
+    expandGroup: "Expand {name}",
+    collapseGroup: "Collapse {name}",
+    nodeKeys: "Enter opens its page, Space its peek",
+    verbOwns: "owns",
+    verbSelects: "selects",
+    verbUses: "uses",
+    verbRoutes: "routes",
+    verbAttaches: "attaches to",
+    verbRunsOn: "runs on",
+    verbBinds: "binds",
+    verbGoverns: "acts on",
+    verbDelivers: "delivers",
+    deliveryUnread: "Who delivered these objects was not read: {said}",
+    routesUnread:
+      "The routes vendors keep into these Services were not read: {said}",
+    notRead: "not read",
+    missing: "missing",
+    noPolicyBadge: "no policy",
+    policyPartlyBadge: "no policy for {n} of {total}",
+    policyUnknownBadge: "policies unknown",
+    noAppLabel: "{namespace} · no app label",
+    refusedWhole: "Refused: nothing in {namespace} could be read. {said}",
+    nothingDrawn: "Nothing to draw",
+    kindsNotRead: "Not read here: {kinds}",
+    moreRelations: "+{n}",
+    ownerlessPods: "Pods with no owner",
+    kindsTitle: "Kinds on the map",
+    usedOf: "{used} used of {of}",
+    used: "{used} used",
+    readingSyncing: "still listing",
+    readingOnlyIn: "read only in {namespaces}",
+    readingRefused: "refused",
+    readingFailed: "no answer",
+    readingStale: "as of {time}: the read broke",
+    readingNotServed: "not installed",
+    readingQueued: "waiting its turn: too many kinds to watch at once",
+    readingUnserved: "this cluster does not serve it",
+    groupNamespace: "By namespace",
+    groupApp: "By app",
+    hiddenKinds: "hidden: {kinds}",
+    policies: "Policies",
+    searchPlaceholder: "Find on the map (/)",
+    fit: "Fit the map to the window",
+    exportImage: "Export image",
+    exported: "Map saved to {path}",
+    exportFailed: "Could not save the map",
+    failed: "The map could not be read: {said}",
+    stopped: "The map stopped updating and shows what it last read: {said}",
+    edgesAbsent:
+      "No edges from or to {kinds} are drawn here: they were not read.",
+    notLookedLine: "{state}: {kinds}",
+    clusterSaid: "What the cluster said",
+    verdictsUnread:
+      "{kinds} could not be read, so routes and Gateways are drawn not checked: {said}",
+    otherEngines:
+      "{kinds} in force here is not drawn: a workload no NetworkPolicy selects may still be held by it.",
+    noMatch: "Nothing on the map is called that",
+    stillListing: "Still listing: {kinds}",
+    nothingToDraw:
+      "Nothing to draw in {scope}: no routes, Services or workloads.",
+    outsideScope:
+      "{namespaces} not read: outside the namespaces this map draws, so only what is named from them is here",
+    shareStillOpening:
+      "The map was still being opened: nothing in it had been read yet.",
+    shareStillDrawing:
+      "The map was still being drawn: these are the groups read so far.",
+    shareGroup: "Group",
+    shareHolds: "What it holds",
+  },
+  audit: {
+    title: "Audit",
+    caption:
+      "Pod templates and configuration, judged against the Pod Security Standards and common practice. Judged as declared: an admission webhook may change what runs. Nothing here changes the cluster.",
+    byRule: "By rule",
+    byObject: "By object",
+    grouping: "Group findings",
+    rule: "Rule",
+    severity: "Severity",
+    category: "Category",
+    standard: "Standard",
+    objects: "Objects",
+    findings: "Findings",
+    everyCategory: "Every category",
+    everySeverity: "Every severity",
+    everyRule: "Every rule",
+    high: "High",
+    medium: "Medium",
+    low: "Low",
+    security: "Security",
+    reliability: "Reliability",
+    efficiency: "Efficiency",
+    upgrade: "Upgrade",
+    baseline: "Baseline",
+    restricted: "Restricted",
+    checked: "Checked: {list}",
+    checkedKind: "{kind} {n}",
+    notCheckedTitle: "Not checked",
+    notCheckedAcross: "{kind} across the cluster: {why}",
+    notCheckedIn: "{kind} in {namespace}: {why}",
+    blinds: "Leaves unanswered: {rules}",
+    whyReading: "still being read",
+    whyQueued:
+      "waiting for a watch, as many as this app allows itself are open",
+    whyRefused: "refused: {message}",
+    whyFailed: "could not be read: {message}",
+    whyNotAudited: "a kind Audit does not read",
+    whyAdmitted:
+      "admitted through {webhooks}, which may add containers the template does not show",
+    whyUnserved: "this cluster does not serve the kind",
+    whyNoPrometheus:
+      "no Prometheus is connected to this cluster, and the API server's own count of deprecated requests is read from one",
+    whyNotScraped:
+      "the connected Prometheus holds none of the API server's metrics",
+    whyNoUsage:
+      "no Prometheus is connected to this cluster, and a workload's day of usage is read from one",
+    whyNoSamples:
+      "the connected Prometheus holds no sample of its pods in the last day",
+    whyPeakUnread:
+      "the connected Prometheus answered its average use over the last day and no peak, and a peak is what is judged",
+    whyNoSamplesCpu:
+      "the connected Prometheus holds no sample of its pods' CPU use in the last day",
+    whyNoSamplesMemory:
+      "the connected Prometheus holds no sample of its pods' memory use in the last day",
+    whyPeakUnreadCpu:
+      "the connected Prometheus answered its average CPU use over the last day and no peak, and a peak is what is judged",
+    whyPeakUnreadMemory:
+      "the connected Prometheus answered its average memory use over the last day and no peak, and a peak is what is judged",
+    whyYoung:
+      "its youngest pod started {age} ago, and a peak is judged over a whole day",
+    whyPartialCpu: {
+      one: "the connected Prometheus holds the last day's CPU peak of {read} of its {n} pod, and a peak is judged over every one",
+      other:
+        "the connected Prometheus holds the last day's CPU peak of {read} of its {n} pods, and a peak is judged over every one",
+    },
+    whyPartialMemory: {
+      one: "the connected Prometheus holds the last day's memory peak of {read} of its {n} pod, and a peak is judged over every one",
+      other:
+        "the connected Prometheus holds the last day's memory peak of {read} of its {n} pods, and a peak is judged over every one",
+    },
+    whyPartialBoth: {
+      one: "the connected Prometheus holds the last day's CPU peak of {cpu} and memory peak of {memory} of its {n} pod, and a peak is judged over every one",
+      other:
+        "the connected Prometheus holds the last day's CPU peak of {cpu} and memory peak of {memory} of its {n} pods, and a peak is judged over every one",
+    },
+    whyYoungUndated:
+      "when its pods started is not known, and a peak is judged over a whole day",
+    whyFolded:
+      "it is not among the workloads that request most, whose usage is read one by one",
+    pickNamespaces:
+      "Pick the namespaces you can read in the namespace picker, and they are read one by one.",
+    late: "{kind} {where} as read at {since}; the watch has failed since.",
+    lateAcross: "across the cluster",
+    lateIn: "in {namespace}",
+    nothingFound:
+      "Nothing to report in {scope}: everything read was checked against {rules}.",
+    rulesCount: { one: "{n} rule", other: "{n} rules" },
+    nothingFoundPartly:
+      "Nothing found in what could be read. What was not read is listed above, and nothing is known about it.",
+    nothingMatches: "No finding matches these filters.",
+    reading: {
+      one: "{n} pod with no workload Audit reads is still being read",
+      other: "{n} pods with no workload Audit reads are still being read",
+    },
+    unattributed: {
+      one: "{n} pod was not judged: its controller could not be read",
+      other: "{n} pods were not judged: their controllers could not be read",
+    },
+    systemFold: {
+      one: "System namespaces and roles: {n} finding",
+      other: "System namespaces and roles: {n} findings",
+    },
+    systemShown: "Showing the system's namespaces and roles",
+    systemBack: "Back to the rest",
+    enforced: "{namespace} enforces Pod Security {level}",
+    enforcedUnread: "Which namespaces enforce Pod Security was not read: {why}",
+    upgradeReading:
+      "Upgrade: still reading Helm releases, and who writes through versions a later Kubernetes removes",
+    upgradeRead: "Upgrade: read at {time}, against Kubernetes {server}",
+    upgradeReadUnversioned: "Upgrade: read at {time}",
+    usageNoSupplier:
+      "Requests against use: not weighed, since no Prometheus is connected to this cluster",
+    usageReading: "Requests against use: still reading the last day of usage",
+    usageFailed: "Requests against use: the usage could not be read: {said}",
+    usageRead:
+      "Requests against use: weighed over the last {window}, as the Cost page reads them",
+    helmRelease: "Helm release",
+    helmReleases: "Helm releases",
+    deprecatedApi: "Deprecated API",
+    deprecatedApis: "Deprecated APIs",
+    why: "Why",
+    fix: "How to fix",
+    copyFix: "Copy",
+    patchOnceReplaced:
+      "Run the line below only once the replace above has written back every object without an error; where it failed on one, run the replace again first.",
+    cliFilesUnread:
+      "Which kubeconfig files hold this cluster could not be told, so the command says FILES: {why}",
+    objectsOf: {
+      one: "{n} object",
+      other: "{n} objects",
+    },
+    rulesCounted: {
+      one: "{n} rule",
+      other: "{n} rules",
+    },
+    findingsOf: {
+      one: "{n} finding",
+      other: "{n} findings",
+    },
+    uncheckedOf: {
+      one: "{n} not checked",
+      other: "{n} not checked",
+    },
+    showMore: "Show more",
+    tab: "Audit",
+    tabNone: "Nothing found",
+    sharedOnly: "Only {filters}.",
+    rulesUnchecked: {
+      one: "{n} rule could not check every object",
+      other: "{n} rules could not check every object",
+    },
+    tabNonePartly: "Nothing found in what could be read.",
+    judgedOn: "This {kind}'s template is judged as part of {object}.",
+    notCheckedHere: "Not checked here",
+    uncheckedLine: "{rule}: {kind} {where}, {why}",
+    peekMore: {
+      one: "and {n} more on the Audit tab",
+      other: "and {n} more on the Audit tab",
+    },
+    peekUnchecked: {
+      one: "{n} rule could not check here; the Audit tab says why",
+      other: "{n} rules could not check here; the Audit tab says why",
+    },
+    couldNotRead: "Audit could not read this cluster: {error}",
+    noneOpen: "Pick a row to see why it matters and how to fix it.",
+    thePod: "the pod",
+    container: "container {name}",
+    initContainer: "init container {name}",
+    ephemeralContainer: "ephemeral container {name}",
+    wSet: "{at} sets {field}: {value}",
+    wUnset: "{at} does not set {field}",
+    wVolume: "volume {volume} is {source}",
+    wHostPath: "volume {volume} mounts {path} from the node",
+    wSocket: "volume {volume} mounts {path}, which holds {socket}",
+    wEnvLiteral:
+      "{at} sets {variable} to a value written in the template; the name suggests a secret",
+    wKey: "key {key} holds a private key, {net}",
+    netContent: "by its content",
+    netName: "by its name",
+    netDeclared: "as its type declares",
+    netHelm: "inside the Helm release it stores",
+    wImage: "{at} runs {image}, which pins no version",
+    wReplicas: {
+      one: "keeps {n} replica",
+      other: "keeps {n} replicas",
+    },
+    wReplicasBy: {
+      one: "autoscaler {autoscaler} keeps at least {n} replica",
+      other: "autoscaler {autoscaler} keeps at least {n} replicas",
+    },
+    wBudget: "requires {required} healthy of {selected} selected",
+    wTokenPod: "the pod sets automountServiceAccountToken: true",
+    wTokenAccount:
+      "ServiceAccount default sets automountServiceAccountToken: true",
+    wTokenDefault:
+      "neither the pod nor ServiceAccount default turns the token off",
+    wSubject: "grants {role} to {kind} {name}",
+    wSubjectIn: "grants {role} to {kind} {name} in {namespace}",
+    wWildcard: "grants every verb on every resource of API groups {groups}",
+    wCoreGroup: "core",
+    wRange: "scales between {min} and {max}",
+    wTarget: "scales {kind} {name}, which does not exist",
+    wPods: {
+      one: "runs {n} pod, and no NetworkPolicy is in the namespace",
+      other: "runs {n} pods, and no NetworkPolicy is in the namespace",
+    },
+    wTrafficService: "Service {name} sends it traffic",
+    wTrafficNone: "no Service sends it traffic",
+    wTrafficUnread: "whether a Service sends it traffic was not read: {why}",
+    wRevision:
+      "Helm builds its next upgrade from revision {revision}, {status}",
+    wStoredGone:
+      "{kind} {name} is stored as {api}, which Kubernetes {removed} stopped serving",
+    wStoredUnserved:
+      "{kind} {name} is stored as {api}, which this cluster does not serve",
+    wStoredDue:
+      "{kind} {name} is stored as {api}, which Kubernetes {removed} stops serving",
+    wWritten:
+      "{manager} last wrote it through {api} at {time}, which Kubernetes {removed} stops serving",
+    wWrittenUndated:
+      "{manager} last wrote it through {api}, which Kubernetes {removed} stops serving",
+    wDeprecatedWarned: "{version} is served and marked deprecated: {warning}",
+    wDeprecatedQuiet:
+      "{version} is served and marked deprecated, with no warning of its own",
+    wStoredAs:
+      "{kind} objects are written as {storage}, and may still be stored as {stored}",
+    wStoredAsOnly: "{kind} objects are written as {storage}",
+    wStoredAsUnknown: "{kind} objects may be stored as {stored}",
+    wRequested:
+      "the API server served it since it started; Kubernetes {removed} stops serving it",
+    wRequestedUndated:
+      "the API server served it since it started, and names no release that removes it",
+    wRequestedToday: {
+      one: "{n} request in the last day",
+      other: "{n} requests in the last day",
+    },
+    wRequestedTodayNone: "no request in the last day",
+    wOverRequested:
+      "{resource} peaked at {peak} of the {requested} it requests, over the last day",
+    wOverRequestedAtMost:
+      "{resource} peaked at no more than {peak} of the {requested} it requests, over the last day",
+    wCpu: "CPU",
+    wMemory: "Memory",
+    pssHostProcess: "Runs as a Windows HostProcess",
+    pssHostProcessWhy:
+      "A HostProcess container runs with the Windows node's own privileges. The Baseline profile forbids it.",
+    pssHostNamespaces: "Shares the node's namespaces",
+    pssHostNamespacesWhy:
+      "With hostNetwork, hostPID or hostIPC the pod sees the node's network, processes or shared memory, and reaches what other pods cannot. The Baseline profile forbids all three.",
+    pssPrivileged: "Runs a privileged container",
+    pssPrivilegedWhy:
+      "A privileged container has every capability and the node's devices: escaping it is taking the node. The Baseline profile forbids it.",
+    pssCapabilities: "Adds capabilities beyond the Baseline set",
+    pssCapabilitiesWhy:
+      "Capabilities such as SYS_ADMIN or NET_ADMIN give a container kernel powers that mostly amount to root on the node. The Baseline profile allows a short list.",
+    pssHostPath: "Mounts a directory of the node",
+    pssHostPathWhy:
+      "A hostPath volume reads or writes the node's own files: a container that writes there can change the node and other pods' data. The Baseline profile forbids it.",
+    pssHostPorts: "Binds a port of the node",
+    pssHostPortsWhy:
+      "A hostPort ties the pod to one port of its node: two replicas cannot share a node, and the port is open past any NetworkPolicy. The Baseline profile disallows it.",
+    pssHostProbes: "Probes or hooks another host",
+    pssHostProbesWhy:
+      "A probe or lifecycle hook with a host field has the kubelet send requests from the node to an address the pod chooses. The Baseline profile disallows it from Kubernetes 1.34.",
+    pssApparmor: "Turns AppArmor off",
+    pssApparmorWhy:
+      "The runtime's default AppArmor profile limits what a container may do on the host, and Unconfined removes it. The Baseline profile allows RuntimeDefault or a Localhost profile.",
+    pssSelinux: "Sets its own SELinux type, user or role",
+    pssSelinuxWhy:
+      "SELinux labels decide what a container may touch on the host, and a custom type, user or role can lift that. The Baseline profile allows the container types only.",
+    pssProcMount: "Unmasks /proc",
+    pssProcMountWhy:
+      "The default /proc mount hides parts of the kernel's state from the container, and Unmasked shows them. The Baseline profile requires Default.",
+    pssSeccompUnconfined: "Turns seccomp off",
+    pssSeccompUnconfinedWhy:
+      "Seccomp filters the system calls a container can make, and Unconfined allows all of them. The Baseline profile forbids it.",
+    pssSysctls: "Sets an unsafe sysctl",
+    pssSysctlsWhy:
+      "A sysctl outside the safe set changes the kernel for every pod on the node, not for this one alone. The Baseline profile allows the safe set only, which grows with the Kubernetes version.",
+    pssVolumeTypes: "Uses a volume type outside the Restricted set",
+    pssVolumeTypesWhy:
+      "The Restricted profile allows ConfigMap, CSI, downwardAPI, emptyDir, ephemeral, PersistentVolumeClaim, projected and Secret volumes; the others reach past what the pod's own claims grant.",
+    pssPrivilegeEscalation: "Allows privilege escalation",
+    pssPrivilegeEscalationWhy:
+      "Unless allowPrivilegeEscalation is false, a process can gain more privileges than its parent through a setuid binary. The Restricted profile requires false.",
+    pssRunAsNonRoot: "Does not require a non-root user",
+    pssRunAsNonRootWhy:
+      "Without runAsNonRoot: true the container may run as root, and an escape lands as root on the node. Stated false, nothing checks it at all. The Restricted profile requires true; a container set to run as user 0 is its own finding.",
+    pssRunAsUserRoot: "Runs as user 0",
+    pssRunAsUserRootWhy:
+      "runAsUser: 0 is root, stated on purpose. The Restricted profile forbids it.",
+    pssSeccompRequired: "Sets no seccomp profile",
+    pssSeccompRequiredWhy:
+      "With no profile the container's system calls are not filtered unless the node applies one by default. The Restricted profile requires RuntimeDefault or a Localhost profile.",
+    pssDropCapabilities: "Keeps Linux capabilities",
+    pssDropCapabilitiesWhy:
+      "A container starts with the runtime's default capabilities. The Restricted profile requires dropping ALL and adding back NET_BIND_SERVICE at most.",
+    runtimeSocket: "Mounts the container runtime's socket",
+    runtimeSocketWhy:
+      "Whoever can talk to the runtime's socket can start any container on the node, privileged and with any mount: holding the socket is holding the node.",
+    configMapPrivateKey: "Keeps a private key in a ConfigMap",
+    configMapPrivateKeyWhy:
+      "A ConfigMap is not a Secret: whoever can read ConfigMaps in the namespace reads the key, and tools show ConfigMaps in plain text. This app withholds the value.",
+    envSecretLiteral: "Writes a secret-looking value into the template",
+    envSecretLiteralWhy:
+      "The variable's name suggests a secret, and its value is written in the template: whoever can read the workload reads it, and every revision keeps it. A Secret referenced through valueFrom keeps it out. The name is a suggestion; this app does not read the value.",
+    writableRootFilesystem: "Root filesystem is writable",
+    writableRootFilesystemWhy:
+      "On a writable root filesystem whoever gets into the container can change its binaries and leave tools behind. readOnlyRootFilesystem: true, with an emptyDir where it needs to write, prevents it.",
+    clusterAdminBinding: "Binds cluster-admin",
+    clusterAdminBindingWhy:
+      "cluster-admin may do anything to any object. Kubernetes binds it only to the system:masters group; any other subject holding it is one stolen token away from the whole cluster, and a group such as system:authenticated hands it to everyone.",
+    wildcardRole: "Grants every verb on every resource",
+    wildcardRoleWhy:
+      "A role with * verbs on * resources grants whatever its groups hold now and whatever is installed in them later. Where the groups take in RBAC's own (* or rbac.authorization.k8s.io), that includes the power to grant more.",
+    defaultServiceAccountToken: "Mounts the default ServiceAccount's token",
+    defaultServiceAccountTokenWhy:
+      "Pods under the default ServiceAccount share one identity, and a mounted token is a credential for the API server inside every one of them. A pod that does not call the API needs none.",
+    namespaceWithoutNetworkPolicy: "No NetworkPolicy in the namespace",
+    namespaceWithoutNetworkPolicyWhy:
+      "With no NetworkPolicy every pod here accepts traffic from every pod in the cluster. A policy that denies by default limits what one compromised pod can reach.",
+    noReadinessProbe: "No readiness probe",
+    noReadinessProbeWhy:
+      "Without a readiness probe a pod is ready the moment it starts: a Service sends it requests before it can answer, and a rollout moves on before the new version works. It costs more where a Service sends the pod traffic.",
+    noLivenessProbe: "No liveness probe",
+    noLivenessProbeWhy:
+      "Without a liveness probe a process that hangs without exiting is never restarted.",
+    imageTagLatest: "Image pins no version",
+    imageTagLatestWhy:
+      "latest, or no tag at all, pulls whatever was pushed last: two pods of one workload can run different code, and a rollback restores nothing.",
+    singleReplica: "Runs one replica",
+    singleReplicaWhy:
+      "With one replica every rollout, node drain or crash is an outage.",
+    noDisruptionBudget: "No PodDisruptionBudget",
+    noDisruptionBudgetWhy:
+      "Without a budget a node drain may evict every replica at once.",
+    budgetBlocksDisruption: "PodDisruptionBudget allows no eviction",
+    budgetBlocksDisruptionWhy:
+      "It requires every pod it selects to stay healthy, so even with all of them up there is none to spare: a node drain waits on it for good.",
+    noSpread: "Replicas may all land on one node",
+    noSpreadWhy:
+      "With no topology spread constraint and no pod anti-affinity the scheduler may put every replica on one node, and losing that node loses them all.",
+    noMemoryLimit: "No memory limit",
+    noMemoryLimitWhy:
+      "A container with no memory limit can take the node's memory until the kernel kills something, and that may be another pod.",
+    autoscalerPinned: "Autoscaler cannot scale",
+    autoscalerPinnedWhy:
+      "Its floor is its ceiling, so it scales nothing: the replica count is fixed while the cluster says it is autoscaled.",
+    autoscalerTargetMissing: "Autoscaler's target does not exist",
+    autoscalerTargetMissingWhy:
+      "It scales a workload that is not there, so nothing is scaled. Usually the workload was renamed or deleted.",
+    noCpuRequest: "No CPU request",
+    noCpuRequestWhy:
+      "Without a CPU request the scheduler places the pod as if it needs no CPU, and under contention it gets the least of it.",
+    noMemoryRequest: "No memory request",
+    noMemoryRequestWhy:
+      "Without a memory request the scheduler places the pod as if it needs no memory, and it is among the first evicted when the node runs short.",
+    requestsAboveUsage: "Requests far above what it uses",
+    requestsAboveUsageWhy:
+      "Its peak over the last day stayed under half of what it requests, which is where the Cost page marks a workload over-requested. The scheduler sets the whole request aside for it on a node, so no other pod can be placed on the rest, though the rest is paid for either way; spare CPU may still be borrowed by another pod's bursts. Lower the request toward the peak, keeping room for the peaks the day did not see.",
+    removedApiInHelmRelease:
+      "Helm release stores an API version Kubernetes removes",
+    removedApiInHelmReleaseWhy:
+      "Before every upgrade Helm rebuilds the deployed revision's objects from the manifest it stored. A version this cluster no longer serves fails `helm upgrade` until that manifest is mapped to the replacement, which the mapkubeapis plugin does for the versions Kubernetes removed; a custom resource version needs its own map file. A version a later Kubernetes removes fails the same way once the cluster is upgraded. The chart has to be changed as well, or the next upgrade stores the old version again.",
+    deprecatedApiWriter:
+      "Written through an API version a later Kubernetes removes",
+    crdVersionDeprecated: "A custom resource version marked deprecated",
+    crdVersionDeprecatedWhy:
+      "The CRD still serves this version and says it is deprecated, so the operator that owns it plans to drop it. Manifests and clients that use it break when it goes, and while objects may still be stored at it the CRD cannot drop it at all: they have to be rewritten at the storage version and the old version removed from status.storedVersions first.",
+    deprecatedApiRequested:
+      "The API server is still asked for a deprecated API",
+    deprecatedApiRequestedWhy:
+      "This is the API server's own count, apiserver_requested_deprecated_apis, read from Prometheus: some client requested this deprecated version since the server started. Unlike a manifest, it shows a client that is running now. That client stops working on the day the cluster moves to the release that removes the version.",
+    deprecatedApiWriterWhy:
+      "managedFields records the API version each writer last used on the object. A client that still writes through this version stops working on the day the cluster moves to the Kubernetes that removes it. Change the client's manifests or code to the replacement before then.",
+  },
   changes: {
     title: "Changes",
     range: "Range",
     last24h: "Last 24 hours",
     explained:
-      "Four records on one clock: the controller's revisions, the delivery owner's history, Helm's history, and what this app watched while it was connected. Where it was not watching, the clock shows a gap.",
+      "One clock for what changed: the controller's revisions, the delivery owner's history, Helm's history, what this app recorded of the object while it was connected, and the cluster's events about it. Where it was not watching, the clock shows a gap.",
     clusterExplained:
-      "What this app saw change in the cluster's {kinds} while it was connected, in the order it saw it. A gap is a stretch it was not watching; nothing is known about it.",
+      "What this app saw change in the cluster while it was connected, and the cluster's events, in the order they happened. A gap is a stretch it was not watching: no change made then is known, and its only events are those the cluster still held when this app looked again.",
     notObserved: "Not observed {from} to {to}",
     notObservedStill: "Not observed since {from}",
     notObservedBrief: {
@@ -1932,12 +2389,10 @@ export const en = {
     journalCreated: "{kind} appeared",
     objectCreated: "created; nothing before this belongs to it",
     journalDeleted: "{kind} gone",
-    journalGeneration: "spec generation {from} → {to}",
-    journalImage: "{container} image {from} → {to}",
-    journalReplicas: "replicas {from} → {to}",
-    journalAnnotation: "{key} {from} → {to}",
     journalSeenAtRelist:
-      "Seen at a relist after a break: it changed sometime in the gap before this.",
+      "Noticed when the list was read again: it changed some time before this moment, not at it.",
+    journalUnplaced:
+      "Recorded under this name while which cluster this is could not be checked: it may be another cluster's that had the name.",
     sinceMarker: "since the link was made",
     sinceNothing: "Nothing on this clock since {when}.",
     nothingRecordedSince:
@@ -1946,12 +2401,13 @@ export const en = {
     historyUnread: "{owner}'s history could not be read: {reason}",
     helmUnread: "Helm's history for {release} could not be read: {reason}",
     nothingInWindow: "Nothing on this clock in the window.",
-    notWatchingNow: "Not watching this cluster's workloads right now.",
+    notWatchingNow: "Not watching this cluster right now.",
     watchDown: "The watch stopped at {since}: {why}",
     watchAgain: "Watch again",
     watchingNow: "Watching since {since}",
     earlierRows:
-      "Rows before {since} were recorded by this app while it watched from {from} to {to}",
+      "Changes before {since} were recorded by this app while it watched from {from} to {to}; the events are the cluster's own record",
+    kindsCount: { one: "{n} kind", other: "{n} kinds" },
     unwatchedRefused: "{kinds} not watched {where}: the cluster refused",
     unwatchedRefusedThen: "{kinds} not watched {where}: the cluster refused",
     deliveriesUnread: "What delivers this could not be read: {reason}",
@@ -1961,6 +2417,446 @@ export const en = {
       one: "{n} more row not drawn",
       other: "{n} more rows not drawn",
     },
+    valueNotKeptChanged: "changed (values are not kept)",
+    valueNotKeptAdded: "added (values are not kept)",
+    valueNotKeptRemoved: "removed (values are not kept)",
+    nameOnlyGeneration:
+      "changed: generation {from} → {to}. Seen by name only; what changed was not seen.",
+    moreFields: { one: "and {n} more field", other: "and {n} more fields" },
+    showAll: "Everything",
+    showChanges: "Changes only",
+    showWarnings: "Warnings only",
+    showRefused: "{kinds}: refused by the cluster, not followed",
+    letGoChanges:
+      "Older changes were let go to stay under the limit; kept from {at}",
+    letGoWarnings:
+      "Older warnings were let go to stay under the limit; kept from {at}",
+    letGoNormal:
+      "Older Normal events were let go to stay under the limit; kept from {at}",
+    letGoCleared: "Rows before {at} were cleared in Settings",
+    keptNowhere:
+      "Kept for this session only: this machine has no data folder to keep it in.",
+    keptSessionOnly:
+      "Kept for this session only: keeping between restarts is off in Settings.",
+    keptFailed:
+      "Could not keep the timeline on disk: {error}. This session’s is in memory.",
+    keptUnreadable: {
+      one: "{n} kept row could not be read and was skipped.",
+      other: "{n} kept rows could not be read and were skipped.",
+    },
+    metaSince:
+      "Other kinds are seen by name only, read since {since}: created, deleted or given a new generation, where no controller owns them",
+    metaNotNow: "Other kinds are seen by name only, and are not being read now",
+    noWarningsInWindow: "No warning recorded in the window.",
+    openTimeline: "Its timeline from here",
+    readingKept: "Reading what was kept…",
+    olderNotRead: "Changes before {at} were not read for this file.",
+    readFailed: "The timeline could not be read: {reason}",
+    identityUnsettled:
+      "Rows kept under this name may be another cluster's that had it: the connection changed each time which cluster this is was checked.",
+    identityUnknown:
+      "Rows kept under this name may be another cluster's that had it: which cluster this is could not be checked ({reason}).",
+    loadOlder: "Older rows",
+  },
+  traffic: {
+    title: "Traffic",
+    canvasLabel: "Flows between workloads",
+    sources: "Sources",
+    fit: "Fit the map",
+    searchPlaceholder: "Find a workload…",
+    integrationsLink: "Integrations › Prometheus",
+    absent:
+      "Traffic is read from Istio, Hubble, Beyla or Caretta series in the Prometheus this cluster is connected to, and Rubick installs none of them. Connect one in {integrations}. What each source needs:",
+    checking: "Checking the connected Prometheus…",
+    unreachable: "The Prometheus at {endpoint} did not answer: {reason}",
+    looking: "Looking for flow series in {endpoint}…",
+    noSource:
+      "{endpoint} holds no series from Istio, Hubble, Beyla or Caretta. What each source needs is beside it.",
+    reading: "Reading flows from {endpoint}…",
+    failed: "Flows could not be read from {endpoint}: {said}",
+    lastFailed: "The latest read failed ({said}); this is the one before it.",
+    needIstio:
+      "Istio: its proxies' standard metrics (istio_requests_total, istio_tcp_sent_bytes_total), scraped by this Prometheus.",
+    needHubble:
+      "Hubble: hubble.metrics.enabled with labelsContext=source_namespace,source_workload,source_workload_kind,destination_namespace,destination_workload,destination_workload_kind,traffic_direction.",
+    needBeyla:
+      "Beyla: its network metrics (features: network), scraped by this Prometheus.",
+    needCaretta: "Caretta: its DaemonSet, scraped by this Prometheus.",
+    needRelay:
+      "Hubble Relay: Cilium with hubble.relay.enabled, read live through a port-forward; no Prometheus needed.",
+    modeWindow: "Window",
+    modeLive: "Live",
+    lastMinute: "last minute",
+    liveConnecting: "Connecting to Hubble Relay…",
+    liveVia: "Live from Hubble Relay {namespace}/{service}, through pod {pod}.",
+    liveNotEnabled:
+      "Hubble Relay is not enabled in this cluster: no Service carries k8s-app=hubble-relay. Enable it with hubble.relay.enabled=true, or cilium hubble enable --relay.",
+    liveNotLooked: "Could not look for Hubble Relay: {said}",
+    liveViaTls:
+      "Live from Hubble Relay {namespace}/{service}, through pod {pod}, over TLS checked against its own CA.",
+    liveMutualTls:
+      "Hubble Relay in {namespace} asks every client for a certificate (mutual TLS), and Rubick does not borrow another client's.",
+    liveCaUnread:
+      "Hubble Relay in {namespace} serves TLS, and the CA to check it against could not be read: {said}",
+    liveNotVerified:
+      "Hubble Relay in {namespace} serves a certificate its own CA does not vouch for: {said}",
+    liveNoCa:
+      "Hubble Relay in {namespace} serves TLS, and {secret} holds no ca.crt to check it against.",
+    liveNoPod: "No pod behind {namespace}/{service} is ready.",
+    liveRelayEnded: "Hubble Relay closed the stream.",
+    liveUnsubscribed:
+      "The live stream was not listened to in time and stopped.",
+    liveFailed: "Hubble Relay could not be read: {said}",
+    liveLost: "Hubble reports {lost} lost before they reached the relay.",
+    liveWaiting:
+      "{waiting} the relay sent wait for their pods to be read, and are drawn once they are.",
+    liveUntracked:
+      "{untracked} fell outside the pairs held at once and are not drawn.",
+    liveUnreached:
+      "Hubble Relay cannot reach {nodes}: flows seen there do not arrive.",
+    nothingOnReached:
+      "{sources} saw no flows in {scope} on the nodes it reaches, in the {window}.",
+    panelDenied: "denied by {policies}",
+    readingByApp: "The app's reading of the NetworkPolicies, not Hubble's:",
+    readingNoIngress: {
+      one: "{held} is selected by {policies}; none of its rules admits {other}.",
+      other:
+        "{held} is selected by {policies}; none of their rules admits {other}.",
+    },
+    readingNoEgress: {
+      one: "{held}'s egress is held by {policies}; none of its rules admits {other}.",
+      other:
+        "{held}'s egress is held by {policies}; none of their rules admits {other}.",
+    },
+    readingUnsettled:
+      "{held} is selected by {policies}, and a rule there may admit {other}: a port or an address decides, which the app does not read here.",
+    readingNotSelected:
+      "No NetworkPolicy restricts {to}'s ingress or {from}'s egress; what Cilium dropped it by, a policy of another kind or its own enforcement mode, the app does not read.",
+    readingUnread: "The NetworkPolicies on this path could not be read: {why}",
+    readingUnreadBare: "The NetworkPolicies on this path could not be read.",
+    readingOthers:
+      "Policies of kind {kinds} also apply here, and the app does not read them.",
+    readingOthersUnread:
+      "Whether another engine's policies apply here could not be read: {why}",
+    panelL7Denied: "HTTP requests an L7 rule denied: {v}/s",
+    window5m: "last 5 minutes",
+    window15m: "last 15 minutes",
+    window1h: "last hour",
+    measureRequests: "requests",
+    measureErrors: "errors",
+    measureP50: "p50 latency",
+    measureP95: "p95 latency",
+    measureP99: "p99 latency",
+    measureBytes: "bytes",
+    measureEvents: "flow events",
+    measureDrops: "drops",
+    railPresent: "found",
+    railAbsent: "no series",
+    railUnpaired: "series without source or destination",
+    railFailed: "could not look: {said}",
+    railConnecting: "connecting",
+    railOff: "not enabled",
+    railStopped: "stopped",
+    measureFailed: "Its {measure} could not be read: {said}",
+    coverage: "In {source}'s mesh, {of} here: {parts}.",
+    coverageWhole: "{n} with every pod",
+    coveragePartly: "{n} with some pods",
+    coverageNone: "{n} with none",
+    nodeAgent:
+      "{source} sees only the nodes its agent runs on; which nodes those are is not known here.",
+    nothingInWindow: "{sources} saw no flows in {scope} in the {window}.",
+    notReadInWindow:
+      "{sources}: flows could not be read, so whether there were any is not known.",
+    cut: "Showing {kept}: the busiest by requests, bytes, flow events and drops in turn; {cut} quieter are left out.",
+    podsFailed:
+      "Pods could not be read ({said}), so names the sources wrote are not matched to workloads.",
+    podsLabel: "pods",
+    sourceFailed: "{source} could not be looked for: {said}",
+    sourcePartly: "Some of {source}'s numbers could not be read: {said}",
+    sourceUnread: "{source}'s flows could not be read: {said}",
+    groupNotOnMap: "Not on the map: only named by a flow",
+    endAmbiguous: "a name shared by {kinds}",
+    endNotListed: "named by a flow; not listed in {namespace}",
+    endPodsUnread: "named by a flow; pods in {namespace} could not be read",
+    endService: "Service in {namespace}, not a workload",
+    endServiceNowhere: "a service its source named, in no namespace",
+    endNode: "a node",
+    endAddress: "an address no workload has",
+    endUnidentified: "not identified by its source",
+    endRemote: "{namespace} in cluster {cluster} of the mesh",
+    milliseconds: "{v} ms",
+    cellNotRead: "not read",
+    cellNone: "none",
+    cellFrom: "from {source}",
+    cellNotMeasured: "Not measured by {sources}",
+    cellNotReadBy: "{source} could not read this",
+    cellBelowHttp:
+      "{sources}: this pair is seen only below HTTP, so its requests, errors and latency are not counted.",
+    cellFloor:
+      "At least this share: {source} counts HTTP 5xx only, and a failed gRPC call is answered with a 200.",
+    panelLabel: "One flow",
+    panelClose: "Close",
+    panelSeenBy:
+      "Seen by {sources}; the line and the table use {source}'s numbers.",
+    panelCounted: "{source} counted:",
+    panelNothing: "nothing in this window",
+    panelRequests: "{v} requests/s",
+    panelErrors: "{share} of them errors (5xx, or gRPC other than OK)",
+    panelErrorsHttp:
+      "{share} of them HTTP 5xx (a failed gRPC call is answered with a 200 and is not counted)",
+    panelBytes: "{v}",
+    panelEvents: "{v} forwarded flows/s",
+    panelDrops: "{v} drops/s",
+    panelProtocols: "protocols: {list}",
+    panelBuckets: "Percentiles from {source}'s histogram buckets.",
+    panelBelowHttp:
+      "Seen only below HTTP: requests, errors and latency are not counted for this pair.",
+    panelRequestsUnread:
+      "Its requests could not be read, so whether this pair is seen above HTTP is not known.",
+    panelSideServer: "From the server's proxy.",
+    panelSideCaller:
+      "From the caller's proxy: the server's reported none of it.",
+    panelSideBoth:
+      "From the server's proxy, and the calls only the caller's proxy saw: the server's proxy did not report them.",
+    subRequests: "{v} req/s",
+    subEvents: "{v} forwarded/s",
+    subErrors: "{share} errors",
+    subDrops: "{v} drops/s",
+    columnFrom: "From",
+    columnTo: "To",
+    columnRequests: "Requests/s",
+    columnEvents: "Forwarded/s",
+    columnErrors: "Errors",
+    columnBytes: "Bytes/s",
+    columnDrops: "Drops/s",
+    columnSeenBy: "Seen by",
+    columnsUnmeasured: "Not drawn, no source here measures them: {columns}",
+    callers: "Calls it",
+    callees: "It calls",
+    blockCaption: "{sources} via {endpoint} · {window}",
+    notObserved: "Not observed by {source}: none of {pods} is in its mesh.",
+    partlyObserved: "{source} observes {marked} of {pods}.",
+    quiet: "{source} saw no flows to or from it in the {window}.",
+    quietNodeAgent:
+      "{source} saw no flows to or from it in the {window}; it sees only the nodes its agent runs on.",
+    ofCronJob:
+      "Flows are counted for CronJob {name}, which made this Job: the sources file every run under it.",
+    quietNotRead:
+      "Whether {source} saw flows to or from it is not known: they could not be read ({said}).",
+    quietUnmatched:
+      "{source} names workloads through their pods, and the pods in {namespace} could not be read, so its flows to or from it could not be found.",
+    shareWay: "Way",
+    sharePeer: "Workload",
+    shareNumbers: "Numbers",
+  },
+  cost: {
+    title: "Cost",
+    perHour: "Per hour",
+    perMonth: "Per month",
+    monthNote: "Projected: the hourly rate × 730 hours, not a bill.",
+    idle: "Idle",
+    idleCluster: "Idle in the cluster",
+    idleUnpriced: "Not known while no node carries a price.",
+    idleNote: "Paid for and allocated to nobody.",
+    reservedNote:
+      "Paid for and allocated to nobody; {amount} of it is kept back by the kubelet and the system.",
+    theCluster: "The cluster",
+    unclaimed: "Volumes nobody claims",
+    fee: "Cluster management fee",
+    atLeast: "at least {amount}",
+    atMost: "at most {value}",
+    ofPods: {
+      one: "{value} (from {read} of its {n} pod)",
+      other: "{value} (from {read} of its {n} pods)",
+    },
+    notKnown: "Not known",
+    shareNoTotal: "not known: no total",
+    shareBothFloors: "not known: both are floors",
+    notPriced: "not priced",
+    notMeasured: "not measured",
+    fromOpenCost:
+      "From OpenCost's series in Prometheus at {endpoint}, in the currency OpenCost is set to. A workload is charged the larger of what it requests and what it uses.",
+    fromPrices:
+      "Estimated from the prices entered for {context}: {prices}. A workload's share follows what its pods request.",
+    priceCpu: "{price} per vCPU-hour",
+    priceMemory: "{price} per GiB of memory per hour",
+    priceStorage: "{price} per GiB of storage per month",
+    priceNoStorage: "no price for storage",
+    priceGpu: "{price} per GPU-hour",
+    byNamespace: "By namespace",
+    byWorkload: "By workload",
+    byNode: "By node",
+    share: "Share",
+    cpu: "CPU",
+    memory: "Memory",
+    gpu: "GPU",
+    storage: "Storage",
+    loadBalancers: "Load balancers",
+    workload: "Workload",
+    cpuRequested: "CPU requested",
+    cpuUsed: "CPU used, {window}",
+    memoryRequested: "Memory requested",
+    memoryUsed: "Memory used, {window}",
+    usedAvgPeak: "{avg} average · {peak} peak",
+    usedAvgPeakFor: "{avg} average · {peak} peak, over {age}",
+    usedAvg: "{avg} average",
+    usedPeak: "{peak} peak",
+    usedPeakFor: "{peak} peak, over {age}",
+    efficiency: "Efficiency",
+    effMeasured: "{avg} average, {peak} peak",
+    effMeasuredFor: "{avg} average, {peak} peak, over {age}",
+    effYoung:
+      "Its youngest pod started {age} ago, so these figures cover only that. Whether it asks for too much is judged over a whole day.",
+    effUndated:
+      "When its pods started is not known, so these figures may not cover a whole day, and whether it asks for too much is not judged.",
+    effNoSupplier: "not measured: needs Prometheus",
+    effReading: "reading…",
+    effFailed: "could not read use: {said}",
+    effNoSamples: "no samples in {window}",
+    effNoSamplesYet: "no samples yet, started {age} ago",
+    noSamplesYet: "no samples yet",
+    effUnrequested: "nothing requested",
+    overRequested:
+      "Its peak over 24 hours stayed under half of what it requests.",
+    instanceType: "Instance type",
+    spot: "Spot",
+    spotYes: "spot",
+    spotNo: "on demand",
+    allocated: "Allocated",
+    reserved: "Kept by the system",
+    noRows: "Nothing in this scope runs on a node.",
+    rest: {
+      one: "Showing the {kept} workloads that request most; {n} more costs {amount} per hour. Narrow the namespaces to see it.",
+      other:
+        "Showing the {kept} workloads that request most; {n} more cost {amount} per hour together. Narrow the namespaces to see them.",
+    },
+    trendTitle: "Cost per hour",
+    trendCaption:
+      "One point every {step}; a gap is a stretch Prometheus holds no samples for.",
+    trendNoSupplier:
+      "A connected Prometheus would draw how this changed over 6 hours, a day and a week.",
+    trendEmptyOpenCost: "Prometheus holds no OpenCost samples in this window.",
+    trendEmptyEstimate:
+      "Prometheus holds no kube_node_status_capacity in this window; kube-state-metrics writes it.",
+    trendFailed: "Could not read the trend from {endpoint}: {said}",
+    trendNoSample: "no sample",
+    trendReadings: {
+      one: "{n} reading, {gaps} gaps, peak {peak} per hour",
+      other: "{n} readings, {gaps} gaps, peak {peak} per hour",
+    },
+    nothing:
+      "Two ways to see what this cluster costs. Connect the Prometheus that holds OpenCost's series, and this page reads their prices: {integrations}. Kubecost writes series of the same names. Or {prices}, what a vCPU, a GiB of memory and a GiB of storage cost you, and this page estimates from node capacity and what each workload requests.",
+    integrationsLink: "Integrations › Prometheus",
+    enterPrices: "enter prices",
+    pricesOffer:
+      "Or {prices}, and this page estimates from node capacity and what each workload requests.",
+    noSeries:
+      "Prometheus at {endpoint} answered and holds no OpenCost series (node_total_hourly_cost). OpenCost writes them when its /metrics is scraped into this Prometheus; Kubecost writes series of the same names.",
+    noNodePrices:
+      "OpenCost in Prometheus at {endpoint} prices none of this cluster's nodes: it found no price list for them.",
+    noNodePricesLastFailed:
+      "OpenCost in Prometheus at {endpoint} priced none of this cluster's nodes in the last read that answered; the read after it failed ({said}).",
+    whyNoNodePrices:
+      "OpenCost found no price list for these nodes, as on kind or with a provider it has none for. Give OpenCost custom pricing, or {prices} and this page estimates from them.",
+    whySomeNodePrices:
+      "OpenCost found no price list for them. Give OpenCost custom pricing for them.",
+    unreachable: "Prometheus at {endpoint} did not answer: {said}",
+    failed: "Could not read cost from Prometheus at {endpoint}: {said}",
+    lastFailed:
+      "The latest read from Prometheus at {endpoint} failed ({said}); these figures are from the one before it.",
+    lineLastFailed:
+      "{line}. The latest read failed ({said}); this is the one before it.",
+    estimateMeanwhile:
+      "The numbers below are an estimate from the prices entered for this cluster.",
+    basisQuestion: "What does this cluster hold that costs money?",
+    podsLabel: "pods",
+    nodesUnpriced: {
+      one: "{n} node states no capacity to price: {names}.",
+      other: "{n} nodes state no capacity to price: {names}.",
+    },
+    nodesUnpricedOpenCost: {
+      one: "{n} node carries no price in OpenCost: {names}.",
+      other: "{n} nodes carry no price in OpenCost: {names}.",
+    },
+    foreignNodes: {
+      one: "Prometheus at {endpoint} also prices {n} node this cluster does not list: {names}. It is left out of the totals; the figures by namespace and for storage may still hold another cluster's.",
+      other:
+        "Prometheus at {endpoint} also prices {n} nodes this cluster does not list: {names}. They are left out of the totals; the figures by namespace and for storage may still hold another cluster's.",
+    },
+    jobsUnread:
+      "The Jobs could not be listed ({said}): a CronJob's runs are each shown as their Job, not under the CronJob.",
+    heldUnread:
+      "What each node holds could not be counted ({said}), so idle is not known.",
+    gpusUnpriced: "GPUs on {names} have no price entered.",
+    storageUnpriced: "Storage has no price entered: {volumes}, {size}.",
+    storageUnpricedOpenCost:
+      "Storage has no price in this Prometheus: {volumes}, {size}. A scrape that keeps only node_, kube_, container_ and kubecost_ series drops pv_hourly_cost.",
+    volumesUnpriced: {
+      one: "{n} volume has a size and no price: {names}.",
+      other: "{n} volumes have a size and no price: {names}.",
+    },
+    volumesUnsized: {
+      one: "{n} volume has a price and no size: {names}.",
+      other: "{n} volumes have a price and no size: {names}.",
+    },
+    nodesUnread:
+      "There is no cluster total: the nodes could not be listed ({said}).",
+    missingLabels:
+      "Some of OpenCost's series lack the labels this page joins them on: {labels}.",
+    workloadsFailed:
+      "Could not read what each workload costs: {said}. The totals stand.",
+    unplaced: {
+      one: "{amount} per hour in {namespace} is for {n} pod the cluster does not list on a node.",
+      other:
+        "{amount} per hour in {namespace} is for {n} pods the cluster does not list on a node.",
+    },
+    waiting: {
+      one: "{n} pod waits for a node and costs nothing until it is placed.",
+      other: "{n} pods wait for a node and cost nothing until they are placed.",
+    },
+    pricesEnter: "Enter prices…",
+    pricesEdit: "Prices…",
+    pricesTitle: "Prices for {context}",
+    pricesHint:
+      "What this cluster's resources cost you. The Cost page estimates from them where no Prometheus holds OpenCost's series. The currency is a label and is never converted.",
+    pricesNotUsed:
+      "OpenCost's series answer for this cluster, so the page shows their prices, not these.",
+    fieldCpu: "Per vCPU, per hour",
+    fieldMemory: "Per GiB of memory, per hour",
+    fieldStorage: "Per GiB of storage, per month",
+    fieldGpu: "Per GPU, per hour",
+    fieldCurrency: "Currency",
+    optional: "optional",
+    pricesWrong:
+      "A price is a number, zero or more, and CPU and memory need one.",
+    pricesForget: "Forget these prices",
+    settingsPrices:
+      "Cost estimated at {cpu} per vCPU-hour and {memory} per GiB-hour.",
+    settingsNoPrices: "No prices entered for the cost estimate.",
+    linePerHour: "{amount} per hour",
+    linePerMonth: "{amount} per month projected",
+    lineShare: "{share} of the cluster",
+    lineShareAtMost: "at most {share} of the cluster",
+    lineShareAtLeast: "at least {share} of the cluster",
+    lineShareBothFloors:
+      "share of the cluster not known, as both amounts are floors",
+    lineShareNoTotal: "share of the cluster not known, as its total is not",
+    lineFromOpenCost: "from OpenCost",
+    lineFromPrices: "estimated from entered prices",
+    lineNotPriced: "No OpenCost series priced its pods.",
+    lineNothingOnANode:
+      "Nothing of it runs on a node, so nothing is billed to it now.",
+    lineCut:
+      "Not among the {kept} workloads here that request most; the Cost page adds the rest up.",
+    lineBilledTo: "Billed to {kind} {name}: {line}",
+    effBilledTo: "Of {kind} {name}, every run: {line}",
+    lineNotRead: "Not in the cost read yet.",
+    lineNoSeries: "No OpenCost series in this Prometheus; more on {page}.",
+    lineCostPage: "the Cost page",
+    lineUnread: "Could not read what this costs.",
+    lineFailed: "Could not read what this costs: {said}",
+    lineJobsUnread:
+      "Not known: the Jobs that run it could not be listed ({said}).",
   },
   hints: {
     mostLikely: "Most likely",
@@ -2135,7 +3031,16 @@ export const en = {
     noAddressPublished: "no address published",
     moreWays: "{n} more",
     lastChange: "Last change",
+    lastChangeUnsettled:
+      "not known: the rows kept under this name may be another cluster's",
+    lastChangeUnchecked:
+      "not known: the rows kept under this name may be another cluster's ({reason})",
+    lastChangeUnplaced:
+      "{change}; recorded while which cluster this is could not be checked, so it may be another cluster's",
     nothingSeen: "nothing seen while this app was watching",
+    nothingSeenSinceLetGo: "nothing seen since {at}: older changes were let go",
+    nothingSeenSinceCleared:
+      "nothing seen since {at}, when the timeline was cleared",
     waitingOn: "Waiting on",
     notLookedAt: "Not looked at",
     pinsFull: {
@@ -3307,7 +4212,7 @@ export const en = {
       "VirtualServices and DestinationRules read as routing rather than as raw custom resources",
     lokiGives: "logs from before the current pod existed",
     prometheusGives:
-      "usage history, volume fullness and traffic on pods and workloads from an address; every ServiceMonitor and PodMonitor with what it selects, which Prometheus picks it up and whether it is really scraped; every PrometheusRule with whether the connected Prometheus has loaded it and what is firing from it, and the alerts firing about an object on its own page",
+      "usage history, volume fullness and traffic on pods and workloads from an address, and what the cluster costs where OpenCost's series are in it; every ServiceMonitor and PodMonitor with what it selects, which Prometheus picks it up and whether it is really scraped; every PrometheusRule with whether the connected Prometheus has loaded it and what is firing from it, and the alerts firing about an object on its own page",
     traefikGives: "every host this cluster serves, and where each one stops",
   },
 
@@ -3473,6 +4378,9 @@ export const en = {
       one: "{n} row, from the namespaces that answered",
       other: "{n} rows, from the namespaces that answered",
     },
+    countedSoFar: "{counted}, from the part of the list read so far",
+    countedWhereAnswered: "{counted}, from the namespaces that answered",
+    countedOfTotal: "{counted}, {shown} shown",
     longListTrim: {
       one: "{n} row. To trim the list, narrow the scope or search",
       other: "{n} rows. To trim the list, narrow the scope or search",
@@ -3587,7 +4495,7 @@ export const en = {
     traefikNoArgs:
       "It was started with no arguments, so its entry points come from a configuration file this app cannot read.",
     reachClusterDns:
-      "{host} is a name only the cluster can resolve, and this app runs on your machine and asks from here, not from inside the cluster. Either give it an address that reaches it from here (an Ingress hostname, a LoadBalancer address), or forward the port and use that: kubectl port-forward -n <namespace> svc/<service> 9090:9090, then http://localhost:9090.",
+      "{host} is a name only the cluster can resolve, and this app runs on your machine and asks from here, not from inside the cluster. Either give it an address that reaches it from here (an Ingress hostname, a LoadBalancer address), or let the app forward a port to it.",
     reachNoScheme:
       "{host} has no scheme: write http:// or https:// in front of it.",
     connReasonAndShape: "{said}. {shape}",
@@ -5288,6 +6196,21 @@ export const en = {
     diagnosticsReadAt: "Read at {at}",
     diagnosticsReadAgainFailed:
       "Could not read again. This is the read from {at}.",
+    keptTitle: "Kept on this machine",
+    keepTimeline: "Keep the timeline between restarts",
+    keepTimelineHint:
+      "What the Changes page saw, per cluster, up to 7 days: the hours the app was closed stay a gap. A ConfigMap's or a Secret's values and an env literal are never kept.",
+    keptSize: "{size} for {clusters}",
+    keptNothing: "Nothing kept yet.",
+    keptOff:
+      "Off: nothing more is written; what is kept stays until you clear it.",
+    keepNotChanged: "Keeping was not changed: {reason}",
+    keptUnread: "Could not read what is kept: {reason}",
+    clearTimeline: "Clear the timeline",
+    clearTimelineConfirm:
+      "Forget everything the timeline kept for every cluster, on disk and in this session?",
+    timelineCleared: "Timeline cleared",
+    timelineNotCleared: "The timeline could not be cleared: {reason}",
     redactNamesAndPaths: "Redact names and paths",
     redactEverywhere:
       "Applies to every path from this computer the app shows, not only this report: your home folder reads ~ and your login name <user>.",
@@ -6304,6 +7227,8 @@ export const en = {
     readingWhatRefusesToMove: "Reading what would refuse to move…",
     budgetsUnread:
       "The disruption budgets on this node could not be read, so one that allows no eviction is not named here: {why}",
+    budgetsNoStatus:
+      "No controller has written a status on these budgets yet, so whether they allow an eviction is not known: {names}",
     drainKeepsAsking:
       "The drain moves what it can and keeps asking about the rest, the way kubectl does. Nothing is deleted to get past a budget, and you can stop it at any point.",
     evictUnmanagedPodsExplained:
@@ -7437,12 +8362,24 @@ export const en = {
     gwSetsUnreadSay: "Cannot tell which Gateway {name} belongs to",
     gwSetsUnreadTitle: "The ListenerSets could not be read",
     gwSetsUnreadBody:
-      "This route attaches to a ListenerSet, and which Gateway that set belongs to is written on the set itself. Listing them was refused or the kind is not installed, so the Gateway cannot be named from here, which is not the same as there being none.",
+      "This route attaches to a ListenerSet, and which Gateway that set belongs to is written on the set itself. Listing them was refused or failed, so the Gateway cannot be named from here, which is not the same as there being none.",
+    gwClusterSaid: "The cluster said: {said}",
     gwGatewayMissingSay: "Gateway {name} does not exist in {namespace}",
     gwGatewayMissingShort: "{name} does not exist",
     gwGatewayMissingTitle: "The parentRef names a Gateway that is not there",
     gwGatewayMissingBody:
       "Nothing can accept this route. Usually a typo in the name or namespace, or the Gateway was deleted after the route was written.",
+    gwSetMissingSay: "ListenerSet {name} does not exist in {namespace}",
+    gwSetMissingWord: "ListenerSet missing",
+    gwSetMissingTitle: "The parentRef names a ListenerSet that is not there",
+    gwSetMissingBody:
+      "Nothing can accept this route. Usually a typo in the name or namespace, or the ListenerSet was deleted after the route was written.",
+    gwSetGatewayMissingSay:
+      "ListenerSet {set} names Gateway {name}, which does not exist in {namespace}",
+    gwSetGatewayMissingTitle:
+      "The ListenerSet names a Gateway that is not there",
+    gwSetGatewayMissingBody:
+      "The route reaches its Gateway through this ListenerSet, and the set's own parentRef names a Gateway the cluster does not have. Usually a typo in the set's parentRef, or the Gateway was deleted after the set was written.",
     gwNotProgrammedSay: "Gateway {name} is not programmed",
     gwNotProgrammedShort: "{name} is not programmed",
     gwNotProgrammedTitle: "The controller refuses this Gateway",
@@ -8151,6 +9088,10 @@ export const en = {
     treeDown: "Go to the first thing it owns",
     treeSiblings: "Go to the owner's previous or next object of this kind",
     sectionLogs: "In the log viewer",
+    sectionMap: "On the cluster map",
+    mapFind: "Find on the map",
+    mapOpen: "Open the object's page",
+    mapPeek: "Peek at the object",
     palette: "Search and commands",
     settings: "Settings",
     copyLink: "Copy a link to this place",
@@ -8212,14 +9153,34 @@ export const en = {
     Node: "machine, machines, host, hosts",
     overview: "home, dashboard",
     events: "",
+    cost: "price, prices, spend, spending, billing, opencost, kubecost",
     helm: "releases, charts",
     apiResources: "api-resources, kinds",
+    audit:
+      "checks, best practices, lint, security, upgrade, deprecated api, removed api",
     myAccess: "my access, can i, permissions, rbac, auth can-i",
     settings: "preferences, options",
     ports: "port-forward, tunnel",
     terminals: "terminal, console",
+    changes: "timeline, history",
+    topology: "map, graph, topology",
+    traffic: "traffic, flows, requests, hubble, istio, beyla, caretta",
   },
   count: {
+    failingNodes: { one: "{n} failing", other: "{n} failing" },
+    warningNodes: { one: "{n} needs a look", other: "{n} need a look" },
+    foundOnMap: { one: "{n} found on the map", other: "{n} found on the map" },
+    policiesSelecting: { one: "{n} policy", other: "{n} policies" },
+    mapObjects: { one: "{n} object", other: "{n} objects" },
+    flows: { one: "{n} flow", other: "{n} flows" },
+    events: { one: "{n} flow event", other: "{n} flow events" },
+    ofWorkloads: { one: "of {n} workload", other: "of {n} workloads" },
+    itsPods: { one: "its {n} pod", other: "its {n} pods" },
+    mapGroups: { one: "{n} group", other: "{n} groups" },
+    namespacesDrawn: {
+      one: "Reading the cluster… {n} namespace drawn",
+      other: "Reading the cluster… {n} namespaces drawn",
+    },
     secondsShort: "{n} s",
     pods: { one: "{n} pod", other: "{n} pods" },
     dependents: { one: "owns {n}", other: "owns {n}" },
@@ -8299,6 +9260,8 @@ export const en = {
     },
     eventsWaiting: { one: "Show {n} update", other: "Show {n} updates" },
     eventObjects: { one: "{n} event", other: "{n} events" },
+    eventSeries: { one: "{n} event", other: "{n} events" },
+    keptClusters: { one: "{n} cluster", other: "{n} clusters" },
     eventObjectsLatest: {
       one: "the latest {n} event, more not read",
       other: "the latest {n} events, more not read",

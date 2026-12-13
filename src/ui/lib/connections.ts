@@ -34,13 +34,14 @@ import {
 import type { RouteTls } from "./ingress-tls";
 import { clusterIpOf, clusterIpText } from "./cluster-ip";
 import { refusalText } from "./create-refusal";
+import { conditionSaid } from "./condition-health";
 import { makersUnread, stopMood, type StopMood } from "./stop-mood";
+import { parentWords, stopParent } from "./parent-at";
 import {
-  doorDoubt,
   doorDoubtWords,
+  doorReading,
   isPolicyStop,
   policyNamesOf,
-  refusedStop,
   type DoorAsk,
   type DoorDoubt,
 } from "./policy-door";
@@ -335,17 +336,19 @@ export function describeExistence(
   return null;
 }
 
-/** A row's word on its object's existence, and whether that absence is a fault: one drawn on only optionally stops nothing. */
+/** A missing optional reference is a warning, not a broken dependency. */
 export function rowExistence(
-  row: Pick<ConnRow, "object" | "optionalOnly" | "verifiable">,
+  row: Pick<ConnRow, "object" | "optional" | "verifiable">,
   t: T
-): { existence: string | null; missing: boolean } {
-  if (!row.object) return { existence: null, missing: false };
-  if (row.object.existence === "missing" && row.optionalOnly)
-    return { existence: t("nav", "optionalNotPresent"), missing: false };
+) {
+  const missing = row.object?.existence === "missing";
   return {
-    existence: describeExistence(row.object, t, row.verifiable ?? false),
-    missing: row.object.existence === "missing",
+    existence: row.object
+      ? describeExistence(row.object, t, row.verifiable ?? false)
+      : null,
+    missing,
+    optionalNote:
+      missing && row.optional ? t("readings", "envRefOptional") : null,
   };
 }
 
@@ -673,16 +676,13 @@ export function describeStop(
         ),
         note: t("nav", "stopRefsUnresolvedNote", { said: saidBy(stop) }),
       };
-    case "gatewayMissing":
+    case "gatewayMissing": {
+      const words = parentWords(stopParent(stop), t);
       return {
-        title: t("nav", "stopGatewayMissingTitle"),
-        note: t("nav", "stopGatewayMissingNote", {
-          route: stop.route.name,
-          gateway: stop.gateway.namespace
-            ? `${stop.gateway.namespace}/${stop.gateway.name}`
-            : stop.gateway.name,
-        }),
+        title: words.detail?.title ?? words.say,
+        note: `${words.say}. ${words.detail?.body ?? ""}`.trim(),
       };
+    }
     case "gatewayNotProgrammed":
       return {
         title: t("nav", "stopGatewayNotProgrammedTitle", {
@@ -690,6 +690,30 @@ export function describeStop(
         }),
         note: gatewayRefusalNote(stop, [], t),
       };
+    // In the Routes page's own words, so the tab and the page say one thing.
+    case "gatewayClassMissing":
+      return {
+        title: t("empty", "gwClassMissingTitle", { name: stop.class }),
+        note: t("empty", "gwClassMissingBody"),
+      };
+    case "gatewayClassUnclaimed":
+      return {
+        title: t("empty", "gwClassUnclaimedTitle", { name: stop.class }),
+        note: stop.refused
+          ? t("empty", "gwClassRefusedBody", {
+              said: conditionSaid({
+                type: "Accepted",
+                status: "False",
+                reason: stop.conditionReason,
+                message: stop.message,
+                lastTransitionTime: null,
+              }),
+            })
+          : t("empty", "gwClassSilentBody", { controller: stop.controller }),
+      };
+    // The Routes page's class step is blind on the same read, in these words.
+    case "gatewayClassUnread":
+      return { title: t("empty", "gwClassBlind"), note: stop.said };
   }
 }
 
@@ -1315,8 +1339,12 @@ function doorHops(
   for (const { controller, port, urls } of ways) {
     if (controller === null) continue;
     const read = ask(controller);
-    const refused = refusedStop(published, port, read);
-    const doubt = refused ? null : doorDoubt(published, port, read, controller);
+    const { shut: refused, doubt } = doorReading(
+      published,
+      port,
+      read,
+      controller
+    );
     const hop = refused
       ? chainStopHop(refused, subject, t, own)
       : doubt
@@ -1775,8 +1803,8 @@ export interface ConnRow {
   missingKeys?: { key: string; optional: boolean; from: string }[];
   /** How many keys of the object this row's usages name, for a summary of the missing ones. */
   keysReferenced?: number;
-  /** Every way the subject draws on the object is optional: its absence stops nothing. */
-  optionalOnly?: boolean;
+  /** Every use says `optional: true`: missing, the pod starts without it. */
+  optional?: boolean;
 }
 
 export interface ConnGroup {
@@ -2068,6 +2096,18 @@ function rowFor(
   };
 }
 
+/**
+ * Whether every use says `optional: true`, so the pods start without the
+ * object: the one place a missing reference is told apart from a broken one,
+ * for the Connections tab, its report and the map alike.
+ */
+export function onlyOptional(usages: readonly Usage[]): boolean {
+  return (
+    usages.length > 0 &&
+    usages.every((use) => "optional" in use && use.optional)
+  );
+}
+
 function needsToRun(conns: ResourceConnections, t: T): ConnRow[] {
   const rows = verb(conns.edges, "uses")
     .filter((edge) => sameObject(edge.from, conns.subject))
@@ -2077,9 +2117,7 @@ function needsToRun(conns: ResourceConnections, t: T): ConnRow[] {
       missingKeys: missingKeysOf(edge.relation.usages, edge.to.kind),
       keysReferenced: edge.relation.usages.filter((use) => use.how === "env")
         .length,
-      optionalOnly:
-        edge.relation.usages.length > 0 &&
-        edge.relation.usages.every((use) => "optional" in use && use.optional),
+      optional: onlyOptional(edge.relation.usages),
       verifiable: true,
       rank: needRank(edge),
     }));

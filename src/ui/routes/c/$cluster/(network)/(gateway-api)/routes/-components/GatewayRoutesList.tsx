@@ -50,6 +50,7 @@ import {
 import { gatewayTopology } from "./gateway-topology";
 import { useGatewayRoutes } from "../../../../-object/useGatewayRoutes";
 import { useDoorAsk } from "@/hooks/useDoorAsk";
+import { useListenerSets } from "@/hooks/useListenerSets";
 import { useLinkGesture } from "@/hooks/useLinkGesture";
 import { useLiveQuery } from "@/hooks/useLiveQuery";
 import { useWatchedList } from "@/hooks/useWatchedList";
@@ -74,6 +75,7 @@ import {
   STEP_WORD,
   type RouteRow,
 } from "@/lib/route-rows";
+import { topologyRead } from "@/lib/route-trace";
 import { useT } from "@/i18n/useT";
 import { parts } from "@/i18n/parts";
 import { useClusterStore } from "@/stores/clusterStore";
@@ -377,6 +379,7 @@ export function GatewayRoutesList() {
     staleTime: ROUTING_STALE,
     enabled: served.has("GatewayClass"),
   });
+  const sets = useListenerSets(true);
   const backing = useBackingLists();
   const door = useDoorAsk();
 
@@ -401,9 +404,13 @@ export function GatewayRoutesList() {
         {
           gateways: gateways.data ?? [],
           classes: classes.data ?? [],
-          topologyKnown:
-            gateways.data !== undefined &&
-            (classes.data !== undefined || !served.has("GatewayClass")),
+          topologyKnown: topologyRead(
+            { data: gateways.data, error: gateways.error },
+            { data: classes.data, error: classes.error },
+            served.has("GatewayClass")
+          ),
+          listenerSets: sets.sets,
+          listenerSetsSaid: sets.said,
           backing: backingFrom(backing.data, backing.error),
           door,
         },
@@ -412,7 +419,10 @@ export function GatewayRoutesList() {
     [
       filtered,
       gateways.data,
+      gateways.error,
       classes.data,
+      classes.error,
+      sets,
       backing.data,
       backing.error,
       served,
@@ -456,9 +466,19 @@ export function GatewayRoutesList() {
         backing.data ? backingFrom(backing.data, null) : undefined,
         t,
         pods.data && { pods: pods.data.rows },
-        { classes: classes.data ?? [], ask: door }
+        { classes: classes.data ?? [], ask: door },
+        sets.sets
       ),
-    [gateways.data, filtered, backing.data, t, pods.data, classes.data, door]
+    [
+      gateways.data,
+      filtered,
+      backing.data,
+      t,
+      pods.data,
+      classes.data,
+      door,
+      sets.sets,
+    ]
   );
 
   if (!isConnected) {

@@ -231,6 +231,137 @@ describe("a basic-auth address where it is drawn", () => {
     useClusterStore.setState({ isConnected: false, currentContext: null });
   });
 
+  /**
+   * A configured supplier whose probe has not come back is not "absent":
+   * every reader that answers absent with "connect one" offered the reader
+   * what they had already done, for as long as the probe took.
+   */
+  it("is reading, not absent, while a configured supplier's probe is out", async () => {
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false, gcTime: Infinity } },
+    });
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <QueryClientProvider client={client}>{children}</QueryClientProvider>
+    );
+    vi.mocked(commands.getPrometheusConnection).mockResolvedValue(saved);
+    vi.mocked(commands.probePrometheus).mockClear();
+    vi.mocked(commands.probePrometheus).mockReturnValueOnce(
+      new Promise(() => {})
+    );
+    useClusterStore.setState({ currentContext: "prod-eu", isConnected: true });
+    const power = renderHook(() => useCapabilityState("usage.history"), {
+      wrapper,
+    });
+    await waitFor(() => expect(commands.probePrometheus).toHaveBeenCalled());
+    expect(power.result.current.state).toBe("reading");
+  });
+
+  /**
+   * A probe that failed is cached and never retried on its own, so a
+   * supplier that came back stayed "did not answer" on every page until
+   * somebody opened its integration. Asking again from the sentence runs
+   * the integration's own probe, and the state follows its answer.
+   */
+  it("asks an unreachable supplier again, and follows its new answer", async () => {
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false, gcTime: Infinity } },
+    });
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <QueryClientProvider client={client}>{children}</QueryClientProvider>
+    );
+    vi.mocked(commands.getPrometheusConnection).mockResolvedValue(saved);
+    vi.mocked(commands.probePrometheus).mockResolvedValueOnce({
+      ok: false,
+      at: 1,
+      latencyMs: 0,
+      reason: "connection refused",
+      noAddress: false,
+    });
+    useClusterStore.setState({ currentContext: "prod-eu", isConnected: true });
+    const power = renderHook(() => useCapabilityState("usage.history"), {
+      wrapper,
+    });
+    await waitFor(() => expect(power.result.current.state).toBe("unreachable"));
+    const unreachable = power.result.current;
+    if (unreachable.state !== "unreachable") throw new Error("unreachable");
+    expect(unreachable.settings).toMatchObject({
+      to: "/c/$cluster/integrations/$vendor",
+      search: { tab: "connection" },
+    });
+    act(() => unreachable.askAgain());
+    await waitFor(() => expect(power.result.current.state).toBe("ready"));
+  });
+
+  /**
+   * Two clusters whose Prometheus did not answer in the same words: the
+   * state kept the first one's object, and "ask again" on the second asked
+   * the first. Each cluster's state asks its own. Fails if a state that
+   * reads the same is kept across a switch of cluster.
+   */
+  it("asks the cluster on screen again, though another said the same", async () => {
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false, gcTime: Infinity } },
+    });
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <QueryClientProvider client={client}>{children}</QueryClientProvider>
+    );
+    vi.mocked(commands.getPrometheusConnection).mockResolvedValue(saved);
+    const refused = {
+      ok: false,
+      at: 1,
+      latencyMs: 0,
+      reason: "connection refused",
+      noAddress: false,
+    };
+    vi.mocked(commands.probePrometheus)
+      .mockResolvedValueOnce(refused)
+      .mockResolvedValueOnce(refused)
+      .mockResolvedValueOnce(refused);
+    useClusterStore.setState({ currentContext: "prod-eu", isConnected: true });
+    const power = renderHook(() => useCapabilityState("usage.history"), {
+      wrapper,
+    });
+    await waitFor(() => expect(power.result.current.state).toBe("unreachable"));
+    const first = power.result.current;
+    act(() => useClusterStore.setState({ currentContext: "prod-us" }));
+    await waitFor(() => expect(power.result.current).not.toBe(first));
+    await waitFor(() => expect(power.result.current.state).toBe("unreachable"));
+    // Back to the first cluster, whose answer is already held: its state
+    // reads exactly as the second's did a moment ago.
+    act(() => useClusterStore.setState({ currentContext: "prod-eu" }));
+    await waitFor(() => expect(power.result.current.state).toBe("unreachable"));
+    vi.mocked(commands.probePrometheus).mockClear();
+    const back = power.result.current;
+    if (back.state !== "unreachable") throw new Error("unreachable");
+    act(() => back.askAgain());
+    await waitFor(() => expect(commands.probePrometheus).toHaveBeenCalled());
+  });
+
+  /**
+   * The state was built afresh on every render, so every reader memoizing
+   * on it rebuilt on every render: the Cost page re-derived its picture,
+   * three tables and their widths each time, and the stall counter climbed.
+   * Held by what it says, it keeps its identity while nothing changed.
+   */
+  it("keeps its identity across renders while nothing about it changed", async () => {
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false, gcTime: Infinity } },
+    });
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <QueryClientProvider client={client}>{children}</QueryClientProvider>
+    );
+    vi.mocked(commands.getPrometheusConnection).mockResolvedValue(saved);
+    useClusterStore.setState({ currentContext: "prod-eu", isConnected: true });
+    const power = renderHook(() => useCapabilityState("cost.now"), {
+      wrapper,
+    });
+    await waitFor(() => expect(power.result.current.state).toBe("ready"));
+    const first = power.result.current;
+    power.rerender();
+    power.rerender();
+    expect(power.result.current).toBe(first);
+  });
+
   it("names the host alone as where a chart's numbers come from", async () => {
     const client = new QueryClient({
       defaultOptions: { queries: { retry: false, gcTime: Infinity } },

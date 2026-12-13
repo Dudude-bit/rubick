@@ -2,6 +2,7 @@
 //! cluster refused the kind across it. With no watch free a kind is read by
 //! that watch's list alone, a turn at a time, until one is.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -10,11 +11,13 @@ use kube::api::{Api, DynamicObject};
 use kube::core::PartialObjectMeta;
 use kube::discovery::ApiResource;
 use kube::runtime::watcher::{self, Event};
+use parking_lot::Mutex;
+use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 use tracing::Level;
 
 use super::graph::{Node, OwnerLink, SlotKey};
-use super::{ClusterIndex, SlotState, RELIST_EVERY, TURN_PAUSE};
+use super::{ClusterIndex, News, Sight, SlotState, RELIST_EVERY, TURN_PAUSE};
 use crate::error::watch_failure;
 use crate::watch::backoff_for;
 
@@ -25,7 +28,7 @@ const PAGE_SIZE: u32 = 500;
 /// How long one page of a list may take, body included. The client's own
 /// deadline ends at the response head, so a body that stalled part-way kept
 /// its kind listing, and the turn it was listed on, for good.
-const PAGE_WITHIN: Duration = crate::client::READ_DEADLINE;
+pub(crate) const PAGE_WITHIN: Duration = crate::client::READ_DEADLINE;
 
 type Meta = PartialObjectMeta<DynamicObject>;
 
@@ -42,16 +45,72 @@ fn spawn_relisting(
     relist_every: Duration,
     page_within: Duration,
 ) {
-    let known = index.refusals.lock().get(&slot).cloned();
+    spawn_slot(index, slot, resource, relist_every, page_within);
+}
+
+/// Where one kind's watch writes, and what it shares with every other.
+///
+/// The ownership index is one host, holding metadata; Audit is another,
+/// holding whole objects. Both draw on the same watches and turns, so a
+/// screen that adds a host does not add to what the process holds open.
+pub(crate) trait SlotHost: Send + Sync + 'static {
+    type Object: kube::Resource
+        + Clone
+        + serde::de::DeserializeOwned
+        + std::fmt::Debug
+        + Send
+        + 'static;
+
+    fn api(&self, slot: &SlotKey, resource: &ApiResource) -> Api<Self::Object>;
+    /// What the list and watch of `slot` are narrowed by, beyond the page size
+    /// and the timeout every slot shares.
+    fn narrowed(&self, _slot: &SlotKey, config: watcher::Config) -> watcher::Config {
+        config
+    }
+    /// The host's own stop, which every slot's is a child of.
+    fn stop(&self) -> &CancellationToken;
+    fn watches(&self) -> &Arc<Semaphore>;
+    fn turns(&self) -> &Arc<Semaphore>;
+    fn retry(&self) -> impl std::future::Future<Output = ()> + Send {
+        std::future::pending()
+    }
+    fn slots(&self) -> &Mutex<BTreeMap<SlotKey, SlotState>>;
+    fn stops(&self) -> &Mutex<BTreeMap<SlotKey, CancellationToken>>;
+    /// What this connection was refused here before, not asked again.
+    fn known_refusal(&self, slot: &SlotKey) -> Option<String>;
+    fn told_refused(&self, slot: &SlotKey) {
+        told_refused(slot);
+    }
+    fn saw(
+        &self,
+        slot: &SlotKey,
+        resource: &ApiResource,
+        event: Event<Self::Object>,
+        stop: &CancellationToken,
+    );
+    fn listed(&self, slot: &SlotKey, stop: &CancellationToken);
+    fn failed(&self, slot: &SlotKey, message: String, stop: &CancellationToken);
+    fn refused(self: &Arc<Self>, slot: &SlotKey, message: String, stop: Option<&CancellationToken>);
+    fn retire(&self, kind: &super::KindKey);
+}
+
+pub(crate) fn spawn_slot<H: SlotHost>(
+    index: &Arc<H>,
+    slot: SlotKey,
+    resource: ApiResource,
+    relist_every: Duration,
+    page_within: Duration,
+) {
+    let known = index.known_refusal(&slot);
     if let Some(message) = known {
         index.refused(&slot, message, None);
         return;
     }
-    let stop = index.stop.child_token();
-    let mut watch = index.watches.clone().try_acquire_owned().ok();
+    let stop = index.stop().child_token();
+    let mut watch = index.watches().clone().try_acquire_owned().ok();
     {
-        let mut slots = index.slots.lock();
-        let mut stops = index.stops.lock();
+        let mut slots = index.slots().lock();
+        let mut stops = index.stops().lock();
         if stops.contains_key(&slot) {
             return;
         }
@@ -65,13 +124,13 @@ fn spawn_relisting(
     }
     let index = index.clone();
     tokio::spawn(async move {
-        let api: Api<Meta> = match &slot.namespace {
-            Some(namespace) => Api::namespaced_with(index.client.clone(), namespace, &resource),
-            None => Api::all_with(index.client.clone(), &resource),
-        };
-        let config = watcher::Config::default()
-            .page_size(PAGE_SIZE)
-            .timeout(WATCH_TIMEOUT_SECS);
+        let api = index.api(&slot, &resource);
+        let config = index.narrowed(
+            &slot,
+            watcher::Config::default()
+                .page_size(PAGE_SIZE)
+                .timeout(WATCH_TIMEOUT_SECS),
+        );
         let mut failures = Streak::default();
         // After a failure the kind is listed afresh: kube's resumed watch says
         // nothing when it succeeds, so the slot stayed stale for good.
@@ -84,11 +143,11 @@ fn spawn_relisting(
                 tokio::select! {
                     biased;
                     () = stop.cancelled() => break,
-                    Ok(freed) = index.watches.clone().acquire_owned() => {
+                    Ok(freed) = index.watches().clone().acquire_owned() => {
                         watch = Some(freed);
                         None
                     }
-                    Ok(turn) = index.turns.clone().acquire_owned() => Some(turn),
+                    Ok(turn) = index.turns().clone().acquire_owned() => Some(turn),
                     else => break,
                 }
             };
@@ -127,7 +186,7 @@ fn spawn_relisting(
                         Some(Err(error)) => {
                             let message = watch_failure(&error);
                             if refused(&error) {
-                                told_refused(&slot);
+                                index.told_refused(&slot);
                                 index.refused(&slot, message, Some(&stop));
                                 break 'list;
                             }
@@ -142,6 +201,7 @@ fn spawn_relisting(
                     }
                 }
             };
+            let retry = index.retry();
             if turn.is_some() {
                 tokio::select! {
                     biased;
@@ -153,9 +213,10 @@ fn spawn_relisting(
             tokio::select! {
                 biased;
                 () = stop.cancelled() => break,
-                Ok(freed) = index.watches.clone().acquire_owned(), if watch.is_none() => {
+                Ok(freed) = index.watches().clone().acquire_owned(), if watch.is_none() => {
                     watch = Some(freed);
                 }
+                () = retry, if failures.live_since.is_none() => {}
                 () = tokio::time::sleep(wait) => {}
             }
         }
@@ -263,8 +324,75 @@ fn node_of(meta: &Meta, resource: &ApiResource) -> Option<(String, Node)> {
             name: metadata.name.clone().unwrap_or_default(),
             namespace: metadata.namespace.clone(),
             owners,
+            generation: metadata.generation,
         },
     ))
+}
+
+impl SlotHost for ClusterIndex {
+    type Object = Meta;
+
+    fn api(&self, slot: &SlotKey, resource: &ApiResource) -> Api<Meta> {
+        match &slot.namespace {
+            Some(namespace) => Api::namespaced_with(self.client.clone(), namespace, resource),
+            None => Api::all_with(self.client.clone(), resource),
+        }
+    }
+
+    fn stop(&self) -> &CancellationToken {
+        &self.stop
+    }
+
+    fn watches(&self) -> &Arc<Semaphore> {
+        &self.watches
+    }
+
+    fn turns(&self) -> &Arc<Semaphore> {
+        &self.turns
+    }
+
+    fn slots(&self) -> &Mutex<BTreeMap<SlotKey, SlotState>> {
+        &self.slots
+    }
+
+    fn stops(&self) -> &Mutex<BTreeMap<SlotKey, CancellationToken>> {
+        &self.stops
+    }
+
+    fn known_refusal(&self, slot: &SlotKey) -> Option<String> {
+        self.refusals.lock().get(slot).cloned()
+    }
+
+    fn saw(
+        &self,
+        slot: &SlotKey,
+        resource: &ApiResource,
+        event: Event<Meta>,
+        stop: &CancellationToken,
+    ) {
+        ClusterIndex::saw(self, slot, resource, event, stop);
+    }
+
+    fn listed(&self, slot: &SlotKey, stop: &CancellationToken) {
+        ClusterIndex::listed(self, slot, stop);
+    }
+
+    fn failed(&self, slot: &SlotKey, message: String, stop: &CancellationToken) {
+        ClusterIndex::failed(self, slot, message, stop);
+    }
+
+    fn refused(
+        self: &Arc<Self>,
+        slot: &SlotKey,
+        message: String,
+        stop: Option<&CancellationToken>,
+    ) {
+        ClusterIndex::refused(self, slot, message, stop);
+    }
+
+    fn retire(&self, kind: &super::KindKey) {
+        ClusterIndex::retire(self, kind);
+    }
 }
 
 impl ClusterIndex {
@@ -282,6 +410,7 @@ impl ClusterIndex {
             return;
         }
         let mut graph = self.graph.write();
+        let listing = matches!(event, Event::InitApply(_));
         match event {
             // The marker comes before a list that may still fail: what a
             // broken watch held stays stale until the list has answered.
@@ -292,19 +421,48 @@ impl ClusterIndex {
                     Some(SlotState::Stale { .. } | SlotState::Listed { .. })
                 ) {
                     slots.insert(slot.clone(), SlotState::Syncing);
+                    self.tell(News::State {
+                        slot: slot.clone(),
+                        state: SlotState::Syncing,
+                    });
                 }
             }
             Event::InitApply(meta) | Event::Apply(meta) => {
+                let sight = match (listing, slots.get(slot)) {
+                    (false, _) => Sight::Watched,
+                    (true, Some(SlotState::Stale { .. } | SlotState::Listed { .. })) => {
+                        Sight::Relist
+                    }
+                    (true, _) => Sight::First,
+                };
                 if let Some((uid, node)) = node_of(&meta, resource) {
+                    self.tell(News::Seen {
+                        uid: uid.clone(),
+                        node: node.clone(),
+                        sight,
+                    });
                     graph.apply(slot, uid, node);
                 }
             }
             Event::InitDone => {
-                graph.listed(slot);
+                for uid in graph.listed(slot) {
+                    self.tell(News::Gone {
+                        uid,
+                        relisted: true,
+                    });
+                }
                 slots.insert(slot.clone(), SlotState::Live);
+                self.tell(News::State {
+                    slot: slot.clone(),
+                    state: SlotState::Live,
+                });
             }
             Event::Delete(meta) => {
                 if let Some(uid) = meta.metadata.uid.as_deref() {
+                    self.tell(News::Gone {
+                        uid: uid.to_string(),
+                        relisted: false,
+                    });
                     graph.delete(slot, uid);
                 }
             }
@@ -318,12 +476,17 @@ impl ClusterIndex {
         if !stop.is_cancelled() {
             let at = chrono::Utc::now();
             slots.insert(slot.clone(), SlotState::Listed { at });
+            self.tell(News::State {
+                slot: slot.clone(),
+                state: SlotState::Listed { at },
+            });
         }
     }
 
     /// A kind the cluster stopped serving holds nothing and is no longer one
     /// of the kinds: it is neither read nor named as not read.
     fn retire(&self, kind: &super::KindKey) {
+        self.tell(News::Retired { kind: kind.clone() });
         self.watched.lock().remove(kind);
         let mut slots = self.slots.lock();
         let mut stops = self.stops.lock();
@@ -335,7 +498,11 @@ impl ClusterIndex {
             if let Some(stop) = stops.remove(slot) {
                 stop.cancel();
             }
-            graph.drop_slot(slot);
+            let uids = graph.drop_slot(slot);
+            self.tell(News::Dropped {
+                slot: slot.clone(),
+                uids,
+            });
             false
         });
     }
@@ -357,6 +524,10 @@ impl ClusterIndex {
             Some(stale @ SlotState::Stale { .. }) => stale.clone(),
             _ => SlotState::Failed { message },
         };
+        self.tell(News::State {
+            slot: slot.clone(),
+            state: next.clone(),
+        });
         slots.insert(slot.clone(), next);
     }
 
@@ -375,7 +546,17 @@ impl ClusterIndex {
                 return;
             }
             self.stops.lock().remove(slot);
-            self.graph.write().drop_slot(slot);
+            let uids = self.graph.write().drop_slot(slot);
+            self.tell(News::Dropped {
+                slot: slot.clone(),
+                uids,
+            });
+            self.tell(News::State {
+                slot: slot.clone(),
+                state: SlotState::Refused {
+                    message: message.clone(),
+                },
+            });
             slots.insert(slot.clone(), SlotState::Refused { message });
         }
         if slot.namespace.is_none() {
@@ -902,6 +1083,94 @@ mod tests {
         assert_eq!(index.not_read().kinds, []);
         assert_eq!(hits.lock().unwrap().get("/api/v1/pods"), Some(&1));
         index.stop.cancel();
+    }
+
+    fn meta(uid: &str, generation: i64, controller: Option<&str>) -> Meta {
+        serde_json::from_value(serde_json::json!({
+            "apiVersion": "meta.k8s.io/v1",
+            "kind": "PartialObjectMetadata",
+            "metadata": {
+                "name": uid, "namespace": "shop", "uid": uid, "generation": generation,
+                "ownerReferences": controller.map_or_else(Vec::new, |owner| vec![serde_json::json!({
+                    "apiVersion": "apps/v1", "kind": "ReplicaSet", "name": owner,
+                    "uid": owner, "controller": true,
+                })]),
+            },
+        }))
+        .expect("metadata")
+    }
+
+    /// The timeline hears what the index sees: what it held when it began
+    /// to listen, each object as it moves, each state, and what a list
+    /// after a break no longer found. Fails if any of them goes untold, or
+    /// a relist's objects are told as watched.
+    #[tokio::test]
+    async fn the_index_tells_its_listener_what_it_holds_and_each_change_after() {
+        use super::super::News;
+        let client = kube::Client::try_from(kube::Config::new(
+            "http://127.0.0.1:9".parse().expect("url"),
+        ))
+        .expect("client");
+        let (slot, resource) = pods();
+        let index = ClusterIndex::holding(client, &[("Pod", slot.kind.clone())]);
+        let stop = CancellationToken::new();
+        index.saw(&slot, &resource, Event::Init, &stop);
+        index.saw(
+            &slot,
+            &resource,
+            Event::InitApply(meta("a", 1, None)),
+            &stop,
+        );
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        index.listen(tx);
+        index.saw(
+            &slot,
+            &resource,
+            Event::InitApply(meta("b", 1, Some("rs"))),
+            &stop,
+        );
+        index.saw(&slot, &resource, Event::InitDone, &stop);
+        index.saw(&slot, &resource, Event::Apply(meta("a", 2, None)), &stop);
+        index.failed(&slot, "broke".to_string(), &stop);
+        index.saw(&slot, &resource, Event::Init, &stop);
+        index.saw(
+            &slot,
+            &resource,
+            Event::InitApply(meta("a", 3, None)),
+            &stop,
+        );
+        index.saw(&slot, &resource, Event::InitDone, &stop);
+        let mut told = Vec::new();
+        while let Ok(news) = rx.try_recv() {
+            told.push(match news {
+                News::Seen { uid, node, sight } => {
+                    format!("seen {uid} {:?} {sight:?}", node.generation)
+                }
+                News::Gone { uid, relisted } => format!("gone {uid} {relisted}"),
+                News::State { state, .. } => format!("state {state:?}")
+                    .split_whitespace()
+                    .take(2)
+                    .collect::<Vec<_>>()
+                    .join(" "),
+                News::Retired { .. } => "retired".to_string(),
+                News::Dropped { uids, .. } => format!("dropped {}", uids.join(",")),
+            });
+        }
+        assert_eq!(
+            told,
+            [
+                "state Syncing",
+                "seen a Some(1) First",
+                "seen b Some(1) First",
+                "state Live",
+                "seen a Some(2) Watched",
+                "state Stale",
+                "seen a Some(3) Relist",
+                "gone b true",
+                "state Live",
+            ]
+        );
+        assert!(index.listened());
     }
 
     fn list(resource_version: &str) -> (u16, String) {

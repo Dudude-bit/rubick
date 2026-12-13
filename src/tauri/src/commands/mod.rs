@@ -18,6 +18,7 @@ pub mod helpers;
 
 pub mod access;
 pub mod app_events;
+pub mod audit;
 pub mod auth;
 pub mod autoscalers;
 pub mod binaries;
@@ -27,6 +28,7 @@ pub mod checks;
 pub mod cluster;
 pub mod config_resources;
 pub mod connections;
+pub mod cost;
 pub mod crds;
 pub mod debug;
 pub mod deployments;
@@ -57,6 +59,8 @@ pub mod settings;
 pub mod sharing;
 pub mod storage;
 pub mod terminal;
+pub mod timeline;
+pub mod topology;
 pub mod watch;
 pub mod workloads;
 

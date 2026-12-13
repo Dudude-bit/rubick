@@ -11,6 +11,7 @@ import { trafficDoors } from "./traffic-doors";
 import type { RouteTls } from "./ingress-tls";
 import type { DoorRead } from "./policy-door";
 import type {
+  ChainStop,
   GatewayInfo,
   ObjectRef,
   Relation,
@@ -123,6 +124,58 @@ describe("trafficDoors", () => {
     );
 
     expect(model.entries[0].doors[0].checked).toBe(true);
+  });
+
+  /**
+   * A door whose Gateway class could not be read, or whose Gateway was not,
+   * wore the green dot of a door judged and fine. Fails if either is
+   * marked checked while nothing broke.
+   */
+  it("leaves a door unjudged where its class or its Gateway was not read", () => {
+    const doorOf = (
+      existence: ObjectRef["existence"],
+      stops: ChainStop[] = []
+    ) =>
+      trafficDoors(
+        conns({
+          edges: [
+            edge(
+              ref("HTTPRoute", "web"),
+              ref("Service", "app"),
+              ruleRoutes(["web.example.com"])
+            ),
+            edge(
+              ref("HTTPRoute", "web"),
+              gatewayRef("edge", "envoy", existence),
+              {
+                verb: "attachesTo",
+                port: null,
+                listenerSet: null,
+                sectionName: "http",
+              }
+            ),
+          ],
+          stops,
+        }),
+        [gateway("edge", ["203.0.113.10"])],
+        t
+      ).entries[0].doors[0];
+    const classUnread: ChainStop = {
+      reason: "gatewayClassUnread",
+      route: ref("HTTPRoute", "web"),
+      gateway: gatewayRef("edge"),
+      class: "envoy",
+      said: "gatewayclasses is forbidden",
+    };
+    expect(doorOf("present", [classUnread])).toMatchObject({
+      broken: null,
+      checked: false,
+    });
+    expect(doorOf("notChecked")).toMatchObject({
+      broken: null,
+      checked: false,
+    });
+    expect(doorOf("present").checked).toBe(true);
   });
 
   /** A route whose parentRef names a ListenerSet the app could not read
@@ -358,6 +411,7 @@ describe("trafficDoors", () => {
             reason: "gatewayMissing",
             route: ref("HTTPRoute", "ghost-parent"),
             gateway: gatewayRef("ghost-gw", "envoy", "missing"),
+            listenerSet: null,
           },
         ],
       }),
@@ -809,10 +863,17 @@ describe("trafficDoors", () => {
      * followed to its controller at the pods' door.
      */
     it("calls a Gateway door shut where the pods' policies refuse the controller its class names", () => {
-      const doorWith = (read: DoorRead | null) =>
+      const doorWith = (
+        read: DoorRead | null,
+        pods = published,
+        // `null`: the classes were not read, and the ask names none.
+        classController: ((name: string) => string | undefined) | null = (
+          name
+        ) => (name === "traefik" ? "traefik.io/gateway-controller" : undefined)
+      ) =>
         trafficDoors(
           conns({
-            published: [published],
+            published: [pods],
             edges: [
               edge(
                 ref("HTTPRoute", "front"),
@@ -832,15 +893,24 @@ describe("trafficDoors", () => {
           undefined,
           {
             controllerOf: () => undefined,
-            ask: Object.assign(() => read, {
-              classController: (name: string) =>
-                name === "traefik"
-                  ? "traefik.io/gateway-controller"
-                  : undefined,
-            }),
+            ask: Object.assign(
+              () => read,
+              classController ? { classController } : {}
+            ),
           }
         ).entries[0].doors[0];
 
+      // The classes not read, or this one not among them: no controller to
+      // ask the policies for, so the door is not judged fine.
+      expect(doorWith(traefik, published, null)).toMatchObject({
+        broken: null,
+        checked: false,
+        note: "NetworkPolicy not checked",
+      });
+      expect(doorWith(traefik, published, () => undefined)).toMatchObject({
+        broken: null,
+        checked: false,
+      });
       expect(doorWith(traefik)).toMatchObject({
         broken: "shut by NetworkPolicy",
         checked: true,
@@ -848,8 +918,178 @@ describe("trafficDoors", () => {
       });
       expect(doorWith(null)).toMatchObject({
         broken: null,
+        checked: false,
         note: "NetworkPolicy not checked",
       });
+      // One verdict per door: the clients and their policies are walked
+      // once, not once for the refusal, again for the doubt and again for
+      // whether it is unsure.
+      let walked = 0;
+      const counted = {
+        ...traefik,
+        get clients() {
+          walked += 1;
+          return traefik.clients;
+        },
+      };
+      doorWith(counted);
+      expect(walked).toBeLessThanOrEqual(2);
+      // No policy over the pods, and the controller's pods still listing:
+      // unsure with no policy or words to name, and still not judged fine.
+      expect(
+        doorWith(
+          { ...traefik, clients: { known: false, why: null } },
+          { ...published, door: { state: "open" } }
+        )
+      ).toMatchObject({
+        broken: null,
+        checked: false,
+        note: "NetworkPolicy not checked",
+      });
+    });
+
+    /**
+     * A reader refused the Service's slices, its Endpoints and its pods
+     * has nothing the policies over the pods were put to, and the door
+     * drew as judged. Fails if a door into a Service nothing was read of
+     * is checked, or says nothing of the policies.
+     */
+    it("judges no door into a Service nothing it publishes was read of", () => {
+      const doors = trafficDoors(
+        conns({
+          published: [],
+          edges: [
+            edge(
+              ref("HTTPRoute", "front"),
+              service,
+              ruleRoutes(["shop.example.com"], "3000")
+            ),
+            edge(ref("HTTPRoute", "front"), gatewayRef("edge", "traefik"), {
+              verb: "attachesTo",
+              port: null,
+              listenerSet: null,
+              sectionName: null,
+            }),
+          ],
+        }),
+        [gateway("edge", [])],
+        t,
+        undefined,
+        {
+          controllerOf: () => undefined,
+          ask: Object.assign(() => traefik, {
+            classController: () => "traefik.io/gateway-controller",
+          }),
+        }
+      ).entries[0].doors;
+      expect(doors[0]).toMatchObject({
+        broken: null,
+        checked: false,
+        note: "NetworkPolicy not checked",
+      });
+    });
+
+    /**
+     * A NetworkPolicy refusing every port to every client is said by the
+     * Service's own stop and left out of the door's verdict, so a route
+     * under a healthy Gateway drew as a judged, open door. Fails if that
+     * stop does not shut the doors into the Service.
+     */
+    it("shuts every door into a Service its own policy stop refuses to all", () => {
+      const refused: ServicePublished = {
+        ...published,
+        stop: {
+          reason: "policyRefuses",
+          service,
+          policies: ["deny-all"],
+          ports: [8080],
+          noRules: true,
+          client: null,
+        },
+      };
+      const { entries } = trafficDoors(
+        conns({
+          published: [refused],
+          edges: [
+            edge(
+              ref("HTTPRoute", "front"),
+              service,
+              ruleRoutes(["shop.example.com"], "3000")
+            ),
+            edge(ref("HTTPRoute", "front"), gatewayRef("edge", "traefik"), {
+              verb: "attachesTo",
+              port: null,
+              listenerSet: null,
+              sectionName: null,
+            }),
+            edge(ref("Ingress", "front"), service, {
+              verb: "routes",
+              host: "shop.example.com",
+              path: "/",
+              pathType: "Prefix",
+              port: "3000",
+              tls: false,
+            }),
+          ],
+        }),
+        [gateway("edge", [])],
+        t,
+        undefined,
+        {
+          controllerOf: () => "traefik.io/ingress-controller",
+          ask: Object.assign(() => traefik, {
+            classController: () => "traefik.io/gateway-controller",
+          }),
+        }
+      );
+      expect(
+        entries.map((entry) => [entry.object.kind, entry.doors[0].broken])
+      ).toEqual([
+        ["Gateway", "shut by NetworkPolicy"],
+        ["Ingress", "shut by NetworkPolicy"],
+      ]);
+    });
+
+    /**
+     * The Service's stop is about the ports it publishes, and an Ingress
+     * naming one it does not was told the policies shut it. Fails if a
+     * door to a port the Service does not publish is said shut by them.
+     */
+    it("does not shut a door to a port the Service does not publish on its policy stop", () => {
+      const refused: ServicePublished = {
+        ...published,
+        stop: {
+          reason: "policyRefuses",
+          service,
+          policies: ["deny-all"],
+          ports: [8080],
+          noRules: true,
+          client: null,
+        },
+      };
+      const door = trafficDoors(
+        conns({
+          published: [refused],
+          edges: [
+            edge(ref("Ingress", "front"), service, {
+              verb: "routes",
+              host: "shop.example.com",
+              path: "/",
+              pathType: "Prefix",
+              port: "4000",
+              tls: false,
+            }),
+          ],
+        }),
+        [],
+        t,
+        undefined,
+        {
+          controllerOf: () => "traefik.io/ingress-controller",
+          ask: () => traefik,
+        }
+      ).entries[0].doors[0];
+      expect(door).toMatchObject({ broken: null, checked: false });
     });
   });
 

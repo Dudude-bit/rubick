@@ -44,6 +44,7 @@ import {
 import type { PlacedSection } from "@/lib/report-parts";
 import { commands, wrapCommand } from "@/lib/commands";
 import { currentConnection, forgetRefusals, noteRefusal } from "@/lib/refusals";
+import { named } from "@/lib/named";
 import { ListEmpty } from "./list-unread";
 import { ResourceList } from "./ResourceList";
 import type { Scoped, UnreadNamespace } from "@/generated/types";
@@ -1518,7 +1519,7 @@ describe("the namespaces a refused list offers instead", () => {
   const refusedAcross = async (listed: () => Promise<unknown>) => {
     store.state.currentContext = "prod";
     store.state.contexts = [{ name: "prod", namespace: "team-checkout" }];
-    useNamespaceRecencyStore.setState({ recent: { prod: ["all"] } });
+    useNamespaceRecencyStore.setState({ recent: named({ prod: ["all"] }) });
     const asked = vi
       .spyOn(commands, "checkListAccess")
       .mockImplementation(async (queries) =>
@@ -1531,7 +1532,7 @@ describe("the namespaces a refused list offers instead", () => {
     return () => {
       asked.mockRestore();
       names.mockRestore();
-      useNamespaceRecencyStore.setState({ recent: {} });
+      useNamespaceRecencyStore.setState({ recent: named() });
       store.state.currentContext = null;
       store.state.contexts = [];
     };

@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
-import { screen } from "@testing-library/react";
+import { screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 
 import {
@@ -48,10 +48,13 @@ vi.mock("@/lib/connections", async (original) => ({
 }));
 
 import { ServiceCard } from "./ServiceCard";
-import { pinShare } from "./service-card-share";
+import { lastChangeOf, pinShare } from "./service-card-share";
 import { translate } from "@/i18n";
 import { useLocaleStore } from "@/stores/localeStore";
 import type { T } from "@/i18n/useT";
+
+/** Every row placed by a read, for tests that are not about placing. */
+const PLACED = [{ first: 0, last: null }];
 
 const t: T = (section, key, values) => translate("en", section, key, values);
 
@@ -150,7 +153,8 @@ describe("what a card says about a way in", () => {
     await mount();
 
     expect(screen.getByText("https://shop.example.com")).toBeVisible();
-    expect(screen.getByText(/not read yet|не читали/i)).toBeVisible();
+    const way = screen.getByText("https://shop.example.com").closest("li")!;
+    expect(within(way).getByText(/not read yet|не читали/i)).toBeVisible();
   });
 
   /** And a Service read to have nothing behind it still says so, in warning. */
@@ -503,5 +507,427 @@ describe("what a card offers Share", () => {
           section.id === `pin:${pin.kind}/${pin.namespace}/${pin.name}`
       )
     ).toBe(true);
+  });
+});
+
+describe("the last change a card names", () => {
+  /**
+   * A timeline the card could not read is not one that saw nothing. Fails
+   * if a read that failed says "nothing seen", on the card or in Share, or
+   * one that answered does not name the newest change.
+   */
+  it("says the timeline was not read rather than that nothing changed", async () => {
+    const { invoke } = await import("@tauri-apps/api/core");
+    const { useClusterStore } = await import("@/stores/clusterStore");
+    useClusterStore.setState({ currentContext: "prod", isConnected: true });
+    vi.mocked(invoke).mockImplementation(async (command) => {
+      if (command === "timeline_read") throw new Error("disk refused");
+      return undefined;
+    });
+    await mount();
+    expect(await screen.findByText("not read yet")).toBeInTheDocument();
+    expect(screen.queryByText(/nothing seen/)).toBeNull();
+    const words = (latest: Parameters<typeof pinShare>[4]) => {
+      const section = pinShare(
+        pin,
+        { state: "ready", ready: 1, total: 1 },
+        { entries: [], known: true },
+        [],
+        latest,
+        [],
+        t
+      );
+      const rows = section.body.type === "facts" ? section.body.rows : [];
+      return rows.find((row) => row.label === "Last change")?.values[0].text;
+    };
+    expect(words(undefined)).toBe("not read yet");
+    expect(words(null)).toBe("nothing seen while this app was watching");
+    expect(
+      words({
+        id: "1",
+        seq: 1,
+        at: 1,
+        kind: "Deployment",
+        group: "apps",
+        namespace: "shop",
+        name: "payments",
+        what: {
+          says: "changed",
+          fields: [
+            { says: "moved", path: "spec.replicas", from: "1", to: "2" },
+          ],
+          more: 0,
+          before: null,
+        },
+        atRelist: false,
+      })
+    ).toBe("spec.replicas 1 → 2");
+  });
+
+  /**
+   * Rows kept under the name, a cluster that may not read kube-system: the
+   * Changes page warned they may be another cluster's, while the card named
+   * one as this service's last change. Fails if the card or its Share
+   * claims a row it cannot place.
+   */
+  it("does not name a row it cannot place as this service's last change", () => {
+    const latest = lastChangeOf({
+      vouched: [
+        { first: 1, last: 1 },
+        { first: 2, last: null },
+      ],
+      read: true,
+      rows: [
+        {
+          id: "1",
+          seq: 1,
+          at: 1,
+          kind: "Deployment",
+          group: "apps",
+          namespace: "shop",
+          name: "payments",
+          what: { says: "created" },
+          atRelist: false,
+        },
+      ],
+      letGo: undefined,
+      unreadable: 0,
+      identity: { says: "unknown", message: "namespaces is forbidden" },
+      error: null,
+    });
+    const section = pinShare(
+      pin,
+      { state: "ready", ready: 1, total: 1 },
+      { entries: [], known: true },
+      [],
+      latest,
+      [],
+      t
+    );
+    const rows = section.body.type === "facts" ? section.body.rows : [];
+    expect(
+      rows.find((row) => row.label === "Last change")?.values[0].text
+    ).toBe(
+      "not known: the rows kept under this name may be another cluster's (namespaces is forbidden)"
+    );
+  });
+
+  /**
+   * A restricted reader, restarted: the name could not be checked, and the
+   * card said "not known" of a change the connection held now had just
+   * recorded, which the Changes page drew as it is; and an older change no
+   * read placed lost its row for the same words. Fails if the card says of
+   * either row other than what the page says of it.
+   */
+  it("says of the newest change what the Changes page says of it, where the name could not be checked", () => {
+    const words = (seq: number) => {
+      const section = pinShare(
+        pin,
+        { state: "ready", ready: 1, total: 1 },
+        { entries: [], known: true },
+        [],
+        lastChangeOf({
+          read: true,
+          rows: [
+            {
+              id: "1",
+              seq,
+              at: 1,
+              kind: "Deployment",
+              group: "apps",
+              namespace: "shop",
+              name: "payments",
+              what: { says: "created" },
+              atRelist: false,
+            },
+          ],
+          letGo: undefined,
+          unreadable: 0,
+          identity: { says: "unknown", message: "namespaces is forbidden" },
+          error: null,
+          vouched: [{ first: 5, last: null }],
+        }),
+        [],
+        t
+      );
+      const rows = section.body.type === "facts" ? section.body.rows : [];
+      return rows.find((row) => row.label === "Last change")?.values[0].text;
+    };
+    expect(words(5)).toBe("Deployment appeared");
+    expect(words(4)).toMatch(
+      /^Deployment appeared; recorded while which cluster this is could not be checked/
+    );
+  });
+
+  /** Where which cluster this is could not be settled: fails if the card names a row it cannot place. */
+  it("does not name a row where which cluster this is could not be settled", () => {
+    const latest = lastChangeOf({
+      vouched: PLACED,
+      read: true,
+      rows: [],
+      letGo: undefined,
+      unreadable: 0,
+      identity: { says: "unsettled" },
+      error: null,
+    });
+    const section = pinShare(
+      pin,
+      { state: "ready", ready: 1, total: 1 },
+      { entries: [], known: true },
+      [],
+      latest,
+      [],
+      t
+    );
+    const rows = section.body.type === "facts" ? section.body.rows : [];
+    expect(
+      rows.find((row) => row.label === "Last change")?.values[0].text
+    ).toBe("not known: the rows kept under this name may be another cluster's");
+  });
+
+  /**
+   * A refresh failed after the card had read the timeline: with no change
+   * held, it said "nothing seen while this app was watching" of a stretch it
+   * could not read. Fails if a failed read leaves the last change said to
+   * be none.
+   */
+  it("says the timeline could not be read rather than that nothing was seen", () => {
+    const latest = lastChangeOf({
+      vouched: PLACED,
+      read: true,
+      rows: [],
+      letGo: undefined,
+      unreadable: 0,
+      identity: undefined,
+      error: new Error("disk refused"),
+    });
+    const section = pinShare(
+      pin,
+      { state: "ready", ready: 1, total: 1 },
+      { entries: [], known: true },
+      [],
+      latest,
+      [],
+      t
+    );
+    const rows = section.body.type === "facts" ? section.body.rows : [];
+    expect(
+      rows.find((row) => row.label === "Last change")?.values[0].text
+    ).toMatch(/^The timeline could not be read: .*disk refused/);
+  });
+
+  /**
+   * The first read was refused, and the card and its Share said "not read
+   * yet" of a read that had answered. Fails if a first read that failed is
+   * said not to have answered, or one still out is said to have failed.
+   */
+  it("says the first read failed rather than that it has not answered", () => {
+    const words = (error: Error | null) => {
+      const section = pinShare(
+        pin,
+        { state: "ready", ready: 1, total: 1 },
+        { entries: [], known: true },
+        [],
+        lastChangeOf({
+          vouched: PLACED,
+          read: false,
+          rows: [],
+          letGo: undefined,
+          unreadable: 0,
+          identity: undefined,
+          error,
+        }),
+        [],
+        t
+      );
+      const rows = section.body.type === "facts" ? section.body.rows : [];
+      return rows.find((row) => row.label === "Last change")?.values[0].text;
+    };
+    expect(words(new Error("disk refused"))).toMatch(
+      /^The timeline could not be read: .*disk refused/
+    );
+    expect(words(null)).toBe("not read yet");
+  });
+
+  /**
+   * The newest change was recorded by a connection no read placed, and the
+   * card named it as this service's last change. Fails if the card and its
+   * Share name such a row without saying it may be another cluster's.
+   */
+  it("names a last change no read placed with what it may be", () => {
+    const words = (vouched: { first: number; last: number | null }[]) => {
+      const section = pinShare(
+        pin,
+        { state: "ready", ready: 1, total: 1 },
+        { entries: [], known: true },
+        [],
+        lastChangeOf({
+          read: true,
+          rows: [
+            {
+              id: "1",
+              seq: 1,
+              at: 1,
+              kind: "Deployment",
+              group: "apps",
+              namespace: "shop",
+              name: "payments",
+              what: { says: "created" },
+              atRelist: false,
+            },
+          ],
+          letGo: undefined,
+          unreadable: 0,
+          identity: { says: "known" },
+          error: null,
+          vouched,
+        }),
+        [],
+        t
+      );
+      const rows = section.body.type === "facts" ? section.body.rows : [];
+      return rows.find((row) => row.label === "Last change")?.values[0].text;
+    };
+    const unplaced =
+      /; recorded while which cluster this is could not be checked, so it may be another cluster's$/;
+    expect(words([{ first: 2, last: null }])).toMatch(unplaced);
+    expect(words([{ first: 1, last: null }])).not.toMatch(unplaced);
+  });
+
+  /**
+   * Every kept row failed to parse, and the card said "nothing seen while
+   * this app was watching". Fails if rows that could not be read leave the
+   * last change said to be none.
+   */
+  it("says kept rows could not be read rather than that nothing was seen", () => {
+    const latest = lastChangeOf({
+      vouched: PLACED,
+      read: true,
+      rows: [],
+      letGo: undefined,
+      unreadable: 3,
+      identity: undefined,
+      error: null,
+    });
+    const section = pinShare(
+      pin,
+      { state: "ready", ready: 1, total: 1 },
+      { entries: [], known: true },
+      [],
+      latest,
+      [],
+      t
+    );
+    const rows = section.body.type === "facts" ? section.body.rows : [];
+    expect(
+      rows.find((row) => row.label === "Last change")?.values[0].text
+    ).toBe("3 kept rows could not be read and were skipped.");
+  });
+
+  /**
+   * A long change no read placed: the card cut the line at its width, and
+   * the doubt at its end went with it, so the row read as this service's
+   * own. Fails if the doubt is drawn inside the line the card cuts.
+   */
+  it("draws the doubt of a change no read placed apart from the line it cuts", async () => {
+    const { invoke } = await import("@tauri-apps/api/core");
+    const { useClusterStore } = await import("@/stores/clusterStore");
+    useClusterStore.setState({ currentContext: "prod", isConnected: true });
+    vi.mocked(invoke).mockImplementation(async (command) =>
+      command === "timeline_read"
+        ? {
+            rows: [
+              {
+                id: "1",
+                seq: 1,
+                at: Date.now() - 60_000,
+                kind: "Deployment",
+                group: "apps",
+                namespace: "shop",
+                name: "payments",
+                what: { says: "created" },
+                atRelist: false,
+              },
+            ],
+            more: false,
+            newest: 1,
+            spans: { followed: [], meta: [] },
+            letGo: { changes: null, warnings: null, normal: null },
+            keeping: { says: "kept" },
+            unreadable: 0,
+            epoch: 0,
+            identity: { says: "known" },
+            vouched: [{ first: 2, last: null }],
+          }
+        : undefined
+    );
+    await mount();
+    const doubt = await screen.findByText(
+      /^Recorded under this name while which cluster this is could not be checked/
+    );
+    expect(doubt.closest(".truncate")).toBeNull();
+  });
+
+  /**
+   * After Settings › Clear, a Deployment edited three times this week read
+   * "nothing seen while this app was watching". Fails if a card whose
+   * changes were cleared or let go says none was seen, there or in Share.
+   */
+  it("says changes were let go or cleared rather than that none was seen", async () => {
+    const { invoke } = await import("@tauri-apps/api/core");
+    const { useClusterStore } = await import("@/stores/clusterStore");
+    useClusterStore.setState({ currentContext: "prod", isConnected: true });
+    const before = Date.UTC(2026, 10, 14, 9, 30);
+    vi.mocked(invoke).mockImplementation(async (command) =>
+      command === "timeline_read"
+        ? {
+            rows: [],
+            more: false,
+            newest: 0,
+            spans: { followed: [], meta: [] },
+            letGo: {
+              changes: { before, cleared: true },
+              warnings: null,
+              normal: null,
+            },
+            keeping: { says: "kept" },
+            unreadable: 0,
+          }
+        : undefined
+    );
+    await mount();
+    expect(
+      await screen.findByText(
+        /^nothing seen since .+, when the timeline was cleared$/
+      )
+    ).toBeInTheDocument();
+    expect(screen.queryByText(/while this app was watching/)).toBeNull();
+    const read = {
+      read: true,
+      rows: [],
+      unreadable: 0,
+      identity: undefined,
+      error: null,
+    };
+    const words = (letGo: { before: number; cleared: boolean }) => {
+      const section = pinShare(
+        pin,
+        { state: "ready", ready: 1, total: 1 },
+        { entries: [], known: true },
+        [],
+        lastChangeOf({
+          vouched: PLACED,
+          ...read,
+          letGo: { changes: letGo, warnings: null, normal: null },
+        }),
+        [],
+        t
+      );
+      const rows = section.body.type === "facts" ? section.body.rows : [];
+      return rows.find((row) => row.label === "Last change")?.values[0].text;
+    };
+    expect(words({ before, cleared: false })).toBe(
+      "nothing seen since 2026-11-14 09:30 UTC: older changes were let go"
+    );
   });
 });

@@ -82,6 +82,7 @@ import { listWords } from "@/i18n/say";
 import { useShareSection } from "@/components/share/screen-share";
 import { tableSection, type TableShare } from "@/components/share/table-share";
 import { formatCount } from "@/lib/count";
+import { entryOf } from "@/lib/named";
 
 interface DataTableProps<TData extends RowData> {
   columns: ColumnDef<TData>[];
@@ -147,6 +148,8 @@ interface DataTableProps<TData extends RowData> {
   rowLabel?: string;
   /** The kind the footer counts, where the label is not a kind the registry knows. */
   rowNoun?: KindNoun;
+  /** The footer's count in the table's own words, where the rows are no kind: "45 rules". */
+  countWords?: (n: number) => string;
   /** What dragged column widths are filed under; the row label otherwise. */
   widthsKey?: string;
   /** The rows are not the whole of what was asked for, so no total. */
@@ -165,6 +168,8 @@ interface DataTableProps<TData extends RowData> {
   onRowMenu?: (row: TData, at: { x: number; y: number }) => void;
   /** Drawn in place of the search box, for a page that narrows its rows before they reach the table. */
   toolbar?: React.ReactNode;
+  /** Said beside the columns hidden for width: columns the page itself does not draw, and why. */
+  columnsNote?: string;
 }
 
 /**
@@ -724,6 +729,7 @@ function DataTableInner<TData extends RowData>({
   onMatched,
   rowLabel,
   rowNoun,
+  countWords,
   widthsKey,
   partial = false,
   partialWhy,
@@ -733,6 +739,7 @@ function DataTableInner<TData extends RowData>({
   pageKeys = false,
   onRowMenu,
   toolbar,
+  columnsNote,
 }: DataTableProps<TData>) {
   const navigate = useNavigate();
   const linkGesture = useLinkGesture();
@@ -795,17 +802,23 @@ function DataTableInner<TData extends RowData>({
 
   // One namespace chosen is the same word on every row, and the scope bar
   // above already says it; several are grouped, and the caption says it.
+  // Not where it is the row's own name: a row of a table by namespace.
   const oneNamespace = useClusterStore(
     (state) => state.namespaceScope.length === 1
+  );
+  const namespaceNamesRow = columns.some(
+    (column) =>
+      columnIdOf(column) === "namespace" &&
+      (column.meta as AppColumnMeta | undefined)?.names
   );
   const columnVisibility = React.useMemo<ColumnVisibilityState>(() => {
     const state: ColumnVisibilityState = {};
     if (groupingActive) {
       for (const id of grouping?.hides ?? []) state[id] = false;
     }
-    if (oneNamespace) state.namespace = false;
+    if (oneNamespace && !namespaceNamesRow) state.namespace = false;
     return state;
-  }, [groupingActive, grouping, oneNamespace]);
+  }, [groupingActive, grouping, oneNamespace, namespaceNamesRow]);
 
   // Latched rather than derived: between the two marks the answer is
   // "whatever it already was", which is a fact about the last render and not
@@ -836,7 +849,7 @@ function DataTableInner<TData extends RowData>({
   // still resizes; it just has nowhere to remember it.
   const widthsFiledAs = widthsKey ?? rowLabel ?? null;
   const storedWidths = useColumnWidthsStore((state) =>
-    widthsFiledAs ? state.widths[widthsFiledAs] : undefined
+    widthsFiledAs ? entryOf(state.widths, widthsFiledAs) : undefined
   );
   const saveWidths = useColumnWidthsStore((state) => state.set);
   const forgetWidths = useColumnWidthsStore((state) => state.reset);
@@ -1986,31 +1999,58 @@ function DataTableInner<TData extends RowData>({
             {/* The noun is the kind's own plural and stays as the cluster
               spells it; only the frame around it is translated. Without one
               — a table of something with no kind — the frame counts rows. */}
-            {rowLabel === undefined && rowNoun === undefined
+            {countWords
               ? more
-                ? t("readings", "rowCountSoFar", { n: filteredRows })
+                ? t("readings", "countedSoFar", {
+                    counted: countWords(filteredRows),
+                  })
                 : partial
-                  ? t("readings", "rowCountWhereAnswered", { n: filteredRows })
-                  : t("readings", "rowCount", { n: filteredRows })
-              : more
-                ? t("readings", "rowsSoFar", nounsOf(filteredRows))
-                : partial
-                  ? t(
-                      "readings",
-                      partialWhy === "previousScope"
-                        ? "rowsPreviousScope"
-                        : partialWhy === "deadline"
-                          ? "rowsBeforeDeadline"
-                          : "rowsWhereAnswered",
-                      nounsOf(filteredRows)
-                    )
+                  ? t("readings", "countedWhereAnswered", {
+                      counted: countWords(filteredRows),
+                    })
                   : filteredRows === totalRows
-                    ? t("readings", "objectCount", nounsOf(totalRows))
-                    : t("readings", "rowsOfTotal", {
-                        ...nounsOf(totalRows),
+                    ? countWords(totalRows)
+                    : t("readings", "countedOfTotal", {
+                        counted: countWords(totalRows),
                         shown: formatCount(filteredRows),
-                      })}
+                      })
+              : rowLabel === undefined && rowNoun === undefined
+                ? more
+                  ? t("readings", "rowCountSoFar", { n: filteredRows })
+                  : partial
+                    ? t("readings", "rowCountWhereAnswered", {
+                        n: filteredRows,
+                      })
+                    : t("readings", "rowCount", { n: filteredRows })
+                : more
+                  ? t("readings", "rowsSoFar", nounsOf(filteredRows))
+                  : partial
+                    ? t(
+                        "readings",
+                        partialWhy === "previousScope"
+                          ? "rowsPreviousScope"
+                          : partialWhy === "deadline"
+                            ? "rowsBeforeDeadline"
+                            : "rowsWhereAnswered",
+                        nounsOf(filteredRows)
+                      )
+                    : filteredRows === totalRows
+                      ? t("readings", "objectCount", nounsOf(totalRows))
+                      : t("readings", "rowsOfTotal", {
+                          ...nounsOf(totalRows),
+                          shown: formatCount(filteredRows),
+                        })}
           </div>
+          {columnsNote && (
+            <span
+              className="flex min-w-0 max-w-full items-center gap-1"
+              title={columnsNote}
+              data-testid="columns-note"
+            >
+              <EyeOff className="h-3 w-3 flex-none" aria-hidden="true" />
+              <span className="truncate">{columnsNote}</span>
+            </span>
+          )}
           {yieldedNames && (
             <span
               className="flex min-w-0 max-w-full items-center gap-1"

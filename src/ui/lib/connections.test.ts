@@ -17,6 +17,7 @@ import {
   describeExistence,
   describeStop,
   describeUsages,
+  onlyOptional,
   referencesUnread,
   rowExistence,
   hopTone,
@@ -29,9 +30,12 @@ import {
   type RoutedIngress,
 } from "./connections";
 import type { DoorAsk, DoorRead } from "./policy-door";
+import { classStep } from "./route-trace";
+import { stopMood } from "./stop-mood";
 import type {
   ChainStop,
   ConditionInfo,
+  GatewayClassInfo,
   PolicyDoor,
   NotServing,
   PublishedEndpoint,
@@ -759,7 +763,7 @@ describe("the traffic chain", () => {
             },
           },
         ],
-        [{ reason: "gatewayMissing", route, gateway: ghost }]
+        [{ reason: "gatewayMissing", route, gateway: ghost, listenerSet: null }]
       ),
       t
     )[0];
@@ -769,7 +773,7 @@ describe("the traffic chain", () => {
     expect(gatewayHop.object.existence).toBe("missing");
     const stop = path.hops.find((hop) => hop.at === "stop");
     if (!stop || stop.at !== "stop") throw new Error("expected a stop hop");
-    expect(stop.title).toBe("Names a Gateway that does not exist");
+    expect(stop.title).toBe("The parentRef names a Gateway that is not there");
     expect(path.broken).toBe(true);
   });
 
@@ -1803,6 +1807,93 @@ describe("the traffic chain", () => {
   });
 
   /**
+   * The Routes page said "nothing claims class live-check" of a route whose
+   * chain on the Connections tab showed no break. Fails if the tab's words
+   * for a missing, a silent or a refusing class are not the page's own.
+   */
+  it("says a Gateway's class stop in the Routes page's own words", () => {
+    const gateway = {
+      uid: "",
+      name: "public",
+      namespace: "infra",
+      apiVersion: "gateway.networking.k8s.io/v1",
+      className: "live-check",
+      listenerSets: [],
+      listenerSetsKnown: true,
+      listeners: [],
+      addresses: [],
+      conditions: [],
+      generation: 1,
+      labels: {},
+      annotations: {},
+      createdAt: null,
+    };
+    const page = (classes: GatewayClassInfo[]) =>
+      classStep(gateway, classes, true, t).detail!;
+    const ends = {
+      route: ref("HTTPRoute", "web"),
+      gateway: ref("Gateway", "public"),
+      class: "live-check",
+    };
+    const unclaimed = {
+      uid: "",
+      name: "live-check",
+      controllerName: "example.net/nobody",
+      description: null,
+      accepted: null,
+      conditions: [],
+      labels: {},
+      annotations: {},
+      createdAt: null,
+    };
+    const refusal = {
+      type: "Accepted",
+      status: "False",
+      reason: "InvalidParameters",
+      message: "bad params",
+      lastTransitionTime: null,
+    };
+    const word = (stop: ChainStop) => {
+      const { title, note } = describeStop(stop, t);
+      return { title, body: note };
+    };
+    expect(word({ reason: "gatewayClassMissing", ...ends })).toEqual(page([]));
+    expect(
+      word({
+        reason: "gatewayClassUnclaimed",
+        ...ends,
+        controller: "example.net/nobody",
+        refused: false,
+        conditionReason: null,
+        message: null,
+      })
+    ).toEqual(page([unclaimed]));
+    expect(
+      word({
+        reason: "gatewayClassUnclaimed",
+        ...ends,
+        controller: "example.net/nobody",
+        refused: true,
+        conditionReason: "InvalidParameters",
+        message: "bad params",
+      })
+    ).toEqual(page([{ ...unclaimed, accepted: false, conditions: [refusal] }]));
+
+    // Classes that could not be read: the page's class step is blind, and
+    // the tab's stop is not checked, never a stop it can pass.
+    const blind: ChainStop = {
+      reason: "gatewayClassUnread",
+      ...ends,
+      said: "gatewayclasses is forbidden",
+    };
+    expect(describeStop(blind, t)).toEqual({
+      title: classStep(gateway, [], false, t).say,
+      note: "gatewayclasses is forbidden",
+    });
+    expect(stopMood(blind)).toBe("unchecked");
+  });
+
+  /**
    * Marco's checkout-api: two pods carry app=checkout-api with track=canary,
    * and the page said only that no pod carries the selector. Fails if the
    * pods one label short go unnamed, or the label they lack is not said.
@@ -2272,6 +2363,24 @@ describe("the groups", () => {
     keyPresent: null,
   };
 
+  /**
+   * The pod starts without an object only when every use of it says so: one
+   * required mount beside an optional env source still stops it. Fails if a
+   * required use, or a use that cannot be optional, is read as optional.
+   */
+  it("calls a reference optional only when every use of it is", () => {
+    expect(onlyOptional([{ ...mount, optional: true }])).toBe(true);
+    expect(
+      onlyOptional([
+        { ...env, optional: true },
+        { how: "envFrom", container: "app", optional: true },
+      ])
+    ).toBe(true);
+    expect(onlyOptional([{ ...mount, optional: true }, mount])).toBe(false);
+    expect(onlyOptional([{ how: "identity" }])).toBe(false);
+    expect(onlyOptional([])).toBe(false);
+  });
+
   it("phrases a usage from what the backend sent, not from the pod spec", () => {
     /** `Usage` carries the path and the key. Rebuilding "mounted at /etc/app"
      *  from a volume list is how the two spellings drift apart. */
@@ -2493,11 +2602,15 @@ describe("the groups", () => {
 
   /** argocd-repo-server, 5/5 Ready, drew its absent argocd-repo-server-tls
    *  in red under Needs to run: the volume says `optional: true`. Fails if
-   *  an optional mount, unmounted volume or envFrom is drawn missing, or if
+   *  an optional mount, unmounted volume or envFrom is drawn broken, or if
    *  one required use beside them is let off. */
-  it("draws an absent object every use of which is optional as not present, never missing", () => {
+  it("explains that a pod can start without a missing object only when every use is optional", () => {
     const optional = { ...mount, optional: true };
-    const notPresent = { existence: "optional · not present", missing: false };
+    const notPresent = {
+      existence: describeExistence(absentTls, t),
+      missing: true,
+      optionalNote: "optional, so the pod starts without it",
+    };
     expect(tlsDrawn([optional])).toEqual(notPresent);
     expect(
       tlsDrawn([
@@ -2508,6 +2621,7 @@ describe("the groups", () => {
     const required = {
       existence: describeExistence(absentTls, t),
       missing: true,
+      optionalNote: null,
     };
     expect(tlsDrawn([optional, mount])).toEqual(required);
     expect(tlsDrawn([optional, { how: "imagePullSecret" }])).toEqual(required);
@@ -2555,6 +2669,7 @@ describe("a governing edge says which query reached it", () => {
       desiredHealthy: 1,
       expectedPods: 2,
       conditions: [],
+      cannotAllow: false,
     });
 
   it("prints the set-based form rather than the half of it that fits a map", () => {
@@ -2968,12 +3083,15 @@ describe("what the Service publishes", () => {
         reason: "gatewayMissing",
         route: ref("HTTPRoute", "r"),
         gateway: ref("Gateway", "g"),
+        listenerSet: null,
       },
     ];
+    // A missing parent is worded by the one function the Routes trace
+    // words it with, from that catalogue section.
     for (const stop of stops) {
       const said = describeStop(stop, keyed);
-      expect(said.title).toMatch(/^nav\.stop/);
-      expect(said.note).toMatch(/^nav\.stop/);
+      expect(said.title).toMatch(/^(nav\.stop|empty\.gw)/);
+      expect(said.note).toMatch(/^(nav\.stop|empty\.gw)/);
     }
     expect(describeStop(stops[1], keyed).title).toBe(
       "nav.stopRefNotPermittedTitle"

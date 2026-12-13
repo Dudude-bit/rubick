@@ -4,6 +4,7 @@ import type { GatewayInfo } from "@/generated/types";
 import { useDoorAsk } from "@/hooks/useDoorAsk";
 import { useGatewayApi } from "@/hooks/useGatewayApi";
 import { oneLock, useListLocks, type Lock } from "@/hooks/useListAccess";
+import { useListenerSets } from "@/hooks/useListenerSets";
 import { useLiveQuery } from "@/hooks/useLiveQuery";
 import { useT } from "@/i18n/useT";
 import { backingFrom, ROUTING_STALE, useBackingLists } from "@/integrations";
@@ -17,6 +18,7 @@ import {
 } from "@/lib/namespace-scope";
 import { EVERY_NAMESPACE, queryKeys } from "@/lib/query-keys";
 import { ResourceType, type ResourceKind } from "@/lib/resource-registry";
+import { topologyRead } from "@/lib/route-trace";
 import {
   GATEWAY_ROUTE_KINDS,
   routesBoard,
@@ -113,6 +115,7 @@ export function useRoutesBoard(scope: readonly string[], enabled = true) {
     refresh: "overview",
     enabled: installed && served.has("GatewayClass"),
   });
+  const sets = useListenerSets(installed, "overview");
   // The rail's own count follows the window's namespaces, like every other
   // row — read per namespace so a token with rights in some and not the whole
   // cluster still gets a number instead of a blank (the routes page reads the
@@ -177,9 +180,11 @@ export function useRoutesBoard(scope: readonly string[], enabled = true) {
   );
   const door = useDoorAsk(installed && routeKinds.length > 0 && !routesLock);
 
-  const classesSettled =
-    classes.data !== undefined || !served.has("GatewayClass");
-  const topologyKnown = gatewaysAll.data !== undefined && classesSettled;
+  const topologyKnown = topologyRead(
+    { data: gatewaysAll.data, error: gatewaysAll.error },
+    { data: classes.data, error: classes.error },
+    served.has("GatewayClass")
+  );
   // The count follows the scope; on a whole-cluster window the verdict read
   // already is that list, so reuse it and skip the second fetch.
   const counted: GatewayInfo[] | undefined =
@@ -203,6 +208,7 @@ export function useRoutesBoard(scope: readonly string[], enabled = true) {
           routes.data,
           gatewaysAll.data,
           classes.data,
+          sets,
           backing.data,
           backing.error,
           topologyKnown,
@@ -220,6 +226,8 @@ export function useRoutesBoard(scope: readonly string[], enabled = true) {
               // empty class list reads "class does not exist", which would
               // put a red dot on a healthy cluster for one render.
               topologyKnown,
+              listenerSets: sets.sets,
+              listenerSetsSaid: sets.said,
               backing: backingFrom(backing.data, backing.error),
               door,
             },
@@ -231,6 +239,7 @@ export function useRoutesBoard(scope: readonly string[], enabled = true) {
       routes.data,
       gatewaysAll.data,
       classes.data,
+      sets,
       backing.data,
       backing.error,
       topologyKnown,

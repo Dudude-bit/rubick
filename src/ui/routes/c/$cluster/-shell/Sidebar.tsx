@@ -5,6 +5,8 @@ import { Link, useRouterState } from "@tanstack/react-router";
 import {
   ChevronsDown,
   CircleOff,
+  ArrowRightLeft,
+  Coins,
   FolderOpen,
   LayoutDashboard,
   Library,
@@ -13,9 +15,11 @@ import {
   Plug,
   Route,
   Settings,
+  ShieldCheck,
   ShieldUser,
   type LucideIcon,
   History,
+  Waypoints,
 } from "lucide-react";
 
 import { ClusterMenu } from "@/components/cluster/ClusterMenu";
@@ -44,7 +48,10 @@ import { useReadAt } from "@/hooks/useReadUid";
 import { useRoutesBoard } from "@/hooks/useRoutesBoard";
 import { useIntegrationPages } from "@/integrations";
 import { wake } from "@/hooks/useClusterForwards";
-import { useClusterForwardStore } from "@/stores/clusterForwardStore";
+import {
+  forwardOf,
+  useClusterForwardStore,
+} from "@/stores/clusterForwardStore";
 import { detectProvider } from "@/lib/cluster-identity";
 import {
   ResourceType,
@@ -168,6 +175,10 @@ const GROUPS: { caption?: NavKey; items: NavItem[] }[] = [
       { labelKey: "overview", path: clusterLink(), icon: LayoutDashboard },
       resource(ResourceType.Event, "events"),
       { labelKey: "changes", path: pageLink("changes"), icon: History },
+      { labelKey: "topology", path: pageLink("topology"), icon: Waypoints },
+      { labelKey: "traffic", path: pageLink("traffic"), icon: ArrowRightLeft },
+      { labelKey: "audit", path: pageLink("audit"), icon: ShieldCheck },
+      { labelKey: "cost", path: pageLink("cost"), icon: Coins },
     ],
   },
   {
@@ -666,7 +677,7 @@ function IntegrationsGroup({ missing }: { missing: ScopeMissing }) {
   // held up for it — the page has its own pending and error states, and a
   // sidebar row that swallowed a click for two seconds would read as broken.
   const press = (id: string) => {
-    const preference = context ? saved[context]?.[id] : undefined;
+    const preference = forwardOf(saved, context, id);
     if (!context || !preference) return;
     setWaking(id);
     setFailed(null);

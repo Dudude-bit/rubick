@@ -12,7 +12,11 @@ import { Route as rootRouteImport } from "./../routes/__root";
 import { Route as IndexRouteImport } from "./../routes/index";
 import { Route as CClusterRouteRouteImport } from "./../routes/c/$cluster/route";
 import { Route as CClusterIndexRouteImport } from "./../routes/c/$cluster/index";
+import { Route as CClusterAuditRouteImport } from "./../routes/c/$cluster/audit";
 import { Route as CClusterChangesRouteImport } from "./../routes/c/$cluster/changes";
+import { Route as CClusterCostRouteImport } from "./../routes/c/$cluster/cost";
+import { Route as CClusterTopologyRouteImport } from "./../routes/c/$cluster/topology";
+import { Route as CClusterTrafficRouteImport } from "./../routes/c/$cluster/traffic";
 import { Route as CClusterResourceIndexRouteImport } from "./../routes/c/$cluster/$resource/index";
 import { Route as CClusterResourceNameRouteImport } from "./../routes/c/$cluster/$resource/$name";
 import { Route as CClusterApiResourcesIndexRouteImport } from "./../routes/c/$cluster/api-resources/index";
@@ -92,9 +96,29 @@ const CClusterIndexRoute = CClusterIndexRouteImport.update({
   path: "/",
   getParentRoute: () => CClusterRouteRoute,
 } as any);
+const CClusterAuditRoute = CClusterAuditRouteImport.update({
+  id: "/audit",
+  path: "/audit",
+  getParentRoute: () => CClusterRouteRoute,
+} as any);
 const CClusterChangesRoute = CClusterChangesRouteImport.update({
   id: "/changes",
   path: "/changes",
+  getParentRoute: () => CClusterRouteRoute,
+} as any);
+const CClusterCostRoute = CClusterCostRouteImport.update({
+  id: "/cost",
+  path: "/cost",
+  getParentRoute: () => CClusterRouteRoute,
+} as any);
+const CClusterTopologyRoute = CClusterTopologyRouteImport.update({
+  id: "/topology",
+  path: "/topology",
+  getParentRoute: () => CClusterRouteRoute,
+} as any);
+const CClusterTrafficRoute = CClusterTrafficRouteImport.update({
+  id: "/traffic",
+  path: "/traffic",
   getParentRoute: () => CClusterRouteRoute,
 } as any);
 const CClusterResourceIndexRoute = CClusterResourceIndexRouteImport.update({
@@ -475,7 +499,11 @@ const CClusternetworkgatewayApiUdproutesNamespaceNameRoute =
 export interface FileRoutesByFullPath {
   "/": typeof IndexRoute;
   "/c/$cluster": typeof CClusterRouteRouteWithChildren;
+  "/c/$cluster/audit": typeof CClusterAuditRoute;
   "/c/$cluster/changes": typeof CClusterChangesRoute;
+  "/c/$cluster/cost": typeof CClusterCostRoute;
+  "/c/$cluster/topology": typeof CClusterTopologyRoute;
+  "/c/$cluster/traffic": typeof CClusterTrafficRoute;
   "/c/$cluster/": typeof CClusterIndexRoute;
   "/c/$cluster/$resource/$name": typeof CClusterResourceNameRoute;
   "/c/$cluster/integrations/$vendor": typeof CClusterIntegrationsVendorRoute;
@@ -543,7 +571,11 @@ export interface FileRoutesByFullPath {
 }
 export interface FileRoutesByTo {
   "/": typeof IndexRoute;
+  "/c/$cluster/audit": typeof CClusterAuditRoute;
   "/c/$cluster/changes": typeof CClusterChangesRoute;
+  "/c/$cluster/cost": typeof CClusterCostRoute;
+  "/c/$cluster/topology": typeof CClusterTopologyRoute;
+  "/c/$cluster/traffic": typeof CClusterTrafficRoute;
   "/c/$cluster": typeof CClusterIndexRoute;
   "/c/$cluster/$resource/$name": typeof CClusterResourceNameRoute;
   "/c/$cluster/integrations/$vendor": typeof CClusterIntegrationsVendorRoute;
@@ -613,7 +645,11 @@ export interface FileRoutesById {
   __root__: typeof rootRouteImport;
   "/": typeof IndexRoute;
   "/c/$cluster": typeof CClusterRouteRouteWithChildren;
+  "/c/$cluster/audit": typeof CClusterAuditRoute;
   "/c/$cluster/changes": typeof CClusterChangesRoute;
+  "/c/$cluster/cost": typeof CClusterCostRoute;
+  "/c/$cluster/topology": typeof CClusterTopologyRoute;
+  "/c/$cluster/traffic": typeof CClusterTrafficRoute;
   "/c/$cluster/": typeof CClusterIndexRoute;
   "/c/$cluster/$resource/$name": typeof CClusterResourceNameRoute;
   "/c/$cluster/integrations/$vendor": typeof CClusterIntegrationsVendorRoute;
@@ -684,7 +720,11 @@ export interface FileRouteTypes {
   fullPaths:
     | "/"
     | "/c/$cluster"
+    | "/c/$cluster/audit"
     | "/c/$cluster/changes"
+    | "/c/$cluster/cost"
+    | "/c/$cluster/topology"
+    | "/c/$cluster/traffic"
     | "/c/$cluster/"
     | "/c/$cluster/$resource/$name"
     | "/c/$cluster/integrations/$vendor"
@@ -752,7 +792,11 @@ export interface FileRouteTypes {
   fileRoutesByTo: FileRoutesByTo;
   to:
     | "/"
+    | "/c/$cluster/audit"
     | "/c/$cluster/changes"
+    | "/c/$cluster/cost"
+    | "/c/$cluster/topology"
+    | "/c/$cluster/traffic"
     | "/c/$cluster"
     | "/c/$cluster/$resource/$name"
     | "/c/$cluster/integrations/$vendor"
@@ -821,7 +865,11 @@ export interface FileRouteTypes {
     | "__root__"
     | "/"
     | "/c/$cluster"
+    | "/c/$cluster/audit"
     | "/c/$cluster/changes"
+    | "/c/$cluster/cost"
+    | "/c/$cluster/topology"
+    | "/c/$cluster/traffic"
     | "/c/$cluster/"
     | "/c/$cluster/$resource/$name"
     | "/c/$cluster/integrations/$vendor"
@@ -916,11 +964,39 @@ declare module "@tanstack/react-router" {
       preLoaderRoute: typeof CClusterIndexRouteImport;
       parentRoute: typeof CClusterRouteRoute;
     };
+    "/c/$cluster/audit": {
+      id: "/c/$cluster/audit";
+      path: "/audit";
+      fullPath: "/c/$cluster/audit";
+      preLoaderRoute: typeof CClusterAuditRouteImport;
+      parentRoute: typeof CClusterRouteRoute;
+    };
     "/c/$cluster/changes": {
       id: "/c/$cluster/changes";
       path: "/changes";
       fullPath: "/c/$cluster/changes";
       preLoaderRoute: typeof CClusterChangesRouteImport;
+      parentRoute: typeof CClusterRouteRoute;
+    };
+    "/c/$cluster/cost": {
+      id: "/c/$cluster/cost";
+      path: "/cost";
+      fullPath: "/c/$cluster/cost";
+      preLoaderRoute: typeof CClusterCostRouteImport;
+      parentRoute: typeof CClusterRouteRoute;
+    };
+    "/c/$cluster/topology": {
+      id: "/c/$cluster/topology";
+      path: "/topology";
+      fullPath: "/c/$cluster/topology";
+      preLoaderRoute: typeof CClusterTopologyRouteImport;
+      parentRoute: typeof CClusterRouteRoute;
+    };
+    "/c/$cluster/traffic": {
+      id: "/c/$cluster/traffic";
+      path: "/traffic";
+      fullPath: "/c/$cluster/traffic";
+      preLoaderRoute: typeof CClusterTrafficRouteImport;
       parentRoute: typeof CClusterRouteRoute;
     };
     "/c/$cluster/$resource/": {
@@ -1368,7 +1444,11 @@ declare module "@tanstack/react-router" {
 }
 
 interface CClusterRouteRouteChildren {
+  CClusterAuditRoute: typeof CClusterAuditRoute;
   CClusterChangesRoute: typeof CClusterChangesRoute;
+  CClusterCostRoute: typeof CClusterCostRoute;
+  CClusterTopologyRoute: typeof CClusterTopologyRoute;
+  CClusterTrafficRoute: typeof CClusterTrafficRoute;
   CClusterIndexRoute: typeof CClusterIndexRoute;
   CClusterResourceNameRoute: typeof CClusterResourceNameRoute;
   CClusterIntegrationsVendorRoute: typeof CClusterIntegrationsVendorRoute;
@@ -1436,7 +1516,11 @@ interface CClusterRouteRouteChildren {
 }
 
 const CClusterRouteRouteChildren: CClusterRouteRouteChildren = {
+  CClusterAuditRoute: CClusterAuditRoute,
   CClusterChangesRoute: CClusterChangesRoute,
+  CClusterCostRoute: CClusterCostRoute,
+  CClusterTopologyRoute: CClusterTopologyRoute,
+  CClusterTrafficRoute: CClusterTrafficRoute,
   CClusterIndexRoute: CClusterIndexRoute,
   CClusterResourceNameRoute: CClusterResourceNameRoute,
   CClusterIntegrationsVendorRoute: CClusterIntegrationsVendorRoute,

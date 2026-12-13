@@ -37,7 +37,11 @@ export type BudgetFacts = Extract<ObjectFacts, { kind: "budget" }>;
 /** What a budget's status counts, which is all a verdict on it reads. */
 export type BudgetCounts = Pick<
   BudgetFacts,
-  "disruptionsAllowed" | "currentHealthy" | "desiredHealthy" | "expectedPods"
+  | "disruptionsAllowed"
+  | "currentHealthy"
+  | "desiredHealthy"
+  | "expectedPods"
+  | "cannotAllow"
 >;
 
 export interface Autoscaler {
@@ -402,9 +406,11 @@ export function budgetFinding(
   facts: BudgetCounts,
   t: T
 ): Finding | null {
+  // No status written yet: its counts are not counts, and nothing is said.
+  if (facts.cannotAllow === null) return null;
   if (facts.disruptionsAllowed > 0) return null;
 
-  if (cannotAllow(facts)) {
+  if (facts.cannotAllow) {
     return {
       tone: "warn",
       title: t("readings", "pdbCannotAllow", {
@@ -439,9 +445,14 @@ export function budgetFinding(
   };
 }
 
-/** With every pod it covers healthy, still none to spare: a drain waits on it for good. */
-export const cannotAllow = (facts: BudgetCounts) =>
-  facts.expectedPods > 0 && facts.desiredHealthy >= facts.expectedPods;
+/**
+ * With every pod it covers healthy, still none to spare: a drain waits on it
+ * for good. Only the budget's own page reads a raw object and asks this;
+ * every other reader takes `cannotAllow` from the backend's facts, and
+ * `src/contracts/budget-verdict-conformance.json` holds the two to one answer.
+ */
+export const cannotAllowOf = (desiredHealthy: number, expectedPods: number) =>
+  expectedPods > 0 && desiredHealthy >= expectedPods;
 
 // --- the moment a budget actually matters -------------------------------
 
@@ -474,6 +485,8 @@ function governingUnread(
 
 export interface DrainRefusals {
   blockers: DrainBlocker[];
+  /** Budgets no controller has written a status on: whether they allow an eviction is not known, and their counts are not counts. */
+  unknown: DrainBlocker[];
   /** Why the budgets are not known; with it, no blockers is not "none". */
   unread: string | null;
 }
@@ -491,14 +504,22 @@ export interface DrainRefusals {
 export function drainBlockers(read: GovernanceRead, t: T): DrainRefusals {
   const unread = governingUnread(read, "PodDisruptionBudget", t);
   const byBudget = new Map<string, DrainBlocker>();
+  const unknown = new Map<string, DrainBlocker>();
   for (const budget of read.data ? budgets(read.data) : []) {
-    if (budget.facts.disruptionsAllowed > 0) continue;
+    // No status yet: as budgetFinding says nothing of it, nor is it counted
+    // here; it is named as not known.
+    const into = budget.facts.cannotAllow === null ? unknown : byBudget;
+    if (into === byBudget && budget.facts.disruptionsAllowed > 0) continue;
     const key = `${budget.object.namespace}/${budget.object.name}`;
-    const seen = byBudget.get(key);
+    const seen = into.get(key);
     if (seen) seen.pods += 1;
-    else byBudget.set(key, { budget, pods: 1 });
+    else into.set(key, { budget, pods: 1 });
   }
-  return { blockers: [...byBudget.values()], unread };
+  return {
+    blockers: [...byBudget.values()],
+    unknown: [...unknown.values()],
+    unread,
+  };
 }
 
 // --- at the point of action ---------------------------------------------

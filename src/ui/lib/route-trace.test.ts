@@ -12,6 +12,8 @@ import {
   candidateListeners,
   servingSay,
   routeBackingOf,
+  topologyRead,
+  gatewayOfParent,
 } from "./route-trace";
 import type { DoorRead } from "./policy-door";
 import { translate } from "@/i18n";
@@ -249,6 +251,8 @@ const sources = (over: Partial<Parameters<typeof routeTraces>[1]> = {}) => ({
   gateways: [gateway("edge")],
   classes: [gatewayClass("envoy", true)],
   topologyKnown: true,
+  listenerSets: null,
+  listenerSetsSaid: null,
   backing: {
     services: [service("healthy")],
     published: [published("healthy", 1)],
@@ -267,6 +271,46 @@ const ids = (trace: { steps: { id: string }[] }) =>
  * "no controller answered" about a gateway the map, the pulse and the peek
  * all called programmed — one cluster, two answers.
  */
+describe("the Gateway a parentRef leads to", () => {
+  /**
+   * A GAMMA route's Service parent was resolved to a Gateway of the same
+   * name and namespace, and that Gateway's pulse was drawn on a route that
+   * never rides it. Fails if a parent that is not a Gateway or a set leads
+   * to a Gateway, or one that is does not.
+   */
+  it("leads nowhere from a Service named like a Gateway", () => {
+    const shared = gateway("shared");
+    const parent = (kind: string) => ({
+      kind,
+      name: "shared",
+      namespace: "gwtest",
+    });
+    expect(
+      gatewayOfParent([shared], parent("Service"), "shop")
+    ).toBeUndefined();
+    expect(gatewayOfParent([shared], parent("Gateway"), "shop")).toBe(shared);
+  });
+});
+
+describe("whether the verdict sources are current", () => {
+  /**
+   * A GatewayClass list that failed on its next read kept its last answer,
+   * and every Gateway and route was judged by classes perhaps deleted since.
+   * Fails if a list with an answer and a failure since counts as read, or
+   * classes the cluster does not serve hold the Gateways back.
+   */
+  it("counts a list whose last read failed as not read, whatever it held", () => {
+    const read = { data: [], error: null };
+    const failed = { data: [], error: new Error("forbidden") };
+    const never = { data: undefined, error: null };
+    expect(topologyRead(read, read, true)).toBe(true);
+    expect(topologyRead(read, failed, true)).toBe(false);
+    expect(topologyRead(failed, read, true)).toBe(false);
+    expect(topologyRead(read, never, true)).toBe(false);
+    expect(topologyRead(read, failed, false)).toBe(true);
+  });
+});
+
 describe("gatewayProgrammed", () => {
   /** The connections graph reads the same corpus, so the chain and the trace stop at the same Gateways. */
   it("reads a Gateway as the shared corpus says", () => {
@@ -1593,12 +1637,60 @@ describe("a route attached through a ListenerSet", () => {
   it("does not attach it to a Gateway that says it never claimed the set", () => {
     const traces = routeTraces(
       viaSet(),
-      sources({ gateways: [gateway("edge", { listenerSetsKnown: true })] }),
+      sources({
+        gateways: [gateway("edge", { listenerSetsKnown: true })],
+        listenerSets: [],
+      }),
       t
     );
 
     expect(traces).toHaveLength(1);
     expect(traces[0].steps[1].state).toBe("err");
+    expect(traces[0].steps[1].say).toBe(
+      "ListenerSet app-tls does not exist in gwtest"
+    );
+  });
+
+  /**
+   * A set that was there, whose Gateway was the one gone, read "Gateway
+   * app-tls does not exist". Fails if the trace does not name the set's
+   * Gateway as the missing one, or calls it missing while the Gateways or
+   * the sets are unread.
+   */
+  it("names the Gateway the set leads to as the missing one, and nothing missing it could not read", () => {
+    const set = {
+      name: "app-tls",
+      namespace: "gwtest",
+      gatewayName: "gone",
+      gatewayNamespace: "infra",
+      listeners: [],
+      conditions: [],
+      createdAt: null,
+    };
+    const step = (over: Parameters<typeof sources>[0]) =>
+      routeTraces(viaSet(), sources(over), t)[0];
+
+    const missing = step({ listenerSets: [set] });
+    expect(missing.steps[1].state).toBe("err");
+    expect(missing.steps[1].say).toBe(
+      "ListenerSet app-tls names Gateway gone, which does not exist in infra"
+    );
+    expect(missing.gateway).toMatchObject({ name: "gone", namespace: "infra" });
+
+    const setsUnread = step({
+      listenerSets: null,
+      listenerSetsSaid: "listenersets is forbidden",
+    });
+    expect(setsUnread.steps[1].state).toBe("blind");
+    expect(setsUnread.steps[1].detail?.body).toContain(
+      "listenersets is forbidden"
+    );
+
+    const gatewaysUnread = step({ listenerSets: [set], topologyKnown: false });
+    expect(gatewaysUnread.steps[1].state).toBe("blind");
+    expect(gatewaysUnread.steps[1].say).toBe(
+      "Gateway gone: cannot be read from here"
+    );
   });
 
   /**

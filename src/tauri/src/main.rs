@@ -178,6 +178,11 @@ fn main() {
                 }
             });
 
+            tauri::async_runtime::spawn(k8s_gui_lib::client::watch::run(
+                state.client_manager.clone(),
+                state.event_tx.clone(),
+            ));
+
             let way_out = quit::WayOut::of(&state);
             let handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
@@ -211,6 +216,7 @@ fn main() {
             commands::cluster::connection_attempt,
             commands::cluster::credential_renewal,
             commands::cluster::get_kubeconfig_source,
+            commands::cluster::cli_kubeconfig,
             commands::access::check_list_access,
             commands::access::check_access,
             commands::access::check_namespace_access,
@@ -258,6 +264,9 @@ fn main() {
             commands::pods::list_pod_rows,
             commands::pods::pod_rows_subscribed,
             commands::pods::stop_pod_rows,
+            commands::topology::open_topology,
+            commands::topology::topology_subscribed,
+            commands::topology::close_topology,
             commands::pods::get_pod,
             commands::pods::delete_pod,
             commands::pods::restart_pod,
@@ -328,6 +337,11 @@ fn main() {
             integrations::prometheus::probe_prometheus,
             integrations::prometheus::prometheus_query,
             integrations::prometheus::prometheus_query_range,
+            integrations::prometheus::by_workload::prometheus_by_workload,
+            integrations::prometheus::flows::prometheus_flows,
+            integrations::hubble::open_hubble_flows,
+            integrations::hubble::hubble_flows_subscribed,
+            integrations::hubble::close_hubble_flows,
             integrations::prometheus::prometheus_targets,
             integrations::prometheus::prometheus_rules,
             integrations::loki::get_loki_connection,
@@ -377,6 +391,12 @@ fn main() {
             commands::terminal::terminal_subscribed,
             commands::terminal::open_pod_shell,
             // Resource watch (replaces 2s polling for migrated lists)
+            commands::timeline::timeline_read,
+            commands::timeline::timeline_kept,
+            commands::timeline::timeline_hold,
+            commands::timeline::timeline_follow,
+            commands::timeline::timeline_set_keep,
+            commands::timeline::timeline_clear,
             commands::watch::subscribe_configmap_watch,
             commands::watch::subscribe_secret_watch,
             commands::watch::subscribe_service_watch,
@@ -496,6 +516,7 @@ fn main() {
             commands::gateway::delete_gateway_class,
             commands::gateway::list_gateways,
             commands::gateway::list_gateways_in,
+            commands::gateway::list_listener_sets,
             commands::gateway::get_gateway,
             commands::gateway::delete_gateway,
             commands::gateway::list_gateway_routes,
@@ -507,6 +528,10 @@ fn main() {
             commands::gateway::probe_tcp_connect,
             // Stats commands
             commands::overview::get_cluster_overview,
+            commands::audit::get_audit,
+            commands::audit::get_audit_of,
+            commands::audit::read_audit_again,
+            commands::cost::cost_basis,
             commands::overview::follow_cluster_overview,
             commands::overview::name_holder,
             // Metrics API
@@ -1053,17 +1078,20 @@ mod tests {
     /// touch only memory, or if one of these names a way to the disk.
     #[test]
     fn a_command_on_the_window_thread_touches_only_memory() {
-        const ON_THE_WINDOW_THREAD: [&str; 26] = [
+        const ON_THE_WINDOW_THREAD: [&str; 30] = [
             "cancel_auth_session",
             "cancel_node_drain",
             "cancel_resource_search",
+            "close_hubble_flows",
             "close_terminal",
+            "close_topology",
             "connection_attempt",
             "credential_renewal",
             "disconnect_cluster",
             "files_subscribed",
             "focus_cluster",
             "get_app_info",
+            "hubble_flows_subscribed",
             "list_port_forwards",
             "list_terminal_sessions",
             "log_stream_subscribed",
@@ -1079,6 +1107,7 @@ mod tests {
             "stop_pod_rows",
             "stop_port_forward",
             "terminal_subscribed",
+            "topology_subscribed",
             "unsubscribe_resource_watch",
         ];
         const WAYS_TO_THE_DISK: [&str; 12] = [

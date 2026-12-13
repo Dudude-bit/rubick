@@ -201,7 +201,7 @@ function KeysFolded({ row }: { row: ConnRow }) {
 
 function Row({ row }: { row: ConnRow }) {
   const t = useT();
-  const { existence, missing } = rowExistence(row, t);
+  const { existence, missing, optionalNote } = rowExistence(row, t);
   // One way stays on the name's line, as a name and what it is for. Several
   // become their own lines, because five clauses joined by commas is a
   // sentence nobody finishes.
@@ -229,11 +229,18 @@ function Row({ row }: { row: ConnRow }) {
             <span
               className={cn(
                 "text-caption",
-                missing ? "text-err" : "text-fg-fnt"
+                !missing
+                  ? "text-fg-fnt"
+                  : optionalNote
+                    ? "text-warn"
+                    : "text-err"
               )}
             >
               {existence}
             </span>
+          )}
+          {optionalNote && (
+            <span className="text-caption text-fg-mut">{optionalNote}</span>
           )}
         </span>
         {row.refused && (

@@ -1,4 +1,5 @@
 import { useMemo, type ReactNode } from "react";
+import { AskAgain } from "../../../-supplier/AskAgain";
 import { Link } from "@tanstack/react-router";
 import { useQuery } from "@tanstack/react-query";
 import { Activity, TriangleAlert } from "lucide-react";
@@ -109,7 +110,8 @@ export function NodeUtilisation({
         notes,
         fromPods,
         silent,
-        vendor: power.state === "absent" ? null : power.vendor,
+        vendor: "vendor" in power ? power.vendor : null,
+        // Still probing is a supplier we are waiting on, not none to connect.
         capable: power.state !== "absent",
         unread: !nodesKnown
           ? nodesReason
@@ -125,7 +127,7 @@ export function NodeUtilisation({
                   vendor: power.state === "ready" ? power.vendor : "",
                   reason: errorToShow(query.error),
                 })
-              : ready && query.isPending
+              : (ready && query.isPending) || power.state === "reading"
                 ? t("share", "stillReading")
                 : null,
         range,
@@ -149,6 +151,12 @@ export function NodeUtilisation({
         <Reading>{t("action", "reading")}</Reading>
         <TextSkeleton lines={6} />
       </div>
+    );
+  }
+
+  if (power.state === "reading") {
+    return (
+      <Reading className="px-1 py-6">{t("action", "reading")}</Reading>
     );
   }
 
@@ -202,7 +210,8 @@ export function NodeUtilisation({
           {t("empty", "vendorDidNotAnswer", {
             vendor: power.vendor,
             reason: power.reason,
-          })}
+          })}{" "}
+          <AskAgain power={power} />
         </Alert>
       )}
       {query.error && (

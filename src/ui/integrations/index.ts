@@ -80,6 +80,8 @@ import type {
   Connect,
   Gate,
   ConnectionDraft,
+  CostRange,
+  CostTrend,
   CrdView,
   EdgeConfig,
   Extension,
@@ -110,7 +112,12 @@ import type {
   VolumeFullness,
 } from "./registry";
 
-export { RANGE_WINDOW_MS, RelatedShort, USAGE_RANGES } from "./registry";
+export {
+  COST_RANGES,
+  RANGE_WINDOW_MS,
+  RelatedShort,
+  USAGE_RANGES,
+} from "./registry";
 export type {
   CapabilityKey,
   CapabilityState,
@@ -118,6 +125,8 @@ export type {
   ClusterProvider,
   Connect,
   ConnectionDraft,
+  CostRange,
+  CostTrend,
   CrdView,
   EdgeConfig,
   Extension,
@@ -251,7 +260,13 @@ export type ConnectionState =
   | { state: "reading" }
   | { state: "notConfigured" }
   | { state: "connected"; saved: SavedConnection; probe: ProbeResult }
-  | { state: "unreachable"; saved: SavedConnection; reason: string };
+  | {
+      state: "unreachable";
+      saved: SavedConnection;
+      reason: string;
+      /** Asked again and not answered yet. */
+      asking: boolean;
+    };
 
 /**
  * The saved address and the probe, for every tier-3 vendor.
@@ -317,6 +332,7 @@ function useConnections(): Map<string, ConnectionState> {
             state: "unreachable",
             saved: connection.data,
             reason: errorToShow(probe.error),
+            asking: probe.isFetching,
           },
         ];
       }
@@ -330,6 +346,7 @@ function useConnections(): Map<string, ConnectionState> {
               probe?.data?.ok === false
                 ? sayWords(probe.data.reason, t)
                 : t("empty", "noAnswer"),
+            asking: probe?.isFetching ?? false,
           },
         ];
       }
@@ -410,13 +427,33 @@ export function useClasslessTakers(): ClasslessTakers {
 export function useCapabilityState<K extends CapabilityKey>(
   key: K
 ): CapabilityState<K> {
+  const state = useCapabilityStateNow(key);
+  const context = useClusterStore((s) => s.currentContext);
+  const client = useQueryClient();
+  // Built afresh on every render; held by what it says, so a reader that
+  // derives a picture from it is not rebuilt on every render with it. And
+  // by whose it is: two clusters can say the same, and each one's "ask
+  // again" asks its own.
+  const said = JSON.stringify(state, (_, value: unknown) =>
+    typeof value === "function" ? (value.name ?? "fn") : value
+  );
+  // oxlint-disable-next-line react-hooks/exhaustive-deps
+  return useMemo(() => state, [said, context, client]);
+}
+
+function useCapabilityStateNow<K extends CapabilityKey>(
+  key: K
+): CapabilityState<K> {
   const { data } = useDetected();
   const connections = useConnections();
+  const client = useQueryClient();
+  const context = useClusterStore((state) => state.currentContext);
 
   const installed = new Set(
     (data ?? []).filter((entry) => entry.installed).map((entry) => entry.id)
   );
 
+  let reading = false;
   for (const vendor of VENDORS) {
     const implementation = vendor.provides?.[key];
     if (!implementation) continue;
@@ -437,13 +474,20 @@ export function useCapabilityState<K extends CapabilityKey>(
 
     const connection = connections.get(vendor.id);
     if (!connection || connection.state === "notConfigured") continue;
-    if (connection.state === "reading") continue;
+    if (connection.state === "reading") {
+      reading = true;
+      continue;
+    }
     if (connection.state === "unreachable") {
+      const probe = queryKeys.integrationProbe(vendor.id, context);
       return {
         state: "unreachable",
         vendor: vendor.name,
         endpoint: addressOf(connection.saved.url).shown,
         reason: connection.reason,
+        askAgain: () => void client.invalidateQueries({ queryKey: probe }),
+        asking: connection.asking,
+        settings: vendorLink(vendor.id, { tab: "connection" }),
       };
     }
     return {
@@ -455,7 +499,7 @@ export function useCapabilityState<K extends CapabilityKey>(
     };
   }
 
-  return { state: "absent" };
+  return reading ? { state: "reading" } : { state: "absent" };
 }
 
 /**

@@ -15,6 +15,7 @@ import {
   chainBlindSpots,
   trafficChains,
   type ChainHop,
+  type ConnRow,
   type HopTone,
 } from "./connections";
 
@@ -114,6 +115,9 @@ function stopSubject(stop: ChainStop) {
       return stop.route;
     case "gatewayMissing":
     case "gatewayNotProgrammed":
+    case "gatewayClassMissing":
+    case "gatewayClassUnclaimed":
+    case "gatewayClassUnread":
       return stop.gateway;
     case "selectsNothing":
     case "scaledToZero":
@@ -175,6 +179,15 @@ export function trafficOf(
   return paths;
 }
 
+function reportedExistence(row: ConnRow, t: T) {
+  const { existence, missing, optionalNote } = rowExistence(row, t);
+  return {
+    existence: optionalNote ? `${existence} · ${optionalNote}` : existence,
+    missing,
+    optional: optionalNote !== null,
+  };
+}
+
 /**
  * Traffic and connections from one read of the graph, with the page's own
  * sentence in both when the read failed or has not landed.
@@ -223,7 +236,7 @@ export function graphSections(
             ]
               .filter(Boolean)
               .join(" · "),
-            ...rowExistence(row, t),
+            ...reportedExistence(row, t),
           })),
         }))
     : [];

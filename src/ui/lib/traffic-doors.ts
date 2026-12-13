@@ -11,10 +11,17 @@
 
 import { pickListeners, type ListenerPick } from "@/lib/gateway-listeners";
 import { findGateway, HOSTLESS_PROTO } from "@/lib/route-trace";
+import { parentWords, stopParent } from "@/lib/parent-at";
 import type { T } from "@/i18n/useT";
 import type { RouteTls } from "@/lib/ingress-tls";
-import { doorDoubt, refusedStop, type DoorAsk } from "@/lib/policy-door";
+import {
+  doorPortOf,
+  doorReading,
+  isPolicyStop,
+  type DoorAsk,
+} from "@/lib/policy-door";
 import { publishedFor } from "@/lib/published";
+import { stopMood } from "@/lib/stop-mood";
 import type {
   ChainStop,
   GatewayInfo,
@@ -102,9 +109,13 @@ function brokenWord(stop: ChainStop, t: T): string | null {
     case "routeRefsUnresolved":
       return t("empty", "gwBrokenRefs");
     case "gatewayMissing":
-      return t("empty", "gwGatewayMissingWord");
+      return parentWords(stopParent(stop), t).word;
     case "gatewayNotProgrammed":
       return t("empty", "gwNotProgrammedWord");
+    case "gatewayClassMissing":
+      return t("empty", "gwClassMissingShort", { name: stop.class });
+    case "gatewayClassUnclaimed":
+      return t("empty", "gwClassUnclaimedShort", { name: stop.class });
     default:
       return null;
   }
@@ -128,7 +139,12 @@ export function trafficDoors(
   // Refs failures carry no gateway and apply to every door of the route.
   const brokenPerGateway = new Map<string, string>();
   const brokenPerRoute = new Map<string, string>();
+  // The (route, gateway) pairs a stop says could not be judged: a class
+  // nobody could read leaves the door unknown, never checked and fine.
+  const unjudged = new Set<string>();
   for (const stop of conns.stops) {
+    if (stopMood(stop) === "unchecked" && "route" in stop && "gateway" in stop)
+      unjudged.add(`${key(stop.route)}@${key(stop.gateway)}`);
     const word = brokenWord(stop, t);
     if (!word || !("route" in stop)) continue;
     if ("gateway" in stop) {
@@ -178,14 +194,32 @@ export function trafficDoors(
     service: ObjectRef,
     port: string | null
   ) => {
-    if (!door || !controller) return { shut: null, doubt: null };
-    const read = door.ask(controller);
+    if (!door) return { shut: null, doubt: null, unsure: false };
     const published = publishedFor(conns, service);
-    const shut = refusedStop(published, port, read);
-    return {
-      shut,
-      doubt: shut ? null : doorDoubt(published, port, read, controller),
-    };
+    // Refused to every client, as the Service's own stop says: the verdict
+    // below leaves a stop already said to its sayer.
+    const stop = published?.stop;
+    if (isPolicyStop(stop)) {
+      const guard = published?.door;
+      const ports =
+        guard?.state === "overlaid"
+          ? guard.alone.ports
+          : guard?.state === "guarded"
+            ? guard.ports
+            : null;
+      // A port the Service does not publish is not one its policies refuse.
+      if (port !== null && ports && !doorPortOf(ports, port))
+        return { shut: null, doubt: null, unsure: true };
+      return { shut: stop, doubt: null, unsure: false };
+    }
+    // Its slices, Endpoints and pods all unread: the policies over the
+    // pods were never put to the door.
+    if (!published) return { shut: null, doubt: null, unsure: true };
+    // Asked about the policies, with no controller to ask them for: its
+    // class unread, or not one the list holds. Nothing settled the door.
+    if (!controller) return { shut: null, doubt: null, unsure: true };
+    // Unsure is not judged, with or without policies or words to name.
+    return doorReading(published, port, door.ask(controller), controller);
   };
 
   const entries = new Map<string, TrafficEntry>();
@@ -237,7 +271,7 @@ export function trafficDoors(
             ? t("empty", "gwDoorGatewayClass", { name: className })
             : "Gateway"
         );
-        const { shut, doubt } = doorAt(
+        const { shut, unsure } = doorAt(
           className ? door?.ask.classController?.(className) : null,
           edge.to,
           edge.relation.port
@@ -250,14 +284,20 @@ export function trafficDoors(
             : shut
               ? t("empty", "stopPolicyShutUnder")
               : null);
-        const note = doubt && !broken ? t("empty", "doorNotChecked") : null;
+        const note = unsure && !broken ? t("empty", "doorNotChecked") : null;
+        // Judged only where the Gateway, its class and the NetworkPolicies
+        // over the backend were all read.
+        const checked =
+          gateway.existence !== "notChecked" &&
+          !unjudged.has(`${key(edge.from)}@${key(gateway)}`) &&
+          !unsure;
         if (edge.relation.hostnames.length > 0) {
           for (const host of edge.relation.hostnames) {
             entry.doors.push({
               host,
               copy: host,
               broken,
-              checked: true,
+              checked,
               route: doorRef(edge.from),
               note,
             });
@@ -284,7 +324,7 @@ export function trafficDoors(
             // alone dials nothing.
             copy: listener && address ? `${address}:${listener.port}` : null,
             broken,
-            checked: true,
+            checked,
             route: doorRef(edge.from),
             note,
           });

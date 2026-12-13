@@ -58,6 +58,14 @@ import type {
   StyledSegment,
 } from "@/generated/types";
 import type { AppLink } from "@/lib/links";
+import type { CostReading, Prices } from "@/lib/cost";
+import type {
+  FlowSource,
+  FlowWindow,
+  LiveListener,
+  TrafficReading,
+} from "@/lib/traffic";
+import type { WorkloadFold, WorkloadKey } from "@/generated/types";
 import type { UsageSample } from "@/lib/usage-history";
 import type {
   Delivery,
@@ -67,6 +75,7 @@ import type {
 } from "./gitops";
 import type { CrdColumn } from "./kit";
 import type { InClusterHint } from "./forwarded";
+import type { Named } from "@/lib/named";
 
 /**
  * The windows a history capability can be asked for.
@@ -171,9 +180,9 @@ export interface NodeUsageSeries {
  * supplier uses, which may be the short form of the cluster's.
  */
 export interface NodeUsageWindow {
-  nodes: Record<string, NodeUsageSeries>;
+  nodes: Named<NodeUsageSeries>;
   /** When each node's newest sample landed, in epoch ms; absent for a node with none. */
-  newestAt: Record<string, number>;
+  newestAt: Named<number>;
   /**
    * Whether `newestAt` is an answer. `false` says the staleness probe itself
    * failed, so a node missing from it is a node we could not ask about —
@@ -265,6 +274,16 @@ export interface LogHistory {
    * page, which is the only one anything fetches on its own.
    */
   before?: string;
+}
+
+/** The ranges a cost trend is drawn over. */
+export const COST_RANGES = ["6h", "24h", "7d"] as const;
+export type CostRange = (typeof COST_RANGES)[number];
+
+/** Cost per hour over a range; a bucket with no samples is `null`, a gap. */
+export interface CostTrend {
+  points: readonly DeclaredPoint[];
+  stepSeconds: number;
 }
 
 /** Bytes in and out, over the same window and buckets as {@link UsageWindow}. */
@@ -566,6 +585,42 @@ export interface Capabilities {
   }) => Promise<UsageWindow>;
   "usage.nodes": (input: { range: UsageRange }) => Promise<NodeUsageWindow>;
   /**
+   * What the cluster costs, from a supplier that prices it: OpenCost's or
+   * Kubecost's series. `null` where the supplier answered and holds none
+   * of them, which is its own sentence and not a failure: the page offers
+   * entered prices then. Absent, the page estimates from entered prices or
+   * says how to get either.
+   *
+   * `keys` are `cost_basis`'s rows, and the per-workload answer is for
+   * exactly them, positionally. `nodes: false` leaves out the node
+   * breakdown, for a detail page that needs only the cluster's total.
+   */
+  "cost.now": (input: {
+    namespaces: string[] | null;
+    keys: WorkloadKey[];
+    nodes: boolean;
+  }) => Promise<CostReading | null>;
+  /**
+   * Cost per hour over a range: the supplier's prices, or with `prices` an
+   * estimate from what the cluster held then.
+   */
+  "cost.history": (input: {
+    namespaces: string[] | null;
+    range: CostRange;
+    prices: Prices | null;
+  }) => Promise<CostTrend>;
+  /**
+   * Every workload's use over `EFFICIENCY_WINDOW`, average and peak, in
+   * `USAGE_QUERIES` order and positionally on `keys`. Apart from cost on
+   * purpose: a day of subqueries over every pod can be slow, and the cost
+   * numbers must not wait for it.
+   */
+  "usage.workloads": (input: {
+    namespaces: string[] | null;
+    keys: WorkloadKey[];
+  }) => Promise<WorkloadFold>;
+
+  /**
    * The lines a pod wrote before it stopped existing.
    *
    * No amount of client-side buffering closes this: `--previous` reaches one
@@ -610,6 +665,34 @@ export interface Capabilities {
     scope: UsageScope;
     range: UsageRange;
   }) => Promise<TrafficWindow>;
+  /**
+   * Who talks to whom: flows between workloads from series that name both
+   * ends. `sources` says which sources the supplier holds series for, and is
+   * cheap and cached by the caller; `read` asks only the present ones.
+   *
+   * Absent, the Traffic page names what could supply it and stops; the
+   * workload block is not drawn. A failed read throws, so "no flows" is
+   * never said over a query that did not answer.
+   */
+  /**
+   * Flows as they happen, from the cluster's own observer rather than from
+   * a store of metrics. `open` starts one stream for the scope and returns
+   * how to stop it; the listener hears batches until exactly one end.
+   *
+   * Absent, the Traffic page reads only the windowed source.
+   */
+  "traffic.live": {
+    open: (scope: string[] | null, listener: LiveListener) => () => void;
+  };
+  "traffic.flows": {
+    sources: () => Promise<FlowSource[]>;
+    read: (input: {
+      scope: string[] | null;
+      window: FlowWindow;
+      subject: WorkloadKey | null;
+      sources: readonly FlowSource[];
+    }) => Promise<TrafficReading>;
+  };
   /**
    * What a cloud's own object configures about the way into this Service.
    *
@@ -809,7 +892,28 @@ export type CapabilityKey = keyof Capabilities;
  */
 export type CapabilityState<K extends CapabilityKey> =
   | { state: "absent" }
-  | { state: "unreachable"; vendor: string; endpoint: string; reason: string }
+  /**
+   * A supplier is configured and its probe has not answered yet. Not
+   * "absent": a surface that offers to connect one here is offering what
+   * the reader already did.
+   */
+  | { state: "reading" }
+  | {
+      state: "unreachable";
+      vendor: string;
+      endpoint: string;
+      reason: string;
+      /**
+       * Probes the supplier again. Its answer is cached and never retried
+       * behind the reader's back, so a sentence saying it did not answer
+       * goes on saying so after it is back unless somebody asks.
+       */
+      askAgain: () => void;
+      /** A probe asked again has not answered yet. */
+      asking: boolean;
+      /** The supplier's own Connection tab, where its address is set. */
+      settings: AppLink;
+    }
   | {
       state: "ready";
       vendor: string;

@@ -111,204 +111,662 @@ export interface ServicePortInfo {
   protocol: string;
 }
 
-export interface LokiPage {
-  lines: LokiLine[];
-  streams: number;
-  truncated: boolean;
-  limit: number;
-}
-
-export interface LokiLine {
-  ts: string;
-  line: LogLine;
-}
-
-export interface LokiProbe {
-  ok: boolean;
-  at: number;
-  latencyMs: number;
-  reason?: string;
-  noAddress: boolean;
-  version?: string;
-  retention?: string;
-  labels: string[];
-}
-
-export interface LokiConnection {
-  url: string;
-  authType: string;
-  hasToken: boolean;
-  insecureTls: boolean;
-}
-
-export interface AlertRule {
-  group: string;
-  file: string;
+export interface MadePod {
   name: string;
-  state: string;
-  health: string;
-  lastError: string;
-  query: string;
-  durationSeconds: number;
-  lastEvaluation: string | null;
-  labels: Record<string, string>;
-  annotations: Record<string, string>;
-  alerts: AlertInstance[];
+  deleted: boolean;
 }
 
-export interface AlertInstance {
-  state: string;
-  activeAt: string | null;
-  value: string;
-  labels: Record<string, string>;
-  annotations: Record<string, string>;
-}
-
-export interface ScrapeTarget {
-  scrapePool: string;
-  scrapeUrl: string;
-  health: string;
-  lastError: string;
-  lastScrape: string | null;
-  labels: Record<string, string>;
-}
-
-export interface PromSeries {
-  labels: Record<string, string>;
-  points: PromPoint[];
-}
-
-export interface PromPoint {
-  t: number;
-  v: number | null;
-}
-
-export interface PrometheusProbe {
-  ok: boolean;
-  at: number;
-  latencyMs: number;
-  reason?: string;
-  noAddress: boolean;
-  version?: string;
-}
-
-export interface PrometheusConnection {
-  url: string;
-  authType: string;
-  hasToken: boolean;
-  insecureTls: boolean;
-}
-
-export interface DetectedExtension {
-  id: string;
-  installed: boolean | null;
-  version: string | null;
-}
-
-export interface IssuanceStory {
-  certificate: string;
+export interface DebugResult {
+  podName: string;
+  containerName: string;
   namespace: string;
-  issuer: string;
-  issuerKind: string;
-  dnsNames: string[];
-  renewalTime: string | null;
-  inFlight: boolean;
-  failure: string | null;
-  stalled: Stalled | null;
-  since: string | null;
-  attempts: number | null;
-  steps: IssuanceStep[];
+  isNewPod: boolean;
+  seesRootOf: string | null;
 }
 
-export interface IssuanceStep {
-  kind: string;
+export interface DebugOperation {
+  id: string;
+  operationType: DebugOperationType;
+  podName: string;
+  containerName: string;
+  namespace: string;
+  createdAt: number;
+  timeoutSeconds: number;
+}
+
+export interface DebugConfig {
+  image: string;
+  targetContainer: string | null;
+  command: string[] | null;
+  shareProcesses: boolean;
+  traceProcesses: boolean;
+  timeoutSeconds: number | null;
+}
+
+export interface UnreachedNode {
   name: string;
   state: string;
-  note: StepNote | null;
-  failed: boolean;
+  message: string;
 }
 
-export interface ClusterPreferences {
-  lastContext?: string;
-  namespaces: Record<string, string>;
-  scopes: Record<string, string[]>;
+export interface RelayAt {
+  namespace: string;
+  service: string;
+  pod: string;
+  tls: boolean;
 }
 
-export interface UpdaterConfig {
-  autoCheckEnabled: boolean;
+export interface LivePair {
+  from: FlowEnd;
+  to: FlowEnd;
+  forwarded: number;
+  dropped: number;
+  drops: LiveDrop[];
+  requests: number | null;
+  errors: number | null;
+  p50: number | null;
+  p95: number | null;
+  p99: number | null;
+  protocols: string[];
 }
 
-export interface RecentItem {
-  name: string;
-  namespace?: string;
+export interface LiveDrop {
+  reason: string;
+  rate: number;
+  policies: PolicyRef[];
+  l7: boolean;
+}
+
+export interface PolicyRef {
+  group: string;
   kind: string;
-  context?: string;
-  crd?: string;
-  timestamp: number;
+  namespace: string | null;
+  name: string;
 }
 
-export interface YamlHistoryEntryDto {
-  timestamp: number;
-  content: string;
-  label?: string;
+export interface LiveKey {
+  from: FlowEnd;
+  to: FlowEnd;
 }
 
-export interface ThemeConfig {
-  theme: string;
-  accentColor: string;
-  fontSize: number;
-  compact: boolean;
+export interface MapKindState {
+  kind: string;
+  reading: MapKindReading;
 }
 
-export interface AppInfo {
+export interface NamespaceRead {
+  namespace: string;
+  counts: MapKindCount[];
+  notLookedAt: UnexploredKind[];
+}
+
+export interface UnexploredKind {
+  kind: string;
+  why: Unread;
+}
+
+export interface MapKindCount {
+  kind: string;
+  count: number | null;
+  used: number | null;
+}
+
+export interface TopologyEdge {
+  id: string;
+  from: string;
+  to: string;
+  relations: Relation[];
+}
+
+export interface TopologyNode {
+  id: string;
+  ref: ObjectRef;
+  home: string | null;
+  verdict: NodeVerdict;
+  app: string | null;
+  pods: PodTally | null;
+  cover: PolicyCover | null;
+  labels: Record<string, string>;
+  annotations: Record<string, string>;
+}
+
+export interface PodTally {
+  total: number;
+  ready: number;
+}
+
+export interface PodStatusTally {
+  status: string;
+  total: number;
+  ready: number;
+}
+
+export interface RefusedClient {
+  name: string;
+  namespaces: string[];
+}
+
+export interface SharedCause {
+  cause: PodCause;
+  pods: number;
+  of: number;
+}
+
+export interface EndedRun {
+  code: number;
+  signal: number | null;
+  reason: string | null;
+  started: string | null;
+  ended: string | null;
+  previous: boolean;
+  said: string | null;
+  log: Evidence;
+  limit: string | null;
+}
+
+export interface NearMiss {
+  pods: ObjectRef[];
+  carries: string;
+  lacks: string;
+}
+
+export interface UnreadNamespace {
+  namespace: string;
+  code: string;
+  message: string;
+}
+
+export interface PodRow {
+  name: string;
+  namespace: string;
+  uid: string;
+  status: PodRowStatus;
+  nodeName: string | null;
+  podIp: string | null;
+  containers: RowContainer[];
+  initContainers: RowContainer[];
+  labels: Record<string, string>;
+  createdAt: string | null;
+  restartCount: number;
+  lastRestartAt: string | null;
+  cpuRequests: string | null;
+  cpuLimits: string | null;
+  memoryRequests: string | null;
+  memoryLimits: string | null;
+  start: PodStart;
+  workload: PodWorkload | null;
+}
+
+export interface PodWorkload {
+  kind: string;
+  name: string;
+}
+
+export interface RowContainer {
+  name: string;
+  ready: boolean;
+  started: boolean;
+  phase: ContainerPhase;
+  state: ContainerState;
+}
+
+export interface TerminationInfo {
+  exitCode: number;
+  signal: number | null;
+  reason: string | null;
+  message: string | null;
+  startedAt: string | null;
+  finishedAt: string | null;
+}
+
+export interface PodRowStatus {
+  phase: string;
+  display: string;
+  ready: boolean;
+  kubectlStatus?: string;
+  loopingUntil?: string;
+  exitUnreported: boolean;
+  restartingUntil?: string;
+  rejected?: string;
+  cause?: PodCause;
+  gone?: PodGone;
+}
+
+export interface FileEntry {
+  name: string;
+  kind: FileKind;
+  mode: string;
+  size: number;
+  modified: number | null;
+  owner: string;
+  group: string;
+  target: string | null;
+}
+
+export interface DrainReport {
+  evicted: number;
+  alreadyGone: number;
+  leaving: number;
+  daemonsetPodsLeft: number;
+  staticPodsLeft: number;
+  refused: RefusedPod[];
+}
+
+export interface RefusedPod {
+  namespace: string;
+  name: string;
+  refusal: DrainRefusal;
+  message: string | null;
+}
+
+export interface UnreadKind {
+  kind: string;
+  group: string;
+  plural: string;
+  reason: SearchFailureKind;
+  message: string;
+  namespaces: string[];
+}
+
+export interface SearchedKind {
+  kind: string;
+  group: string;
+  plural: string;
+}
+
+export interface SearchHit {
+  context: string;
+  kind: string;
+  group: string;
+  plural: string;
+  name: string;
+  namespace: string | null;
+}
+
+export interface WatchChange {
+  op: WatchOp;
+  resource: RawJson | null;
+}
+
+export interface LogLineEvent {
+  message: string;
+  timestamp: string | null;
+  level: LogLevel | null;
+  format: LogFormat;
+  fields: Record<string, string> | null;
+  raw: string;
+  segments?: StyledSegment[];
+}
+
+export interface StyledSegment {
+  text: string;
+  style?: TextStyle;
+}
+
+export interface TextStyle {
+  fg?: AnsiColor;
+  bg?: AnsiColor;
+  bold: boolean;
+  dim: boolean;
+  italic: boolean;
+  underline: boolean;
+  inverse: boolean;
+  strike: boolean;
+}
+
+export interface LogLine {
+  timestamp: string | null;
+  message: string;
+  level: LogLevel | null;
+  format: LogFormat;
+  fields: Record<string, string> | null;
+  raw: string;
+  segments?: StyledSegment[];
+  pod: string;
+  container: string;
+  namespace: string;
+}
+
+export interface StreamLogConfig {
+  podName: string;
+  namespace: string | null;
+  container: string | null;
+  follow: boolean;
+  tailLines: number | null;
+  sinceSeconds: number | null;
+  sinceTime: string | null;
+  timestamps: boolean;
+  previous: boolean;
+  intake: QueryTerm[];
+}
+
+export interface KubeconfigSource {
+  candidates: KubeconfigCandidate[];
+  kubeconfig_env: string | null;
+  counts: KubeconfigCounts | null;
+  error: string | null;
+}
+
+export interface KubeconfigCounts {
+  contexts: number;
+  clusters: number;
+  users: number;
+}
+
+export interface KubeconfigCandidate {
+  path: string;
+  exists: boolean;
+  origin: string;
+  contexts: string[];
+}
+
+export interface ConnectAttempt {
+  context: string;
+  at: string;
+  direct: PathOutcome;
+  proxy: ProxyOutcome;
+}
+
+export interface ClusterInfo {
+  context: string;
+  server_version: string;
+  platform: string;
+  git_version: string;
+  credentials_expire_at: string | null;
+  connected_through: ConnectionPath;
+}
+
+export interface ContextInfo {
+  name: string;
+  cluster: string;
+  user: string;
+  namespace: string | null;
+  is_current: boolean;
+  server: string | null;
+  exec_command: string | null;
+  auth: ContextAuth;
+}
+
+export interface HelmInstallOptions {
+  releaseName: string;
+  chart: string;
+  namespace: string;
+  version: string | null;
+  values: string | null;
+  createNamespace: boolean;
+  wait: boolean;
+  timeout: string | null;
+}
+
+export interface HelmChartSearchResult {
+  name: string;
   version: string;
+  appVersion: string;
+  description: string;
+}
+
+export interface HelmRepository {
   name: string;
-  tauriVersion: string;
-  os: string;
+  url: string;
 }
 
-export interface CliPathsConfig {
-  helmPath?: string;
-  kubectlPath?: string;
+export interface HelmRevision {
+  revision: number;
+  updated: string;
+  status: string;
+  chart: string;
+  appVersion: string | null;
+  description: string | null;
+  unreadable: string | null;
 }
 
-export interface ContextBinding {
-  gcpProfile?: string;
-  azureProfile?: string;
-}
-
-export interface ContextBindingInfo {
-  contextName: string;
-  gcpProfile: string | null;
-  azureProfile: string | null;
-}
-
-export interface AzureProfile {
-  description?: string;
-  azPath?: string;
-  kubeloginPath?: string;
-  defaultSubscription?: string;
-  tenantId?: string;
-  useCliFallback: boolean;
-  preferNativeAuth: boolean;
-}
-
-export interface AzureProfileInfo {
+export interface HelmReleaseDetail {
   name: string;
-  profile: AzureProfile;
+  namespace: string;
+  revision: number;
+  status: string;
+  chart: string;
+  chartVersion: string;
+  appVersion: string | null;
+  firstDeployed: string | null;
+  lastDeployed: string | null;
+  description: string | null;
+  values: unknown;
+  manifest: string;
+  notes: string | null;
+  withheld: ReleaseWithheld;
 }
 
-export interface GcpProfile {
-  description?: string;
-  serviceAccountKeyPath?: string;
-  gcloudPath?: string;
-  defaultProject?: string;
-  preferNativeAuth: boolean;
+export interface ReleaseWithheld {
+  values: string[];
+  manifest: WithheldDocument[];
+  notes: boolean;
 }
 
-export interface GcpProfileInfo {
+export interface WithheldDocument {
+  position: number;
+  source: string | null;
+  kind: string | null;
+  name: string | null;
+  what: WithheldPart;
+}
+
+export interface HelmRelease {
   name: string;
-  profile: GcpProfile;
+  namespace: string;
+  revision: number;
+  status: string;
+  chart: string;
+  appVersion: string | null;
+  updated: string;
+  source: string;
+  suspended: boolean | null;
+  sourceRef: string | null;
+  unreadable: string | null;
+}
+
+export interface ClusterOverview {
+  problems: ClusterProblem[];
+  problemsTruncated: number;
+  unconfirmed: ClusterProblem[];
+  scheduler: SchedulerPressure;
+  nodes: NodeSummary[];
+  nodesKnown: boolean;
+  nodePodsUnread: OverviewUnread | null;
+  warnings: WarningGroup[];
+  warningsShort: EventsShort[];
+  namespaces: NamespaceLoad[];
+  counts: ResourceCounts;
+  podsUnlisted: ReasonCount[];
+  pods: Census<PodComposition> | null;
+  podsWarned: string[];
+  jobs: Census<JobCount[]> | null;
+  deployments: Census<RolloutCount[]> | null;
+  metricsAvailable: boolean;
+  servedFrom: OverviewSource;
+  nextChangeAt: string | null;
+  unread: OverviewUnread[];
+  countsPartial: PartialCount[];
+}
+
+export interface PartialCount {
+  count: CountKind;
+  counted: number;
+  countedIn: string[];
+  refusedIn: string[];
+  unreadIn: string[];
+}
+
+export interface RolloutCount {
+  reason: string;
+  count: number;
+  podsUnread: boolean;
+  troubled: number;
+}
+
+export interface JobCount {
+  reason: string;
+  count: number;
+  eventsUnread: boolean;
+}
+
+export interface PodComposition {
+  running: number;
+  pending: number;
+  succeeded: number;
+  failed: number;
+  unknown: number;
+  crashLooping: number;
+  notReady: number;
+  ready: number;
+  terminating: number;
+  stuck: ReasonCount[];
+  starting: number;
+  troubled: number;
+}
+
+export interface Census<T> {
+  read: T;
+  complete: boolean;
+}
+
+export interface ReasonCount {
+  reason: string;
+  count: number;
+}
+
+export interface ResourceCounts {
+  pods: number | null;
+  deployments: number | null;
+  statefulSets: number | null;
+  daemonSets: number | null;
+  jobs: number | null;
+  cronJobs: number | null;
+  nodes: number | null;
+  namespaces: number | null;
+  services: number | null;
+  ingresses: number | null;
+  configMaps: number | null;
+  secrets: number | null;
+  endpoints: number | null;
+  persistentVolumeClaims: number | null;
+  serviceAccounts: number | null;
+  networkPolicies: number | null;
+  events: number | null;
+}
+
+export interface NamespaceLoad {
+  name: string;
+  podCount: number | null;
+  problemCount: number;
+}
+
+export interface WarningGroup {
+  reason: string;
+  count: number;
+  older: OlderTally | null;
+  lastSeen: string | null;
+  sample: string | null;
+  objectKind: string | null;
+  objectApiVersion?: string;
+  objectName: string | null;
+  namespace: string | null;
+  incarnation: Incarnation;
+  uid: string | null;
+}
+
+export interface OlderTally {
+  count: number;
+  since: string;
+}
+
+export interface OverviewUnread {
+  kind: string;
+  namespace: string | null;
+  code: string;
+  message: string;
+}
+
+export interface NodeSummary {
+  name: string;
+  ready: boolean;
+  schedulable: boolean;
+  roles: string[];
+  podCount: number | null;
+  podCapacity: number | null;
+  cpu: ResourcePressure;
+  memory: ResourcePressure;
+}
+
+export interface ResourcePressure {
+  requested: number;
+  allocatable: number;
+  usage: number | null;
+}
+
+export interface SchedulerPressure {
+  cpu: ResourcePressure;
+  memory: ResourcePressure;
+}
+
+export interface ClusterProblem {
+  severity: ProblemSeverity;
+  kind: string;
+  name: string;
+  namespace: string | null;
+  reason: string;
+  detail: ProblemDetail | null;
+  since: string | null;
+  restarts: number | null;
+  foldedPods: number | null;
+  replaced: boolean;
+  workload?: PodWorkload;
+  node?: string;
+}
+
+export interface ProbeFailure {
+  container: string;
+  probe: ProbeKind;
+  restarts: number;
+  said: string;
+  since: string | null;
+}
+
+export interface ContainerRestarts {
+  container: string;
+  n: number;
+}
+
+export interface SecretInfo {
+  name: string;
+  namespace: string;
+  uid: string;
+  type: string;
+  dataKeys: string[];
+  labels: Record<string, string>;
+  annotations: Record<string, string>;
+  createdAt: string | null;
+}
+
+export interface ConfigData {
+  values: Record<string, string>;
+  withheld: Record<string, Withheld>;
+  binary: Record<string, BinaryValue>;
+}
+
+export interface BinaryValue {
+  bytes: number;
+  base64: string;
+}
+
+export interface ConfigMapInfo {
+  name: string;
+  namespace: string;
+  uid: string;
+  dataKeys: string[];
+  labels: Record<string, string>;
+  annotations: Record<string, string>;
+  createdAt: string | null;
 }
 
 export interface EndpointsInfo {
@@ -375,13 +833,6 @@ export interface ServiceHealthInputs {
   unread: OverviewUnread[];
 }
 
-export interface OverviewUnread {
-  kind: string;
-  namespace: string | null;
-  code: string;
-  message: string;
-}
-
 export interface ServiceHealthGroup {
   names: string[];
   type: string;
@@ -424,35 +875,6 @@ export interface PolicyPeer {
 export interface PolicyIpBlock {
   cidr: string;
   except: string[];
-}
-
-export interface RefusedClient {
-  name: string;
-  namespaces: string[];
-}
-
-export interface SharedCause {
-  cause: PodCause;
-  pods: number;
-  of: number;
-}
-
-export interface EndedRun {
-  code: number;
-  signal: number | null;
-  reason: string | null;
-  started: string | null;
-  ended: string | null;
-  previous: boolean;
-  said: string | null;
-  log: Evidence;
-  limit: string | null;
-}
-
-export interface NearMiss {
-  pods: ObjectRef[];
-  carries: string;
-  lacks: string;
 }
 
 export interface ServiceBacking {
@@ -557,26 +979,188 @@ export interface IngressInfo {
   createdAt: string | null;
 }
 
-export interface ServiceInfo {
+export interface DeploymentPods {
+  uid: string;
+  pods: PodInfo[];
+}
+
+export interface DeploymentInfo {
   name: string;
   namespace: string;
   uid: string;
-  type: string;
-  sessionAffinity: string;
-  clusterIp: string | null;
-  externalName: string | null;
-  externalIps: string[];
-  loadBalancerIps: string[];
-  ports: ServicePortInfo[];
-  selector: Record<string, string>;
+  replicas: ReplicaInfo;
+  rollout: Rollout;
+  rolloutPlan: RolloutPlan;
+  podsRefused: string | null;
+  strategy: string | null;
+  containers: DeploymentContainerInfo[];
+  initContainers: DeploymentContainerInfo[];
+  serviceAccountName: string | null;
+  podResources: DeploymentContainerResources;
+  replica: ReplicaReservation;
+  labels: Record<string, string>;
+  annotations: Record<string, string>;
+  templateAnnotations: Record<string, string>;
+  generation: number | null;
+  observedGeneration: number | null;
+  createdAt: string | null;
+  conditions: ConditionInfo[];
+  ownerReferences: OwnerReference[];
+}
+
+export interface OwnerReference {
+  api_version: string;
+  kind: string;
+  name: string;
+  uid: string;
+  controller?: boolean;
+  block_owner_deletion?: boolean;
+}
+
+export interface ReplicaReservation {
+  cpuRequests: number | null;
+  cpuLimits: number | null;
+  memoryRequests: number | null;
+  memoryLimits: number | null;
+  known: boolean;
+}
+
+export interface DeploymentContainerResources {
+  requests: Record<string, string>;
+  limits: Record<string, string>;
+}
+
+export interface DeploymentContainerInfo {
+  name: string;
+  image: string;
+  phase: ContainerPhase;
+  ports: number[];
+  resources: DeploymentContainerResources;
+  env: EnvVarInfo[];
+  envFrom: EnvFromInfo[];
+  command: string[];
+  args: string[];
+  probes: ContainerProbes;
+}
+
+export interface ContainerProbes {
+  readiness: ProbeInfo | null;
+  liveness: ProbeInfo | null;
+  startup: ProbeInfo | null;
+}
+
+export interface ProbeInfo {
+  handler: ProbeHandler;
+  initialDelaySeconds: number;
+  periodSeconds: number;
+  timeoutSeconds: number;
+  successThreshold: number;
+  failureThreshold: number;
+}
+
+export interface EnvFromInfo {
+  prefix: string | null;
+  configMapRef: string | null;
+  secretRef: string | null;
+  optional: boolean | null;
+}
+
+export interface EnvVarInfo {
+  name: string;
+  value: string | null;
+  valueFrom: EnvVarSourceInfo | null;
+}
+
+export interface EnvVarSourceInfo {
+  sourceType: EnvVarSourceType;
+  name: string | null;
+  key: string | null;
+  fieldPath: string | null;
+  resource: string | null;
+  optional: boolean | null;
+}
+
+export interface ReplicaInfo {
+  desired: number;
+  ready: number;
+  available: number;
+  updated: number;
+}
+
+export interface SearchHandle {
+  searchId: string;
+  targets: SearchTarget[];
+}
+
+export interface SearchTarget {
+  context: string;
+  status: SearchContextStatus;
+  reason: SearchFailureKind | null;
+  message: string | null;
+}
+
+export interface SearchRequest {
+  query: string;
+  contexts: string[];
+  allContexts: boolean;
+  scope?: string[];
+  kinds?: string[];
+  session?: string;
+  everything: boolean;
+  connect: boolean;
+  limitPerContext?: number;
+}
+
+export interface PersistentVolumeClaimInfo {
+  name: string;
+  namespace: string;
+  uid: string;
+  status: string | null;
+  volume: string | null;
+  capacity: string | null;
+  accessModes: string[];
+  storageClass: string | null;
   labels: Record<string, string>;
   annotations: Record<string, string>;
   createdAt: string | null;
 }
 
-export type ServiceFilters = {
-  serviceType: string | null;
-} & ResourceFilters;
+export interface StorageClassInfo {
+  name: string;
+  uid: string;
+  provisioner: string;
+  reclaimPolicy: string;
+  volumeBindingMode: string;
+  allowVolumeExpansion: boolean;
+  isDefault: boolean;
+  parameters: Record<string, string>;
+  labels: Record<string, string>;
+  annotations: Record<string, string>;
+  createdAt: string | null;
+}
+
+export interface PersistentVolumeInfo {
+  name: string;
+  uid: string;
+  capacity: string | null;
+  accessModes: string[];
+  reclaimPolicy: string | null;
+  status: string | null;
+  claim: string | null;
+  storageClass: string;
+  reason: string | null;
+  labels: Record<string, string>;
+  annotations: Record<string, string>;
+  createdAt: string | null;
+}
+
+export interface NamespaceInfo {
+  name: string;
+  uid: string;
+  status: string;
+  labels: Record<string, string>;
+  createdAt: string | null;
+}
 
 export interface DrainHandle {
   drainId: string;
@@ -655,26 +1239,110 @@ export interface ResourceBudget {
   extended: boolean;
 }
 
-export interface PerfSnapshot {
-  recording: boolean;
-  eventsEmitted: number;
-  eventBytes: number;
-  maxEventBytes: number;
-  watchChanges: number;
-  commands: Record<string, CommandTimes>;
+export interface CostBasis {
+  nodes: NodeBasis[] | null;
+  nodesUnread: ReadFailure | null;
+  heldUnread: ReadFailure | null;
+  namespaces: NamespaceBasis[];
+  workloads: WorkloadBasis[];
+  rest: RestBasis | null;
+  waiting: number;
+  unread: UnreadNamespace[];
+  jobsUnread: ReadFailure | null;
+  volumeBytes: number | null;
+  volumeCount: number | null;
+  unclaimed: UnclaimedVolumes | null;
+  volumesUnread: ReadFailure | null;
+  claimsUnread: UnreadNamespace[];
+  servedFrom: OverviewSource;
 }
 
-export interface CommandTimes {
+export interface UnclaimedVolumes {
   count: number;
-  p50: number;
-  p95: number;
-  max: number;
-  maxApiCalls: number;
+  bytes: number;
 }
 
-export interface OtherPolicyKinds {
+export interface RestBasis {
+  workloads: number;
+  pods: number;
+  cpu: number;
+  memory: number;
+  gpus: number;
+  claimBytes: number;
+}
+
+export interface WorkloadBasis {
+  key: WorkloadKey;
+  pods: number;
+  cpu: number;
+  memory: number;
+  gpus: number;
+  claimBytes: number;
+}
+
+export interface NamespaceBasis {
   namespace: string;
-  kinds: string[];
+  workloads: number;
+  pods: number;
+  cpu: number;
+  memory: number;
+  gpus: number;
+  storageBytes: number | null;
+}
+
+export interface ReadFailure {
+  code: string;
+  message: string;
+}
+
+export interface NodeBasis {
+  name: string;
+  instanceType: string | null;
+  cpuCapacity: number | null;
+  cpuAllocatable: number | null;
+  memoryCapacity: number | null;
+  memoryAllocatable: number | null;
+  gpus: number;
+  cpuRequested: number | null;
+  memoryRequested: number | null;
+  gpusRequested: number | null;
+}
+
+export interface CliAvailability {
+  available: boolean;
+  version: string | null;
+  error: string | null;
+  path: string | null;
+  searchedPaths: string[];
+}
+
+export type PodFilters = {
+  statusFilter: string | null;
+  selector: Record<string, string> | null;
+  nodeName: string | null;
+} & ResourceFilters;
+
+export interface ResourceConnections {
+  subject: ObjectRef;
+  subjectUid?: string;
+  readAt?: string;
+  edges: ConnectionEdge[];
+  stops: ChainStop[];
+  published: ServicePublished[];
+  notLookedAt: UnexploredKind[];
+  nearlySelectedBy?: NearSelector[];
+}
+
+export interface NearSelector {
+  service: ObjectRef;
+  carries: string;
+  lacks: string;
+}
+
+export interface ConnectionEdge {
+  from: ObjectRef;
+  to: ObjectRef;
+  relation: Relation;
 }
 
 export interface NodeMetricsResponse {
@@ -699,12 +1367,6 @@ export interface PodMetricsResponse {
   unread: UnreadNamespace[];
 }
 
-export interface UnreadNamespace {
-  namespace: string;
-  code: string;
-  message: string;
-}
-
 export interface PodMetrics {
   name: string;
   namespace: string;
@@ -712,47 +1374,50 @@ export interface PodMetrics {
   memoryBytes: number | null;
 }
 
-export interface PersistentVolumeClaimInfo {
-  name: string;
-  namespace: string;
-  uid: string;
-  status: string | null;
-  volume: string | null;
-  capacity: string | null;
-  accessModes: string[];
-  storageClass: string | null;
-  labels: Record<string, string>;
-  annotations: Record<string, string>;
-  createdAt: string | null;
+export interface Published {
+  url: string | null;
+  rawUrl: string | null;
+  draftId: string | null;
+  version: number | null;
 }
 
-export interface StorageClassInfo {
-  name: string;
-  uid: string;
-  provisioner: string;
-  reclaimPolicy: string;
-  volumeBindingMode: string;
-  allowVolumeExpansion: boolean;
-  isDefault: boolean;
-  parameters: Record<string, string>;
-  labels: Record<string, string>;
-  annotations: Record<string, string>;
-  createdAt: string | null;
+export interface ShareIdentity {
+  accountName: string | null;
+  apiKeyName: string | null;
 }
 
-export interface PersistentVolumeInfo {
-  name: string;
-  uid: string;
-  capacity: string | null;
-  accessModes: string[];
-  reclaimPolicy: string | null;
-  status: string | null;
-  claim: string | null;
-  storageClass: string;
-  reason: string | null;
-  labels: Record<string, string>;
-  annotations: Record<string, string>;
-  createdAt: string | null;
+export interface ShareTargetInput {
+  id: string | null;
+  label: string;
+  apiUrl: string;
+  kind: string;
+  public: boolean;
+  apiKey: string | null;
+  importKey: boolean;
+}
+
+export interface ShareTargetInfo {
+  id: string;
+  label: string;
+  apiUrl: string;
+  kind: string;
+  public: boolean;
+  hasKey: boolean;
+  host: string;
+}
+
+export interface FilePreview {
+  bytesRead: number;
+  truncated: boolean;
+  binary: boolean;
+  nonTextShare: number;
+  lossy: boolean;
+  text: string | null;
+}
+
+export interface Via {
+  container: string;
+  root: string;
 }
 
 export interface TcpProbe {
@@ -847,6 +1512,16 @@ export interface GatewayInfo {
   createdAt: string | null;
 }
 
+export interface ListenerSetInfo {
+  name: string;
+  namespace: string;
+  gatewayName: string;
+  gatewayNamespace: string;
+  listeners: ListenerInfo[];
+  conditions: ConditionInfo[];
+  createdAt: string | null;
+}
+
 export interface BackendTlsPolicyInfo {
   name: string;
   namespace: string;
@@ -887,200 +1562,161 @@ export interface GatewayClassInfo {
   createdAt: string | null;
 }
 
-export interface AggregationInfo {
-  role: string;
-  gathers: string[] | null;
+export interface GatewayApiDetection {
+  installed: boolean;
+  bundleVersion: string | null;
+  channel: string | null;
+  mixedBundle: boolean | null;
+  kinds: ServedGatewayKind[];
 }
 
-export interface BindingInfo {
+export interface ServedGatewayKind {
+  kind: string;
+  plural: string;
+  versions: string[];
+  readVersion: string;
+}
+
+export interface PodInfo {
+  name: string;
+  namespace: string;
+  uid: string;
+  status: PodStatusInfo;
+  nodeName: string | null;
+  podIp: string | null;
+  hostIp: string | null;
+  containers: ContainerInfo[];
+  initContainers: ContainerInfo[];
+  labels: Record<string, string>;
+  annotations: Record<string, string>;
+  createdAt: string | null;
+  restartCount: number;
+  lastRestartAt: string | null;
+  restartsBy?: ContainerRestarts[];
+  cpuRequests: string | null;
+  cpuLimits: string | null;
+  memoryRequests: string | null;
+  memoryLimits: string | null;
+  ownerReferences: OwnerReference[];
+  volumes: PodVolumeInfo[];
+  serviceAccountName: string | null;
+  start: PodStart;
+  workload: PodWorkload | null;
+}
+
+export interface PodVolumeInfo {
+  name: string;
+  source: string;
+  refs: VolumeObjectRef[];
+  mounts: VolumeMountInfo[];
+  projections: VolumeProjectionInfo[];
+}
+
+export interface VolumeProjectionInfo {
+  source: string;
+  object: VolumeObjectRef | null;
+  paths: string[];
+}
+
+export interface VolumeMountInfo {
+  container: string;
+  path: string;
+  readOnly: boolean;
+  subPath: string | null;
+}
+
+export interface VolumeObjectRef {
   kind: string;
   name: string;
-  namespace: string | null;
-  roleRef: RoleRefInfo;
-  subjects: SubjectInfo[];
 }
 
-export interface SubjectInfo {
-  kind: string;
+export interface ContainerInfo {
   name: string;
-  namespace: string | null;
-}
-
-export interface RoleRefInfo {
-  kind: string;
-  name: string;
-}
-
-export interface PortForwardSessionInfo {
-  id: string;
-  context: string;
-  pod: string;
-  namespace: string;
-  localPort: number;
-  remotePort: number;
-  autoReconnect: boolean;
-  createdAt: string;
-  via: ForwardVia;
-}
-
-export interface PortForwardRequest {
-  context: string;
-  localPort: number;
-  remotePort: number;
-  autoReconnect: boolean;
-}
-
-export interface PortForwardConfigPayload {
-  context: string;
-  name: string;
-  pod: string;
-  namespace: string;
-  localPort: number;
-  remotePort: number;
-  autoReconnect: boolean;
-  autoStart: boolean;
-}
-
-export interface PortForwardConfigInfo {
-  id: string;
-  context: string;
-  name: string;
-  pod: string;
-  namespace: string;
-  localPort: number;
-  remotePort: number;
-  autoReconnect: boolean;
-  autoStart: boolean;
-  createdAt: string;
-}
-
-export interface DebugOperation {
-  id: string;
-  operationType: DebugOperationType;
-  podName: string;
-  containerName: string;
-  namespace: string;
-  createdAt: number;
-  timeoutSeconds: number;
-}
-
-export interface DebugConfig {
   image: string;
-  targetContainer: string | null;
-  command: string[] | null;
-  shareProcesses: boolean;
-  traceProcesses: boolean;
-  timeoutSeconds: number | null;
+  ready: boolean;
+  started: boolean;
+  phase: ContainerPhase;
+  state: ContainerState;
+  lastTerminated: TerminationInfo | null;
+  restartCount: number;
+  loopingUntil?: string;
+  restartingUntil?: string;
+  ports: ContainerPortInfo[];
+  resources: DeploymentContainerResources;
+  env: EnvVarInfo[];
+  envFrom: EnvFromInfo[];
 }
 
-export interface MadePod {
+export interface ContainerPortInfo {
+  name: string | null;
+  containerPort: number;
+  protocol: string;
+}
+
+export interface PodStatusInfo {
+  phase: string;
+  display: string;
+  kubectlStatus?: string;
+  failedAt?: string;
+  ready: boolean;
+  conditions: ConditionInfo[];
+  message: string | null;
+  reason: string | null;
+  loopingUntil?: string;
+  exitUnreported: boolean;
+  restartingUntil?: string;
+  rejected?: string;
+  cause?: PodCause;
+  gone?: PodGone;
+}
+
+export interface ReplicaSetInfo {
   name: string;
-  deleted: boolean;
-}
-
-export interface DebugResult {
-  podName: string;
-  containerName: string;
   namespace: string;
-  isNewPod: boolean;
-  seesRootOf: string | null;
+  uid: string;
+  replicas: ReplicaSetReplicaInfo;
+  revision: string | null;
+  currentRevision: string | null;
+  containers: DeploymentContainerInfo[];
+  initContainers: DeploymentContainerInfo[];
+  serviceAccountName: string | null;
+  labels: Record<string, string>;
+  annotations: Record<string, string>;
+  templateAnnotations: Record<string, string>;
+  template: unknown | null;
+  conditions: ConditionInfo[];
+  podsRefused: string | null;
+  ownerReferences: OwnerReference[];
+  createdAt: string | null;
 }
 
-export interface OwnRules {
-  namespace: string;
-  rules: OwnRule[];
-  incomplete: boolean;
-  evaluationError: string | null;
+export interface ReplicaSetReplicaInfo {
+  desired: number;
+  current: number;
+  ready: number;
+  available: number;
 }
 
-export interface OwnRule {
-  apiGroups: string[];
-  resources: string[];
-  resourceNames: string[];
-  nonResourceUrls: string[];
-  verbs: string[];
-}
-
-export interface NamespaceAccess {
-  namespace: string;
-  allowed: boolean | null;
-  otherLists: boolean | null;
-}
-
-export interface ListAccess {
-  resource: string;
-  allowed: boolean | null;
-}
-
-export interface ListQuery {
-  group: string;
-  resource: string;
-  namespaced: boolean;
-}
-
-export interface AccessAnswer {
-  verb: string;
-  resource: string;
-  allowed: boolean | null;
-}
-
-export interface AccessQuery {
-  group: string;
-  resource: string;
-  verb: string;
-  namespace: string | null;
-  subresource?: string;
-  name?: string;
-}
-
-export interface SetupWarning {
-  reason: string;
-  said: string;
-  count: number;
-  at: string | null;
-  fault: SetupFault;
-}
-
-export interface LatestEvents {
-  events: EventInfo[];
-  short: boolean;
-}
-
-export interface EventInfo {
+export interface ServiceInfo {
   name: string;
   namespace: string;
   uid: string;
   type: string;
-  reason: string | null;
-  message: string | null;
-  source: string | null;
-  involvedObject: InvolvedObjectInfo;
-  count: number | null;
-  firstTimestamp: string | null;
-  lastTimestamp: string | null;
+  sessionAffinity: string;
+  clusterIp: string | null;
+  externalName: string | null;
+  externalIps: string[];
+  loadBalancerIps: string[];
+  ports: ServicePortInfo[];
+  selector: Record<string, string>;
+  labels: Record<string, string>;
+  annotations: Record<string, string>;
+  createdAt: string | null;
 }
 
-export interface InvolvedObjectInfo {
-  apiVersion?: string;
-  kind: string;
-  name: string;
-  namespace: string | null;
-  uid: string | null;
-}
-
-export interface EventFilters {
-  namespace: string | null;
-  involved_object_name: string | null;
-  involved_object_kind: string | null;
-  event_type: string | null;
-  field_selector: string | null;
-  limit: number | null;
-}
-
-export interface BinaryLocation {
-  name: string;
-  path: string | null;
-}
+export type ServiceFilters = {
+  serviceType: string | null;
+} & ResourceFilters;
 
 export interface Lineage {
   uid: string | null;
@@ -1167,6 +1803,565 @@ export interface Dependents {
   notRead: NotRead;
 }
 
+export interface PerfSnapshot {
+  recording: boolean;
+  eventsEmitted: number;
+  eventBytes: number;
+  maxEventBytes: number;
+  watchChanges: number;
+  commands: Record<string, CommandTimes>;
+}
+
+export interface CommandTimes {
+  count: number;
+  p50: number;
+  p95: number;
+  max: number;
+  maxApiCalls: number;
+}
+
+export interface BatchLogResult {
+  processed: number;
+  failed: number;
+}
+
+export interface FrontendLogEntry {
+  level: string;
+  message: string;
+  context?: string;
+  data?: unknown;
+  timestamp?: number;
+}
+
+export interface BinaryLocation {
+  name: string;
+  path: string | null;
+}
+
+export interface ObjectMetadata {
+  uid: string | null;
+  labels: Record<string, string>;
+  annotations: Record<string, string>;
+}
+
+export interface DryRun {
+  documents: DryRunDocument[];
+}
+
+export interface DryRunDocument {
+  id: string;
+  outcome: DryRunOutcome;
+  live: string | null;
+  would: string | null;
+}
+
+export interface Applied {
+  documents: AppliedDocument[];
+}
+
+export interface AppliedDocument {
+  id: string;
+  outcome: ApplyOutcome;
+}
+
+export interface ManifestResult {
+  success: boolean;
+  stdout: string;
+  stderr: string;
+  exit_code: number;
+}
+
+export interface ServedObjects {
+  items: unknown[];
+  truncated: boolean;
+}
+
+export interface ResourceTable {
+  columns: TableColumn[];
+  rows: TableRow[];
+  cursor: string | null;
+  unread: UnreadNamespace[];
+}
+
+export interface TableRow {
+  name: string;
+  namespace: string | null;
+  uid: string | null;
+  createdAt: string | null;
+  cells: unknown[];
+}
+
+export interface TableColumn {
+  name: string;
+  columnType: string;
+  format: string;
+  description: string;
+  priority: number;
+}
+
+export interface ApiCatalog {
+  entries: CatalogEntry[];
+  unread: UnreadGroup[];
+}
+
+export interface CatalogEntry {
+  group: string;
+  version: string;
+  kind: string;
+  plural: string;
+  namespaced: boolean;
+  verbs: string[];
+  shortNames: string[];
+  hasStatus?: boolean;
+}
+
+export interface TerminalSessionInfo {
+  id: string;
+  context: string;
+  namespace: string;
+  pod: string;
+  container: string;
+  state: TerminalState;
+  openedAt: string;
+}
+
+export interface Kept {
+  keep: boolean;
+  bytes: number;
+  clusters: number;
+}
+
+export interface Following {
+  anotherCluster: boolean;
+}
+
+export interface TimelinePage {
+  rows: TimelineRow[];
+  down: WatchInterruption | null;
+  more: boolean;
+  newest: number;
+  spans: SpanSets;
+  letGo: LetGoes;
+  keeping: Keeping;
+  unreadable: number;
+  epoch: number;
+  identity: Identity;
+  vouched: SeqStretch[];
+  attribution: number;
+}
+
+export interface SeqStretch {
+  first: number;
+  last: number | null;
+}
+
+export interface LetGoes {
+  changes: LetGo | null;
+  warnings: LetGo | null;
+  normal: LetGo | null;
+}
+
+export interface LetGo {
+  before: number;
+  cleared: boolean;
+}
+
+export interface SpanSets {
+  followed: ObservedSpan[];
+  meta: ObservedSpan[];
+}
+
+export interface ObservedSpan {
+  from: number;
+  seenAt: number;
+  to: number | null;
+  unwatched: string[];
+  unwatchedIn: string[];
+  scope: string[];
+  kinds: string[];
+}
+
+export interface WatchInterruption {
+  at: number;
+  kind: string;
+  message: string | null;
+}
+
+export interface TimelineRow {
+  id: string;
+  seq: number;
+  at: number;
+  kind: string;
+  group: string;
+  namespace: string | null;
+  name: string;
+  what: RowSays;
+  atRelist: boolean;
+}
+
+export interface TimelineQuery {
+  context: string;
+  subject: TimelineSubject | null;
+  scope: string[] | null;
+  from: number;
+  show: Show;
+  after: number | null;
+  before: Cursor | null;
+}
+
+export interface Cursor {
+  at: number;
+  seq: number;
+}
+
+export interface TimelineSubject {
+  kind: string;
+  group: string | null;
+  namespace: string | null;
+  name: string;
+}
+
+export interface ObjectAudit {
+  subject: Subject;
+  system: boolean;
+  findings: AuditFinding[];
+  unchecked: Unchecked[];
+  judgedOn: Subject | null;
+}
+
+export interface Unchecked {
+  rule: RuleId;
+  kind: string;
+  namespace: string | null;
+  why: Why;
+}
+
+export interface PodsRead {
+  read: number;
+  of: number;
+}
+
+export interface AuditFinding {
+  rule: RuleId;
+  severity: AuditSeverity;
+  what: What[];
+}
+
+export interface Removal {
+  removed: string;
+  replacement: string | null;
+  since: string | null;
+}
+
+export interface At {
+  list: ContainerList;
+  container: string;
+}
+
+export interface Subject {
+  kind: string;
+  namespace: string | null;
+  name: string;
+}
+
+export interface AuditPage {
+  revision: number;
+  summary: AuditSummary;
+  rows: AuditRow[];
+  total: number;
+  next: number | null;
+}
+
+export interface BySeverity {
+  high: number;
+  medium: number;
+  low: number;
+}
+
+export interface AuditSummary {
+  findings: number;
+  severities: BySeverity;
+  categories: ByCategory;
+  rules: RuleCount[];
+  checked: KindChecked[];
+  notChecked: NotChecked[];
+  late: Late[];
+  system: SystemPart;
+  reading: number;
+  unattributed: number;
+  enforced: Enforced[];
+  enforcedUnread: Why | null;
+  upgrade: UpgradeRead;
+  usage: UsageState | null;
+}
+
+export interface UpgradeRead {
+  read: string | null;
+  server: string | null;
+}
+
+export interface Enforced {
+  namespace: string;
+  level: string;
+}
+
+export interface SystemPart {
+  namespaces: string[];
+  objects: number;
+  findings: number;
+}
+
+export interface Late {
+  kind: string;
+  namespace: string | null;
+  since: string;
+}
+
+export interface NotChecked {
+  kind: string;
+  namespace: string | null;
+  why: Why;
+  rules: RuleId[];
+}
+
+export interface KindChecked {
+  kind: string;
+  objects: number;
+}
+
+export interface RuleCount {
+  rule: RuleId;
+  objects: number;
+  unchecked: number;
+  system: number;
+}
+
+export interface ByCategory {
+  security: number;
+  reliability: number;
+  efficiency: number;
+  upgrade: number;
+}
+
+export interface WorkloadUse {
+  namespace: string;
+  kind: string;
+  name: string;
+  verdict: UseVerdict;
+}
+
+export interface OverBy {
+  requested: number;
+  peak: number;
+  atMost: boolean;
+}
+
+export interface UnreadPods {
+  namespace: string;
+  message: string;
+}
+
+export interface AuditQuery {
+  by: Grouping;
+  categories: Category[];
+  severities: AuditSeverity[];
+  rules: RuleId[];
+  rule?: RuleId;
+  system: boolean;
+  offset: number;
+  limit?: number;
+}
+
+export interface CheckOutcome {
+  ranIn: string;
+  tried: string[];
+  answeredWith: string | null;
+  answer: CheckAnswer;
+  exitCode: number | null;
+  stdout: string;
+  stderr: string;
+  elapsedMs: number;
+  copy: CopyReport | null;
+}
+
+export interface CopyReport {
+  pod: string;
+  image: string;
+  deleted: boolean;
+}
+
+export interface CopyWith {
+  image: string;
+}
+
+export interface ControllerRevisionInfo {
+  name: string;
+  revision: number;
+  current: boolean;
+  changeCause: string | null;
+  templateRead: boolean;
+  containers: DeploymentContainerInfo[];
+  initContainers: DeploymentContainerInfo[];
+  templateAnnotations: Record<string, string>;
+  template: unknown | null;
+  createdAt: string | null;
+}
+
+export interface PortForwardConfigPayload {
+  context: string;
+  name: string;
+  pod: string;
+  namespace: string;
+  localPort: number;
+  remotePort: number;
+  autoReconnect: boolean;
+  autoStart: boolean;
+}
+
+export interface PortForwardConfigInfo {
+  id: string;
+  context: string;
+  name: string;
+  pod: string;
+  namespace: string;
+  localPort: number;
+  remotePort: number;
+  autoReconnect: boolean;
+  autoStart: boolean;
+  createdAt: string;
+}
+
+export interface PortForwardSessionInfo {
+  id: string;
+  context: string;
+  pod: string;
+  namespace: string;
+  localPort: number;
+  remotePort: number;
+  autoReconnect: boolean;
+  createdAt: string;
+  via: ForwardVia;
+}
+
+export interface PortForwardRequest {
+  context: string;
+  localPort: number;
+  remotePort: number;
+  autoReconnect: boolean;
+}
+
+export interface SetupWarning {
+  reason: string;
+  said: string;
+  count: number;
+  at: string | null;
+  fault: SetupFault;
+}
+
+export interface LatestEvents {
+  events: EventInfo[];
+  short: boolean;
+}
+
+export interface EventInfo {
+  name: string;
+  namespace: string;
+  uid: string;
+  type: string;
+  reason: string | null;
+  message: string | null;
+  source: string | null;
+  involvedObject: InvolvedObjectInfo;
+  count: number | null;
+  firstTimestamp: string | null;
+  lastTimestamp: string | null;
+}
+
+export interface InvolvedObjectInfo {
+  apiVersion?: string;
+  kind: string;
+  name: string;
+  namespace: string | null;
+  uid: string | null;
+}
+
+export interface EventFilters {
+  namespace: string | null;
+  involved_object_name: string | null;
+  involved_object_kind: string | null;
+  event_type: string | null;
+  field_selector: string | null;
+  limit: number | null;
+}
+
+export interface PathIdentity {
+  roots: PathRoot[];
+  user: string | null;
+}
+
+export interface PathRoot {
+  root: string;
+  standIn: string;
+}
+
+export interface Diagnostics {
+  shell: ShellEnvReport;
+  searchPathIsReal: boolean;
+  searchPath: SearchPathEntry[];
+  tools: ToolStatus[];
+  plugins: PluginStatus[];
+  contexts: DiagnosticContext[];
+  kubeconfig: KubeconfigInfo | null;
+  app: InstallationInfo;
+  findings: Finding[];
+  connections: ConnectAttempt[];
+}
+
+export interface Finding {
+  severity: Severity;
+  title: string;
+  detail: string;
+  subject: string | null;
+  aboutShell: boolean;
+}
+
+export interface InstallationInfo {
+  version: string;
+  os: string;
+  configPath: string | null;
+  logDestination: string | null;
+}
+
+export interface KubeconfigInfo {
+  path: string;
+  parseError: string | null;
+  contextCount: number;
+}
+
+export interface DiagnosticContext {
+  context: string;
+  method: string;
+  command: string | null;
+  commandPath: string | null;
+}
+
+export interface PluginStatus {
+  name: string;
+  path: string | null;
+  requiredBy: string[];
+}
+
+export interface ToolStatus {
+  name: string;
+  path: string | null;
+  version: string | null;
+}
+
+export interface SearchPathEntry {
+  path: string;
+  exists: boolean;
+}
+
 export interface CronJobDetailInfo {
   name: string;
   namespace: string;
@@ -1190,78 +2385,6 @@ export interface CronJobDetailInfo {
   annotations: Record<string, string>;
   ownerReferences: OwnerReference[];
   createdAt: string | null;
-}
-
-export interface OwnerReference {
-  api_version: string;
-  kind: string;
-  name: string;
-  uid: string;
-  controller?: boolean;
-  block_owner_deletion?: boolean;
-}
-
-export interface ReplicaReservation {
-  cpuRequests: number | null;
-  cpuLimits: number | null;
-  memoryRequests: number | null;
-  memoryLimits: number | null;
-  known: boolean;
-}
-
-export interface DeploymentContainerResources {
-  requests: Record<string, string>;
-  limits: Record<string, string>;
-}
-
-export interface DeploymentContainerInfo {
-  name: string;
-  image: string;
-  phase: ContainerPhase;
-  ports: number[];
-  resources: DeploymentContainerResources;
-  env: EnvVarInfo[];
-  envFrom: EnvFromInfo[];
-  command: string[];
-  args: string[];
-  probes: ContainerProbes;
-}
-
-export interface ContainerProbes {
-  readiness: ProbeInfo | null;
-  liveness: ProbeInfo | null;
-  startup: ProbeInfo | null;
-}
-
-export interface ProbeInfo {
-  handler: ProbeHandler;
-  initialDelaySeconds: number;
-  periodSeconds: number;
-  timeoutSeconds: number;
-  successThreshold: number;
-  failureThreshold: number;
-}
-
-export interface EnvFromInfo {
-  prefix: string | null;
-  configMapRef: string | null;
-  secretRef: string | null;
-  optional: boolean | null;
-}
-
-export interface EnvVarInfo {
-  name: string;
-  value: string | null;
-  valueFrom: EnvVarSourceInfo | null;
-}
-
-export interface EnvVarSourceInfo {
-  sourceType: EnvVarSourceType;
-  name: string | null;
-  key: string | null;
-  fieldPath: string | null;
-  resource: string | null;
-  optional: boolean | null;
 }
 
 export interface JobDetailInfo {
@@ -1406,503 +2529,11 @@ export interface StatefulSetInfo {
   createdAt: string | null;
 }
 
-export interface ReplicaSetInfo {
-  name: string;
-  namespace: string;
-  uid: string;
-  replicas: ReplicaSetReplicaInfo;
-  revision: string | null;
-  currentRevision: string | null;
-  containers: DeploymentContainerInfo[];
-  initContainers: DeploymentContainerInfo[];
-  serviceAccountName: string | null;
-  labels: Record<string, string>;
-  annotations: Record<string, string>;
-  templateAnnotations: Record<string, string>;
-  template: unknown | null;
-  conditions: ConditionInfo[];
-  podsRefused: string | null;
-  ownerReferences: OwnerReference[];
-  createdAt: string | null;
-}
-
-export interface ReplicaSetReplicaInfo {
-  desired: number;
-  current: number;
-  ready: number;
-  available: number;
-}
-
-export interface KubeconfigSource {
-  candidates: KubeconfigCandidate[];
-  kubeconfig_env: string | null;
-  counts: KubeconfigCounts | null;
-  error: string | null;
-}
-
-export interface KubeconfigCounts {
-  contexts: number;
-  clusters: number;
-  users: number;
-}
-
-export interface KubeconfigCandidate {
-  path: string;
-  exists: boolean;
-  origin: string;
-  contexts: string[];
-}
-
-export interface ConnectAttempt {
-  context: string;
-  at: string;
-  direct: PathOutcome;
-  proxy: ProxyOutcome;
-}
-
-export interface ClusterInfo {
-  context: string;
-  server_version: string;
-  platform: string;
-  git_version: string;
-  credentials_expire_at: string | null;
-  connected_through: ConnectionPath;
-}
-
-export interface ContextInfo {
-  name: string;
-  cluster: string;
-  user: string;
+export interface ResourceFilters {
   namespace: string | null;
-  is_current: boolean;
-  server: string | null;
-  exec_command: string | null;
-  auth: ContextAuth;
-}
-
-export interface NamespaceInfo {
-  name: string;
-  uid: string;
-  status: string;
-  labels: Record<string, string>;
-  createdAt: string | null;
-}
-
-export interface ServedObjects {
-  items: unknown[];
-  truncated: boolean;
-}
-
-export interface ResourceTable {
-  columns: TableColumn[];
-  rows: TableRow[];
-  cursor: string | null;
-  unread: UnreadNamespace[];
-}
-
-export interface TableRow {
-  name: string;
-  namespace: string | null;
-  uid: string | null;
-  createdAt: string | null;
-  cells: unknown[];
-}
-
-export interface TableColumn {
-  name: string;
-  columnType: string;
-  format: string;
-  description: string;
-  priority: number;
-}
-
-export interface ApiCatalog {
-  entries: CatalogEntry[];
-  unread: UnreadGroup[];
-}
-
-export interface CatalogEntry {
-  group: string;
-  version: string;
-  kind: string;
-  plural: string;
-  namespaced: boolean;
-  verbs: string[];
-  shortNames: string[];
-  hasStatus?: boolean;
-}
-
-export interface ResourceConnections {
-  subject: ObjectRef;
-  subjectUid?: string;
-  readAt?: string;
-  edges: ConnectionEdge[];
-  stops: ChainStop[];
-  published: ServicePublished[];
-  notLookedAt: UnexploredKind[];
-  nearlySelectedBy?: NearSelector[];
-}
-
-export interface NearSelector {
-  service: ObjectRef;
-  carries: string;
-  lacks: string;
-}
-
-export interface UnexploredKind {
-  kind: string;
-  why: Unread;
-}
-
-export interface ConnectionEdge {
-  from: ObjectRef;
-  to: ObjectRef;
-  relation: Relation;
-}
-
-export interface GatewayApiDetection {
-  installed: boolean;
-  bundleVersion: string | null;
-  channel: string | null;
-  mixedBundle: boolean | null;
-  kinds: ServedGatewayKind[];
-}
-
-export interface ServedGatewayKind {
-  kind: string;
-  plural: string;
-  versions: string[];
-  readVersion: string;
-}
-
-export interface PodInfo {
-  name: string;
-  namespace: string;
-  uid: string;
-  status: PodStatusInfo;
-  nodeName: string | null;
-  podIp: string | null;
-  hostIp: string | null;
-  containers: ContainerInfo[];
-  initContainers: ContainerInfo[];
-  labels: Record<string, string>;
-  annotations: Record<string, string>;
-  createdAt: string | null;
-  restartCount: number;
-  lastRestartAt: string | null;
-  restartsBy?: ContainerRestarts[];
-  cpuRequests: string | null;
-  cpuLimits: string | null;
-  memoryRequests: string | null;
-  memoryLimits: string | null;
-  ownerReferences: OwnerReference[];
-  volumes: PodVolumeInfo[];
-  serviceAccountName: string | null;
-  start: PodStart;
-  workload: PodWorkload | null;
-}
-
-export interface PodWorkload {
-  kind: string;
-  name: string;
-}
-
-export interface PodVolumeInfo {
-  name: string;
-  source: string;
-  refs: VolumeObjectRef[];
-  mounts: VolumeMountInfo[];
-  projections: VolumeProjectionInfo[];
-}
-
-export interface VolumeProjectionInfo {
-  source: string;
-  object: VolumeObjectRef | null;
-  paths: string[];
-}
-
-export interface VolumeMountInfo {
-  container: string;
-  path: string;
-  readOnly: boolean;
-  subPath: string | null;
-}
-
-export interface VolumeObjectRef {
-  kind: string;
-  name: string;
-}
-
-export interface ContainerRestarts {
-  container: string;
-  n: number;
-}
-
-export interface ContainerInfo {
-  name: string;
-  image: string;
-  ready: boolean;
-  started: boolean;
-  phase: ContainerPhase;
-  state: ContainerState;
-  lastTerminated: TerminationInfo | null;
-  restartCount: number;
-  loopingUntil?: string;
-  restartingUntil?: string;
-  ports: ContainerPortInfo[];
-  resources: DeploymentContainerResources;
-  env: EnvVarInfo[];
-  envFrom: EnvFromInfo[];
-}
-
-export interface ContainerPortInfo {
-  name: string | null;
-  containerPort: number;
-  protocol: string;
-}
-
-export interface TerminationInfo {
-  exitCode: number;
-  signal: number | null;
-  reason: string | null;
-  message: string | null;
-  startedAt: string | null;
-  finishedAt: string | null;
-}
-
-export interface PodStatusInfo {
-  phase: string;
-  display: string;
-  kubectlStatus?: string;
-  failedAt?: string;
-  ready: boolean;
-  conditions: ConditionInfo[];
-  message: string | null;
-  reason: string | null;
-  loopingUntil?: string;
-  exitUnreported: boolean;
-  restartingUntil?: string;
-  rejected?: string;
-  cause?: PodCause;
-  gone?: PodGone;
-}
-
-export type PodFilters = {
-  statusFilter: string | null;
-  selector: Record<string, string> | null;
-  nodeName: string | null;
-} & ResourceFilters;
-
-export interface PathIdentity {
-  roots: PathRoot[];
-  user: string | null;
-}
-
-export interface PathRoot {
-  root: string;
-  standIn: string;
-}
-
-export interface Diagnostics {
-  shell: ShellEnvReport;
-  searchPathIsReal: boolean;
-  searchPath: SearchPathEntry[];
-  tools: ToolStatus[];
-  plugins: PluginStatus[];
-  contexts: DiagnosticContext[];
-  kubeconfig: KubeconfigInfo | null;
-  app: InstallationInfo;
-  findings: Finding[];
-  connections: ConnectAttempt[];
-}
-
-export interface Finding {
-  severity: Severity;
-  title: string;
-  detail: string;
-  subject: string | null;
-  aboutShell: boolean;
-}
-
-export interface InstallationInfo {
-  version: string;
-  os: string;
-  configPath: string | null;
-  logDestination: string | null;
-}
-
-export interface KubeconfigInfo {
-  path: string;
-  parseError: string | null;
-  contextCount: number;
-}
-
-export interface DiagnosticContext {
-  context: string;
-  method: string;
-  command: string | null;
-  commandPath: string | null;
-}
-
-export interface PluginStatus {
-  name: string;
-  path: string | null;
-  requiredBy: string[];
-}
-
-export interface ToolStatus {
-  name: string;
-  path: string | null;
-  version: string | null;
-}
-
-export interface SearchPathEntry {
-  path: string;
-  exists: boolean;
-}
-
-export interface BatchLogResult {
-  processed: number;
-  failed: number;
-}
-
-export interface FrontendLogEntry {
-  level: string;
-  message: string;
-  context?: string;
-  data?: unknown;
-  timestamp?: number;
-}
-
-export interface SearchHandle {
-  searchId: string;
-  targets: SearchTarget[];
-}
-
-export interface SearchTarget {
-  context: string;
-  status: SearchContextStatus;
-  reason: SearchFailureKind | null;
-  message: string | null;
-}
-
-export interface SearchRequest {
-  query: string;
-  contexts: string[];
-  allContexts: boolean;
-  scope?: string[];
-  kinds?: string[];
-  session?: string;
-  everything: boolean;
-  connect: boolean;
-  limitPerContext?: number;
-}
-
-export interface Published {
-  url: string | null;
-  rawUrl: string | null;
-  draftId: string | null;
-  version: number | null;
-}
-
-export interface ShareIdentity {
-  accountName: string | null;
-  apiKeyName: string | null;
-}
-
-export interface ShareTargetInput {
-  id: string | null;
-  label: string;
-  apiUrl: string;
-  kind: string;
-  public: boolean;
-  apiKey: string | null;
-  importKey: boolean;
-}
-
-export interface ShareTargetInfo {
-  id: string;
-  label: string;
-  apiUrl: string;
-  kind: string;
-  public: boolean;
-  hasKey: boolean;
-  host: string;
-}
-
-export interface ObjectMetadata {
-  uid: string | null;
-  labels: Record<string, string>;
-  annotations: Record<string, string>;
-}
-
-export interface DryRun {
-  documents: DryRunDocument[];
-}
-
-export interface DryRunDocument {
-  id: string;
-  outcome: DryRunOutcome;
-  live: string | null;
-  would: string | null;
-}
-
-export interface Applied {
-  documents: AppliedDocument[];
-}
-
-export interface AppliedDocument {
-  id: string;
-  outcome: ApplyOutcome;
-}
-
-export interface ManifestResult {
-  success: boolean;
-  stdout: string;
-  stderr: string;
-  exit_code: number;
-}
-
-export interface LogLine {
-  timestamp: string | null;
-  message: string;
-  level: LogLevel | null;
-  format: LogFormat;
-  fields: Record<string, string> | null;
-  raw: string;
-  segments?: StyledSegment[];
-  pod: string;
-  container: string;
-  namespace: string;
-}
-
-export interface StyledSegment {
-  text: string;
-  style?: TextStyle;
-}
-
-export interface TextStyle {
-  fg?: AnsiColor;
-  bg?: AnsiColor;
-  bold: boolean;
-  dim: boolean;
-  italic: boolean;
-  underline: boolean;
-  inverse: boolean;
-  strike: boolean;
-}
-
-export interface StreamLogConfig {
-  podName: string;
-  namespace: string | null;
-  container: string | null;
-  follow: boolean;
-  tailLines: number | null;
-  sinceSeconds: number | null;
-  sinceTime: string | null;
-  timestamps: boolean;
-  previous: boolean;
-  intake: QueryTerm[];
+  labelSelector: string | null;
+  fieldSelector: string | null;
+  limit: number | null;
 }
 
 export interface CrdDetailInfo {
@@ -2001,6 +2632,11 @@ export interface OwnerReferenceInfo {
   controller: boolean | null;
 }
 
+export interface Scoped<T> {
+  rows: T[];
+  unread: UnreadNamespace[];
+}
+
 export interface CustomResourceInfo {
   name: string;
   namespace: string | null;
@@ -2016,278 +2652,163 @@ export interface CustomResourceInfo {
   generation: number | null;
 }
 
-export interface HelmRevision {
-  revision: number;
-  updated: string;
-  status: string;
-  chart: string;
-  appVersion: string | null;
-  description: string | null;
-  unreadable: string | null;
-}
-
-export interface HelmReleaseDetail {
-  name: string;
+export interface OtherPolicyKinds {
   namespace: string;
-  revision: number;
-  status: string;
-  chart: string;
-  chartVersion: string;
-  appVersion: string | null;
-  firstDeployed: string | null;
-  lastDeployed: string | null;
-  description: string | null;
-  values: unknown;
-  manifest: string;
-  notes: string | null;
-  withheld: ReleaseWithheld;
+  kinds: string[];
 }
 
-export interface ReleaseWithheld {
-  values: string[];
-  manifest: WithheldDocument[];
-  notes: boolean;
+export interface ClusterPreferences {
+  lastContext?: string;
+  namespaces: Record<string, string>;
+  scopes: Record<string, string[]>;
 }
 
-export interface WithheldDocument {
-  position: number;
-  source: string | null;
-  kind: string | null;
-  name: string | null;
-  what: WithheldPart;
+export interface UpdaterConfig {
+  autoCheckEnabled: boolean;
 }
 
-export interface Scoped<T> {
-  rows: T[];
-  unread: UnreadNamespace[];
-}
-
-export interface HelmRelease {
+export interface RecentItem {
   name: string;
-  namespace: string;
-  revision: number;
-  status: string;
-  chart: string;
-  appVersion: string | null;
-  updated: string;
-  source: string;
-  suspended: boolean | null;
-  sourceRef: string | null;
-  unreadable: string | null;
+  namespace?: string;
+  kind: string;
+  context?: string;
+  crd?: string;
+  timestamp: number;
 }
 
-export interface HelmInstallOptions {
-  releaseName: string;
-  chart: string;
-  namespace: string;
-  version: string | null;
-  values: string | null;
-  createNamespace: boolean;
-  wait: boolean;
-  timeout: string | null;
+export interface YamlHistoryEntryDto {
+  timestamp: number;
+  content: string;
+  label?: string;
 }
 
-export interface HelmChartSearchResult {
-  name: string;
+export interface ThemeConfig {
+  theme: string;
+  accentColor: string;
+  fontSize: number;
+  compact: boolean;
+}
+
+export interface AppInfo {
   version: string;
-  appVersion: string;
-  description: string;
-}
-
-export interface HelmRepository {
   name: string;
-  url: string;
+  tauriVersion: string;
+  os: string;
 }
 
-export interface CliAvailability {
-  available: boolean;
-  version: string | null;
-  error: string | null;
-  path: string | null;
-  searchedPaths: string[];
+export interface CliPathsConfig {
+  helmPath?: string;
+  kubectlPath?: string;
 }
 
-export interface TerminalSessionInfo {
-  id: string;
-  context: string;
+export interface ContextBinding {
+  gcpProfile?: string;
+  azureProfile?: string;
+}
+
+export interface ContextBindingInfo {
+  contextName: string;
+  gcpProfile: string | null;
+  azureProfile: string | null;
+}
+
+export interface AzureProfile {
+  description?: string;
+  azPath?: string;
+  kubeloginPath?: string;
+  defaultSubscription?: string;
+  tenantId?: string;
+  useCliFallback: boolean;
+  preferNativeAuth: boolean;
+}
+
+export interface AzureProfileInfo {
+  name: string;
+  profile: AzureProfile;
+}
+
+export interface GcpProfile {
+  description?: string;
+  serviceAccountKeyPath?: string;
+  gcloudPath?: string;
+  defaultProject?: string;
+  preferNativeAuth: boolean;
+}
+
+export interface GcpProfileInfo {
+  name: string;
+  profile: GcpProfile;
+}
+
+export interface OwnRules {
   namespace: string;
-  pod: string;
-  container: string;
-  state: TerminalState;
-  openedAt: string;
+  rules: OwnRule[];
+  incomplete: boolean;
+  evaluationError: string | null;
 }
 
-export interface ControllerRevisionInfo {
-  name: string;
-  revision: number;
-  current: boolean;
-  changeCause: string | null;
-  templateRead: boolean;
-  containers: DeploymentContainerInfo[];
-  initContainers: DeploymentContainerInfo[];
-  templateAnnotations: Record<string, string>;
-  template: unknown | null;
-  createdAt: string | null;
+export interface OwnRule {
+  apiGroups: string[];
+  resources: string[];
+  resourceNames: string[];
+  nonResourceUrls: string[];
+  verbs: string[];
 }
 
-export interface ClusterOverview {
-  problems: ClusterProblem[];
-  problemsTruncated: number;
-  unconfirmed: ClusterProblem[];
-  scheduler: SchedulerPressure;
-  nodes: NodeSummary[];
-  nodesKnown: boolean;
-  nodePodsUnread: OverviewUnread | null;
-  warnings: WarningGroup[];
-  warningsShort: EventsShort[];
-  namespaces: NamespaceLoad[];
-  counts: ResourceCounts;
-  podsUnlisted: ReasonCount[];
-  pods: Census<PodComposition> | null;
-  podsWarned: string[];
-  jobs: Census<JobCount[]> | null;
-  deployments: Census<RolloutCount[]> | null;
-  metricsAvailable: boolean;
-  servedFrom: OverviewSource;
-  nextChangeAt: string | null;
-  unread: OverviewUnread[];
-  countsPartial: PartialCount[];
+export interface NamespaceAccess {
+  namespace: string;
+  allowed: boolean | null;
+  otherLists: boolean | null;
 }
 
-export interface PartialCount {
-  count: CountKind;
-  counted: number;
-  countedIn: string[];
-  refusedIn: string[];
-  unreadIn: string[];
+export interface ListAccess {
+  resource: string;
+  allowed: boolean | null;
 }
 
-export interface RolloutCount {
-  reason: string;
-  count: number;
-  podsUnread: boolean;
-  troubled: number;
+export interface ListQuery {
+  group: string;
+  resource: string;
+  namespaced: boolean;
 }
 
-export interface JobCount {
-  reason: string;
-  count: number;
-  eventsUnread: boolean;
+export interface AccessAnswer {
+  verb: string;
+  resource: string;
+  allowed: boolean | null;
 }
 
-export interface PodComposition {
-  running: number;
-  pending: number;
-  succeeded: number;
-  failed: number;
-  unknown: number;
-  crashLooping: number;
-  notReady: number;
-  ready: number;
-  terminating: number;
-  stuck: ReasonCount[];
-  starting: number;
-  troubled: number;
-}
-
-export interface Census<T> {
-  read: T;
-  complete: boolean;
-}
-
-export interface ReasonCount {
-  reason: string;
-  count: number;
-}
-
-export interface ResourceCounts {
-  pods: number | null;
-  deployments: number | null;
-  statefulSets: number | null;
-  daemonSets: number | null;
-  jobs: number | null;
-  cronJobs: number | null;
-  nodes: number | null;
-  namespaces: number | null;
-  services: number | null;
-  ingresses: number | null;
-  configMaps: number | null;
-  secrets: number | null;
-  endpoints: number | null;
-  persistentVolumeClaims: number | null;
-  serviceAccounts: number | null;
-  networkPolicies: number | null;
-  events: number | null;
-}
-
-export interface NamespaceLoad {
-  name: string;
-  podCount: number | null;
-  problemCount: number;
-}
-
-export interface WarningGroup {
-  reason: string;
-  count: number;
-  older: OlderTally | null;
-  lastSeen: string | null;
-  sample: string | null;
-  objectKind: string | null;
-  objectApiVersion?: string;
-  objectName: string | null;
+export interface AccessQuery {
+  group: string;
+  resource: string;
+  verb: string;
   namespace: string | null;
-  incarnation: Incarnation;
-  uid: string | null;
+  subresource?: string;
+  name?: string;
 }
 
-export interface OlderTally {
-  count: number;
-  since: string;
+export interface AggregationInfo {
+  role: string;
+  gathers: string[] | null;
 }
 
-export interface NodeSummary {
-  name: string;
-  ready: boolean;
-  schedulable: boolean;
-  roles: string[];
-  podCount: number | null;
-  podCapacity: number | null;
-  cpu: ResourcePressure;
-  memory: ResourcePressure;
-}
-
-export interface ResourcePressure {
-  requested: number;
-  allocatable: number;
-  usage: number | null;
-}
-
-export interface SchedulerPressure {
-  cpu: ResourcePressure;
-  memory: ResourcePressure;
-}
-
-export interface ClusterProblem {
-  severity: ProblemSeverity;
+export interface BindingInfo {
   kind: string;
   name: string;
   namespace: string | null;
-  reason: string;
-  detail: ProblemDetail | null;
-  since: string | null;
-  restarts: number | null;
-  foldedPods: number | null;
-  replaced: boolean;
-  workload?: PodWorkload;
-  node?: string;
+  roleRef: RoleRefInfo;
+  subjects: SubjectInfo[];
 }
 
-export interface ProbeFailure {
-  container: string;
-  probe: ProbeKind;
-  restarts: number;
-  said: string;
-  since: string | null;
+export interface SubjectInfo {
+  kind: string;
+  name: string;
+  namespace: string | null;
+}
+
+export interface RoleRefInfo {
+  kind: string;
+  name: string;
 }
 
 export interface TlsCertificate {
@@ -2307,223 +2828,234 @@ export interface CertificateFacts {
   chainLength: number;
 }
 
-export interface PodRow {
-  name: string;
-  namespace: string;
-  uid: string;
-  status: PodRowStatus;
-  nodeName: string | null;
-  podIp: string | null;
-  containers: RowContainer[];
-  initContainers: RowContainer[];
-  labels: Record<string, string>;
-  createdAt: string | null;
-  restartCount: number;
-  lastRestartAt: string | null;
-  cpuRequests: string | null;
-  cpuLimits: string | null;
-  memoryRequests: string | null;
-  memoryLimits: string | null;
-  start: PodStart;
-  workload: PodWorkload | null;
+export interface TrafficAnswer {
+  ends: FlowEnd[];
+  flows: Flow[];
+  reads: QueryRead[];
+  observed: Observed[] | null;
+  coverage: Coverage[];
+  podsUnread: UnreadNamespace[];
+  podsFailed: ReadFailure | null;
+  cut: number;
 }
 
-export interface RowContainer {
-  name: string;
-  ready: boolean;
-  started: boolean;
-  phase: ContainerPhase;
-  state: ContainerState;
+export interface Coverage {
+  source: number;
+  workloads: number;
+  marked: number;
+  partly: number;
 }
 
-export interface PodRowStatus {
-  phase: string;
-  display: string;
-  ready: boolean;
-  kubectlStatus?: string;
-  loopingUntil?: string;
-  exitUnreported: boolean;
-  restartingUntil?: string;
-  rejected?: string;
-  cause?: PodCause;
-  gone?: PodGone;
+export interface Observed {
+  source: number;
+  pods: number;
+  marked: number;
 }
 
-export interface FileEntry {
-  name: string;
-  kind: FileKind;
-  mode: string;
-  size: number;
-  modified: number | null;
-  owner: string;
-  group: string;
-  target: string | null;
+export interface QueryRead {
+  source: number;
+  measure: Measure;
+  state: QueryState;
 }
 
-export interface DrainReport {
-  evicted: number;
-  alreadyGone: number;
-  leaving: number;
-  daemonsetPodsLeft: number;
-  staticPodsLeft: number;
-  refused: RefusedPod[];
+export interface Flow {
+  source: number;
+  from: number;
+  to: number;
+  protocols: string[];
+  sides: string[];
+  values: (number | null)[];
+  reasons: DropRate[];
+  unknown: Measure[];
 }
 
-export interface RefusedPod {
-  namespace: string;
-  name: string;
-  refusal: DrainRefusal;
-  message: string | null;
+export interface DropRate {
+  reason: string;
+  rate: number;
 }
 
-export interface UnreadKind {
-  kind: string;
-  group: string;
-  plural: string;
-  reason: SearchFailureKind;
-  message: string;
-  namespaces: string[];
+export interface PodMarker {
+  source: number;
+  containers: string[];
+  annotated: string[];
 }
 
-export interface SearchedKind {
-  kind: string;
-  group: string;
-  plural: string;
+export interface FlowQuery {
+  source: number;
+  measure: Measure;
+  query: string;
+  from: EndLabels;
+  to: EndLabels;
+  protocol: string | null;
+  reason: string | null;
+  side: string | null;
+  zeroWhenAbsent: boolean;
 }
 
-export interface SearchHit {
-  context: string;
-  kind: string;
-  group: string;
-  plural: string;
-  name: string;
+export interface EndLabels {
   namespace: string | null;
+  kind: string | null;
+  name: string | null;
+  pod: string | null;
+  service: string | null;
+  serviceNamespace: string | null;
+  address: string | null;
+  nameLabel: string | null;
+  kindAs: KindAs[];
+  unknown: string[];
 }
 
-export interface WatchChange {
-  op: WatchOp;
-  resource: RawJson | null;
+export interface KindAs {
+  word: string;
+  is: EndIs;
 }
 
-export interface LogLineEvent {
+export interface WorkloadFold {
+  values: Values[];
+  rest: Values;
+  unplaced: Unplaced[];
+  unread: UnreadSums[];
+  unlabelled: number;
+  covered: number[][];
+  pods: number[];
+  since: (string | null)[];
+}
+
+export interface UnreadSums {
+  namespace: string;
+  code: string;
   message: string;
-  timestamp: string | null;
-  level: LogLevel | null;
-  format: LogFormat;
-  fields: Record<string, string> | null;
-  raw: string;
-  segments?: StyledSegment[];
+  values: Values;
 }
 
-export interface DeploymentPods {
-  uid: string;
-  pods: PodInfo[];
-}
-
-export interface DeploymentInfo {
-  name: string;
+export interface Unplaced {
   namespace: string;
-  uid: string;
-  replicas: ReplicaInfo;
-  rollout: Rollout;
-  rolloutPlan: RolloutPlan;
-  podsRefused: string | null;
-  strategy: string | null;
-  containers: DeploymentContainerInfo[];
-  initContainers: DeploymentContainerInfo[];
-  serviceAccountName: string | null;
-  podResources: DeploymentContainerResources;
-  replica: ReplicaReservation;
+  pods: number;
+  values: Values;
+}
+
+export interface WorkloadKey {
+  namespace: string;
+  group: string;
+  kind: string;
+  name: string;
+}
+
+export interface AlertRule {
+  group: string;
+  file: string;
+  name: string;
+  state: string;
+  health: string;
+  lastError: string;
+  query: string;
+  durationSeconds: number;
+  lastEvaluation: string | null;
   labels: Record<string, string>;
   annotations: Record<string, string>;
-  templateAnnotations: Record<string, string>;
-  generation: number | null;
-  observedGeneration: number | null;
-  createdAt: string | null;
-  conditions: ConditionInfo[];
-  ownerReferences: OwnerReference[];
+  alerts: AlertInstance[];
 }
 
-export interface ReplicaInfo {
-  desired: number;
-  ready: number;
-  available: number;
-  updated: number;
-}
-
-export interface ResourceFilters {
-  namespace: string | null;
-  labelSelector: string | null;
-  fieldSelector: string | null;
-  limit: number | null;
-}
-
-export interface CheckOutcome {
-  ranIn: string;
-  tried: string[];
-  answeredWith: string | null;
-  answer: CheckAnswer;
-  exitCode: number | null;
-  stdout: string;
-  stderr: string;
-  elapsedMs: number;
-  copy: CopyReport | null;
-}
-
-export interface CopyReport {
-  pod: string;
-  image: string;
-  deleted: boolean;
-}
-
-export interface CopyWith {
-  image: string;
-}
-
-export interface SecretInfo {
-  name: string;
-  namespace: string;
-  uid: string;
-  type: string;
-  dataKeys: string[];
+export interface AlertInstance {
+  state: string;
+  activeAt: string | null;
+  value: string;
   labels: Record<string, string>;
   annotations: Record<string, string>;
-  createdAt: string | null;
 }
 
-export interface ConfigData {
-  values: Record<string, string>;
-  withheld: Record<string, Withheld>;
-  binary: Record<string, BinaryValue>;
-}
-
-export interface BinaryValue {
-  bytes: number;
-  base64: string;
-}
-
-export interface ConfigMapInfo {
-  name: string;
-  namespace: string;
-  uid: string;
-  dataKeys: string[];
+export interface ScrapeTarget {
+  scrapePool: string;
+  scrapeUrl: string;
+  health: string;
+  lastError: string;
+  lastScrape: string | null;
   labels: Record<string, string>;
-  annotations: Record<string, string>;
-  createdAt: string | null;
 }
 
-export interface FilePreview {
-  bytesRead: number;
+export interface PromSeries {
+  labels: Record<string, string>;
+  points: PromPoint[];
+}
+
+export interface PromPoint {
+  t: number;
+  v: number | null;
+}
+
+export interface PrometheusProbe {
+  ok: boolean;
+  at: number;
+  latencyMs: number;
+  reason?: string;
+  noAddress: boolean;
+  version?: string;
+}
+
+export interface PrometheusConnection {
+  url: string;
+  authType: string;
+  hasToken: boolean;
+  insecureTls: boolean;
+}
+
+export interface DetectedExtension {
+  id: string;
+  installed: boolean | null;
+  version: string | null;
+}
+
+export interface IssuanceStory {
+  certificate: string;
+  namespace: string;
+  issuer: string;
+  issuerKind: string;
+  dnsNames: string[];
+  renewalTime: string | null;
+  inFlight: boolean;
+  failure: string | null;
+  stalled: Stalled | null;
+  since: string | null;
+  attempts: number | null;
+  steps: IssuanceStep[];
+}
+
+export interface IssuanceStep {
+  kind: string;
+  name: string;
+  state: string;
+  note: StepNote | null;
+  failed: boolean;
+}
+
+export interface LokiPage {
+  lines: LokiLine[];
+  streams: number;
   truncated: boolean;
-  binary: boolean;
-  nonTextShare: number;
-  lossy: boolean;
-  text: string | null;
+  limit: number;
 }
 
-export interface Via {
-  container: string;
-  root: string;
+export interface LokiLine {
+  ts: string;
+  line: LogLine;
+}
+
+export interface LokiProbe {
+  ok: boolean;
+  at: number;
+  latencyMs: number;
+  reason?: string;
+  noAddress: boolean;
+  version?: string;
+  retention?: string;
+  labels: string[];
+}
+
+export interface LokiConnection {
+  url: string;
+  authType: string;
+  hasToken: boolean;
+  insecureTls: boolean;
 }
 
 export type ObjectFacts =
@@ -2585,6 +3117,7 @@ export type ObjectFacts =
       currentHealthy: number;
       desiredHealthy: number;
       expectedPods: number;
+      cannotAllow: boolean | null;
       conditions: ConditionInfo[];
     };
 
@@ -2609,32 +3142,318 @@ export type Rollout =
 
 export type Existence = "present" | "missing" | "notChecked";
 
-export type StepNote =
-  | { says: "said"; text: string }
-  | { says: "attempt"; revision: number }
-  | { says: "challengeOn"; kind: string; domain: string };
+export type DebugStatus =
+  | { type: "pending"; reason: string }
+  | { type: "ready"; result: DebugResult }
+  | { type: "failed"; error: string; pod: MadePod | null }
+  | { type: "timeout" };
 
-export type Stalled =
-  | { says: "notRequested" }
-  | { says: "requestNotIssued" }
-  | { says: "challengePending"; kind: string; domain: string }
-  | { says: "orderNotCompleted" };
+export type DebugOperationType = "ephemeral" | "copyPod" | "nodeDebug";
 
-export type PolicyDoor =
-  | { state: "open" }
+export type AppEvent =
+  | { channel: "log-batch"; stream_id: string; lines: LogLineEvent[] }
+  | { channel: "log-read"; stream_id: string; lines: number }
   | {
-      state: "guarded";
-      isolating: string[];
-      unsettled: string[];
-      ports: DoorPort[];
+      channel: "resource-event";
+      stream_id: string;
+      changes: WatchChange[];
+      error: string | null;
     }
-  | { state: "unread"; reason: string; code: string }
-  | { state: "overlaid"; alone: DoorAlone; kinds: string[]; shut: boolean };
+  | {
+      channel: "stream-failed";
+      stream_id: string;
+      kind: StreamFailureKind;
+      message: string;
+    }
+  | {
+      channel: "search-hits";
+      search_id: string;
+      context: string;
+      hits: SearchHit[];
+    }
+  | {
+      channel: "search-status";
+      search_id: string;
+      context: string;
+      status: SearchContextStatus;
+      reason: SearchFailureKind | null;
+      message: string | null;
+      matched: number;
+      truncated: boolean;
+      searched: SearchedKind[];
+      unreadable: UnreadKind[];
+      loading: SearchedKind[];
+    }
+  | { channel: "terminal-output"; session_id: string; data: string }
+  | { channel: "terminal-closed"; session_id: string; status: string | null }
+  | { channel: "terminal-sessions"; sessions: TerminalSessionInfo[] }
+  | {
+      channel: "port-forward-status";
+      id: string;
+      pod: string;
+      namespace: string;
+      local_port: number;
+      remote_port: number;
+      status: string;
+      note: ForwardNote | null;
+      attempt: number | null;
+    }
+  | {
+      channel: "auth-url-requested";
+      context: string;
+      url: string;
+      flow: string;
+      session_id: string | null;
+      redirect_uri: string | null;
+    }
+  | {
+      channel: "auth-flow-completed";
+      session_id: string;
+      context: string;
+      success: boolean;
+      why: AuthOutcome | null;
+    }
+  | {
+      channel: "auth-flow-cancelled";
+      session_id: string;
+      context: string;
+      why: AuthOutcome | null;
+    }
+  | { channel: "credentials-renewed"; context: string }
+  | { channel: "kubeconfig-changed"; changed: string[] }
+  | {
+      channel: "auth-terminal-session-created";
+      auth_session_id: string;
+      terminal_session_id: string;
+      context: string;
+      command: string;
+    }
+  | {
+      channel: "drain-progress";
+      drain_id: string;
+      node: string;
+      attempt: number;
+      report: DrainReport;
+    }
+  | {
+      channel: "drain-finished";
+      drain_id: string;
+      node: string;
+      outcome: DrainOutcome;
+      report: DrainReport;
+      message: string | null;
+    }
+  | { channel: "files-batch"; stream_id: string; entries: FileEntry[] }
+  | {
+      channel: "files-done";
+      stream_id: string;
+      with: ListedWith | null;
+      entries: number;
+      partial: boolean;
+      unreadable: number;
+      elapsed_ms: number;
+    }
+  | {
+      channel: "files-failed";
+      stream_id: string;
+      reason: ListingFailure;
+      message: string;
+      exit_code: number | null;
+      stderr: string;
+      tried: string[];
+    }
+  | { channel: "pod-rows-batch"; stream_id: string; rows: PodRow[] }
+  | {
+      channel: "pod-rows-done";
+      stream_id: string;
+      rows: number;
+      complete: boolean;
+      elapsed_ms: number;
+      unread: UnreadNamespace[];
+    }
+  | { channel: "pod-rows-failed"; stream_id: string; message: string }
+  | { channel: "event-bridge-lagged"; missed: number }
+  | {
+      channel: "overview-changed";
+      context: string;
+      namespaces: string[];
+      cluster: boolean;
+    }
+  | { channel: "audit-changed"; context: string; revision: number }
+  | { channel: "topology-batch"; stream_id: string; pieces: TopologyPiece[] }
+  | { channel: "topology-ready"; stream_id: string }
+  | { channel: "topology-ended"; stream_id: string; end: TopologyEnd }
+  | {
+      channel: "hubble-flows";
+      stream_id: string;
+      pairs: LivePair[];
+      gone: LiveKey[];
+      relay: RelayAt | null;
+      lost: number;
+      untracked: number;
+      waiting: number;
+      unreached: UnreachedNode[];
+    }
+  | { channel: "hubble-flows-ended"; stream_id: string; end: LiveEnd }
+  | {
+      channel: "timeline-changed";
+      context: string;
+      rows: boolean;
+      spans: boolean;
+    };
 
-export type PolicySelects =
-  | { kind: "everything" }
-  | { kind: "written"; query: string }
-  | { kind: "notSaid" };
+export type LiveEnd =
+  | { says: "closed" }
+  | { says: "unsubscribed" }
+  | { says: "notEnabled" }
+  | { says: "notLooked"; said: string }
+  | { says: "mutualTls"; namespace: string }
+  | { says: "caUnread"; namespace: string; said: string }
+  | { says: "noCa"; namespace: string; secret: string }
+  | { says: "notVerified"; namespace: string; said: string }
+  | { says: "noPod"; namespace: string; service: string }
+  | { says: "relayEnded" }
+  | { says: "failed"; said: string };
+
+export type FlowEnd =
+  | { is: "workload"; key: WorkloadKey }
+  | { is: "ambiguous"; namespace: string; name: string; kinds: string[] }
+  | {
+      is: "notListed";
+      namespace: string;
+      name: string;
+      kind: string | null;
+      why: NotListedWhy;
+    }
+  | { is: "service"; namespace: string | null; name: string }
+  | { is: "node"; name: string }
+  | { is: "address"; address: string }
+  | { is: "unidentified"; namespace: string | null; word: string }
+  | {
+      is: "remote";
+      cluster: string;
+      namespace: string;
+      kind: string;
+      name: string;
+    };
+
+export type NotListedWhy = "noSuch" | "podsUnread";
+
+export type TopologyEnd =
+  | { says: "closed" }
+  | { says: "unsubscribed" }
+  | { says: "replaced" }
+  | { says: "failed"; said: string };
+
+export type TopologyPiece =
+  | { is: "node"; node: TopologyNode }
+  | { is: "edge"; edge: TopologyEdge }
+  | { is: "nodeGone"; id: string }
+  | { is: "edgeGone"; id: string }
+  | { is: "namespace"; read: NamespaceRead }
+  | { is: "namespaceGone"; namespace: string }
+  | { is: "kinds"; kinds: MapKindState[] };
+
+export type MapKindReading =
+  | { says: "live" }
+  | { says: "syncing" }
+  | { says: "queued" }
+  | { says: "namespacesOnly"; namespaces: string[]; said: string }
+  | { says: "refused"; said: string }
+  | { says: "failed"; said: string }
+  | { says: "stale"; since: string }
+  | { says: "notServed" }
+  | { says: "unserved" };
+
+export type Unread =
+  | { says: "unanswered"; version: string; said: string }
+  | { says: "namespaceOnly"; version: string; namespace: string; said: string }
+  | { says: "nodeClaimsNotRead" }
+  | { says: "volumeMountsNotRead" }
+  | { says: "policiesOnTheirTab" }
+  | { says: "policiesOnPodTabs" };
+
+export type Relation =
+  | { verb: "owns"; controller: boolean }
+  | { verb: "selects"; selector: string }
+  | { verb: "uses"; usages: Usage[] }
+  | {
+      verb: "routes";
+      host: string | null;
+      path: string;
+      pathType: string;
+      port: string | null;
+      tls: boolean;
+    }
+  | {
+      verb: "ruleRoutes";
+      hostnames: string[];
+      port: string | null;
+      weight: number | null;
+      paths: string[];
+    }
+  | {
+      verb: "attachesTo";
+      sectionName: string | null;
+      port: number | null;
+      listenerSet: ObjectName | null;
+    }
+  | { verb: "runsOn" }
+  | { verb: "binds" }
+  | { verb: "governs"; selector: string | null };
+
+export type Usage =
+  | {
+      how: "mount";
+      container: string;
+      path: string;
+      readOnly: boolean;
+      subPath: string | null;
+      volume: string;
+      projected: boolean;
+      optional: boolean;
+    }
+  | { how: "unmounted"; volume: string; projected: boolean; optional: boolean }
+  | {
+      how: "env";
+      container: string;
+      name: string;
+      key: string;
+      optional: boolean;
+      keyPresent: boolean | null;
+    }
+  | { how: "envFrom"; container: string; optional: boolean }
+  | { how: "imagePullSecret" }
+  | { how: "identity" }
+  | { how: "ingressTls"; hosts: string[] };
+
+export type PolicyCover =
+  | { says: "covered"; policies: string[] }
+  | { says: "none" }
+  | { says: "unknown"; kinds: string[]; unreadable: string[] }
+  | { says: "unread"; said: string }
+  | { says: "partly"; policies: string[]; uncovered: number; total: number };
+
+export type NodeVerdict =
+  | { says: "rollout"; rollout: Rollout }
+  | { says: "job"; status: string }
+  | { says: "cronJob"; suspend: boolean }
+  | { says: "replicas"; ready: number; desired: number }
+  | {
+      says: "service";
+      published: ServicePublished | null;
+      unread: string | null;
+    }
+  | { says: "ingress"; row: IngressInfo }
+  | { says: "route"; stops: ChainStop[]; accepted: boolean | null }
+  | { says: "gateway"; row: GatewayInfo }
+  | { says: "claim"; phase: string | null }
+  | { says: "autoscaler" }
+  | { says: "budget" }
+  | { says: "policy"; selected: number | null }
+  | { says: "exists" }
+  | { says: "owner" }
+  | { says: "ownerless"; statuses: PodStatusTally[] };
 
 export type ChainStop =
   | { reason: "backendMissing"; ingress: ObjectRef; service: ObjectRef }
@@ -2651,7 +3470,12 @@ export type ChainStop =
       conditionReason: string | null;
       message: string | null;
     }
-  | { reason: "gatewayMissing"; route: ObjectRef; gateway: ObjectRef }
+  | {
+      reason: "gatewayMissing";
+      route: ObjectRef;
+      gateway: ObjectRef;
+      listenerSet: ObjectName | null;
+    }
   | {
       reason: "gatewayNotProgrammed";
       route: ObjectRef;
@@ -2659,6 +3483,29 @@ export type ChainStop =
       conditionType: string;
       conditionReason: string | null;
       message: string | null;
+    }
+  | {
+      reason: "gatewayClassMissing";
+      route: ObjectRef;
+      gateway: ObjectRef;
+      class: string;
+    }
+  | {
+      reason: "gatewayClassUnclaimed";
+      route: ObjectRef;
+      gateway: ObjectRef;
+      class: string;
+      controller: string;
+      refused: boolean;
+      conditionReason: string | null;
+      message: string | null;
+    }
+  | {
+      reason: "gatewayClassUnread";
+      route: ObjectRef;
+      gateway: ObjectRef;
+      class: string;
+      said: string;
     }
   | {
       reason: "selectsNothing";
@@ -2820,112 +3667,116 @@ export type NotServing =
   | "comingUp"
   | "podsUnread";
 
-export type EndpointSource = "slices" | "legacyEndpoints" | "podReadiness";
+export type PodStart =
+  | { state: "settled" }
+  | { state: "up"; until: string }
+  | { state: "starting"; until: string }
+  | { state: "failing" };
 
-export type BudgetUnit = "cpu" | "memory" | "count";
-
-export type MetricsStatusKind =
-  | "available"
-  | "notInstalled"
-  | "forbidden"
-  | "notAnswering"
-  | "error";
-
-export type TcpProbeReason = "refused" | "timedOut";
-
-export type ForwardVia =
-  | { kind: "pod" }
-  | { kind: "owner"; ownerKind: string; name: string }
-  | { kind: "service"; name: string; port: number };
-
-export type DebugOperationType = "ephemeral" | "copyPod" | "nodeDebug";
-
-export type DebugStatus =
-  | { type: "pending"; reason: string }
-  | { type: "ready"; result: DebugResult }
-  | { type: "failed"; error: string; pod: MadePod | null }
-  | { type: "timeout" };
-
-export type SetupFault =
-  | { says: "missing"; volume: string | null; kind: string; name: string }
-  | { says: "volume"; volume: string | null }
-  | { says: "sandbox" }
-  | { says: "other" };
-
-export type LineageStop =
-  | { says: "ownerGone"; kind: string; name: string }
-  | {
-      says: "ownerUnread";
-      kind: string;
-      name: string;
-      code: string;
-      message: string;
-    }
-  | { says: "kindNotServed"; kind: string; group: string }
-  | { says: "several" }
-  | { says: "tooDeep" };
-
-export type Holds =
-  | {
-      says: "objects";
-      kind: string | null;
-      group: string;
-      plural: string;
-      count: number;
-      reading: Reading | null;
-    }
-  | { says: "namespace" };
-
-export type Reading =
-  | { says: "syncing" }
-  | { says: "queued" }
-  | { says: "stale"; since: string }
-  | { says: "refused"; message: string }
-  | { says: "partial"; namespaces: string[] }
-  | { says: "failed"; message: string }
-  | { says: "unlistable" }
-  | { says: "unwatchable" }
-  | { says: "skipped" };
-
-export type ProbeHandler =
-  | {
-      type: "httpGet";
-      path: string;
-      port: string;
-      scheme: string;
-      host: string | null;
-    }
-  | { type: "tcpSocket"; port: string }
-  | { type: "exec"; command: string[] }
-  | { type: "grpc"; port: number; service: string | null }
+export type ContainerState =
+  | { type: "running" }
+  | { type: "waiting"; reason: string | null; message: string | null }
+  | { type: "terminated"; termination: TerminationInfo }
   | { type: "unknown" };
-
-export type EnvVarSourceType =
-  | "configMapKeyRef"
-  | "secretKeyRef"
-  | "fieldRef"
-  | "resourceFieldRef";
 
 export type ContainerPhase = "app" | "init" | "sidecar";
 
-export type RolloutPlan =
-  | {
-      strategy: "rolling";
-      replicas: number;
-      surge: number;
-      unavailable: number;
-    }
-  | { strategy: "recreate"; replicas: number }
-  | { strategy: "paused" }
-  | {
-      strategy: "ordered";
-      replicas: number;
-      start: number;
-      partition: number;
-      unavailable: number;
-    }
-  | { strategy: "onDelete"; replicas: number }
-  | { strategy: "nodes"; nodes: number; surge: number; unavailable: number };
+export type PodGone = "replaced" | "deleting";
+
+export type ListingFailure =
+  | "noTools"
+  | "unopenable"
+  | "refused"
+  | "notRunning"
+  | "failed";
+
+export type ListedWith = "gnuFind" | "busyboxStat";
+
+export type FileKind = "file" | "dir" | "symlink" | "other";
+
+export type DrainOutcome =
+  | "drained"
+  | "stopped"
+  | "cancelled"
+  | "failed"
+  | "refused";
+
+export type DrainRefusal =
+  | "notNow"
+  | "nothingWouldReplaceIt"
+  | "holdsLocalData"
+  | "other";
+
+export type AuthOutcome =
+  | { says: "said"; text: string }
+  | { says: "timedOut" }
+  | { says: "noTokenInCredential" }
+  | { says: "stateMismatch" }
+  | { says: "superseded" }
+  | { says: "switchedAway" };
+
+export type ForwardNote =
+  | { says: "said"; text: string }
+  | { says: "retrying"; text: string; after_secs: number }
+  | { says: "gaveUp"; text: string; attempts: number }
+  | { says: "podGone"; pod: string }
+  | { says: "waiting"; pod: string; kind: string; name: string }
+  | { says: "starting"; pod: string }
+  | { says: "noReplacement"; pod: string; kind: string; name: string }
+  | { says: "searchFailed"; pod: string; text: string }
+  | { says: "moved"; from: string }
+  | { says: "noStream" }
+  | { says: "listenerFailed"; text: string };
+
+export type SearchFailureKind =
+  | "not-connected"
+  | "unknown-context"
+  | "unreachable"
+  | "timeout"
+  | "forbidden"
+  | "other";
+
+export type SearchContextStatus =
+  | "connecting"
+  | "searching"
+  | "done"
+  | "failed"
+  | "skipped";
+
+export type StreamFailureKind =
+  | "gone"
+  | "broken"
+  | "no-previous-run"
+  | "log-not-kept"
+  | "follow-stopped"
+  | "refused";
+
+export type WatchOp = "applied" | "deleted" | "restarted" | "synced" | "failed";
+
+export type AnsiColor =
+  | { kind: "named"; index: number }
+  | { kind: "indexed"; index: number }
+  | { kind: "rgb"; r: number; g: number; b: number };
+
+export type LogFormat = "plain" | "json" | "logfmt" | "klog" | "logback";
+
+export type LogLevel =
+  | "debug"
+  | "info"
+  | "warn"
+  | "error"
+  | "fatal"
+  | "unknown";
+
+export type QueryTerm =
+  | { kind: "text"; value: string }
+  | { kind: "level"; op: LevelOp; value: LogLevel }
+  | { kind: "field"; key: string; op: FieldOp; value: string }
+  | { kind: "time"; from: number; to: number };
+
+export type FieldOp = "=" | "≠";
+
+export type LevelOp = "=" | "≥";
 
 export type Renewal =
   | "scheduled"
@@ -2973,162 +3824,10 @@ export type ContextAuth =
   | { kind: "authProvider"; name: string }
   | { kind: "unrecognised" };
 
-export type Unread =
-  | { says: "unanswered"; version: string; said: string }
-  | { says: "namespaceOnly"; version: string; namespace: string; said: string }
-  | { says: "nodeClaimsNotRead" }
-  | { says: "volumeMountsNotRead" }
-  | { says: "policiesOnTheirTab" }
-  | { says: "policiesOnPodTabs" };
-
-export type Relation =
-  | { verb: "owns"; controller: boolean }
-  | { verb: "selects"; selector: string }
-  | { verb: "uses"; usages: Usage[] }
-  | {
-      verb: "routes";
-      host: string | null;
-      path: string;
-      pathType: string;
-      port: string | null;
-      tls: boolean;
-    }
-  | {
-      verb: "ruleRoutes";
-      hostnames: string[];
-      port: string | null;
-      weight: number | null;
-      paths: string[];
-    }
-  | {
-      verb: "attachesTo";
-      sectionName: string | null;
-      port: number | null;
-      listenerSet: ObjectName | null;
-    }
-  | { verb: "runsOn" }
-  | { verb: "binds" }
-  | { verb: "governs"; selector: string | null };
-
-export type Usage =
-  | {
-      how: "mount";
-      container: string;
-      path: string;
-      readOnly: boolean;
-      subPath: string | null;
-      volume: string;
-      projected: boolean;
-      optional: boolean;
-    }
-  | { how: "unmounted"; volume: string; projected: boolean; optional: boolean }
-  | {
-      how: "env";
-      container: string;
-      name: string;
-      key: string;
-      optional: boolean;
-      keyPresent: boolean | null;
-    }
-  | { how: "envFrom"; container: string; optional: boolean }
-  | { how: "imagePullSecret" }
-  | { how: "identity" }
-  | { how: "ingressTls"; hosts: string[] };
-
-export type PodStart =
-  | { state: "settled" }
-  | { state: "up"; until: string }
-  | { state: "starting"; until: string }
-  | { state: "failing" };
-
-export type ContainerState =
-  | { type: "running" }
-  | { type: "waiting"; reason: string | null; message: string | null }
-  | { type: "terminated"; termination: TerminationInfo }
-  | { type: "unknown" };
-
-export type PodGone = "replaced" | "deleting";
-
-export type Severity = "blocking" | "misconfigured" | "unverified" | "optional";
-
-export type ShellEnvReport =
-  | { outcome: "imported"; shell: string; adopted: number; removed: number }
-  | { outcome: "timedOut"; shell: string; seconds: number }
-  | { outcome: "couldNotStart"; shell: string; error: string }
-  | { outcome: "noAnswer"; shell: string; exit: number | null }
-  | { outcome: "notAsked" }
-  | { outcome: "notRecorded" };
-
-export type SearchFailureKind =
-  | "not-connected"
-  | "unknown-context"
-  | "unreachable"
-  | "timeout"
-  | "forbidden"
-  | "other";
-
-export type SearchContextStatus =
-  | "connecting"
-  | "searching"
-  | "done"
-  | "failed"
-  | "skipped";
-
-export type DryRunOutcome =
-  | { says: "created" }
-  | { says: "configured" }
-  | { says: "unchanged" }
-  | { says: "liveUnread"; said: string }
-  | { says: "refused"; said: string }
-  | { says: "unanswered"; said: string };
-
-export type ApplyOutcome =
-  | { says: "applied" }
-  | { says: "refused"; code: string; said: string }
-  | { says: "unanswered"; said: string }
-  | { says: "notSent" };
-
-export type AnsiColor =
-  | { kind: "named"; index: number }
-  | { kind: "indexed"; index: number }
-  | { kind: "rgb"; r: number; g: number; b: number };
-
-export type LogFormat = "plain" | "json" | "logfmt" | "klog" | "logback";
-
-export type LogLevel =
-  | "debug"
-  | "info"
-  | "warn"
-  | "error"
-  | "fatal"
-  | "unknown";
-
-export type QueryTerm =
-  | { kind: "text"; value: string }
-  | { kind: "level"; op: LevelOp; value: LogLevel }
-  | { kind: "field"; key: string; op: FieldOp; value: string }
-  | { kind: "time"; from: number; to: number };
-
-export type FieldOp = "=" | "≠";
-
-export type LevelOp = "=" | "≥";
-
 export type WithheldPart =
   | { says: "keys"; keys: string[] }
   | { says: "rewritten"; keys: string[] }
   | { says: "unread" };
-
-export type TerminalState =
-  | "idle"
-  | "connecting"
-  | "connected"
-  | "closing"
-  | "disconnected"
-  | "error";
-
-export type RollbackOutcome =
-  | { outcome: "rolledBack" }
-  | { outcome: "alreadyThere" };
 
 export type Holder =
   | { held: "by"; uid: string }
@@ -3180,208 +3879,76 @@ export type ProbeKind = "liveness" | "readiness" | "startup";
 
 export type ProblemSeverity = "critical" | "warning";
 
-export type CertificateProblem =
-  | { says: "noSecret" }
-  | { says: "secretUnreadable"; said: string }
-  | { says: "noTlsCrt" }
-  | { says: "noPemCertificate" }
-  | { says: "unparseable"; said: string };
-
-export type AppEvent =
-  | { channel: "log-batch"; stream_id: string; lines: LogLineEvent[] }
-  | { channel: "log-read"; stream_id: string; lines: number }
-  | {
-      channel: "resource-event";
-      stream_id: string;
-      changes: WatchChange[];
-      error: string | null;
-    }
-  | {
-      channel: "stream-failed";
-      stream_id: string;
-      kind: StreamFailureKind;
-      message: string;
-    }
-  | {
-      channel: "search-hits";
-      search_id: string;
-      context: string;
-      hits: SearchHit[];
-    }
-  | {
-      channel: "search-status";
-      search_id: string;
-      context: string;
-      status: SearchContextStatus;
-      reason: SearchFailureKind | null;
-      message: string | null;
-      matched: number;
-      truncated: boolean;
-      searched: SearchedKind[];
-      unreadable: UnreadKind[];
-      loading: SearchedKind[];
-    }
-  | { channel: "terminal-output"; session_id: string; data: string }
-  | { channel: "terminal-closed"; session_id: string; status: string | null }
-  | { channel: "terminal-sessions"; sessions: TerminalSessionInfo[] }
-  | {
-      channel: "port-forward-status";
-      id: string;
-      pod: string;
-      namespace: string;
-      local_port: number;
-      remote_port: number;
-      status: string;
-      note: ForwardNote | null;
-      attempt: number | null;
-    }
-  | {
-      channel: "auth-url-requested";
-      context: string;
-      url: string;
-      flow: string;
-      session_id: string | null;
-      redirect_uri: string | null;
-    }
-  | {
-      channel: "auth-flow-completed";
-      session_id: string;
-      context: string;
-      success: boolean;
-      why: AuthOutcome | null;
-    }
-  | {
-      channel: "auth-flow-cancelled";
-      session_id: string;
-      context: string;
-      why: AuthOutcome | null;
-    }
-  | { channel: "credentials-renewed"; context: string }
-  | {
-      channel: "auth-terminal-session-created";
-      auth_session_id: string;
-      terminal_session_id: string;
-      context: string;
-      command: string;
-    }
-  | {
-      channel: "drain-progress";
-      drain_id: string;
-      node: string;
-      attempt: number;
-      report: DrainReport;
-    }
-  | {
-      channel: "drain-finished";
-      drain_id: string;
-      node: string;
-      outcome: DrainOutcome;
-      report: DrainReport;
-      message: string | null;
-    }
-  | { channel: "files-batch"; stream_id: string; entries: FileEntry[] }
-  | {
-      channel: "files-done";
-      stream_id: string;
-      with: ListedWith | null;
-      entries: number;
-      partial: boolean;
-      unreadable: number;
-      elapsed_ms: number;
-    }
-  | {
-      channel: "files-failed";
-      stream_id: string;
-      reason: ListingFailure;
-      message: string;
-      exit_code: number | null;
-      stderr: string;
-      tried: string[];
-    }
-  | { channel: "pod-rows-batch"; stream_id: string; rows: PodRow[] }
-  | {
-      channel: "pod-rows-done";
-      stream_id: string;
-      rows: number;
-      complete: boolean;
-      elapsed_ms: number;
-      unread: UnreadNamespace[];
-    }
-  | { channel: "pod-rows-failed"; stream_id: string; message: string }
-  | { channel: "event-bridge-lagged"; missed: number }
-  | {
-      channel: "overview-changed";
-      context: string;
-      namespaces: string[];
-      cluster: boolean;
-    };
-
-export type ListingFailure =
-  | "noTools"
-  | "unopenable"
-  | "refused"
-  | "notRunning"
-  | "failed";
-
-export type ListedWith = "gnuFind" | "busyboxStat";
-
-export type FileKind = "file" | "dir" | "symlink" | "other";
-
-export type DrainOutcome =
-  | "drained"
-  | "stopped"
-  | "cancelled"
-  | "failed"
-  | "refused";
-
-export type DrainRefusal =
-  | "notNow"
-  | "nothingWouldReplaceIt"
-  | "holdsLocalData"
-  | "other";
-
-export type AuthOutcome =
-  | { says: "said"; text: string }
-  | { says: "timedOut" }
-  | { says: "noTokenInCredential" }
-  | { says: "stateMismatch" }
-  | { says: "superseded" }
-  | { says: "switchedAway" };
-
-export type ForwardNote =
-  | { says: "said"; text: string }
-  | { says: "retrying"; text: string; after_secs: number }
-  | { says: "gaveUp"; text: string; attempts: number }
-  | { says: "podGone"; pod: string }
-  | { says: "waiting"; pod: string; kind: string; name: string }
-  | { says: "starting"; pod: string }
-  | { says: "noReplacement"; pod: string; kind: string; name: string }
-  | { says: "searchFailed"; pod: string; text: string }
-  | { says: "moved"; from: string }
-  | { says: "noStream" }
-  | { says: "listenerFailed"; text: string };
-
-export type StreamFailureKind =
-  | "gone"
-  | "broken"
-  | "no-previous-run"
-  | "log-not-kept"
-  | "follow-stopped"
-  | "refused";
-
-export type WatchOp = "applied" | "deleted" | "restarted" | "synced" | "failed";
-
-export type CheckAnswer = "yes" | "no" | "unanswered" | "noTool";
-
-export type Check =
-  | { kind: "dns"; name: string }
-  | { kind: "tcp"; host: string; port: number };
-
 export type Withheld =
   | { says: "privateKey" }
   | { says: "declared"; by: string }
   | { says: "keyName" }
   | { says: "helmRelease" };
+
+export type PolicyDoor =
+  | { state: "open" }
+  | {
+      state: "guarded";
+      isolating: string[];
+      unsettled: string[];
+      ports: DoorPort[];
+    }
+  | { state: "unread"; reason: string; code: string }
+  | { state: "overlaid"; alone: DoorAlone; kinds: string[]; shut: boolean };
+
+export type PolicySelects =
+  | { kind: "everything" }
+  | { kind: "written"; query: string }
+  | { kind: "notSaid" };
+
+export type EndpointSource = "slices" | "legacyEndpoints" | "podReadiness";
+
+export type ProbeHandler =
+  | {
+      type: "httpGet";
+      path: string;
+      port: string;
+      scheme: string;
+      host: string | null;
+    }
+  | { type: "tcpSocket"; port: string }
+  | { type: "exec"; command: string[] }
+  | { type: "grpc"; port: number; service: string | null }
+  | { type: "unknown" };
+
+export type EnvVarSourceType =
+  | "configMapKeyRef"
+  | "secretKeyRef"
+  | "fieldRef"
+  | "resourceFieldRef";
+
+export type RolloutPlan =
+  | {
+      strategy: "rolling";
+      replicas: number;
+      surge: number;
+      unavailable: number;
+    }
+  | { strategy: "recreate"; replicas: number }
+  | { strategy: "paused" }
+  | {
+      strategy: "ordered";
+      replicas: number;
+      start: number;
+      partition: number;
+      unavailable: number;
+    }
+  | { strategy: "onDelete"; replicas: number }
+  | { strategy: "nodes"; nodes: number; surge: number; unavailable: number };
+
+export type BudgetUnit = "cpu" | "memory" | "count";
+
+export type MetricsStatusKind =
+  | "available"
+  | "notInstalled"
+  | "forbidden"
+  | "notAnswering"
+  | "error";
 
 export type FileRead =
   | { state: "preview"; preview: FilePreview }
@@ -3390,4 +3957,363 @@ export type FileRead =
   | { state: "noTools" }
   | { state: "failed"; exit_code: number | null; message: string };
 
+export type TcpProbeReason = "refused" | "timedOut";
+
+export type LineageStop =
+  | { says: "ownerGone"; kind: string; name: string }
+  | {
+      says: "ownerUnread";
+      kind: string;
+      name: string;
+      code: string;
+      message: string;
+    }
+  | { says: "kindNotServed"; kind: string; group: string }
+  | { says: "several" }
+  | { says: "tooDeep" };
+
+export type Holds =
+  | {
+      says: "objects";
+      kind: string | null;
+      group: string;
+      plural: string;
+      count: number;
+      reading: Reading | null;
+    }
+  | { says: "namespace" };
+
+export type Reading =
+  | { says: "syncing" }
+  | { says: "queued" }
+  | { says: "stale"; since: string }
+  | { says: "refused"; message: string }
+  | { says: "partial"; namespaces: string[] }
+  | { says: "failed"; message: string }
+  | { says: "unlistable" }
+  | { says: "unwatchable" }
+  | { says: "skipped" };
+
+export type DryRunOutcome =
+  | { says: "created" }
+  | { says: "configured" }
+  | { says: "unchanged" }
+  | { says: "liveUnread"; said: string }
+  | { says: "refused"; said: string }
+  | { says: "unanswered"; said: string };
+
+export type ApplyOutcome =
+  | { says: "applied" }
+  | { says: "refused"; code: string; said: string }
+  | { says: "unanswered"; said: string }
+  | { says: "notSent" };
+
+export type TerminalState =
+  | "idle"
+  | "connecting"
+  | "connected"
+  | "closing"
+  | "disconnected"
+  | "error";
+
+export type Identity =
+  | { says: "known" }
+  | { says: "notChecked" }
+  | { says: "unknown"; message: string }
+  | { says: "unsettled" };
+
+export type Keeping =
+  | { says: "kept" }
+  | { says: "off" }
+  | { says: "nowhere" }
+  | { says: "failed"; message: string };
+
+export type RowSays =
+  | { says: "created" }
+  | { says: "deleted" }
+  | {
+      says: "changed";
+      fields: FieldMove[];
+      more: number;
+      before: string | null;
+    }
+  | { says: "generation"; from: number | null; to: number | null }
+  | { says: "event"; event: EventInfo };
+
+export type FieldMove =
+  | { says: "moved"; path: string; from: string | null; to: string | null }
+  | { says: "notKept"; path: string; was: boolean; is: boolean };
+
+export type Show = "all" | "changes" | "warnings";
+
+export type Why =
+  | { says: "reading" }
+  | { says: "queued" }
+  | { says: "refused"; message: string }
+  | { says: "failed"; message: string }
+  | { says: "notAudited" }
+  | { says: "unserved" }
+  | { says: "noPrometheus" }
+  | { says: "notScraped" }
+  | { says: "noUsage" }
+  | { says: "noSamples"; resource: UsageOf }
+  | { says: "peakUnread"; resource: UsageOf }
+  | { says: "young"; since: string | null }
+  | { says: "partial"; cpu: PodsRead | null; memory: PodsRead | null }
+  | { says: "folded" }
+  | { says: "admitted"; webhooks: string[] };
+
+export type UsageOf = "cpu" | "memory" | "both";
+
+export type RuleId =
+  | "pss-host-process"
+  | "pss-host-namespaces"
+  | "pss-privileged"
+  | "pss-capabilities"
+  | "pss-host-path"
+  | "pss-host-ports"
+  | "pss-host-probes"
+  | "pss-apparmor"
+  | "pss-selinux"
+  | "pss-proc-mount"
+  | "pss-seccomp-unconfined"
+  | "pss-sysctls"
+  | "pss-volume-types"
+  | "pss-privilege-escalation"
+  | "pss-run-as-non-root"
+  | "pss-run-as-user-root"
+  | "pss-seccomp-required"
+  | "pss-drop-capabilities"
+  | "runtime-socket"
+  | "config-map-private-key"
+  | "env-secret-literal"
+  | "writable-root-filesystem"
+  | "cluster-admin-binding"
+  | "wildcard-role"
+  | "default-service-account-token"
+  | "namespace-without-network-policy"
+  | "no-readiness-probe"
+  | "no-liveness-probe"
+  | "image-tag-latest"
+  | "single-replica"
+  | "no-disruption-budget"
+  | "budget-blocks-disruption"
+  | "no-spread"
+  | "no-memory-limit"
+  | "autoscaler-pinned"
+  | "autoscaler-target-missing"
+  | "no-cpu-request"
+  | "no-memory-request"
+  | "removed-api-in-helm-release"
+  | "deprecated-api-writer"
+  | "crd-version-deprecated"
+  | "deprecated-api-requested"
+  | "requests-above-usage";
+
+export type What =
+  | { says: "set"; at: At | null; field: string; value: string }
+  | { says: "unset"; at: At | null; field: string }
+  | { says: "volume"; volume: string; source: string; path: string | null }
+  | { says: "socket"; volume: string; path: string; socket: string }
+  | { says: "envLiteral"; at: At; variable: string }
+  | { says: "key"; key: string; net: Withheld }
+  | { says: "image"; at: At; image: string }
+  | {
+      says: "replicas";
+      replicas: number;
+      autoscaler: string | null;
+      ceiling: number | null;
+    }
+  | { says: "budget"; required: number; selected: number }
+  | { says: "token"; by: TokenBy }
+  | {
+      says: "subject";
+      kind: string;
+      name: string;
+      namespace: string | null;
+      role: string;
+    }
+  | { says: "wildcard"; groups: string[] }
+  | { says: "range"; min: number; max: number }
+  | { says: "target"; kind: string; name: string }
+  | { says: "pods"; pods: number }
+  | { says: "traffic"; by: TrafficBy }
+  | { says: "revision"; revision: number; status: string }
+  | {
+      says: "stored";
+      kind: string;
+      name: string;
+      api: string;
+      served: boolean;
+      removal: Removal | null;
+    }
+  | {
+      says: "written";
+      manager: string;
+      operation: string;
+      time: string | null;
+      api: string;
+      removal: Removal;
+    }
+  | {
+      says: "deprecated";
+      version: string;
+      warning: string | null;
+      stored: boolean;
+      storage: boolean;
+    }
+  | {
+      says: "storedAs";
+      group: string;
+      kind: string;
+      storage: string | null;
+      stored: string[];
+      current: string[];
+    }
+  | {
+      says: "requested";
+      kind: string | null;
+      removed: string | null;
+      replacement: string | null;
+    }
+  | { says: "requestedToday"; requests: number }
+  | {
+      says: "overRequested";
+      resource: string;
+      requested: number;
+      peak: number;
+      at_most: boolean;
+    };
+
+export type TrafficBy =
+  | { says: "service"; name: string }
+  | { says: "noService" }
+  | { says: "notRead"; why: Why };
+
+export type TokenBy = "pod" | "account" | "default";
+
+export type ContainerList =
+  | "containers"
+  | "initContainers"
+  | "ephemeralContainers";
+
+export type AuditSeverity = "high" | "medium" | "low";
+
+export type AuditRow =
+  | {
+      row: "rule";
+      rule: RuleId;
+      worst: AuditSeverity | null;
+      objects: number;
+      unchecked: number;
+    }
+  | {
+      row: "object";
+      subject: Subject;
+      worst: AuditSeverity | null;
+      severities: BySeverity;
+      rules: RuleId[];
+      unchecked: number;
+    }
+  | { row: "found"; subject: Subject; finding: AuditFinding }
+  | { row: "blind"; subject: Subject; unchecked: Unchecked };
+
+export type UsageState =
+  | { says: "noSupplier" }
+  | { says: "reading" }
+  | { says: "failed"; said: string }
+  | { says: "read"; window: string };
+
+export type UsageRead =
+  | { state: "noSupplier" }
+  | { state: "reading" }
+  | { state: "failed"; said: string }
+  | {
+      state: "read";
+      window: string;
+      workloads: WorkloadUse[];
+      unread: UnreadPods[];
+      folded: number;
+    };
+
+export type UseVerdict =
+  | { says: "over"; cpu: OverBy | null; memory: OverBy | null }
+  | { says: "within" }
+  | { says: "noSamples"; resource: UsageOf }
+  | { says: "peakUnread"; resource: UsageOf }
+  | { says: "young"; since: string | null }
+  | { says: "partial"; cpu: PodsRead | null; memory: PodsRead | null };
+
+export type Category = "security" | "reliability" | "efficiency" | "upgrade";
+
+export type Grouping = "rule" | "object";
+
+export type CheckAnswer = "yes" | "no" | "unanswered" | "noTool";
+
+export type Check =
+  | { kind: "dns"; name: string }
+  | { kind: "tcp"; host: string; port: number };
+
+export type RollbackOutcome =
+  | { outcome: "rolledBack" }
+  | { outcome: "alreadyThere" };
+
+export type ForwardVia =
+  | { kind: "pod" }
+  | { kind: "owner"; ownerKind: string; name: string }
+  | { kind: "service"; name: string; port: number };
+
+export type SetupFault =
+  | { says: "missing"; volume: string | null; kind: string; name: string }
+  | { says: "volume"; volume: string | null }
+  | { says: "sandbox" }
+  | { says: "other" };
+
+export type Severity = "blocking" | "misconfigured" | "unverified" | "optional";
+
+export type ShellEnvReport =
+  | { outcome: "imported"; shell: string; adopted: number; removed: number }
+  | { outcome: "timedOut"; shell: string; seconds: number }
+  | { outcome: "couldNotStart"; shell: string; error: string }
+  | { outcome: "noAnswer"; shell: string; exit: number | null }
+  | { outcome: "notAsked" }
+  | { outcome: "notRecorded" };
+
+export type CertificateProblem =
+  | { says: "noSecret" }
+  | { says: "secretUnreadable"; said: string }
+  | { says: "noTlsCrt" }
+  | { says: "noPemCertificate" }
+  | { says: "unparseable"; said: string };
+
+export type QueryState =
+  | { says: "read"; series: number }
+  | { says: "noSeries" }
+  | { says: "failed"; code: string; message: string };
+
+export type Measure =
+  | "requests"
+  | "errors"
+  | "p50"
+  | "p95"
+  | "p99"
+  | "bytes"
+  | "events"
+  | "drops";
+
+export type EndIs = "pod" | "node" | "service" | "address";
+
+export type StepNote =
+  | { says: "said"; text: string }
+  | { says: "attempt"; revision: number }
+  | { says: "challengeOn"; kind: string; domain: string };
+
+export type Stalled =
+  | { says: "notRequested" }
+  | { says: "requestNotIssued" }
+  | { says: "challengePending"; kind: string; domain: string }
+  | { says: "orderNotCompleted" };
+
 export type RawJson = RawValue;
+
+export type Values = (number | null)[];

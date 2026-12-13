@@ -7,11 +7,12 @@ import { useToast } from "@/components/ui/use-toast";
 import { ErrorProvider } from "@/contexts/error-context";
 import { useAuthFlowEvents } from "@/hooks/useAuthFlowEvents";
 import { useWatchForRenewals } from "@/hooks/useCredentialRenewal";
+import { useWatchForKubeconfig } from "@/hooks/useWatchForKubeconfig";
 import { AuthTerminal } from "@/components/terminal/AuthTerminal";
 import { usePortForwardEvents } from "@/hooks/usePortForwardEvents";
 import { useDrainEndings } from "@/hooks/useDrainEndings";
 import { useTellMeWhen } from "@/hooks/useTellMeWhen";
-import { useChangeJournal } from "@/hooks/useChangeJournal";
+import { forgetOldJournal, useTimelineFollow } from "@/hooks/useTimeline";
 import { usePortForwardAutoStart } from "@/hooks/usePortForwardAutoStart";
 import { useAutoUpdater } from "@/hooks/useAutoUpdater";
 import { useDeepLinks } from "@/hooks/useDeepLinks";
@@ -53,8 +54,10 @@ export default function App() {
   usePortForwardEvents();
   useDrainEndings();
   useWatchForRenewals();
+  useWatchForKubeconfig();
   useTellMeWhen();
-  useChangeJournal();
+  useEffect(forgetOldJournal, []);
+  useTimelineFollow();
   usePortForwardAutoStart();
   useAutoUpdater();
   // At the root: a link can arrive at the front door or on a cluster the

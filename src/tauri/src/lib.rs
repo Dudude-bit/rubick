@@ -30,6 +30,7 @@
 #![allow(clippy::too_many_lines)]
 
 pub mod app_log;
+pub mod audit;
 pub mod auth;
 pub mod cli;
 pub mod client;
@@ -38,6 +39,7 @@ pub mod config;
 pub mod diagnostics;
 pub mod drain;
 pub mod error;
+pub mod feeds;
 pub mod files;
 pub mod integrations;
 pub mod logs;
@@ -50,7 +52,9 @@ pub mod search;
 pub mod shell;
 pub mod state;
 pub mod terminal;
+pub mod timeline;
 pub mod tls;
+pub mod topology;
 pub mod utils;
 pub mod validation;
 pub mod watch;
