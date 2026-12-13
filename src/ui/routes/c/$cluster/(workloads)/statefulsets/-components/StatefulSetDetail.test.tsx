@@ -110,6 +110,7 @@ const governed: ResourceConnections = {
         existence: "present",
         facts: {
           kind: "autoscaler",
+          uid: "hpa-uid",
           minReplicas: 1,
           maxReplicas: 3,
           currentReplicas: 1,

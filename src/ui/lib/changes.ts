@@ -80,6 +80,22 @@ export interface Revision {
   template: unknown;
 }
 
+/** The same revision number may refer to unrelated templates across a replacement. */
+export function revisionsOfOwner<
+  R extends ReplicaSetInfo | ControllerRevisionInfo,
+>(rows: R[], uid: string | undefined): R[] | null {
+  return uid &&
+    rows.every((row) =>
+      "ownerReferences" in row
+        ? row.ownerReferences.some(
+            (owner) => owner.controller && owner.uid === uid
+          )
+        : row.ownerUid === uid
+    )
+    ? rows
+    : null;
+}
+
 export function revisionOfReplicaSet(rs: ReplicaSetInfo): Revision {
   const number = rs.revision === null ? null : Number(rs.revision);
   return {

@@ -47,6 +47,7 @@ const autoscaler = (
 ) =>
   ({
     kind: "autoscaler",
+    uid: "hpa-uid",
     minReplicas: 1,
     maxReplicas: 3,
     currentReplicas: 3,

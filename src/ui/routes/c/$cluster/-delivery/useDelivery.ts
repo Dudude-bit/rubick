@@ -42,13 +42,14 @@ import {
   type DeliveryIntercept,
 } from "@/lib/delivery";
 import { queryKeys } from "@/lib/query-keys";
+import { ERROR_CODES } from "@/lib/error-utils";
 import { currentConnection } from "@/lib/refusals";
 
 const STALE = 30_000;
 
 export interface Deliveries {
   /**
-   * Whether anything in this cluster can answer at all.
+   * Whether a provider is installed or its presence is still unknown.
    *
    * `false` is the state most readers are in and is not an error: every
    * surface draws exactly what it drew before delivery existed — no column, no
@@ -98,16 +99,28 @@ export function useDeliveries(
   source: DeliveryQuery[] | (() => DeliveryQuery[]),
   listedAt?: (position: number) => Parameters<Deliveries["of"]>[0]
 ): Deliveries {
-  const providers = useCapabilityProviders("delivery.source");
-  const available = providers.length > 0;
+  const t = useT();
+  const { providers, unknown, scan } =
+    useCapabilityProviders("delivery.source");
+  const refusedAt = unknown ? scan.dataUpdatedAt : null;
+  const refusal = useMemo(
+    () =>
+      refusedAt === null
+        ? null
+        : new Error(t("empty", "couldNotLookForExtensions"), {
+            cause: { code: ERROR_CODES.PERMISSION, at: refusedAt },
+          }),
+    [refusedAt, t]
+  );
+  const discoveryError = scan.error ?? refusal;
+  const detecting = scan.isPending && scan.fetchStatus !== "idle";
+  const active = providers.length > 0;
+  const available = active || detecting || !!discoveryError;
+  const asked = typeof source === "function" || source.length > 0;
   const objects = useMemo(
     () =>
-      !available
-        ? NO_OBJECTS
-        : typeof source === "function"
-          ? source()
-          : source,
-    [source, available]
+      !active ? NO_OBJECTS : typeof source === "function" ? source() : source,
+    [source, active]
   );
 
   // The array identity churns on every render of every caller that builds it
@@ -167,9 +180,9 @@ export function useDeliveries(
     answers,
     hasClaims: byKey.size > 0,
     of,
-    isPending,
-    error,
-    retry,
+    isPending: isPending || (asked && detecting),
+    error: error ?? (asked ? discoveryError : null),
+    retry: () => Promise.all([retry(), discoveryError ? scan.refetch() : null]),
   };
 }
 

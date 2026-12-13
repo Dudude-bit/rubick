@@ -438,6 +438,7 @@ describe("an autoscaler that cannot read its metrics", () => {
     const deployment = autoscalerReplicas(
       {
         kind: "autoscaler",
+        uid: "hpa-uid",
         minReplicas: 2,
         maxReplicas: 5,
         currentReplicas: 2,

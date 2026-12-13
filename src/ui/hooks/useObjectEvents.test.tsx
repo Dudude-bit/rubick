@@ -301,6 +301,57 @@ function mountDeployment(kind: EventsKind = "Deployment", name = "web") {
   return result;
 }
 
+/** Revision 1 and its warnings can belong to the Deployment replaced just before this tab answered. */
+it("uses only the new Deployment's cached ReplicaSets for its warnings", async () => {
+  const client = testQueryClient();
+  const sets = (uid: string) => [
+    {
+      name: "web-7d9f",
+      uid,
+      ownerReferences: [{ controller: true, uid: `deployment-${uid}` }],
+    },
+  ];
+  for (const uid of ["first", "second"])
+    client.setQueryData(
+      queryKeys.deploymentReplicaSets(
+        "lena-sandbox",
+        "web",
+        `deployment-${uid}`
+      ),
+      sets(uid)
+    );
+  answer.sets = new Error("the page already read its ReplicaSets");
+  answer.events = [];
+  answer.setEvents = [
+    onObject("ReplicaSet", "web-7d9f", "first", "OldWarning", 2),
+    onObject("ReplicaSet", "web-7d9f", "second", "NewWarning", 3),
+  ];
+  const { result, rerender } = renderHook(
+    (uid: string) =>
+      useObjectEvents("Deployment", "web", "lena-sandbox", {
+        uid,
+        refresh: "slow",
+      }),
+    {
+      initialProps: "deployment-first",
+      wrapper: ({ children }: { children: ReactNode }) => (
+        <QueryClientProvider client={client}>{children}</QueryClientProvider>
+      ),
+    }
+  );
+  await waitFor(() =>
+    expect(result.current.data?.map((row) => row.reason)).toEqual([
+      "OldWarning",
+    ])
+  );
+  rerender("deployment-second");
+  await waitFor(() =>
+    expect(result.current.data?.map((row) => row.reason)).toEqual([
+      "NewWarning",
+    ])
+  );
+});
+
 /**
  * Live, capped's Events tab said 0 while its ReplicaSet held 73 FailedCreate
  * events. Fails if a Deployment's events leave out its own ReplicaSets'

@@ -74,6 +74,7 @@ const hpa = (
 ): ObjectRef =>
   ref("HorizontalPodAutoscaler", name, {
     kind: "autoscaler",
+    uid: `uid-${name}`,
     minReplicas: 1,
     maxReplicas: 2,
     currentReplicas: 2,
@@ -705,6 +706,7 @@ describe("what the Scale dialog reads", () => {
   it("carries the one autoscaler's bounds and a link to it", () => {
     const [warning] = scaleWarnings(read([governs(hpa("hpa-busy"))]), null, t);
     expect(warning.autoscaler).toEqual({
+      uid: "uid-hpa-busy",
       name: "hpa-busy",
       namespace: "k8s-gui-test",
       minReplicas: 1,

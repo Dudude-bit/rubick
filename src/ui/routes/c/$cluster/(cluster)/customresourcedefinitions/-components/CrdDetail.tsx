@@ -148,17 +148,18 @@ export function CrdDetail() {
     },
     onSuccess: () => {
       toast({
-        title: t("action", "kindDeleted", { kind: "CRD" }),
-        description: t("action", "kindDeletedDetail", {
-          kind: "CRD",
-          name: name ?? "",
-        }),
+        title: t("action", "kindDeletionRequested", { kind: "CRD" }),
+        description: name ?? "",
       });
       queryClient.invalidateQueries({ queryKey: queryKeys.crds() });
       goBack();
     },
     onError: (err: Error) => {
-      toastWriteError(t("action", "deleteKindFailed", { kind: "CRD" }), err);
+      toastWriteError(
+        t("action", "deleteKindFailed", { kind: "CRD" }),
+        err,
+        [t("action", "delete"), "CRD", name].join(" · ")
+      );
     },
   });
 

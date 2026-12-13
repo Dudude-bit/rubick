@@ -131,7 +131,11 @@ export function ReplicaSetDetail() {
   // Without it a page that is empty because it was superseded looks exactly
   // like a page that is empty because nothing ever ran.
   const { data: siblings = [] } = useLiveQuery({
-    queryKey: queryKeys.deploymentReplicaSets(namespace, owner?.name),
+    queryKey: queryKeys.deploymentReplicaSets(
+      namespace,
+      owner?.name,
+      owner?.uid
+    ),
     queryFn: () => commands.getDeploymentReplicasets(owner!.name, namespace!),
     enabled: !!owner && !!namespace,
     staleTime: STALE_TIMES.resourceList,

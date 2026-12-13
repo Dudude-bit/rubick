@@ -265,10 +265,10 @@ export function CustomResourceDetail({
       ),
     onSuccess: () => {
       toast({
-        title: t("action", "kindDeleted", {
+        title: t("action", "kindDeletionRequested", {
           kind: crdInfo?.kind || t("action", "resourceNoun"),
         }),
-        description: t("action", "nameDeleted", { name: name ?? "" }),
+        description: name ?? "",
       });
       queryClient.invalidateQueries({
         queryKey: queryKeys.customResourceLists(crdName),
@@ -281,7 +281,12 @@ export function CustomResourceDetail({
         t("action", "deleteKindFailed", {
           kind: crdInfo?.kind || t("action", "resourceNoun"),
         }),
-        error
+        error,
+        [
+          t("action", "delete"),
+          crdName,
+          namespace ? `${namespace}/${name}` : name,
+        ].join(" · ")
       );
     },
   });

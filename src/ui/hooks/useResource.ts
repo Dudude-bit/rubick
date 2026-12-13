@@ -83,6 +83,7 @@ export interface MutationToastConfig<TData, TVariables> {
     | ((data: TData, variables: TVariables) => string);
   /** Error message prefix */
   errorPrefix: string;
+  actionTitle?: string;
 }
 
 export interface UseResourceMutationOptions<TData, TVariables, TError = Error> {
@@ -145,7 +146,11 @@ export function useResourceMutation<
       options.onSuccess?.(data, variables);
     },
     onError: (error, variables) => {
-      toastWriteError(options.toast.errorPrefix, error);
+      toastWriteError(
+        options.toast.errorPrefix,
+        error,
+        options.toast.actionTitle
+      );
       options.onError?.(error, variables);
     },
   } as UseMutationOptions<TData, TError, TVariables>);

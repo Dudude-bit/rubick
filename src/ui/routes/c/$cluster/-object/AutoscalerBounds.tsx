@@ -4,6 +4,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { useResourceMutation } from "@/hooks";
+import { requiredUid } from "@/hooks/useReadUid";
 import { useT } from "@/i18n/useT";
 import { commands } from "@/lib/commands";
 import { boundsProblem, type ActionWarning } from "@/lib/governance";
@@ -40,15 +41,18 @@ export function AutoscalerBounds({
     autoscaler.namespace,
     autoscaler.name
   );
-  const denied = useDenied(guarded).patch;
+  const denied =
+    useDenied(guarded).patch ??
+    (!autoscaler.uid?.trim() ? t("action", "writeNeedsUid") : undefined);
 
   const save = useResourceMutation(
-    () =>
+    (uid: string) =>
       commands.setAutoscalerBounds(
         autoscaler.name,
         autoscaler.namespace,
         bounds.min,
-        bounds.max
+        bounds.max,
+        requiredUid(uid, t)
       ),
     {
       toast: {
@@ -58,6 +62,13 @@ export function AutoscalerBounds({
           ...bounds,
         }),
         errorPrefix: t("action", "hpaBoundsFailed"),
+        actionTitle: [
+          t("action", "hpaBoundsChange"),
+          "HorizontalPodAutoscaler",
+          autoscaler.namespace
+            ? `${autoscaler.namespace}/${autoscaler.name}`
+            : autoscaler.name,
+        ].join(" · "),
       },
       invalidateQueryKeys: [
         ["connections"],
@@ -91,8 +102,8 @@ export function AutoscalerBounds({
           </Button>
           <Button
             type="button"
-            disabled={save.isPending || blocked}
-            onClick={() => save.mutate()}
+            disabled={save.isPending || blocked || !!denied}
+            onClick={() => save.mutate(autoscaler.uid)}
           >
             {t("action", "apply")}
           </Button>

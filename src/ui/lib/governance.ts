@@ -546,6 +546,7 @@ export interface ActionWarning {
   linkLabel?: string;
   /** The one autoscaler that owns the count, whose bounds are the way out. */
   autoscaler?: {
+    uid: string;
     name: string;
     namespace: string | null;
     minReplicas: number;
@@ -608,6 +609,7 @@ export function autoscalerScaleWarnings(
     to: objectLink(auto.object),
     linkLabel: t("action", "openAutoscaler"),
     autoscaler: {
+      uid: facts.uid,
       name: auto.object.name,
       namespace: auto.object.namespace ?? null,
       minReplicas: facts.minReplicas,

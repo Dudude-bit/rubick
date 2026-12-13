@@ -52,13 +52,17 @@ const provider = vi.hoisted(() => vi.fn());
 const other = vi.hoisted(() => vi.fn());
 vi.mock("@/integrations", async (original) => ({
   ...(await original<typeof import("@/integrations")>()),
-  useCapabilityProviders: (key: string) =>
-    key === "delivery.source"
-      ? [
-          { id: "control", capability: provider },
-          { id: "other", capability: other },
-        ]
-      : [],
+  useCapabilityProviders: (key: string) => ({
+    scan: { error: null, isPending: false },
+    unknown: false,
+    providers:
+      key === "delivery.source"
+        ? [
+            { id: "control", capability: provider },
+            { id: "other", capability: other },
+          ]
+        : [],
+  }),
 }));
 vi.mock("@/components/share/ShareAction", async (original) =>
   (await import("@/test/shared-scope")).withSharedScope(original as never)

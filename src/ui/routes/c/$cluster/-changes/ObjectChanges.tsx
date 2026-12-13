@@ -17,6 +17,7 @@ import {
   helmReleaseOf,
   revisionOfController,
   revisionOfReplicaSet,
+  revisionsOfOwner,
   REVISED_KINDS,
   spansFor,
   timelineOf,
@@ -132,27 +133,33 @@ function RevisedChanges({
     subject.kind,
     namespace,
     subject.name,
+    subject.uid,
   ];
   const revisionsRead = useLiveQuery({
     // The rate the page's header and Revisions read the same fact at: which
     // revision is current decides what Roll back offers and compares with.
     refresh: "resourceList",
     queryKey: revisionsKey,
-    queryFn: async (): Promise<Revision[]> => {
+    queryFn: async (): Promise<Revision[] | null> => {
       try {
         if (subject.kind === "Deployment") {
           const list = await commands.getDeploymentReplicasets(
             subject.name,
             namespace
           );
-          return list.map(revisionOfReplicaSet);
+          return (
+            revisionsOfOwner(list, subject.uid)?.map(revisionOfReplicaSet) ??
+            null
+          );
         }
         const list = await commands.getControllerRevisions(
           subject.kind,
           subject.name,
           namespace
         );
-        return list.map(revisionOfController);
+        return (
+          revisionsOfOwner(list, subject.uid)?.map(revisionOfController) ?? null
+        );
       } catch (error) {
         throw new Error(normalizeTauriError(error), { cause: error });
       }
@@ -225,10 +232,12 @@ function RevisedChanges({
   });
 
   const unread: string[] = [];
-  if (revisions.error)
+  if (revisions.error || revisions.data === null)
     unread.push(
       t("changes", "revisionsUnread", {
-        reason: errorToShow(revisions.error),
+        reason: revisions.error
+          ? errorToShow(revisions.error)
+          : t("action", subject.uid ? "writeReplaced" : "writeNeedsUid"),
       })
     );
   if (deliveries.error)
@@ -261,7 +270,7 @@ function RevisedChanges({
   return (
     <ChangesPanel
       subject={subject}
-      revisions={revisions.data}
+      revisions={revisions.data ?? undefined}
       deliveries={histories.data}
       helm={helm.data}
       unread={unread}

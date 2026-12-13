@@ -3942,6 +3942,7 @@ describe("a governed workload's peek beside its list", () => {
   const hpa = (type: string, status: string, reason: string) => {
     const facts = {
       kind: "autoscaler",
+      uid: "hpa-uid",
       minReplicas: 1,
       maxReplicas: 3,
       currentReplicas: 3,

@@ -269,11 +269,8 @@ export function useResourceDetail<T>(
     },
     onSuccess: () => {
       toast({
-        title: t("action", "kindDeleted", { kind: resourceKind }),
-        description: t("action", "kindDeletedDetail", {
-          kind: resourceKind,
-          name: name ?? "",
-        }),
+        title: t("action", "kindDeletionRequested", { kind: resourceKind }),
+        description: name ?? "",
       });
       queryClient.invalidateQueries({
         queryKey: queryKeys.details(resourceKind),
@@ -290,7 +287,12 @@ export function useResourceDetail<T>(
           action: t("action", "delete").toLowerCase(),
           name: name ?? "",
         }),
-        err
+        err,
+        [
+          t("action", "delete"),
+          resourceKind,
+          namespace ? `${namespace}/${name}` : name,
+        ].join(" · ")
       ),
   });
 

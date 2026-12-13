@@ -597,11 +597,13 @@ export const queryKeys = {
 
   deploymentReplicaSets: (
     namespace: string | null | undefined,
-    name: string | undefined
+    name: string | undefined,
+    uid?: string
   ): (string | null | undefined)[] => [
     "deployment-replicasets",
     home(namespace),
     name,
+    ...(uid ? [uid] : []),
   ],
 
   // Routing. The cluster-wide Gateways every verdict is drawn from: the list

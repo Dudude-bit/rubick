@@ -538,7 +538,8 @@ export function deliveryApplyIntercept(
   deliveries: Delivery[],
   t: T
 ): DeliveryIntercept | null {
-  const reverting = deliveryIntercept(deliveries, "Apply", t);
+  const apply = t("action", "apply");
+  const reverting = deliveryIntercept(deliveries, apply, t);
   if (reverting) return reverting;
 
   const claim = claimedOnly(deliveries)[0];
@@ -549,12 +550,16 @@ export function deliveryApplyIntercept(
     title: t("readings", "delApplyLabelNotHonoured"),
     subject: claim.vendor,
     lead: t("readings", "delApplyLabelDetail"),
-    // The vendor's name is data, so the sentence is built to need no article
-    // in front of it — "a Argo CD label" is the shape that comes out otherwise.
-    description: disowned
-      ? `It carries a delivery label from ${claim.vendor} naming ${claim.claim}, and that ${claim.ownerKind}'s inventory does not list it. So this apply stands and nothing will put it back. But the permanent change does not belong in ${claim.claim}'s repository either, because ${claim.claim} is not applying this.`
-      : `It carries a delivery label from ${claim.vendor} naming ${claim.claim}, and no ${claim.ownerKind} by that name exists. So this apply stands and nothing will put it back, and there is no repository behind the label to make the change in.`,
-    confirmLabel: "Apply",
+    description: t(
+      "readings",
+      disowned ? "delApplyUnlisted" : "delApplyMissingOwner",
+      {
+        vendor: claim.vendor,
+        claim: claim.claim,
+        kind: claim.ownerKind,
+      }
+    ),
+    confirmLabel: apply,
     // No link, deliberately. "Open what delivers it" would send the reader to
     // an owner that does not deliver this, which is the misunderstanding the
     // paragraph exists to correct; the header mark beside the title still

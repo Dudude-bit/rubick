@@ -1,6 +1,7 @@
 import { requiredUid } from "@/hooks/useReadUid";
 import { useMemo, useState } from "react";
 import { DeleteAction } from "../../../-object/DeleteAction";
+import { DeliveryInterceptBody } from "../../../-delivery/delivery-intercept";
 import { WorkloadPodsCause } from "../../../-object/CauseLine";
 import { keepPreviousData } from "@tanstack/react-query";
 import { useLiveQuery } from "@/hooks/useLiveQuery";
@@ -60,7 +61,7 @@ import {
 import { RevisionRows } from "../../../-object/child-rows";
 import { changesTab } from "../../../-changes/changes-tab";
 import { useRollback } from "../../../-object/useRollback";
-import { revisionOfReplicaSet } from "@/lib/changes";
+import { revisionOfReplicaSet, revisionsOfOwner } from "@/lib/changes";
 import { ScaleControl, type ScaleRequest } from "../../../-object/ScaleControl";
 import { ContainerRows } from "../../../-object/container-rows";
 import { deliveryOfKind } from "@/lib/delivery";
@@ -214,12 +215,15 @@ export function DeploymentDetail() {
     !!deployment
   );
 
-  const revisionsKey = queryKeys.deploymentReplicaSets(namespace, name);
+  const revisionsKey = queryKeys.deploymentReplicaSets(
+    namespace,
+    name,
+    deployment?.uid
+  );
   const revisionsQuery = useLiveQuery({
     queryKey: revisionsKey,
     queryFn: () => commands.getDeploymentReplicasets(name!, namespace || null),
-    enabled: !!namespace && !!name,
-    placeholderData: keepPreviousData,
+    enabled: !!namespace && !!name && !!deployment,
     staleTime: STALE_TIMES.resourceList,
     refresh: "resourceList",
   });
@@ -247,8 +251,20 @@ export function DeploymentDetail() {
     },
     revisionsKey
   );
-  const revisionsRead = revisionsBehind ? undefined : revisionsHeld.data;
-  const revisionsError = revisionsHeld.error;
+  const verified = useMemo(
+    () =>
+      revisionsHeld.data &&
+      revisionsOfOwner(revisionsHeld.data, deployment?.uid),
+    [revisionsHeld.data, deployment?.uid]
+  );
+  const revisionsRead = revisionsBehind ? undefined : (verified ?? undefined);
+  const revisionsError =
+    revisionsHeld.error ??
+    (verified === null
+      ? new Error(
+          t("action", deployment?.uid ? "writeReplaced" : "writeNeedsUid")
+        )
+      : null);
   const revisionsPending = revisionsHeld.isPending || revisionsBehind;
   const refetchRevisions = revisionsHeld.refetch;
   const revisions = revisionsRead ?? [];
@@ -358,6 +374,11 @@ export function DeploymentDetail() {
           image: newImage,
         }),
         errorPrefix: t("action", "updateImageFailed"),
+        actionTitle: [
+          t("action", "updateContainerImage"),
+          `${namespace}/${name}`,
+          selectedContainer,
+        ].join(" · "),
       },
       invalidateQueryKeys:
         name && namespace
@@ -382,6 +403,9 @@ export function DeploymentDetail() {
 
   const deliveryQuery = deliveryOfKind(ResourceType.Deployment, deployment);
   const intercept = useDeliveryIntercept(deliveryQuery);
+  const imageWarning = imageDialogOpen
+    ? intercept(t("action", "update"))
+    : null;
 
   const rollback = useRollback({
     subject: {
@@ -395,6 +419,7 @@ export function DeploymentDetail() {
   });
 
   const events = useObjectEvents(ResourceType.Deployment, name, namespace, {
+    uid: deployment?.uid,
     refresh: "slow",
   });
 
@@ -802,6 +827,7 @@ export function DeploymentDetail() {
             <DialogTitle>{t("action", "updateContainerImage")}</DialogTitle>
             {imageGate.notice}
           </DialogHeader>
+          {imageWarning && <DeliveryInterceptBody intercept={imageWarning} />}
           <div className="space-y-4">
             <div className="space-y-2">
               <Label>{t("columns", "container")}</Label>
@@ -839,7 +865,7 @@ export function DeploymentDetail() {
                 aria-disabled={patchDenied ? true : undefined}
                 className={cn(patchDenied && "cursor-default opacity-40")}
               >
-                {t("action", "update")}
+                {imageWarning?.confirmLabel ?? t("action", "update")}
               </Button>
             </ReasonTip>
           </DialogFooter>

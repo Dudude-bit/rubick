@@ -3190,6 +3190,7 @@ describe("where a pod's replica count is really set", () => {
     const deployment = ref("Deployment", "hello-web");
     const hpa = ref("HorizontalPodAutoscaler", "hello-web", {
       kind: "autoscaler",
+      uid: "hpa-uid",
       minReplicas: 1,
       maxReplicas: 2,
       currentReplicas: 1,

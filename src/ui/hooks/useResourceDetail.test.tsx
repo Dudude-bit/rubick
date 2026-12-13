@@ -7,7 +7,8 @@
  */
 
 import { describe, expect, it, vi } from "vite-plus/test";
-import { act, waitFor } from "@testing-library/react";
+import { act, screen, waitFor } from "@testing-library/react";
+import { Toaster } from "@/components/ui/toaster";
 
 vi.mock("@/stores/clusterStore", () => {
   const state = { currentNamespace: "default", isConnected: true };
@@ -550,7 +551,7 @@ describe("a detail page whose object the reader deletes", () => {
         deleteResource: remove,
         refresh: false,
       });
-      return null;
+      return <Toaster />;
     }
     await renderWithRouter(<Probe />, {
       at: PATH,
@@ -562,6 +563,10 @@ describe("a detail page whose object the reader deletes", () => {
     });
 
     expect(remove).toHaveBeenCalledWith("api-7bcd", "default", "pod-uid");
+    expect(
+      await screen.findByText("Pod deletion request accepted")
+    ).toBeVisible();
+    expect(screen.getByText("api-7bcd")).toBeVisible();
     expect(useScopeTabStore.getState().pendingHref).toBe("/c/prod/pods");
   });
 });

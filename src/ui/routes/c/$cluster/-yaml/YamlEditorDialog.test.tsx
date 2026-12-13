@@ -225,6 +225,91 @@ describe("applying an edited manifest", () => {
     await waitFor(() => expect(applyManifest).toHaveBeenCalledTimes(1));
   });
 
+  /** Discovery can be pending or refused before any delivery provider is known. */
+  it("keeps the Apply check pending until the delivery scan answers and retries a refused scan", async () => {
+    let finish!: (answer: unknown[]) => void;
+    detectInClusterExtensions.mockReturnValueOnce(
+      new Promise((resolve) => {
+        finish = resolve;
+      })
+    );
+    const user = await openWith(LABELLED);
+    await user.click(screen.getByRole("button", { name: /^Apply$/ }));
+    expect(
+      await screen.findByText(/Checking whether a delivery controller/)
+    ).toBeVisible();
+    await act(async () =>
+      finish([{ id: "argocd", installed: null, version: null }])
+    );
+    expect(
+      await screen.findByText(
+        /A delivery controller may undo this change. The check failed/
+      )
+    ).toBeVisible();
+    expect(
+      screen
+        .getByText(/The cluster would not say what is installed/)
+        .closest("[data-read]")
+    ).toHaveAttribute("data-read", "refused");
+    expect(listCustomResources).not.toHaveBeenCalled();
+    await user.click(
+      screen.getByRole("button", { name: "Try the read again" })
+    );
+    expect(await screen.findAllByText(/Argo CD will undo this/)).toHaveLength(
+      2
+    );
+    expect(detectInClusterExtensions).toHaveBeenCalledTimes(2);
+    expect(applyManifest).not.toHaveBeenCalled();
+  });
+
+  /** A network fault is not a refusal or proof that no controller exists. */
+  it("retries a lost delivery scan without applying and clears the warning on confirmed absence", async () => {
+    detectInClusterExtensions
+      .mockRejectedValueOnce(new Error("discovery offline"))
+      .mockResolvedValue([]);
+    const user = await openWith(LABELLED);
+    await user.click(screen.getByRole("button", { name: /^Apply$/ }));
+    expect(
+      (await screen.findByText(/discovery offline/)).closest("[data-read]")
+    ).toHaveAttribute("data-read", "failed");
+    await user.click(
+      screen.getByRole("button", { name: "Try the read again" })
+    );
+    await waitFor(() =>
+      expect(screen.queryByText(/discovery offline/)).toBeNull()
+    );
+    expect(screen.queryByRole("button", { name: "Apply anyway" })).toBeNull();
+    expect(detectInClusterExtensions).toHaveBeenCalledTimes(2);
+    expect(applyManifest).not.toHaveBeenCalled();
+  });
+
+  /** Another vendor's unknown installation must not erase a positive answer or send a second inventory request. */
+  it("keeps the confirmed revert when another delivery provider could not be detected", async () => {
+    detectInClusterExtensions.mockResolvedValueOnce([
+      { id: "argocd", installed: true, version: null },
+      { id: "flux", installed: null, version: null },
+    ]);
+    const user = await openWith(LABELLED);
+    await user.click(screen.getByRole("button", { name: /^Apply$/ }));
+    expect(await screen.findAllByText(/Argo CD will undo this/)).toHaveLength(
+      2
+    );
+    expect(
+      await screen.findByText(/Could not check the other delivery controllers/)
+    ).toBeVisible();
+    await user.click(
+      screen.getByRole("button", { name: "Try the read again" })
+    );
+    await waitFor(() =>
+      expect(
+        screen.queryByText(/Could not check the other delivery controllers/)
+      ).toBeNull()
+    );
+    expect(screen.getAllByText(/Argo CD will undo this/)).toHaveLength(2);
+    expect(listCustomResources).toHaveBeenCalledTimes(1);
+    expect(applyManifest).not.toHaveBeenCalled();
+  });
+
   /** The cluster can refuse the owner's inventory while still allowing the manifest to be written. */
   it("retries an unread delivery owner from the Apply dialog without submitting", async () => {
     listCustomResources.mockRejectedValueOnce(
@@ -297,6 +382,7 @@ describe("applying on critical infrastructure", () => {
             namespace: "shop",
             facts: {
               kind: "autoscaler",
+              uid: "hpa-uid",
               minReplicas: 2,
               maxReplicas: 10,
               conditions: [],
@@ -758,6 +844,7 @@ describe("a replica count that moved on the cluster under the editor", () => {
             namespace: "shop",
             facts: {
               kind: "autoscaler",
+              uid: "hpa-uid",
               minReplicas: 2,
               maxReplicas: 10,
               conditions: [],

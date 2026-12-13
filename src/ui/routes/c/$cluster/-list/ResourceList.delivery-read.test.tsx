@@ -17,13 +17,17 @@ const providers = vi.hoisted(() => [vi.fn(), vi.fn()]);
 const active = vi.hoisted(() => ({ from: 0 }));
 vi.mock("@/integrations", async (original) => ({
   ...(await original<typeof import("@/integrations")>()),
-  useCapabilityProviders: (key: string) =>
-    key === "delivery.source"
-      ? providers.slice(active.from).map((capability) => ({
-          id: "provider-" + providers.indexOf(capability),
-          capability,
-        }))
-      : [],
+  useCapabilityProviders: (key: string) => ({
+    scan: { error: null, isPending: false },
+    unknown: false,
+    providers:
+      key === "delivery.source"
+        ? providers.slice(active.from).map((capability) => ({
+            id: "provider-" + providers.indexOf(capability),
+            capability,
+          }))
+        : [],
+  }),
 }));
 vi.mock("@/components/share/ShareAction", async (original) =>
   (await import("@/test/shared-scope")).withSharedScope(original as never)

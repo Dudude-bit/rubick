@@ -31,6 +31,7 @@ const rowFor = (status: "True" | "False") => ({
         existence: "exists",
         facts: {
           kind: "autoscaler",
+          uid: "hpa-uid",
           conditions: [
             {
               type: "ScalingLimited",

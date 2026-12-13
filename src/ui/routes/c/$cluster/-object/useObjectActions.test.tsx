@@ -12,7 +12,12 @@ const restartDeployment = vi.hoisted(() => vi.fn(async () => undefined));
 vi.mock("@/lib/commands", async (original) => {
   const real = await original<typeof import("@/lib/commands")>();
   return {
-    commands: { ...real.commands, scaleDeployment, restartDeployment },
+    commands: {
+      ...real.commands,
+      detectInClusterExtensions: async () => [],
+      scaleDeployment,
+      restartDeployment,
+    },
   };
 });
 
@@ -72,10 +77,9 @@ describe("a confirmation when the object in the peek changes", () => {
       );
       const { rerender } = await renderWithRouter(view("old"));
       fireEvent.click(screen.getByRole("button", { name: "Restart" }));
-      const confirm = within(await screen.findByRole("dialog")).getByRole(
-        "button",
-        { name: "Restart" }
-      );
+      const confirm = await within(
+        await screen.findByRole("dialog")
+      ).findByRole("button", { name: "Restart" });
       await rerender(state === "gone" ? view("old", true) : view("new"));
       fireEvent.click(confirm);
       await act(async () => {});
@@ -95,7 +99,9 @@ it("names the operation and object without claiming an unanswered restart failed
   await peek();
   fireEvent.click(screen.getByRole("button", { name: "Restart" }));
   const dialog = await screen.findByRole("dialog");
-  fireEvent.click(within(dialog).getByRole("button", { name: "Restart" }));
+  fireEvent.click(
+    await within(dialog).findByRole("button", { name: "Restart" })
+  );
   await waitFor(() =>
     expect(useWriteLog.getState().records[0]).toMatchObject({
       outcome: "unanswered",
@@ -136,7 +142,9 @@ describe("what a Deployment's actions leave watching", () => {
     await peek();
     fireEvent.click(screen.getByRole("button", { name: "Restart" }));
     const dialog = await screen.findByRole("dialog");
-    fireEvent.click(within(dialog).getByRole("button", { name: "Restart" }));
+    fireEvent.click(
+      await within(dialog).findByRole("button", { name: "Restart" })
+    );
 
     await waitFor(() =>
       expect(restartDeployment).toHaveBeenCalledWith("cart", "shop", "cart-uid")

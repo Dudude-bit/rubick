@@ -546,23 +546,28 @@ function answeredAt(vendor: Vendor, key: CapabilityKey): AppLink | null {
 export function useCapabilities<K extends CapabilityKey>(
   key: K
 ): Array<Capabilities[K]> {
-  return useCapabilityProviders(key).map(({ capability }) => capability);
+  return useCapabilityProviders(key).providers.map(
+    ({ capability }) => capability
+  );
 }
 
 /** The registry id stays with a cached answer when other providers come and go. */
-export function useCapabilityProviders<K extends CapabilityKey>(
-  key: K
-): Array<{ id: string; capability: Capabilities[K] }> {
-  const { data } = useDetected();
-  const installed = new Set(
-    (data ?? []).filter((entry) => entry.installed).map((entry) => entry.id)
+export function useCapabilityProviders<K extends CapabilityKey>(key: K) {
+  const scan = useDetected();
+  const states = new Map(
+    scan.data?.map(({ id, installed }) => [id, installed])
   );
-  return VENDORS.flatMap((vendor) => {
-    const found = installed.has(vendor.id) ? vendor.provides?.[key] : undefined;
-    return found
-      ? [{ id: vendor.id, capability: found as Capabilities[K] }]
-      : [];
-  });
+  const providers: Array<{ id: string; capability: Capabilities[K] }> = [];
+  let unknown = false;
+  for (const { id, provides } of VENDORS) {
+    const capability = provides?.[key];
+    if (!capability) continue;
+    const installed = states.get(id);
+    if (installed === null) unknown = true;
+    if (installed)
+      providers.push({ id, capability: capability as Capabilities[K] });
+  }
+  return { providers, unknown, scan };
 }
 
 /**

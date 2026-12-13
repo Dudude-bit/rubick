@@ -391,6 +391,28 @@ describe("applying an edited manifest", () => {
     expect(intercept?.description).toContain("no Application by that name");
   });
 
+  /** Neither the action nor either explanation may fall back to English in the Russian editor. */
+  it("speaks Russian on Apply for an unlisted object, a missing owner and a confirmed revert", () => {
+    const ru: T = (section, key, values) =>
+      translate("ru", section, key, values);
+    const unlisted = deliveryApplyIntercept([claimed()], ru);
+    const missing = deliveryApplyIntercept([claimed({ owner: null })], ru);
+    expect(unlisted?.description).toContain("не перечисляет");
+    expect(missing?.description).toContain("не найден");
+    for (const read of [unlisted, missing]) {
+      expect(read?.description).toContain("Argo CD");
+      expect(read?.description).toContain("Application");
+      expect(read?.description).toContain("shop");
+      expect(read?.confirmLabel).toBe("Применить");
+    }
+    const confirmed = deliveryApplyIntercept(
+      [delivered({ drift: "reverted" })],
+      ru
+    );
+    expect(confirmed?.confirmLabel).toContain("Применить");
+    expect(confirmed?.title).not.toContain("Apply");
+  });
+
   /** A confirmed delivery outranks a second vendor's stale claim. */
   it("prefers the controller that really applies it over a bare claim", () => {
     const intercept = deliveryApplyIntercept(

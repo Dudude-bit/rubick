@@ -77,6 +77,7 @@ describe("RelatedResources", () => {
       kind: "HorizontalPodAutoscaler",
       facts: {
         kind: "autoscaler" as const,
+        uid: "hpa-uid",
         minReplicas: 1,
         maxReplicas: 2,
         currentReplicas: 1,

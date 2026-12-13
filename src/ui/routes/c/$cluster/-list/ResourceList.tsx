@@ -670,13 +670,10 @@ export function ResourceList<
           queryClient.invalidateQueries({ queryKey: key });
         });
         toast({
-          title: t("action", "kindDeleted", {
+          title: t("action", "kindDeletionRequested", {
             kind: deleteConfig.resourceType,
           }),
-          description: t("action", "kindDeletedDetail", {
-            kind: deleteConfig.resourceType,
-            name: item.name,
-          }),
+          description: item.name,
         });
       }
       setDeletion(null);
@@ -687,7 +684,14 @@ export function ResourceList<
           kind: deleteConfig?.resourceType ?? t("action", "resourceNoun"),
           name: item.name,
         }),
-        error
+        error,
+        [
+          t("action", "delete"),
+          deleteConfig?.resourceType,
+          item.namespace ? `${item.namespace}/${item.name}` : item.name,
+        ]
+          .filter(Boolean)
+          .join(" · ")
       ),
   });
   const deleting = deleteMutation.isPending ? deleteMutation.variables : null;

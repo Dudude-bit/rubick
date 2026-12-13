@@ -135,7 +135,7 @@ export function ScaleDialog({
               (warning) =>
                 warning.autoscaler && (
                   <AutoscalerBounds
-                    key={warning.key}
+                    key={warning.autoscaler.uid || warning.key}
                     autoscaler={warning.autoscaler}
                     blocked={gate.blocked}
                   />

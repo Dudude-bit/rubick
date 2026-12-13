@@ -128,6 +128,7 @@ function autoscaler(
       existence: "present",
       facts: {
         kind: "autoscaler",
+        uid: "hpa-uid",
         minReplicas: 1,
         maxReplicas: 5,
         currentReplicas: 2,

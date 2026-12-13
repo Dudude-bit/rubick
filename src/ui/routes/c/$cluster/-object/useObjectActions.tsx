@@ -305,8 +305,8 @@ export function useObjectActions({
       invalidate();
       setConfirming(null);
       toast({
-        title: t("action", "kindDeleted", { kind }),
-        description: t("action", "kindDeletedDetail", { kind, name }),
+        title: t("action", "kindDeletionRequested", { kind }),
+        description: name,
       });
       onGone?.();
     },

@@ -92,7 +92,11 @@ function ReplicaSetSuccession({
   );
   const wants = (replicaSet?.replicas.desired ?? 0) > 0;
   const siblings = useQuery({
-    queryKey: queryKeys.deploymentReplicaSets(namespace, deployment?.name),
+    queryKey: queryKeys.deploymentReplicaSets(
+      namespace,
+      deployment?.name,
+      deployment?.uid
+    ),
     queryFn: () =>
       commands.getDeploymentReplicasets(deployment!.name, namespace),
     enabled: !!deployment && !wants,

@@ -81,7 +81,8 @@ const WARNINGS_OF_OWNED: Partial<
       owned: (
         client: QueryClient,
         name: string,
-        namespace: string
+        namespace: string,
+        ownerUid: string | undefined
       ) => Promise<{ uid: string; name: string }[]>;
       unread: "replicaSetWarningsUnread" | "jobWarningsUnread";
     }
@@ -89,9 +90,9 @@ const WARNINGS_OF_OWNED: Partial<
 > = {
   [ResourceType.Deployment]: {
     kind: ResourceType.ReplicaSet,
-    owned: (client, name, namespace) =>
+    owned: (client, name, namespace, uid) =>
       client.fetchQuery({
-        queryKey: queryKeys.deploymentReplicaSets(namespace, name),
+        queryKey: queryKeys.deploymentReplicaSets(namespace, name, uid),
         queryFn: () => commands.getDeploymentReplicasets(name, namespace),
         staleTime: STALE_TIMES.resourceList,
       }),
@@ -193,10 +194,11 @@ export function useObjectEvents(
       "owned",
       kind,
       name ?? "",
+      ...(builtIn === ResourceType.Deployment && uid ? [uid] : []),
     ],
     queryFn: async () => {
       const [sets, warnings] = await Promise.all([
-        from!.owned(client, name!, namespace!),
+        from!.owned(client, name!, namespace!, uid),
         commands.listEvents({
           namespace: namespace!,
           involved_object_name: null,
