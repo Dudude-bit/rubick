@@ -12,7 +12,7 @@ import type {
 import type { en } from "@/i18n/catalogue";
 import type { T } from "@/i18n/useT";
 import { listWords } from "@/i18n/say";
-import { redact } from "@/lib/redact";
+import { redact, withoutCredentials } from "@/lib/redact";
 import { formatAge, formatDuration } from "@/lib/utils";
 
 /**
@@ -152,12 +152,11 @@ function logNote(log: Evidence, t: T): string | null {
 /** What the container itself wrote, which is drawn, copied and searched: never with a secret in it. */
 function quoteOf(run: EndedRun, t: T): CauseWords["quote"] {
   const said = run.said ? tellingLine(run.said) : null;
-  if (said)
-    return { label: t("cause", "exitMessage"), text: redact(said.text) };
+  if (said) return { label: t("cause", "exitMessage"), text: said.text };
   if (run.log.says !== "line") return null;
   return {
     label: t("cause", run.log.last ? "lastLine" : "loggedLine"),
-    text: redact(run.log.text),
+    text: run.log.text,
   };
 }
 
@@ -302,10 +301,12 @@ export function unfitWords(unfit: Unfit, t: T): string {
             });
     case "claimsUnbound":
       return t("cause", "unfitClaimsUnbound");
-    case "other":
+    case "other": {
+      const text = withoutCredentials(unfit.text);
       return unfit.nodes === null
-        ? unfit.text
-        : t("cause", "unfitOther", { n: unfit.nodes, text: unfit.text });
+        ? text
+        : t("cause", "unfitOther", { n: unfit.nodes, text });
+    }
   }
 }
 
@@ -425,6 +426,16 @@ function creatingWords(
 
 /** The cause in words. */
 export function causeWords(cause: PodCause, t: T): CauseWords {
+  const words = describeCause(cause, t);
+  return {
+    ...words,
+    sentence: withoutCredentials(words.sentence),
+    quote: words.quote && { ...words.quote, text: redact(words.quote.text) },
+    note: words.note && withoutCredentials(words.note),
+  };
+}
+
+function describeCause(cause: PodCause, t: T): CauseWords {
   if (cause.says === "creating") return creatingWords(cause, t);
   if (cause.says === "unplaced") return unplacedWords(cause, t);
   if (cause.says === "notReady") return notReadyWords(cause, t);

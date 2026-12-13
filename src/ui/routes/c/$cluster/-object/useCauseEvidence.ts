@@ -91,11 +91,11 @@ function warnedOf(query: {
   error: unknown;
   data: Extract<Warned, { says: "read" }>["warnings"] | undefined;
 }): Warned {
-  if (query.data) return { says: "read", warnings: query.data };
   if (query.error)
     return isRefusal(query.error)
       ? { says: "refused" }
       : { says: "failed", said: errorToShow(query.error) };
+  if (query.data) return { says: "read", warnings: query.data };
   return { says: "reading" };
 }
 

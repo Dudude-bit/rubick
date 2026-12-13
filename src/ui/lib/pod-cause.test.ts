@@ -539,3 +539,66 @@ describe("a taint the scheduler does not name", () => {
     );
   });
 });
+describe("the evidence a pod's diagnosis shows and copies", () => {
+  const url =
+    "https://registry.example/a?X-Amz-Signature=fixture-only&arch=arm64";
+  const causes: PodCause[] = [
+    {
+      says: "blocked",
+      reason: "ErrImagePull",
+      image: url,
+      container: "api",
+      said: `no basic authentication for ${url}`,
+      pull: "denied",
+      secrets: [],
+    },
+    {
+      says: "unplaced",
+      since: null,
+      nodes: 1,
+      why: [{ says: "other", nodes: 1, text: url }],
+      said: url,
+    },
+    {
+      says: "creating",
+      uid: "a",
+      since: null,
+      sandbox: null,
+      kubelet: {
+        says: "read",
+        warnings: [
+          {
+            at: "2026-10-14T22:59:19Z",
+            count: 1,
+            reason: "FailedMount",
+            said: url,
+            fault: {
+              says: "missing",
+              volume: "cfg",
+              kind: "Secret",
+              name: "cfg",
+            },
+          },
+        ],
+      },
+    },
+  ];
+
+  /** Server words are reused for the small quote, the diagnosis and the shared text. */
+  it.each(causes)("masks signed URLs in $says on every surface", (cause) => {
+    const words = causeWords(cause, t);
+    expect(words.quote?.text).toContain("?X-Amz-Signature=…&arch=arm64");
+    expect(words.sentence).not.toContain("fixture-only");
+    expect(causeText(cause, t)).not.toContain("fixture-only");
+    if (cause.says === "blocked")
+      expect(words.quote?.text).toContain("basic authentication");
+  });
+
+  /** The authentication method in a registry error is useful, unlike the credential itself. */
+  it("preserves the ordinary name of an authentication method in a log quote", () => {
+    const message = "pull refused: no basic authentication available";
+    expect(causeWords(exits(run({ said: message })), t).quote?.text).toBe(
+      message
+    );
+  });
+});

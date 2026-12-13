@@ -566,7 +566,11 @@ fn unplaced(pod: &Pod) -> Option<PodCause> {
         .as_deref()?
         .iter()
         .find(|c| c.type_ == "PodScheduled" && c.status == "False")?;
-    let said = scheduled.message.clone().filter(|m| !m.is_empty());
+    let said = scheduled
+        .message
+        .as_deref()
+        .filter(|m| !m.is_empty())
+        .map(crate::resources::shown_text);
     let (nodes, why) = said.as_deref().map(scheduler_reasons).unwrap_or_default();
     let why = why
         .into_iter()
@@ -924,6 +928,7 @@ fn ended_run(t: &ContainerStateTerminated, previous: bool) -> EndedRun {
 }
 
 fn tail(message: &str) -> String {
+    let message = crate::resources::shown_text(message);
     let mut start = message.len().saturating_sub(SAID_TAIL);
     while !message.is_char_boundary(start) {
         start += 1;
@@ -934,6 +939,39 @@ fn tail(message: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A tail cut before checking the whole message loses the key label but retains its body.
+    #[test]
+    fn a_long_termination_message_is_checked_before_taking_the_tail() {
+        let message = format!(
+            "-----BEGIN PRIVATE KEY-----\n{}\nfixture-only",
+            "x".repeat(SAID_TAIL)
+        );
+        let status = ContainerStateTerminated {
+            message: Some(message),
+            ..ContainerStateTerminated::default()
+        };
+        assert_eq!(
+            ended_run(&status, true).said.as_deref(),
+            Some(crate::resources::WITHHELD_MARKER)
+        );
+    }
+
+    /// A scheduling failure can echo an admission response too.
+    #[test]
+    fn a_scheduler_message_cannot_display_a_quoted_key() {
+        let item = pod(serde_json::json!({
+            "metadata": {"name":"test"},
+            "status": {"phase":"Pending", "conditions":[{
+                "type": "PodScheduled", "status": "False",
+                "message": "denied: -----BEGIN PRIVATE KEY----- fixture-only"
+            }]}
+        }));
+        let Some(PodCause::Unplaced { said, .. }) = unplaced(&item) else {
+            panic!("the scheduler declined this pending pod");
+        };
+        assert_eq!(said.as_deref(), Some(crate::resources::WITHHELD_MARKER));
+    }
 
     fn pod(json: serde_json::Value) -> Pod {
         serde_json::from_value(json).expect("a pod this test wrote itself")
