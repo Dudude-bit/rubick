@@ -8345,6 +8345,7 @@ export const en = {
       "Could not refresh resource kinds. The previous list is hidden.",
     searchInterrupted: "Search results were interrupted. Try again.",
     searchRetrying: "Some results did not arrive. Reading the results again…",
+    chooseHitAgain: "The selected result changed. Choose again.",
     opensWhenReady:
       "Enter is kept. An exact match will open if found. Otherwise the selected destination will open.",
     opensWhenRead:

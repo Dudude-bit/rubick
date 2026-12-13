@@ -1204,6 +1204,99 @@ describe("the command palette's hits", () => {
     expect(useScopeTabStore.getState().tabs.at(-1)?.href).toMatch(/\/marco$/);
   });
 
+  /** A capped search can evict the pointed hit while Enter still belongs to that row. */
+  it.each([false, true])(
+    "does not transfer Enter from a withdrawn hit to its neighbour (still searching %s)",
+    async (pending) => {
+      search.status = "searching";
+      search.searching = true;
+      search.hits = [hit({ name: "marco-a" }), hit({ name: "marco-b" })];
+      await open("marco");
+      const [first, second] = screen.getAllByRole("option");
+      fireEvent.pointerMove(first, { clientX: 56, clientY: 30 });
+      fireEvent.pointerMove(second, { clientX: 56, clientY: 57 });
+      expect(second).toHaveAttribute("aria-selected", "true");
+      search.hits = [hit({ name: "marco" }), hit({ name: "marco-a" })];
+      refreshResults(!pending);
+      expect(screen.getByRole("option", { name: /marco-b/ })).toHaveAttribute(
+        "aria-disabled",
+        "true"
+      );
+      await userEvent.keyboard("{Control>}{Enter}{/Control}");
+      if (pending) refreshResults();
+      expect(useScopeTabStore.getState().tabs).toHaveLength(1);
+      expect(screen.queryByText(/Enter is kept/)).toBeNull();
+      await userEvent.keyboard("{ArrowDown}{Control>}{Enter}{/Control}");
+      expect(useScopeTabStore.getState().tabs[1]?.href).toMatch(/marco-a$/);
+    }
+  );
+
+  /** The name can stay put when the resource under a keyboard selection changes. */
+  it.each(["gone", "replaced"])(
+    "requires a new keyboard choice when the selected hit is %s",
+    async (change) => {
+      search.searching = true;
+      search.status = "searching";
+      const first = hit({ name: "marco-a", uid: "a" });
+      const second = hit({ name: "marco-b", uid: "b" });
+      search.hits = [first, second];
+      await open("marco");
+      await userEvent.keyboard("{ArrowDown}");
+      expect(
+        screen.getByRole("combobox").getAttribute("aria-activedescendant")
+      ).toContain("marco-b");
+      search.hits =
+        change === "gone" ? [first] : [first, { ...second, uid: "new" }];
+      refreshResults();
+      await userEvent.keyboard("{Control>}{Enter}{/Control}");
+      expect(useScopeTabStore.getState().tabs).toHaveLength(1);
+      expect(screen.getByRole("status")).toHaveTextContent(
+        /selected result changed/
+      );
+      await userEvent.keyboard("{ArrowDown}{Control>}{Enter}{/Control}");
+      expect(useScopeTabStore.getState().tabs[1]?.href).toMatch(/marco-a$/);
+    }
+  );
+
+  /** A selection can expire within its own search, never in a different scope. */
+  it.each(["cluster", "namespace"])(
+    "starts a fresh selection after the %s scope changes without typing",
+    async (scope) => {
+      useClusterStore.setState({ contexts: contexts("k3d-dev", "prod") });
+      search.hits = [
+        hit({ name: "marco-a" }),
+        hit({
+          name: "marco-b",
+          context: scope === "cluster" ? "prod" : "k3d-dev",
+        }),
+      ];
+      await open(scope === "cluster" ? "!*{Enter}marco" : "marco");
+      const field = screen.getByRole("combobox");
+      await userEvent.keyboard("{ArrowDown}");
+      expect(field.getAttribute("aria-activedescendant")).toContain("marco-b");
+      search.hits = [hit({ name: "marco", namespace: "lab" })];
+      if (scope === "cluster") {
+        await userEvent.click(screen.getByRole("button", { name: /^Drop / }));
+      } else {
+        act(() =>
+          useClusterStore.setState({
+            currentNamespace: "lab",
+            namespaceScope: ["lab"],
+          })
+        );
+      }
+      expect(field).toHaveAttribute(
+        "aria-activedescendant",
+        expect.stringContaining("/lab/marco")
+      );
+      expect(screen.queryByText(/selected result changed/)).toBeNull();
+      await userEvent.keyboard("{Control>}{Enter}{/Control}");
+      expect(useScopeTabStore.getState().tabs[1]?.href).toMatch(
+        /\/lab\/marco$/
+      );
+    }
+  );
+
   /** A zero at a page cap says nothing about the next page. */
   it("marks a capped search as incomplete even with zero hits", async () => {
     search.truncated = true;

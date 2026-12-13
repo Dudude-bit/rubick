@@ -117,10 +117,18 @@ function englishLabels(target: ActionTarget): ReadonlyMap<string, string> {
   );
 }
 
+function choiceOf(entry: Entry, key: string) {
+  return {
+    key,
+    id: entry.id,
+    uid: entry.kind === "hit" ? entry.hit.uid : null,
+  };
+}
+
 /** One object's actions on screen, and the search row they were opened from. */
 interface ActionsOf {
   target: ActionTarget;
-  selected: string | null;
+  selected: ReturnType<typeof choiceOf>;
 }
 
 interface Wake {
@@ -142,7 +150,9 @@ function PaletteSession() {
   const deferredText = useDeferredValue(text);
   const [scope, setScope] = useState<Scope>({ kind: "current" });
   const [wake, setWake] = useState<Wake | null>(null);
-  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [choice, setChoice] = useState<ReturnType<typeof choiceOf> | null>(
+    null
+  );
   const [enterTried, setEnterTried] = useState(false);
   const [queuedEnter, setQueuedEnter] = useState<{
     key: string;
@@ -250,6 +260,8 @@ function PaletteSession() {
     everything: everything && !scoped,
     enabled: open && !alert && bang === null && (scoped || isConnected),
   });
+
+  if (choice && choice.key !== searchKey) setChoice(null);
 
   const pageActions = useMemo(
     () =>
@@ -435,10 +447,12 @@ function PaletteSession() {
     next?.kind === "hit"
       ? next
       : first;
-  const activeId =
-    selectable.find((entry) => entry.id === selectedId)?.id ??
-    initial?.id ??
-    null;
+  const chosen = selectable.find((entry) => entry.id === choice?.id);
+  const lostChoice =
+    choice !== null &&
+    choice.uid !== null &&
+    (chosen?.kind !== "hit" || chosen.hit.uid !== choice.uid);
+  const activeId = lostChoice ? null : ((chosen ?? initial)?.id ?? null);
   const settling = text !== deferredText;
 
   // ----- acting on it -----
@@ -451,18 +465,18 @@ function PaletteSession() {
   );
 
   const showActions = useCallback(
-    (target: ActionTarget, from: string | null) => {
+    (target: ActionTarget, from: Entry) => {
       setQueuedEnter(null);
-      setActionsOf({ target, selected: from });
+      setActionsOf({ target, selected: choiceOf(from, searchKey) });
       setActionText("");
-      setSelectedId(null);
+      setChoice(null);
       inputRef.current?.focus();
     },
-    []
+    [searchKey]
   );
 
   const backToSearch = useCallback(() => {
-    setSelectedId(actionsOf?.selected ?? null);
+    setChoice(actionsOf?.selected ?? null);
     setActionsOf(null);
     setActionText("");
     inputRef.current?.focus();
@@ -702,7 +716,7 @@ function PaletteSession() {
           inputRef.current?.focus();
           return;
         case "page-actions":
-          showActions(entry.target, entry.id);
+          showActions(entry.target, entry);
           return;
         case "action":
           runAction(entry.target, entry.action.id);
@@ -742,13 +756,10 @@ function PaletteSession() {
       setQueuedEnter(null);
       if (selectable.length === 0) return;
       const at = selectable.findIndex((entry) => entry.id === activeId);
-      const next = Math.min(
-        Math.max((at === -1 ? 0 : at) + delta, 0),
-        selectable.length - 1
-      );
-      setSelectedId(selectable[next].id);
+      const next = Math.min(Math.max(at + delta, 0), selectable.length - 1);
+      setChoice(choiceOf(selectable[next], searchKey));
     },
-    [activeId, listId, selectable]
+    [activeId, listId, searchKey, selectable]
   );
 
   const handleKeyDown = useCallback(
@@ -782,7 +793,7 @@ function PaletteSession() {
         const target = actionTargetOf(entry);
         if (target && entry) {
           event.preventDefault();
-          showActions(target, entry.id);
+          showActions(target, entry);
           return;
         }
       }
@@ -807,8 +818,9 @@ function PaletteSession() {
       }
       if (key === "Enter") {
         event.preventDefault();
+        if (lostChoice) return;
         const newTab = event.metaKey || event.ctrlKey;
-        const automatic = isSearching && entry && selectedId !== entry.id;
+        const automatic = isSearching && entry && choice?.id !== entry.id;
         const navigation =
           automatic &&
           !settling &&
@@ -868,7 +880,8 @@ function PaletteSession() {
       move,
       scoped,
       searchKey,
-      selectedId,
+      choice,
+      lostChoice,
       selectable,
       settling,
       showActions,
@@ -964,7 +977,7 @@ function PaletteSession() {
       setAllNamespaces(false);
       setActionsOf(null);
       setActionText("");
-      setSelectedId(null);
+      setChoice(null);
       // The alert too: a reader who pasted one, closed the palette and
       // pressed ⌘K again got the same alert's panel back instead of the
       // search box, and the field no longer answered to typing.
@@ -1086,7 +1099,7 @@ function PaletteSession() {
                 releasePointerHold(listId);
                 setEnterTried(false);
                 setQueuedEnter(null);
-                setSelectedId(null);
+                setChoice(null);
                 if (actionsOf) setActionText(event.target.value);
                 else setText(event.target.value);
               }}
@@ -1172,7 +1185,8 @@ function PaletteSession() {
                         pointer.current = at;
                         if (moved && isSelectable(entry)) {
                           setQueuedEnter(null);
-                          setSelectedId(entry.id);
+                          if (lostChoice || choice?.id !== entry.id)
+                            setChoice(choiceOf(entry, searchKey));
                         }
                       }}
                       onPick={(event) =>
@@ -1198,12 +1212,14 @@ function PaletteSession() {
                   )}
                 </p>
               ) : (
-                waiting && (
+                (waiting || lostChoice) && (
                   <p
                     role="status"
                     className="flex-none px-3 py-1.5 text-caption text-fg-mut"
                   >
-                    {t("cluster", "attentionWaiting")}
+                    {waiting
+                      ? t("cluster", "attentionWaiting")
+                      : t("empty", "chooseHitAgain")}
                   </p>
                 )
               )}
