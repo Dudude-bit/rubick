@@ -248,7 +248,7 @@ describe("a list's status, as the list draws it", () => {
     };
     const body = tableOfSection(
       tableSection(
-        realTable([node], nodeColumns(new Map())),
+        realTable([node], nodeColumns),
         { title: "Nodes", kind: "Node" },
         t
       )

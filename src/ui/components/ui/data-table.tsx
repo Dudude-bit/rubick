@@ -69,7 +69,7 @@ import {
 } from "./column-shares";
 import { controlAt } from "@/lib/row-control";
 import { holdTitles } from "@/lib/hold-titles";
-import { usePointerOnTable } from "@/lib/pointer-hold";
+import { releasePointerHold, usePointerOnTable } from "@/lib/pointer-hold";
 import { useTableSelection } from "./use-table-selection";
 import { columnFloor, columnIdeal, columnLabel } from "@/lib/column-label";
 import { useMetricsAbsence } from "@/lib/metrics-absence";
@@ -87,6 +87,9 @@ import { entryOf } from "@/lib/named";
 interface DataTableProps<TData extends RowData> {
   columns: ColumnDef<TData>[];
   data: TData[];
+  pointerId?: string;
+  /** A held row must not trigger actions on a different object that has taken its name. */
+  rowIsCurrent?: (row: TData) => boolean;
   isLoading?: boolean;
   /**
    * The query-string key the search lives under. A tab records its route
@@ -709,6 +712,8 @@ export function DataTable<TData extends RowData>(props: DataTableProps<TData>) {
 function DataTableInner<TData extends RowData>({
   columns,
   data,
+  pointerId,
+  rowIsCurrent,
   isLoading = false,
   searchParam,
   searchPlaceholder,
@@ -741,6 +746,8 @@ function DataTableInner<TData extends RowData>({
   toolbar,
   columnsNote,
 }: DataTableProps<TData>) {
+  const tableId = React.useId();
+  const holdId = pointerId ?? tableId;
   const navigate = useNavigate();
   const linkGesture = useLinkGesture();
   const { open: openPeek, target: openedPeek } = usePeek();
@@ -761,6 +768,7 @@ function DataTableInner<TData extends RowData>({
   // recorded the new address, and the filter vanished on the way back.
   React.useEffect(() => setSearchValue(inTheUrl), [inTheUrl]);
   const changeSearch = (value: string) => {
+    releasePointerHold(holdId);
     setSearchValue(value);
     if (!searchParam) return;
     setSearch({ [searchParam]: value || undefined }, { replace: true });
@@ -828,7 +836,6 @@ function DataTableInner<TData extends RowData>({
   );
   // The stall watch names the big lists on screen; a table says its size
   // and takes it back when it leaves.
-  const tableId = React.useId();
   React.useEffect(() => {
     stallWatch.noteList(tableId, rowLabel ?? null, data.length);
   }, [tableId, rowLabel, data.length]);
@@ -975,7 +982,7 @@ function DataTableInner<TData extends RowData>({
       ])
     );
   }, [dataColumns, data, t, fonts, absence]);
-  const pointed = usePointerOnTable();
+  const pointed = usePointerOnTable(holdId);
   const columnIds = dataColumns.map(columnIdOf).join("\n");
   const [lastLaidOut, setLastLaidOut] = React.useState({
     columnIds,
@@ -1105,7 +1112,10 @@ function DataTableInner<TData extends RowData>({
     data,
     columns: columnsWithActions,
     getRowId,
-    onSortingChange: setSorting,
+    onSortingChange: (next) => {
+      releasePointerHold(holdId);
+      setSorting(next);
+    },
     onColumnFiltersChange: setColumnFilters,
     onColumnSizingChange: setColumnSizing,
     getColumnCanGlobalFilter: searchableColumn,
@@ -1332,6 +1342,21 @@ function DataTableInner<TData extends RowData>({
     pendingFocus.current = { row: index, until: Date.now() + PENDING_FOCUS_MS };
     virtualizer.scrollToIndex(rowLine[index], { align: "center" });
   };
+
+  const guardHeldRow = rowIsCurrent
+    ? (event: React.SyntheticEvent) => {
+        if (!(event.target instanceof Element)) return;
+        const at =
+          event.target.closest<HTMLElement>("[data-row-index]")?.dataset
+            .rowIndex;
+        if (at === undefined) return;
+        const row = ordered[Number(at)];
+        if (row && rowIsCurrent(row.original)) return;
+        event.preventDefault();
+        event.stopPropagation();
+        releasePointerHold(holdId);
+      }
+    : undefined;
 
   // Under the row when there is no pointer to open it at.
   const openMenu = (index: number, at?: { x: number; y: number }) => {
@@ -1664,7 +1689,15 @@ function DataTableInner<TData extends RowData>({
       folded={foldActions ? openRowMenuAt : null}
     >
       <div
-        data-pointer-hold=""
+        data-pointer-hold={holdId}
+        onClickCapture={guardHeldRow}
+        onAuxClickCapture={guardHeldRow}
+        onDoubleClickCapture={guardHeldRow}
+        onContextMenuCapture={guardHeldRow}
+        onKeyDownCapture={(event) => {
+          if (event.key === "Enter" || event.key === " " || isMenuKey(event))
+            guardHeldRow?.(event);
+        }}
         className={cn("flex flex-col gap-2", fill && "min-h-0")}
       >
         <div className="flex flex-none flex-wrap items-center justify-between gap-2">

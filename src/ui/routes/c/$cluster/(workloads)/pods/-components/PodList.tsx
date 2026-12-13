@@ -30,7 +30,6 @@ import { ResourceList } from "../../../-list/ResourceList";
 import { ResourceType, toPlural } from "@/lib/resource-registry";
 import { queryKeys } from "@/lib/query-keys";
 import { hrefOf, objectLink } from "@/lib/links";
-import { MetricsStatusBanner } from "../../../-metrics";
 import { getResourceRowId } from "@/lib/table-utils";
 import { formatAge, formatTimeUnit } from "@/lib/utils";
 import { widestText } from "@/lib/text-width";
@@ -427,16 +426,12 @@ export function PodList() {
       // Inside the list rather than above it, as the Nodes page has it: the
       // list owns the window's height now, and a banner outside it is one more
       // box the height has to be threaded through.
-      headerContent={
-        <>
-          {filter && <PodSelectorBanner filter={filter} />}
-          <MetricsStatusBanner
-            status={podStatus}
-            unread={podUnread}
-            onRetry={() => void refetchPodMetrics()}
-          />
-        </>
-      }
+      headerContent={filter && <PodSelectorBanner filter={filter} />}
+      metricsNotice={{
+        status: podStatus,
+        unread: podUnread,
+        onRetry: () => void refetchPodMetrics(),
+      }}
       getRowHref={(row) =>
         hrefOf(objectLink({ kind: ResourceType.Pod, ...row })!)
       }

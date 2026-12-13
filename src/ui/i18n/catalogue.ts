@@ -5095,8 +5095,8 @@ export const en = {
       other: "Pods coming up: {available} of {n} pods are available",
     },
     rolloutScalingDown: {
-      one: "Scaling down: {current} pods still exist, {n} is wanted",
-      other: "Scaling down: {current} pods still exist, {n} are wanted",
+      one: "Scaling down to {n} pod (currently {current})",
+      other: "Scaling down to {n} pods (currently {current})",
     },
     rolloutShort: {
       one: "Rolled out, and only {available} of {n} pod is available",
@@ -5584,8 +5584,6 @@ export const en = {
     sizeGi: "{n}Gi",
     sizeTi: "{n}Ti",
     sizePi: "{n}Pi",
-    // Always one decimal, so always the form a fraction takes.
-    cpuCores: "{cores} cores",
     podMetricsLabel: "pod metrics",
     markBroken: "broken",
     markUnchecked: "not checked",
@@ -7011,6 +7009,7 @@ export const en = {
       one: "{n} restart so far.",
       other: "{n} restarts so far.",
     },
+    probeFailingUnnamed: "A {probe} probe fails, container unknown",
     probeFailing: "{container} fails its {probe} probe",
     probeLikelyRestartCause:
       "Most likely why it restarts: the kubelet kills a container whose liveness probe keeps failing.",
@@ -7286,6 +7285,8 @@ export const en = {
     },
     headroomNeedsReads:
       "Scheduler headroom and the pods on each node are not shown: {kinds} could not be read across the cluster, and they are what it adds up.",
+    nodesUnread:
+      "The cluster's nodes could not be read, so capacity and scheduler headroom are not shown.",
     noNodeAccess:
       "You do not have permission to read the cluster's nodes, so capacity and scheduler headroom are not shown.",
     controllerLower: "controller",
@@ -8067,6 +8068,7 @@ export const en = {
     couldNotReadInScope: "Could not read {label} in this scope.",
     staleRows:
       "Could not read {label}. The rows below are from {time}, the last read that answered.",
+    deliveryCouldNotCheck: "Could not check who delivered these objects.",
     watchLiveListFailing:
       "The rows come from the open watch, which is still live. A fresh list of {label} is failing.",
     staleObject:

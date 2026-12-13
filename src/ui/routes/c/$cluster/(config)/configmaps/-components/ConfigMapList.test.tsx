@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from "vite-plus/test";
-import { screen, waitFor } from "@testing-library/react";
+import { screen, waitFor, within } from "@testing-library/react";
 import type { ConfigMapInfo } from "@/generated/types";
 
 // ----- Mocks -----
@@ -110,10 +110,8 @@ describe("ConfigMapList", () => {
     ]);
   });
 
-  // TODO: row-level rendering needs deeper mocking of useResource's loading
-  // state — DataTable shows a skeleton while loading and the test query
-  // resolution timing leaves it in skeleton state. Pinned for follow-up.
-  it.skip("renders rows for each returned configmap (name visible)", async () => {
+  /** The list must leave the skeleton and render both names from the first read. */
+  it("renders rows for each returned configmap (name visible)", async () => {
     vi.mocked(commands.listConfigmapsIn).mockResolvedValue({
       rows: [
         buildConfigMap({ name: "alpha" }),
@@ -126,17 +124,23 @@ describe("ConfigMapList", () => {
     expect(screen.getByText("beta")).toBeInTheDocument();
   });
 
-  it.skip("shows the data-keys column count for each configmap", async () => {
+  /** A row shows its first three keys and the count of those left over. */
+  it("names the visible keys and counts the remaining ones in their row", async () => {
     vi.mocked(commands.listConfigmapsIn).mockResolvedValue({
       rows: [
-        buildConfigMap({ name: "alpha", dataKeys: ["one", "two", "three"] }),
+        buildConfigMap({
+          name: "alpha",
+          dataKeys: ["one", "two", "three", "four", "five"],
+        }),
       ],
       unread: [],
     });
     await renderList();
-    await screen.findByText("alpha");
-    // The createDataKeysColumn helper renders the count of keys.
-    expect(screen.getByText("3")).toBeInTheDocument();
+    const row = within(await screen.findByRole("row", { name: /alpha/ }));
+    for (const key of ["one", "two", "three"]) {
+      expect(row.getByText(key)).toBeVisible();
+    }
+    expect(row.getByText("+2 more")).toBeVisible();
   });
 
   it("shows an empty state when the API returns no configmaps", async () => {

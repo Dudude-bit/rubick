@@ -1,8 +1,7 @@
 import { useShareCaveat } from "@/components/share/screen-share";
 import { Unknown } from "@/components/ui/unknown";
 import { useT } from "@/i18n/useT";
-import { errorToShow } from "@/lib/error-utils";
-import { utcMoment } from "@/lib/report-parts";
+import { staleReadCaveat } from "@/components/share/table-share";
 import { formatWhen } from "@/lib/utils";
 
 /**
@@ -32,11 +31,7 @@ export function StaleRows({
   className?: string;
 }) {
   const t = useT();
-  useShareCaveat(
-    shared
-      ? `${t("share", "staleRead", { label, time: utcMoment(since) })} (${errorToShow(error)})`
-      : null
-  );
+  useShareCaveat(shared ? staleReadCaveat(label, since, error, t) : null);
   return (
     <Unknown
       compact={compact}

@@ -59,11 +59,15 @@ export interface Deliveries {
    * and the reader cannot infer which from silence.
    */
   error: Error | null;
+  retry: () => Promise<unknown>;
 }
 
 const NONE: Delivery[] = [];
 
-export function useDeliveries(objects: DeliveryQuery[]): Deliveries {
+export function useDeliveries(
+  objects: DeliveryQuery[],
+  listedAt?: (position: number) => Parameters<Deliveries["of"]>[0]
+): Deliveries {
   const providers = useCapabilities("delivery.source");
 
   // The array identity churns on every render of every caller that builds it
@@ -97,10 +101,11 @@ export function useDeliveries(objects: DeliveryQuery[]): Deliveries {
 
   const byKey = new Map<string, Delivery[]>();
   for (const result of results) {
-    if (!result.data) continue;
+    if (!result.data || result.error) continue;
     result.data.forEach((delivery, position) => {
       if (!delivery) return;
-      const key = keys[position];
+      // Two children can ask about one owner with different labels.
+      const key = listedAt ? deliveryKey(listedAt(position)) : keys[position];
       const list = byKey.get(key);
       if (list) list.push(delivery);
       else byKey.set(key, [delivery]);
@@ -110,8 +115,14 @@ export function useDeliveries(objects: DeliveryQuery[]): Deliveries {
   return {
     available: providers.length > 0,
     of: (object) => byKey.get(deliveryKey(object)) ?? NONE,
-    isPending: results.some((result) => result.isPending),
-    error: (results.find((result) => result.error)?.error as Error) ?? null,
+    isPending: keys.length > 0 && results.some((result) => result.isPending),
+    error: results.find((result) => result.error)?.error ?? null,
+    retry: () =>
+      Promise.all(
+        results
+          .filter((result) => result.error)
+          .map((result) => result.refetch())
+      ),
   };
 }
 

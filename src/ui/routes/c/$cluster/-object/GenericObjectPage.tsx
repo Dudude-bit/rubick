@@ -134,6 +134,12 @@ export function GenericObjectPage({
     namespace ?? null
   );
   const crd = segmentOf(target);
+  const hasObject = !!object.data;
+  const subject = useMemo(
+    () =>
+      hasObject ? { kind, name, namespace: namespace ?? null, crd } : null,
+    [hasObject, kind, name, namespace, crd]
+  );
   // The page draws its own header, so what the shell counts against the
   // object is carried here too: an HPA's FailedGetScale was on its row only.
   const listedKind = listedKindOf({ kind, crd });
@@ -243,12 +249,6 @@ export function GenericObjectPage({
           },
         ]
       : [];
-  const hasObject = !!object.data;
-  const subject = useMemo(
-    () =>
-      hasObject ? { kind, name, namespace: namespace ?? null, crd } : null,
-    [hasObject, kind, name, namespace, crd]
-  );
   const tabs: DetailTab[] = [
     overview,
     ...connections,

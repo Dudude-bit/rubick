@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from "vite-plus/test";
 import { fireEvent, screen } from "@testing-library/react";
 
 const answer = vi.hoisted(() => ({
-  pending: true,
+  pending: false,
   claimed: true,
 }));
 
@@ -130,7 +130,7 @@ describe("a list whose controller claims none of its rows", () => {
         screen.queryByRole("button", { name: "Not delivered" })
       ).toBeNull();
     } finally {
-      answer.pending = true;
+      answer.pending = false;
       answer.claimed = true;
     }
   });
@@ -138,6 +138,7 @@ describe("a list whose controller claims none of its rows", () => {
   /** The strip was drawn while the answer was still on its way and taken back, moving the table 70px twice. Fails if it is drawn before the answer says a row is delivered. */
   it("draws no delivery filter while the answer is still on its way", async () => {
     useClusterStore.setState({ isConnected: true, currentContext: "prod" });
+    answer.pending = true;
     answer.claimed = false;
     try {
       await renderWithRouter(
@@ -156,6 +157,7 @@ describe("a list whose controller claims none of its rows", () => {
         screen.queryByRole("button", { name: "Not delivered" })
       ).toBeNull();
     } finally {
+      answer.pending = false;
       answer.claimed = true;
     }
   });

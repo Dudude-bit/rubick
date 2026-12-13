@@ -6233,7 +6233,6 @@ export const ru: Catalogue = {
     sizeGi: "{n} ГиБ",
     sizeTi: "{n} ТиБ",
     sizePi: "{n} ПиБ",
-    cpuCores: "{cores} ядра",
     podMetricsLabel: "метрики подов",
     markBroken: "сломано",
     markUnchecked: "не проверено",
@@ -7765,6 +7764,7 @@ export const ru: Catalogue = {
       many: "уже {n} перезапусков.",
       other: "уже {n} перезапуска.",
     },
+    probeFailingUnnamed: "Проба {probe} не проходит, контейнер неизвестен",
     probeFailing: "{container}: проба {probe} не проходит",
     probeLikelyRestartCause:
       "Скорее всего, поэтому он перезапускается: kubelet убивает контейнер, у которого liveness-проба не проходит.",
@@ -8069,6 +8069,8 @@ export const ru: Catalogue = {
     },
     headroomNeedsReads:
       "Запас планировщика и поды на каждом узле не показаны: не удалось прочитать {kinds} по всему кластеру, а складываются именно они.",
+    nodesUnread:
+      "Не удалось прочитать узлы кластера. Ёмкость и запас ресурсов для планирования неизвестны.",
     noNodeAccess:
       "У вас нет прав на чтение узлов кластера, поэтому ёмкость и запас планировщика не показаны.",
     controllerLower: "контроллер",
@@ -8883,6 +8885,7 @@ export const ru: Catalogue = {
     couldNotReadInScope: "Не удалось прочитать {label} в текущей области.",
     staleRows:
       "Не удаётся прочитать {label}. Строки ниже получены в {time}, при последнем успешном чтении.",
+    deliveryCouldNotCheck: "Не удалось проверить, кто доставил эти объекты.",
     watchLiveListFailing:
       "Строки приходят из открытого наблюдения, оно по-прежнему работает. Свежий список ({label}) прочитать не удаётся.",
     staleObject:

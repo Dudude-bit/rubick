@@ -20,16 +20,23 @@ import {
 import { DeliveryCell } from "./delivery";
 import { useT } from "@/i18n/useT";
 
-const DeliveryRows = createContext<((row: unknown) => Delivery[]) | null>(null);
+export interface DeliveryReading {
+  of: (row: unknown) => Delivery[];
+  state: "known" | "pending" | "failed";
+}
+
+const DeliveryRows = createContext<DeliveryReading | null>(null);
 
 export function DeliveryRowsProvider({
-  of,
+  reading,
   children,
 }: {
-  of: (row: unknown) => Delivery[];
+  reading: DeliveryReading;
   children: ReactNode;
 }) {
-  return <DeliveryRows.Provider value={of}>{children}</DeliveryRows.Provider>;
+  return (
+    <DeliveryRows.Provider value={reading}>{children}</DeliveryRows.Provider>
+  );
 }
 
 /**
@@ -39,8 +46,19 @@ export function DeliveryRowsProvider({
  * call into five hundred.
  */
 export function DeliveryColumnCell({ row }: { row: unknown }) {
-  const of = useContext(DeliveryRows);
-  return <DeliveryCell deliveries={of?.(row) ?? []} />;
+  const t = useT();
+  const reading = useContext(DeliveryRows);
+  const deliveries = reading?.of(row) ?? [];
+  if (!deliveries.length && reading?.state !== "known") {
+    return (
+      <span className="text-caption text-fg-mut">
+        {reading?.state === "pending"
+          ? t("action", "readingInline")
+          : t("nav", "notChecked")}
+      </span>
+    );
+  }
+  return <DeliveryCell deliveries={deliveries} />;
 }
 
 const OPTIONS = (Object.keys(DELIVERY_FILTER_LABEL) as DeliveryFilter[]).map(

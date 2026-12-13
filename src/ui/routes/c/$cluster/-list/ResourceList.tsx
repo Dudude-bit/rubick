@@ -1,5 +1,12 @@
 import { cn } from "@/lib/utils";
-import { ReactNode, useMemo, useState } from "react";
+import {
+  type ComponentProps,
+  ReactNode,
+  useId,
+  useLayoutEffect,
+  useMemo,
+  useState,
+} from "react";
 import type { ColumnDef } from "@/components/ui/table-features";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 
@@ -25,8 +32,12 @@ import {
   type DeliveryFilter,
 } from "@/lib/delivery";
 import { STALE_TIMES, type RefreshRate } from "@/lib/refresh";
-import { isRefusal, verbatim } from "@/lib/error-utils";
-import { askedAgainFirst, useRefusedAt } from "@/lib/refusals";
+import { errorCode, errorToShow, isRefusal, verbatim } from "@/lib/error-utils";
+import {
+  askedAgainFirst,
+  currentConnection,
+  useRefusedAt,
+} from "@/lib/refusals";
 import {
   isReadDeadline,
   LIST_DEADLINE_SECONDS,
@@ -40,8 +51,15 @@ import { Button } from "@/components/ui/button";
 import { ReadAgain } from "@/components/ui/read-again";
 import { TriangleAlert } from "lucide-react";
 import { ShareScreenAction } from "@/components/share/ShareAction";
-import { useShareSection } from "@/components/share/screen-share";
-import { NO_TABLE, tableSection } from "@/components/share/table-share";
+import {
+  useShareCaveat,
+  useShareSection,
+} from "@/components/share/screen-share";
+import {
+  NO_TABLE,
+  staleReadCaveat,
+  tableSection,
+} from "@/components/share/table-share";
 import {
   kindNoun,
   listQueryFor,
@@ -51,6 +69,7 @@ import {
 } from "@/lib/resource-registry";
 import {
   DeliveryFilterControl,
+  type DeliveryReading,
   DeliveryRowsProvider,
 } from "../-delivery/delivery-column";
 import { deliveryColumn } from "./delivery-list-column";
@@ -60,6 +79,7 @@ import { toastWriteError } from "@/lib/toast-error";
 import {
   keepWatched,
   scopeOfList,
+  scopeCacheKey,
   noneWhereAnswered,
   unreadNamespaceWords,
   whole,
@@ -69,12 +89,19 @@ import { UnreadNamespaces } from "./UnreadNamespaces";
 import { ListedHere } from "./ListedHere";
 import { NamedRowsBanner } from "./NamedRows";
 import { useNamedRows } from "./useNamedRows";
-import { useSetSearch } from "@/hooks/useSearchParam";
+import { useHeldAnswer } from "./held-rows";
+import { releasePointerHold, usePointerOnTable } from "@/lib/pointer-hold";
+import { shareStructure } from "@/lib/watched-rows";
+import { useAppSearchValue, useSetSearch } from "@/hooks/useSearchParam";
 import { rowName } from "@/lib/links";
 import { StaleRows } from "@/components/ui/stale-rows";
 import { HeldWhilePointed } from "@/components/ui/held-while-pointed";
 import { AskedAgain, RefusalWayOut, UnreadList } from "./UnreadList";
-import { metricsAbsent, recheckMetrics } from "../-metrics";
+import {
+  metricsAbsent,
+  MetricsStatusBanner,
+  recheckMetrics,
+} from "../-metrics";
 import {
   LIST_NOTICE_WIDTH,
   ListEmpty,
@@ -125,6 +152,8 @@ export interface ResourceListProps<
   queryFn?: () => Promise<Scoped<Row>>;
   /** Optional data override (skips internal query) */
   data?: Row[];
+  /** Join live readings onto rows for all table readers, leaving the watched cache untouched. */
+  transformRows?: (rows: Row[]) => Row[];
   /** The namespaces `data` could not be read in, when the rows come from outside. */
   unread?: UnreadNamespace[];
   /** Optional loading state when using data override */
@@ -202,6 +231,7 @@ export interface ResourceListProps<
   headerActions?: ReactNode;
   /** Optional content rendered between header and table */
   headerContent?: ReactNode;
+  metricsNotice?: ComponentProps<typeof MetricsStatusBanner>;
   /**
    * How the caller narrowed the rows it hands in, in the words of the
    * notice it draws for that: the shared file's reader sees no notice.
@@ -283,6 +313,7 @@ export function ResourceList<
   queryKey,
   queryFn,
   data,
+  transformRows,
   unread: externalUnread,
   isLoading,
   error: externalError,
@@ -303,6 +334,7 @@ export function ResourceList<
   refresh,
   headerActions,
   headerContent,
+  metricsNotice,
   narrowed = null,
   embedded = false,
   searchPlaceholder,
@@ -317,7 +349,7 @@ export function ResourceList<
   listQuery,
 }: ResourceListProps<Row>) {
   const t = useT();
-  const { isConnected } = useClusterStore();
+  const { isConnected, currentContext } = useClusterStore();
   const namespaceScope = useClusterStore((state) => state.namespaceScope);
   const narrowingHelps =
     narrowingHelpsProp ?? (listKind ? narrowsByKind(listKind) : true);
@@ -425,12 +457,13 @@ export function ResourceList<
   // A refused re-read keeps the rows it had, said below to be from before it.
   const resources = useMemo(() => {
     if (outlived) return NO_ROWS;
-    const rows = data ?? queryResult.data?.rows ?? [];
+    const raw = data ?? queryResult.data?.rows ?? [];
+    const rows = transformRows ? transformRows(raw) : raw;
     // A row the last scope read stands in only where this scope reaches it.
     return placeholder
       ? rows.filter((row) => scope.matches(row.namespace))
       : scope.narrow(rows);
-  }, [outlived, data, queryResult.data, scope, placeholder]);
+  }, [outlived, data, queryResult.data, scope, placeholder, transformRows]);
   const unread = placeholder
     ? NOTHING_UNREAD
     : ((shouldUseQuery ? queryResult.data?.unread : externalUnread) ??
@@ -451,50 +484,103 @@ export function ResourceList<
       ? freshList.since
       : undefined;
 
+  const listed = listQuery ?? (listKind ? listQueryFor(listKind) : null);
+  const question = JSON.stringify([
+    currentContext,
+    currentConnection(),
+    listKind ?? emptyStateLabel,
+    widthsKey,
+    listed?.group,
+    listed?.resource,
+    scopeCacheKey(namespaceScope),
+    queryKey,
+  ]);
   const [deliveryFilter, setDeliveryFilter] = useState<DeliveryFilter>("all");
+  const group = delivery?.group;
+  const kind = delivery?.kind;
   const queries = useMemo(
     () =>
-      delivery
-        ? resources.flatMap((row) => {
-            const query = deliveryOf(delivery.group, delivery.kind, row);
-            return query ? [query] : [];
-          })
+      group !== undefined && kind
+        ? resources.map((row) => deliveryOf(group, kind, row)!)
         : [],
-    [delivery, resources]
+    [group, kind, resources]
   );
-  const deliveries = useDeliveries(queries);
-  const deliveriesOf = (row: unknown) =>
-    delivery
-      ? deliveries.of({
-          group: delivery.group,
-          kind: delivery.kind,
-          namespace: (row as Row).namespace ?? null,
-          name: (row as Row).name,
-        })
-      : [];
-  const showDelivery =
-    !!delivery &&
-    deliveries.available &&
-    (deliveries.isPending ||
-      deliveries.error !== null ||
-      deliveryFilter !== "all" ||
-      resources.some((row) => deliveriesOf(row).length > 0));
-  const deliveryKnown =
-    deliveries.error !== null ||
-    deliveryFilter !== "all" ||
-    resources.some((row) => deliveriesOf(row).length > 0);
-  const delivered = showDelivery
-    ? resources.filter((row) =>
-        matchesDeliveryFilter(deliveryFilter, deliveriesOf(row))
-      )
-    : resources;
+  const identity = (row: Row) => ({
+    group: group ?? "",
+    kind: kind ?? "",
+    namespace: row.namespace ?? null,
+    name: row.name,
+  });
+  const deliveries = useDeliveries(queries, (position) =>
+    identity(resources[position])
+  );
+  const deliveryState: DeliveryReading["state"] = deliveries.error
+    ? "failed"
+    : deliveries.isPending
+      ? "pending"
+      : "known";
+  const of = (row: unknown) => deliveries.of(identity(row as Row));
+  const hasDelivery =
+    !!delivery && deliveries.available && resources.length > 0;
+  const canFilter =
+    hasDelivery &&
+    deliveryState === "known" &&
+    (deliveryFilter !== "all" || resources.some((row) => of(row).length > 0));
+  const deliveryVisible =
+    hasDelivery && (deliveryState !== "known" || canFilter);
   const named = useNamedRows();
   const setSearch = useSetSearch();
-  const rows = useMemo(
-    () =>
-      named ? delivered.filter((row) => named.has(rowName(row))) : delivered,
-    [named, delivered]
+  const current =
+    canFilter && deliveryFilter !== "all"
+      ? resources.filter((row) =>
+          matchesDeliveryFilter(deliveryFilter, of(row))
+        )
+      : resources;
+  const liveRows = useMemo(
+    () => (named ? current.filter((row) => named.has(rowName(row))) : current),
+    [named, current]
   );
+  const pointerId = useId();
+  const pointed = usePointerOnTable(pointerId);
+  const search = useAppSearchValue(embedded ? undefined : "q");
+  const holdKey = JSON.stringify([
+    question,
+    narrowed,
+    named && [...named],
+    deliveryFilter,
+    search,
+    placeholder,
+  ]);
+  // The scope can change one render before its rows arrive.
+  useLayoutEffect(() => releasePointerHold(pointerId), [pointerId, holdKey]);
+  const { shown } = useHeldAnswer(
+    {
+      rows: liveRows,
+      resources,
+      delivered: current,
+      canFilter,
+      showDelivery: deliveryVisible,
+      reading: { of, state: deliveryState },
+    },
+    pointed && isConnected && !loading && !placeholder,
+    holdKey
+  );
+  const { rows, delivered, showDelivery } = shown;
+  const rowsWaiting = useMemo(
+    () =>
+      rows !== liveRows &&
+      (rows.length !== liveRows.length ||
+        rows.some(
+          (row, i) =>
+            row !== liveRows[i] && shareStructure(row, liveRows[i]) !== row
+        )),
+    [rows, liveRows]
+  );
+  const deliveryWaiting =
+    shown.canFilter !== canFilter ||
+    (hasDelivery && shown.reading.state !== deliveryState) ||
+    shown.showDelivery !== deliveryVisible;
+  const filteredByDelivery = shown.canFilter && deliveryFilter !== "all";
   // Counted before the Delivery filter: a named row it hides is in the list.
   const namedFound = useMemo(
     () =>
@@ -505,7 +591,7 @@ export function ResourceList<
   const filteredToNone =
     resources.length > 0 &&
     rows.length === 0 &&
-    (!!named || (showDelivery && deliveryFilter !== "all"));
+    (!!named || filteredByDelivery);
 
   const deleteMutation = useMutation({
     mutationFn: async (item: Row) => {
@@ -556,7 +642,6 @@ export function ResourceList<
       : base;
   }, [columns, showDelivery, requestDelete]);
 
-  const listed = listQuery ?? (listKind ? listQueryFor(listKind) : null);
   const deleteDenial = useRowDenial(listed, "delete");
   const deleteLabel = t("action", "delete");
   const resolvedQuickActions = useMemo(
@@ -580,10 +665,26 @@ export function ResourceList<
   // them, and says so above rather than wearing "live" over them.
   const waiting =
     (loading || resyncing || placeholder) && resources.length === 0 && !failed;
-  const [lastFailure, setLastFailure] = useState<Error | null>(null);
-  if (failed && lastFailure !== failed) setLastFailure(failed);
-  if (!failed && lastFailure && (!waiting || outlived)) setLastFailure(null);
-  const unreadError = failed ?? (waiting ? lastFailure : null);
+  const [lastFailure, setLastFailure] = useState<{
+    question: string;
+    error: Error;
+  } | null>(null);
+  if (
+    failed &&
+    (lastFailure?.question !== question || lastFailure.error !== failed)
+  )
+    setLastFailure({ question, error: failed });
+  if (
+    !failed &&
+    lastFailure &&
+    (!waiting || outlived || lastFailure.question !== question)
+  )
+    setLastFailure(null);
+  const unreadError =
+    failed ??
+    (waiting && !outlived && lastFailure?.question === question
+      ? lastFailure.error
+      : null);
   const showSkeleton = waiting && !unreadError;
   const retry =
     onRetry ?? (data === undefined ? () => queryResult.refetch() : undefined);
@@ -676,7 +777,7 @@ export function ResourceList<
     [
       narrowed,
       named ? t("readings", "namedRowsOnly", { n: named.size }) : null,
-      showDelivery && deliveryFilter !== "all"
+      filteredByDelivery
         ? t("share", "listDelivery", {
             filter: t("action", DELIVERY_FILTER_LABEL[deliveryFilter]),
           })
@@ -701,13 +802,38 @@ export function ResourceList<
     () => tableSection(NO_TABLE, share, t)
   );
 
+  const watchWords = t("empty", "watchLiveListFailing", { label });
+  useShareCaveat(
+    watchNotice
+      ? `${watchWords} (${errorToShow(watchNotice.error)})`
+      : stale
+        ? staleReadCaveat(label, dataUpdatedAt, failed, t)
+        : null
+  );
+
+  const deliveryQuestion = t("empty", "deliveryCouldNotCheck");
+  useShareCaveat(
+    hasDelivery && deliveries.error
+      ? `${deliveryQuestion} (${errorToShow(deliveries.error)})`
+      : null
+  );
   const [noticesWaiting, setNoticesWaiting] = useState(false);
-  const noticesSignature = [
+  const noticesSignature = JSON.stringify([
     stale,
-    warm && freshList.unread?.message,
-    !!unreadError,
-    unread.map((namespace) => namespace.namespace).join(","),
-  ].join("|");
+    watchHolds,
+    warm && freshList.unread,
+    hasDelivery && deliveries.error
+      ? [errorCode(deliveries.error), deliveries.error.message]
+      : null,
+    unreadError && [errorCode(unreadError), unreadError.message],
+    unread,
+    more && resources.length,
+    metricsNotice?.status?.status === "available"
+      ? metricsNotice.unread?.length
+        ? metricsNotice.unread
+        : null
+      : metricsNotice?.status,
+  ]);
 
   if (!isConnected) {
     return <ConnectClusterEmptyState resourceLabel={emptyStateLabel} />;
@@ -738,14 +864,14 @@ export function ResourceList<
               : matched !== null && matched < rows.length
                 ? t("readings", "shownOfTotal", {
                     shown: matched,
-                    total: resources.length,
+                    total: shown.resources.length,
                   })
-                : showDelivery && deliveryFilter !== "all"
+                : filteredByDelivery
                   ? t("readings", "shownOfTotal", {
                       shown: delivered.length,
-                      total: resources.length,
+                      total: shown.resources.length,
                     })
-                  : resources.length
+                  : shown.resources.length
           }
           countPending={showSkeleton}
           actions={
@@ -763,7 +889,7 @@ export function ResourceList<
           stale={stale || warm || (failed !== null && !isRefusal(failed))}
           slowRead={!live && queryResult.freshness.slowRead}
           refusedAt={refused ? refusedAt : warmRefusedAt}
-          held={noticesWaiting}
+          held={noticesWaiting || rowsWaiting || deliveryWaiting}
         />
       )}
       {!embedded && <ListedHere kind={listKind} />}
@@ -775,6 +901,7 @@ export function ResourceList<
         />
       )}
       <HeldWhilePointed
+        tableId={pointerId}
         signature={noticesSignature}
         onWaiting={setNoticesWaiting}
       >
@@ -784,11 +911,21 @@ export function ResourceList<
           <ListUnread.Provider value={!!unreadError && resources.length === 0}>
             <ListEmpty.Provider value={resources.length === 0 && !nothingRead}>
               {headerContent}
+              {metricsNotice && <MetricsStatusBanner {...metricsNotice} />}
             </ListEmpty.Provider>
           </ListUnread.Provider>
         </ListNoticeRetries.Provider>
+        {hasDelivery && deliveries.error && (
+          <Unknown
+            className={cn("mb-2", LIST_NOTICE_WIDTH)}
+            question={deliveryQuestion}
+            error={deliveries.error}
+            onRetry={deliveries.retry}
+          />
+        )}
         {stale && !watchHolds && (
           <StaleRows
+            shared={false}
             compact={false}
             className={cn("mb-2", LIST_NOTICE_WIDTH)}
             label={emptyStateLabel.toLowerCase()}
@@ -800,9 +937,7 @@ export function ResourceList<
         {watchNotice && (
           <Unknown
             className={cn("mb-2", LIST_NOTICE_WIDTH)}
-            question={t("empty", "watchLiveListFailing", {
-              label: emptyStateLabel.toLowerCase(),
-            })}
+            question={watchWords}
             error={watchNotice.error}
             onRetry={watchNotice.retry}
           />
@@ -821,11 +956,15 @@ export function ResourceList<
         />
       </HeldWhilePointed>
       {!embedded && !aboutBelowAlert && aboutLine}
-      {showDelivery && !showSkeleton && deliveryKnown && (
+      {shown.canFilter && !showSkeleton && (
         <DeliveryFilterControl
           value={deliveryFilter}
           onChange={setDeliveryFilter}
-          deliveries={resources.map(deliveriesOf)}
+          deliveries={
+            deliveryFilter === "trouble"
+              ? shown.resources.map(shown.reading.of)
+              : []
+          }
         />
       )}
       {showSkeleton && !slow && (
@@ -930,6 +1069,20 @@ export function ResourceList<
         <DataTable
           columns={resolvedColumns}
           data={rows}
+          pointerId={pointerId}
+          rowIsCurrent={
+            rowsWaiting
+              ? (row) =>
+                  liveRows.some(
+                    (item) =>
+                      item === row ||
+                      ("uid" in row && row.uid
+                        ? "uid" in item && item.uid === row.uid
+                        : rowName(item) === rowName(row) &&
+                          shareStructure(row, item) === row)
+                  )
+              : undefined
+          }
           // Embedded, the surrounding flow owns the scroll and there is no
           // height to take; on its own page the table is the page.
           fill={!embedded}
@@ -1045,10 +1198,10 @@ export function ResourceList<
     </>
   );
 
-  const wrapped = showDelivery ? (
-    <DeliveryRowsProvider of={deliveriesOf}>{content}</DeliveryRowsProvider>
-  ) : (
-    content
+  const wrapped = (
+    <DeliveryRowsProvider reading={shown.reading}>
+      {content}
+    </DeliveryRowsProvider>
   );
 
   if (embedded) {

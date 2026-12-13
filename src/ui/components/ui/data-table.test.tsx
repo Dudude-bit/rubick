@@ -3381,6 +3381,18 @@ describe("sorting a column that is not the name", () => {
     expect(screen.getByText("Ungrouped")).toBeInTheDocument();
   });
 
+  /** A manual sort removed the captions but left the row's namespace hidden until the pointer moved away. */
+  it("reveals namespaces with the first ungrouped row while the pointer is on the sort button", async () => {
+    await draw();
+    expect(screen.queryByText("Namespace")).toBeNull();
+    const button = screen.getByRole("button", { name: /Restarts/ });
+    fireEvent.pointerMove(button);
+    fireEvent.click(button);
+    expect(screen.getByText("Ungrouped")).toBeVisible();
+    expect(screen.getByText("Namespace")).toBeVisible();
+    expect(names()[0]).toContain("beta");
+  });
+
   /** Fails if sorting by name, which the groups already respect, drops the captions. */
   it("keeps the groups while the sort is on the name", async () => {
     await draw();

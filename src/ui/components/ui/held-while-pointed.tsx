@@ -13,14 +13,16 @@ import { usePointerOnTable } from "@/lib/pointer-hold";
  */
 export function HeldWhilePointed({
   children,
+  tableId,
   signature = "",
   onWaiting,
 }: {
   children: ReactNode;
+  tableId?: string;
   signature?: string;
   onWaiting?: (waiting: boolean) => void;
 }) {
-  const pointed = usePointerOnTable();
+  const pointed = usePointerOnTable(tableId);
   const [held, setHeld] = useState({ children, signature });
   if (!pointed && held.children !== children) setHeld({ children, signature });
   const waiting = pointed && held.signature !== signature;
