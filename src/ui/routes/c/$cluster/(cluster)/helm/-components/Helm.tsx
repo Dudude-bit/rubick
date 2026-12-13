@@ -36,7 +36,6 @@ import { useNamespaceScope } from "@/hooks/useNamespaceScope";
 import { useClusterStore } from "@/stores/clusterStore";
 import { useDependenciesStore } from "@/stores/dependenciesStore";
 import { useT } from "@/i18n/useT";
-import { useHeldOpen } from "../../../-list/useHeldOpen";
 import { toastWriteError } from "@/lib/toast-error";
 
 const namesOf = (namespaces: NamespaceInfo[]) =>
@@ -74,12 +73,9 @@ export function Helm() {
   const [deleteRepoTarget, setDeleteRepoTarget] = useState<string | null>(null);
 
   const [searchKeyword, setSearchKeyword] = useState("");
-  const [chartSearch, setChartSearch] = useState<{
-    keyword: string;
-    results: HelmChartSearchResult[] | null;
-    error: unknown;
-  } | null>(null);
-  const [isSearching, setIsSearching] = useState(false);
+  const chartSearch = useMutation({
+    mutationFn: (keyword: string) => commands.helmSearchCharts(keyword),
+  });
 
   const [installChart, setInstallChart] =
     useState<HelmChartSearchResult | null>(null);
@@ -211,7 +207,29 @@ export function Helm() {
     },
   });
 
-  const uninstallHeld = useHeldOpen(() => setUninstallTarget(null));
+  const currentRelease = (target: HelmRelease) =>
+    !freshness.stale &&
+    releases.some(
+      (release) =>
+        release.name === target.name &&
+        release.namespace === target.namespace &&
+        release.source === target.source &&
+        release.revision === target.revision &&
+        release.updated === target.updated &&
+        !release.unreadable
+    );
+  if (
+    uninstallTarget &&
+    !uninstallMutation.isPending &&
+    !currentRelease(uninstallTarget)
+  )
+    setUninstallTarget(null);
+  if (
+    rollbackTarget &&
+    !rollbackMutation.isPending &&
+    !currentRelease(rollbackTarget.release)
+  )
+    setRollbackTarget(null);
 
   const addRepoMutation = useMutation({
     mutationFn: async ({ name, url }: { name: string; url: string }) =>
@@ -261,21 +279,6 @@ export function Helm() {
       toastWriteError(t("action", "updateRepositoriesFailed"), error);
     },
   });
-
-  const handleSearchCharts = async () => {
-    if (!searchKeyword.trim()) return;
-    const keyword = searchKeyword;
-    setIsSearching(true);
-    setChartSearch(null);
-    try {
-      const results = await commands.helmSearchCharts(keyword);
-      setChartSearch({ keyword, results, error: null });
-    } catch (error) {
-      setChartSearch({ keyword, results: null, error });
-    } finally {
-      setIsSearching(false);
-    }
-  };
 
   const installMutation = useMutation({
     mutationFn: async (options: HelmInstallOptions) =>
@@ -427,9 +430,19 @@ export function Helm() {
           <HelmChartsTab
             searchKeyword={searchKeyword}
             onSearchKeywordChange={setSearchKeyword}
-            search={chartSearch}
-            isSearching={isSearching}
-            onSearch={handleSearchCharts}
+            search={
+              chartSearch.variables
+                ? {
+                    keyword: chartSearch.variables,
+                    results: chartSearch.data ?? null,
+                    error: chartSearch.error,
+                  }
+                : null
+            }
+            isSearching={chartSearch.isPending}
+            onSearch={(keyword) => {
+              if (keyword.trim()) chartSearch.mutate(keyword);
+            }}
             onInstall={(chart) => {
               setInstallChart(chart);
               setInstallReleaseName(chart.name.split("/").pop() || chart.name);
@@ -516,6 +529,7 @@ export function Helm() {
 
       <HelmUpgradeDialog
         release={upgradeTarget}
+        blocked={upgradeTarget !== null && !currentRelease(upgradeTarget)}
         onClose={() => setUpgradeTarget(null)}
         chart={upgradeChart}
         onChartChange={setUpgradeChart}
@@ -526,7 +540,7 @@ export function Helm() {
         wait={upgradeWait}
         onWaitChange={setUpgradeWait}
         onUpgrade={() => {
-          if (upgradeTarget) {
+          if (upgradeTarget && currentRelease(upgradeTarget)) {
             upgradeMutation.mutate({
               releaseName: upgradeTarget.name,
               chart: upgradeChart.trim(),
@@ -549,7 +563,7 @@ export function Helm() {
           isLoading={historyLoading}
           error={historyError}
           onRetry={() => void refetchHistory()}
-          helmCliAvailable={helmCliAvailable}
+          helmCliAvailable={helmCliAvailable && currentRelease(historyDialog)}
           onClose={() => setHistoryDialog(null)}
           onRollback={(revision) => {
             setRollbackTarget({ release: historyDialog, revision });
@@ -586,7 +600,7 @@ export function Helm() {
 
       <DangerousConfirmDialog
         open={uninstallTarget !== null}
-        onOpenChange={uninstallHeld.onOpenChange}
+        onOpenChange={(open) => !open && setUninstallTarget(null)}
         title={t("action", "uninstallRelease")}
         description={
           uninstallTarget
@@ -599,18 +613,13 @@ export function Helm() {
         confirmationText={uninstallTarget?.name ?? ""}
         confirmLabel={t("action", "uninstall")}
         isLoading={uninstallMutation.isPending}
-        onConfirm={() => {
-          if (uninstallTarget) {
-            uninstallHeld
-              .hold(
-                uninstallMutation.mutateAsync({
-                  name: uninstallTarget.name,
-                  namespace: uninstallTarget.namespace,
-                })
-              )
-              .catch(() => undefined);
-          }
-        }}
+        onConfirm={() =>
+          uninstallTarget &&
+          uninstallMutation.mutateAsync({
+            name: uninstallTarget.name,
+            namespace: uninstallTarget.namespace,
+          })
+        }
       />
     </div>
   );

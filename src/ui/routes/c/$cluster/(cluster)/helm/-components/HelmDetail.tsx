@@ -30,7 +30,7 @@ import { useAppSearch, useSetSearch } from "@/hooks/useSearchParam";
 import { ConnectClusterEmptyState } from "@/components/ui/connect-cluster-empty-state";
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import { DangerousConfirmDialog } from "@/components/ui/dangerous-confirm-dialog";
-import type { HelmRevision } from "@/generated/types";
+import type { HelmReleaseDetail, HelmRevision } from "@/generated/types";
 import { Unknown } from "@/components/ui/unknown";
 import { Section, SectionHeader } from "@/components/ui/section";
 import { StatusBadge } from "@/components/ui/status-badge";
@@ -65,7 +65,6 @@ import { useDependenciesStore } from "@/stores/dependenciesStore";
 import { installedObjects } from "@/lib/helm-manifest";
 import { T } from "@/i18n/T";
 import { useT } from "@/i18n/useT";
-import { useHeldOpen } from "../../../-list/useHeldOpen";
 import { toastWriteError } from "@/lib/toast-error";
 import { Reading } from "@/components/ui/states";
 import { None } from "@/components/ui/none";
@@ -119,8 +118,11 @@ export function HelmDetail() {
   const { isConnected } = useClusterStore();
   const { helm } = useDependenciesStore();
 
-  const [rollbackTarget, setRollbackTarget] = useState<number | null>(null);
-  const [showUninstall, setShowUninstall] = useState(false);
+  const [confirmation, setConfirmation] = useState<{
+    release: HelmReleaseDetail;
+    rollbackTo: number | null;
+  } | null>(null);
+  const rollbackTarget = confirmation?.rollbackTo ?? null;
   const search = useAppSearch();
   const setSearch = useSetSearch();
   const [activeTab, setActiveTab] = useState(() => search.tab ?? "overview");
@@ -186,7 +188,7 @@ export function HelmDetail() {
       queryClient.invalidateQueries({
         queryKey: queryKeys.helm.everyRelease(),
       });
-      setRollbackTarget(null);
+      setConfirmation(null);
     },
     onError: (error) => {
       toastWriteError(t("action", "rollbackFailed"), error);
@@ -210,7 +212,22 @@ export function HelmDetail() {
     },
   });
 
-  const uninstallHeld = useHeldOpen(() => setShowUninstall(false));
+  const readOnly = !release || freshness.stale;
+  const confirm = (rollbackTo: number | null) => {
+    if (release && !readOnly) setConfirmation({ release, rollbackTo });
+  };
+  if (
+    confirmation &&
+    !uninstallMutation.isPending &&
+    !rollbackMutation.isPending &&
+    (readOnly ||
+      confirmation.release.name !== release.name ||
+      confirmation.release.namespace !== release.namespace ||
+      confirmation.release.revision !== release.revision ||
+      confirmation.release.firstDeployed !== release.firstDeployed ||
+      confirmation.release.lastDeployed !== release.lastDeployed)
+  )
+    setConfirmation(null);
 
   const values = useMemo(
     () => valuesAsYaml(release?.values, t("empty", "noValuesSet")),
@@ -415,11 +432,11 @@ export function HelmDetail() {
                         {rev.description || <None />}
                       </TableCell>
                       <TableActionCell>
-                        {!current && helmCliAvailable && (
+                        {!current && helmCliAvailable && !readOnly && (
                           <DetailAction
                             label={t("action", "rollBack")}
                             icon={RotateCcw}
-                            onClick={() => setRollbackTarget(rev.revision)}
+                            onClick={() => confirm(rev.revision)}
                           />
                         )}
                       </TableActionCell>
@@ -603,13 +620,14 @@ export function HelmDetail() {
                 <DetailAction
                   label={t("action", "rollBack")}
                   icon={RotateCcw}
-                  onClick={() => setRollbackTarget(release.revision - 1)}
-                  disabled={release.revision <= 1}
+                  onClick={() => confirm(release.revision - 1)}
+                  disabled={readOnly || release.revision <= 1}
                 />
                 <DetailAction
                   label={t("action", "uninstall")}
                   icon={Trash2}
-                  onClick={() => setShowUninstall(true)}
+                  onClick={() => confirm(null)}
+                  disabled={readOnly}
                 />
               </>
             )}
@@ -623,7 +641,7 @@ export function HelmDetail() {
       <ConfirmDialog
         open={rollbackTarget !== null}
         onOpenChange={(open) => {
-          if (!open) setRollbackTarget(null);
+          if (!open) setConfirmation(null);
         }}
         title={t("action", "rollBackReleaseQuestion")}
         description={t("action", "rollBackReleaseDetail", {
@@ -639,8 +657,8 @@ export function HelmDetail() {
       />
 
       <DangerousConfirmDialog
-        open={showUninstall}
-        onOpenChange={uninstallHeld.onOpenChange}
+        open={confirmation?.rollbackTo === null}
+        onOpenChange={(open) => !open && setConfirmation(null)}
         title={t("action", "uninstallRelease")}
         description={t("action", "uninstallReleaseDetail", {
           name: release?.name ?? "",
@@ -649,11 +667,7 @@ export function HelmDetail() {
         confirmationText={release?.name ?? ""}
         confirmLabel={t("action", "uninstall")}
         isLoading={uninstallMutation.isPending}
-        onConfirm={() =>
-          uninstallHeld
-            .hold(uninstallMutation.mutateAsync())
-            .catch(() => undefined)
-        }
+        onConfirm={() => uninstallMutation.mutateAsync()}
       />
     </>
   );

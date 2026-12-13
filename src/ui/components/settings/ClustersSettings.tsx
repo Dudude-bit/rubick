@@ -54,7 +54,7 @@ export function ClustersSettings() {
     queryKey: queryKeys.contextBindings(),
     queryFn: commands.listContextBindings,
   });
-  const bindings = bindingsQuery.data;
+  const bindings = bindingsQuery.isSuccess ? bindingsQuery.data : undefined;
 
   // One lookup for the whole list: thirty contexts naming three distinct
   // plugins is three stat calls, not thirty.
@@ -80,7 +80,7 @@ export function ClustersSettings() {
     [located]
   );
   const bindingByContext = React.useMemo(
-    () => new Map((bindings ?? []).map((one) => [one.contextName, one])),
+    () => bindings && new Map(bindings.map((one) => [one.contextName, one])),
     [bindings]
   );
 
@@ -136,7 +136,11 @@ export function ClustersSettings() {
             <ContextRow
               key={context.name}
               context={context}
-              binding={bindingByContext.get(context.name)}
+              binding={
+                bindingByContext
+                  ? (bindingByContext.get(context.name) ?? null)
+                  : undefined
+              }
               binaries={binaries}
               connected={live.includes(context.name)}
               failure={entryOf(failures, context.name) ?? null}

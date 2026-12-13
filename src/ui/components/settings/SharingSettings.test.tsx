@@ -24,12 +24,15 @@ vi.mock("@/lib/commands", () => ({
 }));
 
 import { commands } from "@/lib/commands";
+import { Toaster } from "@/components/ui/toaster";
+import { useWriteLog } from "@/stores/writeLogStore";
 import { renderWithProviders } from "@/test/render";
 import { SharingSettings } from "./SharingSettings";
 
 const wrap = () => renderWithProviders(<SharingSettings />);
 
 beforeEach(() => {
+  vi.mocked(commands.removeShareTarget).mockClear();
   vi.mocked(commands.saveShareTarget).mockClear();
   vi.mocked(commands.importPostplanKey).mockClear();
 });
@@ -101,6 +104,59 @@ describe("the row under the Sharing heading", () => {
 });
 
 describe("the list of share targets", () => {
+  const target = {
+    id: "t1",
+    label: "internal",
+    host: "plans.example.com",
+    kind: "postplan",
+    public: false,
+    hasKey: true,
+    apiUrl: "https://plans.example.com",
+  };
+
+  /** A failed lookup never changed a target, so it cannot have a failed write in Activity. */
+  it("reports a failed check and import without filing a write", async () => {
+    const user = userEvent.setup();
+    useWriteLog.setState({ records: [] });
+    vi.mocked(commands.listShareTargets).mockResolvedValueOnce([target]);
+    vi.mocked(commands.verifyShareTarget).mockRejectedValueOnce(
+      new Error("check unavailable")
+    );
+    vi.mocked(commands.importPostplanKey).mockRejectedValueOnce(
+      new Error("import unavailable")
+    );
+    renderWithProviders(
+      <>
+        <SharingSettings />
+        <Toaster />
+      </>
+    );
+    await user.click(
+      await screen.findByRole("button", { name: "Check the key" })
+    );
+    expect(await screen.findByText("check unavailable")).toBeVisible();
+    await user.click(screen.getByRole("button", { name: /add a target/i }));
+    await user.click(screen.getByRole("button", { name: /postplan|import/i }));
+    expect(await screen.findByText("import unavailable")).toBeVisible();
+    expect(useWriteLog.getState().records).toHaveLength(0);
+  });
+
+  /** A rejected delete stays visible even when the confirm dialog holds the toast. */
+  it("keeps the target and one record of a rejected removal", async () => {
+    useWriteLog.setState({ records: [] });
+    vi.mocked(commands.listShareTargets).mockResolvedValueOnce([target]);
+    vi.mocked(commands.removeShareTarget).mockRejectedValueOnce(
+      new Error("file locked")
+    );
+    const user = userEvent.setup();
+    wrap();
+    await user.click(await screen.findByRole("button", { name: "Remove" }));
+    const dialog = within(await screen.findByRole("alertdialog"));
+    await user.click(dialog.getByRole("button", { name: "Remove" }));
+    expect(await dialog.findByText("file locked")).toBeVisible();
+    expect(useWriteLog.getState().records).toHaveLength(1);
+  });
+
   /**
    * A list still being read, and one that failed, both drew "No targets
    * yet", which sends the reader to add a target they already have. Fails if
@@ -138,17 +194,7 @@ describe("the list of share targets", () => {
 
   /** Remove fired on the first click, so a double click removed twice. Fails if it runs before the confirmation. */
   it("removes a target only after it is confirmed", async () => {
-    vi.mocked(commands.listShareTargets).mockResolvedValue([
-      {
-        id: "t1",
-        label: "internal",
-        host: "plans.example.com",
-        kind: "postplan",
-        public: false,
-        hasKey: true,
-        apiUrl: "https://plans.example.com",
-      },
-    ] as never);
+    vi.mocked(commands.listShareTargets).mockResolvedValueOnce([target]);
     const user = userEvent.setup();
     wrap();
     await user.click(await screen.findByRole("button", { name: "Remove" }));

@@ -30,7 +30,7 @@ export interface HelmChartsTabProps {
     error: unknown;
   } | null;
   isSearching: boolean;
-  onSearch: () => void;
+  onSearch: (keyword: string) => void;
   onInstall: (chart: HelmChartSearchResult) => void;
 }
 
@@ -56,12 +56,12 @@ export function HelmChartsTab({
             placeholder={t("action", "searchChartsPlaceholder")}
             value={searchKeyword}
             onChange={(e) => onSearchKeywordChange(e.target.value)}
-            onKeyDown={(e) => e.key === "Enter" && onSearch()}
+            onKeyDown={(e) => e.key === "Enter" && onSearch(searchKeyword)}
             className="pl-8"
           />
         </div>
         <Button
-          onClick={onSearch}
+          onClick={() => onSearch(searchKeyword)}
           disabled={isSearching || !searchKeyword.trim()}
         >
           {isSearching && <Spinner size="xs" aria-hidden="true" />}
@@ -77,7 +77,7 @@ export function HelmChartsTab({
             keyword: search.keyword,
           })}
           error={search.error}
-          onRetry={onSearch}
+          onRetry={() => onSearch(search.keyword)}
         />
       ) : results === null ? (
         <EmptyState icon={Search}>

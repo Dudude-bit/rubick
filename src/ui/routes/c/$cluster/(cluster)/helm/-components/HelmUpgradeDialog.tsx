@@ -6,6 +6,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
+import { Alert } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -20,6 +21,7 @@ import { WITHHELD_MARKER } from "@/lib/withheld";
 export interface HelmUpgradeDialogProps {
   /** Release to upgrade */
   release: HelmRelease | null;
+  blocked?: boolean;
   /** Close the dialog */
   onClose: () => void;
   /** Where helm gets the chart: the release itself does not say. */
@@ -42,6 +44,7 @@ export interface HelmUpgradeDialogProps {
 
 export function HelmUpgradeDialog({
   release,
+  blocked = false,
   onClose,
   chart,
   onChartChange,
@@ -74,6 +77,9 @@ export function HelmUpgradeDialog({
             })}
           </DialogDescription>
           {gate.notice}
+          {blocked && (
+            <Alert variant="warn">{t("empty", "helmReleaseChanged")}</Alert>
+          )}
         </DialogHeader>
         <div className="space-y-4 py-4">
           <dl className="max-w-sm">
@@ -146,6 +152,7 @@ export function HelmUpgradeDialog({
             disabled={
               isUpgrading ||
               gate.blocked ||
+              blocked ||
               chart.trim() === "" ||
               carriesWithheld
             }

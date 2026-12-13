@@ -83,6 +83,7 @@ export function HelmReleasesTab({
   const t = useT();
   const navigate = useNavigate();
   const { scope } = useNamespaceScope();
+  const readOnly = readAt !== null || Boolean(error);
 
   const columns: ColumnDef<HelmRelease>[] = useMemo(
     () => [
@@ -161,6 +162,8 @@ export function HelmReleasesTab({
         cell: ({ row }) => {
           const release = row.original;
           const isNative = release.source === "native";
+          const blocked =
+            !helmCliAvailable || readOnly || Boolean(release.unreadable);
           const isFlux = release.source === "flux";
 
           return (
@@ -184,7 +187,7 @@ export function HelmReleasesTab({
                   <Tooltip>
                     <TooltipTrigger asChild>
                       <DropdownMenuItem
-                        disabled={!helmCliAvailable}
+                        disabled={blocked}
                         onClick={() => onUpgrade(release)}
                       >
                         <ArrowUpCircle className="mr-2 h-4 w-4" />
@@ -205,7 +208,7 @@ export function HelmReleasesTab({
                   <Tooltip>
                     <TooltipTrigger asChild>
                       <DropdownMenuItem
-                        disabled={!helmCliAvailable}
+                        disabled={blocked}
                         onClick={() => onRollback(release)}
                       >
                         <RotateCcw className="mr-2 h-4 w-4" />
@@ -228,7 +231,7 @@ export function HelmReleasesTab({
                   <Tooltip>
                     <TooltipTrigger asChild>
                       <DropdownMenuItem
-                        disabled={!helmCliAvailable}
+                        disabled={blocked}
                         className="text-err"
                         onClick={() => onUninstall(release)}
                       >
@@ -271,6 +274,7 @@ export function HelmReleasesTab({
       navigate,
       helmCliAvailable,
       helmCliChecking,
+      readOnly,
       onShowHistory,
       onUpgrade,
       onRollback,

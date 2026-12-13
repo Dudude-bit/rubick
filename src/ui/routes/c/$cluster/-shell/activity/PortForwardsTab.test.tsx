@@ -18,11 +18,18 @@ const updatePortForwardConfig = vi.fn(async (id: string) => ({
   created_at: "now",
 }));
 
-const toast = vi.fn();
-vi.mock("@/components/ui/use-toast", () => ({
-  useToast: () => ({ toast }),
-  toast: (...args: unknown[]) => toast(...args),
-}));
+vi.mock("@/components/ui/use-toast", async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import("@/components/ui/use-toast")>();
+  const notify = vi.fn(actual.toast);
+  return {
+    ...actual,
+    toast: notify,
+    useToast: () => ({ ...actual.useToast(), toast: notify }),
+  };
+});
+import { toast } from "@/components/ui/use-toast";
+import { useWriteLog } from "@/stores/writeLogStore";
 
 vi.mock("@/lib/commands", () => ({
   commands: {
@@ -175,6 +182,44 @@ describe("PortForwardsTab", () => {
         expect.objectContaining({ name: "renamed" })
       )
     );
+  });
+
+  /** The dialog holds the toast until its promise settles. Swallowing the rejection hid the error. */
+  it("keeps a failed removal in its dialog and records it once", async () => {
+    useWriteLog.setState({ records: [] });
+    deletePortForwardConfig.mockRejectedValueOnce(new Error("settings locked"));
+    const user = userEvent.setup();
+    await mount();
+    await user.click(
+      screen.getByRole("button", { name: /More actions for Auth API/ })
+    );
+    await user.click(await screen.findByRole("menuitem", { name: /Delete/ }));
+    const dialog = within(await screen.findByRole("alertdialog"));
+    await user.click(dialog.getByRole("button", { name: "Delete" }));
+    expect(await dialog.findByText("settings locked")).toBeVisible();
+    expect(useWriteLog.getState().records).toHaveLength(1);
+    await user.click(dialog.getByRole("button", { name: "Delete" }));
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+    expect(screen.queryByText("Auth API")).toBeNull();
+  });
+
+  /** The list of saved configurations can fail while a live process is still holding a local port. */
+  it("keeps Stop available if saved forwards cannot be read", async () => {
+    usePortForwardStore.setState({ configsLoaded: false, configs: [] });
+    vi.mocked(commands.listPortForwardConfigs).mockRejectedValueOnce(
+      new Error("settings locked")
+    );
+    vi.mocked(commands.stopPortForward).mockResolvedValueOnce(undefined);
+    await mount();
+    await screen.findByText("Could not read the saved port forwards.");
+    await userEvent.click(
+      screen.getByRole("button", { name: /Stop forwarding api-7f9/ })
+    );
+    expect(commands.stopPortForward).toHaveBeenCalledWith("sess-1");
+    expect(screen.queryByText("Running")).toBeNull();
+    expect(
+      screen.getByRole("button", { name: "Try the read again" })
+    ).toBeVisible();
   });
 
   it("deletes a saved forward", async () => {

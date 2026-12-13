@@ -58,6 +58,8 @@ export function BindingDialog({
     value: ContextBinding;
   } | null>(null);
 
+  if (edited && edited.for !== context) setEdited(null);
+
   const gcpQuery = useQuery({
     queryKey: queryKeys.gcpProfiles(),
     queryFn: commands.listGcpProfiles,
@@ -129,7 +131,10 @@ export function BindingDialog({
   ] as const;
 
   return (
-    <Dialog open={context !== null} onOpenChange={onOpenChange}>
+    <Dialog
+      open={context !== null}
+      onOpenChange={(open) => !save.isPending && onOpenChange(open)}
+    >
       <DialogContent>
         <DialogHeader>
           <DialogTitle>{t("settings", "profileForContext")}</DialogTitle>
@@ -180,7 +185,11 @@ export function BindingDialog({
           )}
         </div>
         <DialogFooter>
-          <Button variant="outline" onClick={() => onOpenChange(false)}>
+          <Button
+            variant="outline"
+            disabled={save.isPending}
+            onClick={() => onOpenChange(false)}
+          >
             {t("action", "cancel")}
           </Button>
           <Button

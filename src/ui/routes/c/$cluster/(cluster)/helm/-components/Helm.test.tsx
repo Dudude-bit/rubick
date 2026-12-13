@@ -5,6 +5,7 @@ import userEvent from "@testing-library/user-event";
 vi.mock("@/lib/commands", () => ({
   commands: {
     listHelmReleasesIn: vi.fn(),
+    forgetDiscovery: vi.fn(async () => undefined),
     listNamespaces: vi.fn(async () => []),
     listHelmRepos: vi.fn(async () => []),
     getHelmHistory: vi.fn(async () => []),
@@ -23,6 +24,8 @@ vi.mock("@/lib/commands", () => ({
 }));
 
 import { commands } from "@/lib/commands";
+import { queryKeys } from "@/lib/query-keys";
+import { useWriteLog } from "@/stores/writeLogStore";
 import type { HelmRelease } from "@/generated/types";
 import { useClusterStore } from "@/stores/clusterStore";
 import { useDependenciesStore } from "@/stores/dependenciesStore";
@@ -56,7 +59,119 @@ beforeEach(() => {
   useClusterStore.setState({ isConnected: true, namespaceScope: [] });
 });
 
+async function withHelm() {
+  useDependenciesStore.setState({
+    helm: {
+      available: true,
+      version: "3",
+      path: "/usr/bin/helm",
+      error: null,
+      searchedPaths: [],
+    },
+  });
+  listReleases.mockResolvedValue({
+    rows: [{ ...release("web"), revision: 3 }],
+    unread: [],
+  });
+  const rendered = await renderWithRouter(<Helm />, {
+    at: "/c/prod/helm",
+    route: "/c/$cluster/helm",
+  });
+  await screen.findByText("web");
+  return rendered;
+}
+
 describe("Helm releases whose re-read fails", () => {
+  /** A background failure must not throw away the values the user was still typing. */
+  it("keeps an upgrade draft but blocks its submission after a release read fails", async () => {
+    const { client } = await withHelm();
+    const user = userEvent.setup();
+    await user.click(screen.getByRole("button", { name: "Open actions" }));
+    await user.click(await screen.findByRole("menuitem", { name: "Upgrade" }));
+    const chart = await screen.findByLabelText("Chart to upgrade to");
+    await user.type(chart, "vendor/web");
+    const upgrade = screen.getByRole("button", { name: "Upgrade" });
+    expect(upgrade).toBeEnabled();
+    listReleases.mockRejectedValueOnce(new Error("releases offline"));
+    await act(() => client.refetchQueries());
+    await waitFor(() => expect(upgrade).toBeDisabled());
+    expect(chart).toHaveValue("vendor/web");
+    expect(
+      screen.getByText(/This release changed or could not be read/)
+    ).toBeVisible();
+  });
+
+  /** A history opened before the outage still points to the old release. */
+  it("does not let a retained history override an unread release", async () => {
+    history.mockResolvedValueOnce([
+      {
+        revision: 1,
+        chart: "nginx",
+        status: "superseded",
+        updated: "2026-09-01T00:00:00Z",
+        appVersion: null,
+        description: null,
+        unreadable: null,
+      },
+    ]);
+    const { client } = await withHelm();
+    const user = userEvent.setup();
+    await user.click(screen.getByRole("button", { name: "Open actions" }));
+    await user.click(
+      await screen.findByRole("menuitem", { name: "View History" })
+    );
+    const dialog = within(await screen.findByRole("dialog"));
+    await dialog.findByRole("button", { name: "Roll back" });
+    listReleases.mockRejectedValueOnce(new Error("releases offline"));
+    await act(() =>
+      client.refetchQueries({
+        queryKey: queryKeys.helm.releases(),
+        exact: true,
+      })
+    );
+    await waitFor(() =>
+      expect(dialog.queryByRole("button", { name: "Roll back" })).toBeNull()
+    );
+    expect(dialog.getByText("nginx")).toBeVisible();
+  });
+
+  /** Reusing a release name is common. Uninstalling from cached data can delete the replacement. */
+  it("withdraws an open removal and disables changes until releases can be read again", async () => {
+    const { client } = await withHelm();
+    const user = userEvent.setup();
+    await user.click(screen.getByRole("button", { name: "Open actions" }));
+    await user.click(
+      await screen.findByRole("menuitem", { name: "Uninstall" })
+    );
+    await screen.findByRole("alertdialog");
+    listReleases.mockRejectedValueOnce(new Error("releases offline"));
+    await act(() => client.refetchQueries());
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+    await user.click(screen.getByRole("button", { name: "Open actions" }));
+    for (const name of ["Uninstall", "Roll back", "Upgrade"]) {
+      expect(await screen.findByRole("menuitem", { name })).toHaveAttribute(
+        "aria-disabled",
+        "true"
+      );
+    }
+    await user.keyboard("{Escape}");
+    await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+    await act(() =>
+      client.refetchQueries({
+        queryKey: queryKeys.helm.releases(),
+        exact: true,
+      })
+    );
+    await waitFor(() =>
+      expect(screen.queryByText(/Could not read Helm releases\./)).toBeNull()
+    );
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    await user.click(screen.getByRole("button", { name: "Open actions" }));
+    expect(
+      await screen.findByRole("menuitem", { name: "Uninstall" })
+    ).not.toHaveAttribute("aria-disabled", "true");
+  });
+
   /**
    * During the 502 outage the lists kept their rows and said since when,
    * while Helm kept its releases with nothing saying the reads had stopped
@@ -158,6 +273,31 @@ describe("upgrading a release from its row", () => {
 });
 
 describe("uninstalling a release from its row", () => {
+  /** The dialog needs the rejection to show the answer and prevent an accidental Enter retry. */
+  it("keeps a refused uninstall on the row and records it once", async () => {
+    useWriteLog.setState({ records: [] });
+    const uninstall = vi.mocked(commands.helmUninstall);
+    uninstall.mockClear().mockRejectedValueOnce(
+      Object.assign(new Error("release locked"), {
+        code: "PERMISSION_DENIED",
+      })
+    );
+    await withHelm();
+    const user = userEvent.setup();
+    await user.click(screen.getByRole("button", { name: "Open actions" }));
+    await user.click(
+      await screen.findByRole("menuitem", { name: "Uninstall" })
+    );
+    const dialog = within(await screen.findByRole("alertdialog"));
+    await user.type(dialog.getByRole("textbox"), "web{Enter}");
+    expect(await dialog.findByText("release locked")).toBeVisible();
+    expect(useWriteLog.getState().records.map((row) => row.outcome)).toEqual([
+      "refused",
+    ]);
+    await user.keyboard("{Enter}");
+    expect(uninstall).toHaveBeenCalledTimes(1);
+  });
+
   /**
    * Adding a repository takes the same two strings, so an Uninstall wired to
    * it compiles: the release stays and a repository named after it appears.
@@ -191,6 +331,49 @@ describe("uninstalling a release from its row", () => {
 });
 
 describe("installing a chart found by search", () => {
+  /** Retry underneath the error belongs to the failed query, even after changing the input. */
+  it("retries the failed chart search when the field has changed", async () => {
+    const search = vi.mocked(commands.helmSearchCharts);
+    search
+      .mockRejectedValueOnce(new Error("repo offline"))
+      .mockResolvedValueOnce([]);
+    await withHelm();
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole("tab", { name: "Charts" }));
+    const field = screen.getByPlaceholderText(/^Search charts/);
+    await user.type(field, "nginx{Enter}");
+    await screen.findByText(/Could not search the repositories/);
+    await user.clear(field);
+    await user.type(field, "redis");
+    await user.click(
+      screen.getByRole("button", { name: "Try the read again" })
+    );
+    expect(await screen.findByText("No chart matches “nginx”.")).toBeVisible();
+    expect(search).toHaveBeenLastCalledWith("nginx");
+  });
+
+  /** A slow first answer must never replace the answer to a newer Enter. */
+  it("keeps the latest chart search when answers arrive out of order", async () => {
+    let finish!: () => void;
+    vi.mocked(commands.helmSearchCharts)
+      .mockReturnValueOnce(
+        new Promise((resolve) => {
+          finish = () => resolve([]);
+        })
+      )
+      .mockResolvedValueOnce([]);
+    const user = userEvent.setup();
+    await withHelm();
+    await user.click(await screen.findByRole("tab", { name: "Charts" }));
+    const field = screen.getByPlaceholderText(/^Search charts/);
+    await user.type(field, "nginx{Enter}");
+    await user.clear(field);
+    await user.type(field, "redis{Enter}");
+    await screen.findByText("No chart matches “redis”.");
+    await act(async () => finish());
+    expect(screen.getByText("No chart matches “redis”.")).toBeVisible();
+  });
+
   /**
    * Install and upgrade take the same options, so an Install wired to the
    * upgrade compiles, and `helm upgrade` of a release that does not exist

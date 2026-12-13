@@ -77,7 +77,8 @@ export function ContextRow({
   fromFile,
 }: {
   context: ContextInfo;
-  binding: ContextBindingInfo | undefined;
+  /** Undefined until read. Null means this context has no binding. */
+  binding: ContextBindingInfo | null | undefined;
   binaries: Map<string, string | null>;
   connected: boolean;
   /** The last connect to this context failed, and has not landed since. */
@@ -95,7 +96,12 @@ export function ContextRow({
   const t = useT();
   const reading = readContext(
     context,
-    { binaries, binding, connected, failed: failure !== null },
+    {
+      binaries,
+      binding: binding ?? undefined,
+      connected,
+      failed: failure !== null,
+    },
     t
   );
   const show = useShownPath();
@@ -112,7 +118,10 @@ export function ContextRow({
   // A plugin whose binary is missing has a louder problem than an unset
   // profile, and one problem per row is the budget.
   const unbound =
-    !blocked && reading.bound === null && reading.needs !== null
+    !blocked &&
+    binding !== undefined &&
+    reading.bound === null &&
+    reading.needs !== null
       ? reading.vendor
       : null;
 

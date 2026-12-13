@@ -23,7 +23,7 @@ import { useT } from "@/i18n/useT";
 import type { ShareTargetInfo } from "@/generated/types";
 
 import { SettingRow, SettingsGroup } from "./settings-row";
-import { toastWriteError } from "@/lib/toast-error";
+import { toastError, toastWriteError } from "@/lib/toast-error";
 
 interface Draft {
   id: string | null;
@@ -108,7 +108,7 @@ export function SharingSettings() {
           key: identity.apiKeyName ?? "?",
         }),
       }),
-    onError: failed(t("share", "verifyFailed")),
+    onError: (error) => toastError(t("share", "verifyFailed"), error),
   });
 
   const importKey = useMutation({
@@ -133,7 +133,7 @@ export function SharingSettings() {
       }));
       toast({ title: t("share", "importedPostplan", { key: tail }) });
     },
-    onError: failed(t("share", "importFailed")),
+    onError: (error) => toastError(t("share", "importFailed"), error),
   });
 
   return (

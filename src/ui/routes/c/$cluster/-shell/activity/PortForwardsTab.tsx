@@ -346,13 +346,7 @@ export function PortForwardsTab() {
     });
 
   const handleDelete = (config: PortForwardConfig) =>
-    withBusy(config.id, async () => {
-      try {
-        await removeConfig(config.id);
-      } catch (error) {
-        toastWriteError(t("activity", "deleteForwardFailed"), error);
-      }
-    });
+    withBusy(config.id, () => removeConfig(config.id));
 
   const handleStartAll = async () => {
     if (!currentContext) return;
@@ -380,22 +374,6 @@ export function PortForwardsTab() {
         icon={AlertCircle}
         title={t("activity", "connectToManageForwards")}
       />
-    );
-  }
-
-  if (!configsLoaded) {
-    return loadFailure ? (
-      <div className="p-3">
-        <Unknown
-          question={t("activity", "forwardsUnread")}
-          error={loadFailure.error}
-          onRetry={loadConfigs}
-        />
-      </div>
-    ) : (
-      <Reading className="justify-center py-10">
-        {t("action", "reading")}
-      </Reading>
     );
   }
 
@@ -468,25 +446,41 @@ export function PortForwardsTab() {
 
       <ActivityGroup
         title={t("activity", "saved")}
-        count={contextConfigs.length}
+        count={configsLoaded ? contextConfigs.length : undefined}
         action={
-          <span className="flex items-center gap-0.5">
-            {idleCount > 1 && (
-              <ActivityAction onClick={handleStartAll} disabled={startingAll}>
-                <Play className="h-3 w-3" />
-                {startingAll
-                  ? t("action", "starting")
-                  : t("activity", "startAll")}
+          configsLoaded && (
+            <span className="flex items-center gap-0.5">
+              {idleCount > 1 && (
+                <ActivityAction onClick={handleStartAll} disabled={startingAll}>
+                  <Play className="h-3 w-3" />
+                  {startingAll
+                    ? t("action", "starting")
+                    : t("activity", "startAll")}
+                </ActivityAction>
+              )}
+              <ActivityAction onClick={() => setEditing(null)}>
+                <Plus className="h-3 w-3" />
+                {t("activity", "new")}
               </ActivityAction>
-            )}
-            <ActivityAction onClick={() => setEditing(null)}>
-              <Plus className="h-3 w-3" />
-              {t("activity", "new")}
-            </ActivityAction>
-          </span>
+            </span>
+          )
         }
       >
-        {contextConfigs.length === 0 ? (
+        {!configsLoaded ? (
+          loadFailure ? (
+            <div className="p-3">
+              <Unknown
+                question={t("activity", "forwardsUnread")}
+                error={loadFailure.error}
+                onRetry={loadConfigs}
+              />
+            </div>
+          ) : (
+            <Reading className="justify-center py-10">
+              {t("action", "reading")}
+            </Reading>
+          )
+        ) : contextConfigs.length === 0 ? (
           // Saved configs are filtered to the current context, so a forward
           // saved against another cluster is not gone — it is just not here,
           // and "none saved" said otherwise. The New button is a foot away

@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { pickPath } from "@/lib/host";
 import { FolderOpen, RefreshCw } from "lucide-react";
 
@@ -7,13 +7,16 @@ import { Button } from "@/components/ui/button";
 import { PathInput } from "@/components/ui/path-input";
 import { StatusBadge } from "@/components/ui/status-badge";
 import { Unknown } from "@/components/ui/unknown";
-import type { CliAvailability } from "@/generated/types";
+import type { CliAvailability, CliPathsConfig } from "@/generated/types";
 import { commands } from "@/lib/commands";
 import { useShownPath } from "@/lib/hide-paths";
 import { useDependenciesStore } from "@/stores/dependenciesStore";
 import { SettingRow } from "../settings-row";
 import { useT, type T } from "@/i18n/useT";
 import { toastWriteError } from "@/lib/toast-error";
+
+// Every save replaces both paths. Read the pair only after the previous edit has landed.
+let writingPaths = Promise.resolve();
 
 /** What the row's hint says depends entirely on whether we found the tool. */
 function availabilityHint(
@@ -66,7 +69,7 @@ export function ToolPathsPanel() {
     isChecking,
     unread,
   } = useDependenciesStore();
-  // Null means "showing what is saved". The field only takes over once it
+  // An untouched field shows what is saved. It only takes over once it
   // has been edited, so a re-check that changes the stored path is
   // reflected instead of being pinned to whatever was on screen.
   const [typed, setTyped] = useState<Record<string, string | undefined>>({});
@@ -85,20 +88,6 @@ export function ToolPathsPanel() {
     setTyped((prev) => ({ ...prev, helm: value }));
   const setKubectlPath = (value: string) =>
     setTyped((prev) => ({ ...prev, kubectl: value }));
-
-  const save = useMutation({
-    mutationFn: (paths: { helmPath: string; kubectlPath: string }) =>
-      commands.saveCliPaths({
-        helmPath: paths.helmPath || undefined,
-        kubectlPath: paths.kubectlPath || undefined,
-      }),
-    onSuccess: async () => {
-      queryClient.invalidateQueries({ queryKey: ["cli-paths"] });
-      await recheckAfterPathChange();
-    },
-    onError: (error) =>
-      toastWriteError(t("settings", "toolPathsSaveFailed"), error),
-  });
 
   const browseFor = async (title: string, setter: (value: string) => void) => {
     const selected = await pickPath({
@@ -131,20 +120,30 @@ export function ToolPathsPanel() {
   ] as const;
 
   /** Leaving a field is the commit; the re-check that follows is the answer. */
-  const applyOn = (id: string) => (value: string) => {
-    if (!pathsKnown) return;
-    const next = {
-      helmPath: id === "helm" ? value.trim() : helmPath,
-      kubectlPath: id === "kubectl" ? value.trim() : kubectlPath,
-    };
+  const applyOn = (id: "kubectl" | "helm") => (value: string) => {
+    const field = id === "helm" ? "helmPath" : "kubectlPath";
     if (
-      next.helmPath === (cliPaths?.helmPath ?? "") &&
-      next.kubectlPath === (cliPaths?.kubectlPath ?? "")
-    ) {
+      !pathsKnown ||
+      (typed[id] === undefined && value === (cliPaths?.[field] ?? ""))
+    )
       return;
-    }
-    setTyped({});
-    save.mutate(next);
+    writingPaths = writingPaths
+      .then(async () => {
+        const current =
+          queryClient.getQueryData<CliPathsConfig>(["cli-paths"]) ??
+          (await commands.getCliPaths());
+        const path = value.trim() || undefined;
+        const next = { ...current, [field]: path };
+        if (current[field] !== path) await commands.saveCliPaths(next);
+        queryClient.setQueryData(["cli-paths"], next);
+        setTyped((prev) =>
+          prev[id] === value ? { ...prev, [id]: undefined } : prev
+        );
+        void recheckAfterPathChange();
+      })
+      .catch((error: unknown) =>
+        toastWriteError(t("settings", "toolPathsSaveFailed"), error)
+      );
   };
 
   return (

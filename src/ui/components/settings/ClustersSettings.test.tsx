@@ -60,6 +60,7 @@ vi.mock("@/lib/commands", () => ({
   },
 }));
 
+import { commands } from "@/lib/commands";
 import { ClustersSettings } from "./ClustersSettings";
 import { useClusterStore } from "@/stores/clusterStore";
 import { named } from "@/lib/named";
@@ -116,11 +117,14 @@ function renderPane() {
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   });
-  return render(
-    <QueryClientProvider client={client}>
-      <ClustersSettings />
-    </QueryClientProvider>
-  );
+  return {
+    client,
+    ...render(
+      <QueryClientProvider client={client}>
+        <ClustersSettings />
+      </QueryClientProvider>
+    ),
+  };
 }
 
 describe("Clusters settings", () => {
@@ -134,6 +138,44 @@ describe("Clusters settings", () => {
       live: ["k3d-dev"],
       failures: named({}),
     });
+  });
+
+  /** The row promised a default profile before its binding was known and again after an error. */
+  it("only calls a plugin unbound after a successful read of its bindings", async () => {
+    let reject!: (reason: Error) => void;
+    const bindings = vi.mocked(commands.listContextBindings);
+    bindings
+      .mockReturnValueOnce(
+        new Promise((_, fail) => {
+          reject = fail;
+        })
+      )
+      .mockResolvedValueOnce([]);
+    renderPane();
+    await screen.findByText("gke-shop");
+    expect.soft(screen.queryByText(/No GCP profile is bound/)).toBeNull();
+    await act(async () => reject(new Error("bindings locked")));
+    await screen.findByText(/Could not read which profiles the contexts use/);
+    expect.soft(screen.queryByText(/No GCP profile is bound/)).toBeNull();
+    await userEvent.click(
+      screen.getByRole("button", { name: "Try the read again" })
+    );
+    expect(await screen.findByText(/No GCP profile is bound/)).toBeVisible();
+  });
+
+  /** After a failed reread the old profile is no longer confirmed for that context. */
+  it("hides an old binding when a reread fails", async () => {
+    const { client } = renderPane();
+    await screen.findByRole("button", { name: /GCP profile deploy/ });
+    vi.mocked(commands.listContextBindings).mockRejectedValueOnce(
+      new Error("bindings locked")
+    );
+    await act(() => client.refetchQueries());
+    await screen.findByText(/Could not read which profiles the contexts use/);
+    expect(
+      screen.queryByRole("button", { name: /GCP profile deploy/ })
+    ).toBeNull();
+    expect.soft(screen.queryByText(/No GCP profile is bound/)).toBeNull();
   });
 
   describe("every row says whether it is connected", () => {
