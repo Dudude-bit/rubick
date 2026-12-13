@@ -123,6 +123,37 @@ describe("what a kept shell printed", () => {
 });
 
 describe("ending a shell that the backend will not hang up", () => {
+  /** A failed explicit close must preserve the tab's only way back, including previous output. */
+  it("forgets the owner and scrollback only after the manual close succeeds", async () => {
+    const kept = shell("here");
+    useKeptShellStore.getState().keep(kept);
+    heard(kept.id, "still here");
+    closeTerminal.mockRejectedValueOnce(new Error("bridge offline"));
+    await expect(closeShell(kept.id)).rejects.toThrow("bridge offline");
+    expect(useKeptShellStore.getState().shells).toEqual([kept]);
+    expect(scrollbackOf(kept.id)).toBe("still here");
+    await closeShell(kept.id);
+    expect(useKeptShellStore.getState().shells).toEqual([]);
+    expect(scrollbackOf(kept.id)).toBe("");
+  });
+
+  /** The orphan cleanup loop needs the shell removed synchronously, before awaiting IPC. */
+  it("drops an orphan before its best effort close answers", async () => {
+    const kept = shell("gone");
+    useKeptShellStore.getState().keep(kept);
+    let release!: () => void;
+    closeTerminal.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          release = resolve;
+        })
+    );
+    const closing = endShell(kept.id);
+    expect(useKeptShellStore.getState().shells).toEqual([]);
+    release();
+    await closing;
+  });
+
   /**
    * `endShell` swallowed the backend's refusal, so the Activity panel said
    * nothing while the shell ran on. Fails if `closeShell` hides the failure,

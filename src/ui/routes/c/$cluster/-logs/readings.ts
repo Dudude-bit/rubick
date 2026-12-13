@@ -163,12 +163,13 @@ export function countReadings(
 }
 
 const UNFOLLOWED = new Set<StreamReading>([
+  "refused",
   "notFollowed",
   "lost",
   "restarting",
 ]);
 
-/** Streams that should be live: the attached ones and the ones the node dropped, lost or let restart unfollowed. */
+/** The streams being followed out of all requested live streams, including denied ones. */
 export interface Followed {
   followed: number;
   total: number;
@@ -212,4 +213,4 @@ export function followsAgain(
 }
 
 /** What a click on Follow does while nothing is followed: resumes, or says why it cannot. */
-export type StoppedFollow = "resumes" | "previousRun" | "ended";
+export type StoppedFollow = "resumes" | "previousRun" | "ended" | "refused";

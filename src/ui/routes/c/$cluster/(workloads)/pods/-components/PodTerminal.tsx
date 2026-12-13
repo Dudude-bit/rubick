@@ -14,11 +14,13 @@ import {
 } from "@/lib/error-utils";
 import { describeTermination } from "@/lib/pod-status";
 import { listenForStreamFailure } from "@/lib/stream-failure";
-import { listenEvent } from "@/lib/events";
+import { listenAll, listenEvent } from "@/lib/events";
+import { toastWriteError } from "@/lib/toast-error";
 import { useT } from "@/i18n/useT";
 import { useClusterStore } from "@/stores/clusterStore";
 import { useScopeTabStore } from "@/stores/scopeTabStore";
 import {
+  closeShell,
   endShell,
   keptOn,
   scrollbackOf,
@@ -73,6 +75,10 @@ export function PodTerminal({
   );
   const [isConnecting, setIsConnecting] = useState(false);
   const [ended, setEnded] = useState(false);
+  const [listenersReady, setListenersReady] = useState(false);
+  const [listenAttempt, setListenAttempt] = useState(0);
+  const opening = useRef(false);
+  const closing = useRef(false);
   const connectAttemptRef = useRef(0);
   const sessionIdRef = useRef<string | null>(kept);
   // The shell opens at the pane's size, so it never has to be told one later.
@@ -83,11 +89,6 @@ export function PodTerminal({
     setMeasured(true);
   }, []);
 
-  // Keep sessionIdRef in sync
-  useEffect(() => {
-    sessionIdRef.current = sessionId;
-  }, [sessionId]);
-
   const metadata: TerminalMetadata = {
     title: podName,
     subtitle: containerName,
@@ -95,6 +96,17 @@ export function PodTerminal({
 
   // Connect to pod
   const connect = useCallback(async () => {
+    if (opening.current || closing.current) return;
+    if (!listenersReady) {
+      setError(null);
+      setListenAttempt((previous) => previous + 1);
+      return;
+    }
+    opening.current = true;
+    sessionIdRef.current = null;
+    setSessionId(null);
+    const tab = useScopeTabStore.getState().activeId;
+    const { currentContext, connectionAttemptId } = useClusterStore.getState();
     const attemptId = connectAttemptRef.current + 1;
     connectAttemptRef.current = attemptId;
 
@@ -113,16 +125,20 @@ export function PodTerminal({
         sizeRef.current?.rows ?? null
       );
 
-      if (connectAttemptRef.current !== attemptId) {
-        // Cleanup happened while connecting
-        await commands.closeTerminal(sid);
+      if (
+        connectAttemptRef.current !== attemptId ||
+        useScopeTabStore.getState().activeId !== tab ||
+        useClusterStore.getState().currentContext !== currentContext ||
+        useClusterStore.getState().connectionAttemptId !== connectionAttemptId
+      ) {
+        await endShell(sid);
         return;
       }
 
       useKeptShellStore.getState().keep({
         id: sid,
-        tab: useScopeTabStore.getState().activeId,
-        context: useClusterStore.getState().currentContext ?? "",
+        tab,
+        context: currentContext ?? "",
         namespace,
         pod: podName,
         uid,
@@ -131,75 +147,78 @@ export function PodTerminal({
       sessionIdRef.current = sid;
       setSessionId(sid);
       setEnded(false);
-      setIsConnecting(false);
     } catch (err) {
-      console.error("Failed to open shell:", err);
       if (connectAttemptRef.current === attemptId) {
         if (isRefusal(err)) setRefused(err);
         else setError(normalizeTauriError(err));
-        setIsConnecting(false);
       }
+    } finally {
+      opening.current = false;
+      if (connectAttemptRef.current === attemptId) setIsConnecting(false);
     }
-  }, [namespace, podName, uid, containerName]);
+  }, [namespace, podName, uid, containerName, listenersReady]);
 
   const disconnect = useCallback(() => {
     const sid = sessionIdRef.current;
     if (!sid) return;
+    sessionIdRef.current = null;
     void endShell(sid);
     setSessionId(null);
   }, []);
 
-  // A session that dies on its own. `openPodShell` hands back an id
-  // before the exec upgrade has been answered, so a rejected handshake
-  // — a 500 on this cluster — used to leave `sessionId` set, `error`
-  // null and the pane blank forever.
-  //
-  // Registered once on mount, matching against a ref, so it exists
-  // before any id does. The backend holds the failure until
-  // `terminalSubscribed` releases its gate, which the inner Terminal
-  // only calls after this component has already stored the id.
+  const sessionEnded = useCallback((id: string) => {
+    if (sessionIdRef.current !== id) return;
+    sessionIdRef.current = null;
+    useKeptShellStore.getState().forget(id);
+    // Keep xterm mounted with its transcript until a new shell is requested.
+    setEnded(true);
+  }, []);
+
+  // The child releases the terminal gate. Do not give it an id until the
+  // parent can also hear a failure of the exec upgrade.
   useEffect(() => {
     let disposed = false;
-    const unlistens: Array<() => void> = [];
-    const keep = (fn: () => void) => {
-      if (disposed) fn();
-      else unlistens.push(fn);
-    };
-
-    // The pane keeps its scrollback under "Ended".
-    void listenEvent("terminal-closed", (event) => {
-      const sid = sessionIdRef.current;
-      if (!sid || event.payload.session_id !== sid) return;
-      setEnded(true);
-    }).then(keep);
-
-    listenForStreamFailure(
-      () => sessionIdRef.current,
-      (failure) => {
-        sessionIdRef.current = null;
-        setSessionId(null);
-        setIsConnecting(false);
-        // Two banners, one component: `unavailableReason` is the
-        // no-way-back copy the pod-status poll already writes, `error`
-        // is the retryable one.
-        if (failure.kind === "refused") {
-          setRefused({
-            code: ERROR_CODES.PERMISSION,
-            message: failure.message,
-          });
-        } else if (failure.kind === "gone") {
-          setUnavailableReason(failure.message);
-        } else {
-          setError(failure.message);
+    const ready = listenAll([
+      listenEvent("terminal-closed", ({ payload }) => {
+        if (!disposed) sessionEnded(payload.session_id);
+      }),
+      listenForStreamFailure(
+        () => (disposed ? null : sessionIdRef.current),
+        (failure) => {
+          sessionIdRef.current = null;
+          setSessionId(null);
+          setIsConnecting(false);
+          if (failure.kind === "refused") {
+            setRefused({
+              code: ERROR_CODES.PERMISSION,
+              message: failure.message,
+            });
+          } else if (failure.kind === "gone") {
+            setUnavailableReason(failure.message);
+          } else {
+            setError(failure.message);
+          }
         }
+      ),
+    ]);
+    let stop: (() => void) | undefined;
+    void ready.then(
+      (off) => {
+        if (disposed) off();
+        else {
+          stop = off;
+          setListenersReady(true);
+        }
+      },
+      (error) => {
+        if (!disposed) setError(normalizeTauriError(error));
       }
-    ).then(keep);
-
+    );
     return () => {
       disposed = true;
-      unlistens.forEach((fn) => fn());
+      stop?.();
     };
-  }, []);
+  }, [listenAttempt, sessionEnded]);
 
   // Opens once the pane has its size, unless there is a kept one to attach
   // to, and only on an ask nobody has spent: a pane that comes back after its
@@ -207,11 +226,11 @@ export function PodTerminal({
   // opened when the pane goes is closed by `connect` when its id arrives; an
   // open one stays with its tab.
   useEffect(() => {
-    if (!measured || kept) return;
+    if (!measured || !listenersReady || kept) return;
     if (claim()) connect();
     else onClose?.();
     // oxlint-disable-next-line react-hooks/exhaustive-deps
-  }, [measured]);
+  }, [measured, listenersReady]);
   useEffect(
     () => () => {
       connectAttemptRef.current += 1;
@@ -222,7 +241,7 @@ export function PodTerminal({
 
   // Poll for pod status while connected
   useEffect(() => {
-    if (!sessionId || ended) return;
+    if (!sessionId || !listenersReady || ended) return;
 
     let cancelled = false;
 
@@ -231,6 +250,7 @@ export function PodTerminal({
 
       try {
         const pod = await commands.getPod(podName, namespace);
+        if (cancelled || sessionIdRef.current !== sessionId) return;
 
         // Both lists: a shell attached to a sidecar is attached to an
         // entry of `.initContainers`, and looking for it in `.containers`
@@ -270,6 +290,7 @@ export function PodTerminal({
           disconnect();
         }
       } catch (err) {
+        if (cancelled || sessionIdRef.current !== sessionId) return;
         if (errorCode(err) === ERROR_CODES.NOT_FOUND) {
           setUnavailableReason(t("empty", "podNotFound"));
           disconnect();
@@ -284,24 +305,54 @@ export function PodTerminal({
       cancelled = true;
       window.clearInterval(intervalId);
     };
-  }, [sessionId, ended, podName, namespace, containerName, disconnect, t]);
+  }, [
+    sessionId,
+    listenersReady,
+    ended,
+    podName,
+    namespace,
+    containerName,
+    disconnect,
+    t,
+  ]);
 
-  const handleClose = useCallback(() => {
-    disconnect();
-    onClose?.();
-  }, [disconnect, onClose]);
+  const handleClose = useCallback(async () => {
+    if (closing.current) return;
+    const id = sessionIdRef.current;
+    if (!id) {
+      connectAttemptRef.current++;
+      setIsConnecting(false);
+      onClose?.();
+      return;
+    }
+    const attempt = connectAttemptRef.current;
+    closing.current = true;
+    try {
+      await closeShell(id);
+      if (attempt !== connectAttemptRef.current) return;
+      sessionIdRef.current = null;
+      setSessionId(null);
+      onClose?.();
+    } catch (error) {
+      toastWriteError(t("activity", "endShellFailed"), error);
+    } finally {
+      closing.current = false;
+    }
+  }, [onClose, t]);
 
   // The session is down and something knows why.
   const failureReason =
-    !isConnecting && !sessionId && (error || unavailableReason);
+    !isConnecting &&
+    (!sessionId || !listenersReady) &&
+    (error || unavailableReason);
   // Only `error` is worth a button. `unavailableReason` means the
   // container itself is gone — reconnecting attaches to nothing, and
   // offering it reads as "we do not know what happened".
   const canReconnect = !!error;
 
-  if (refused && !isConnecting && !sessionId)
-    return (
-      <div className="h-full overflow-auto bg-canvas p-3">
+  const denial =
+    refused && !isConnecting && !sessionId ? (
+      <div className="max-h-[40vh] overflow-auto bg-canvas p-3">
         <Unknown
           question={t("empty", "shellRefused", {
             target: `${podName}/${containerName}`,
@@ -310,73 +361,79 @@ export function PodTerminal({
           onRetry={connect}
         />
       </div>
-    );
+    ) : null;
 
   return (
     <div className="flex h-full flex-col overflow-hidden bg-canvas">
-      {failureReason ? (
-        <StreamFailure
-          tone={canReconnect ? "err" : "warn"}
-          headline={
-            canReconnect
-              ? t("empty", "noShellOn", {
-                  target: `${podName}/${containerName}`,
-                })
-              : t("empty", "noLongerAvailable", {
-                  target: `${podName}/${containerName}`,
-                })
-          }
-          detail={failureReason}
-          action={
-            canReconnect ? (
-              <Button
-                variant="outline"
-                size="sm"
-                className="shrink-0"
-                onClick={connect}
-              >
-                <RefreshCw className="mr-2 h-3.5 w-3.5" />
-                {t("action", "reconnect")}
-              </Button>
-            ) : (
-              <span className="shrink-0 whitespace-nowrap pt-0.5 text-caption text-fg-fnt">
-                {t("empty", "nothingLeftToAttachTo")}
-              </span>
-            )
-          }
-        />
-      ) : (
-        ended &&
-        sessionId && (
+      {denial ??
+        (failureReason ? (
           <StreamFailure
-            tone="warn"
-            headline={t("empty", "shellExited", {
-              target: `${podName}/${containerName}`,
-            })}
+            tone={canReconnect ? "err" : "warn"}
+            headline={
+              canReconnect
+                ? t("empty", "noShellOn", {
+                    target: `${podName}/${containerName}`,
+                  })
+                : t("empty", "noLongerAvailable", {
+                    target: `${podName}/${containerName}`,
+                  })
+            }
+            detail={failureReason}
             action={
-              <Button
-                variant="outline"
-                size="sm"
-                className="shrink-0"
-                onClick={connect}
-              >
-                <Play className="mr-2 h-3 w-3" aria-hidden="true" />
-                {t("action", "startNewShell")}
-              </Button>
+              canReconnect ? (
+                <Button
+                  variant="outline"
+                  size="sm"
+                  className="shrink-0"
+                  onClick={connect}
+                >
+                  <RefreshCw className="mr-2 h-3.5 w-3.5" />
+                  {t("action", "reconnect")}
+                </Button>
+              ) : (
+                <span className="shrink-0 whitespace-nowrap pt-0.5 text-caption text-fg-fnt">
+                  {t("empty", "nothingLeftToAttachTo")}
+                </span>
+              )
             }
           />
-        )
+        ) : (
+          ended &&
+          sessionId && (
+            <StreamFailure
+              tone="warn"
+              headline={t("empty", "shellExited", {
+                target: `${podName}/${containerName}`,
+              })}
+              action={
+                <Button
+                  variant="outline"
+                  size="sm"
+                  className="shrink-0"
+                  onClick={connect}
+                >
+                  <Play className="mr-2 h-3 w-3" aria-hidden="true" />
+                  {t("action", "startNewShell")}
+                </Button>
+              }
+            />
+          )
+        ))}
+      {(!denial || ended) && (
+        <div className="min-h-0 flex-1">
+          <Terminal
+            sessionId={listenersReady ? sessionId : null}
+            onSessionEnd={sessionEnded}
+            metadata={metadata}
+            onClose={handleClose}
+            onSize={onSize}
+            replay={replay}
+            ownsSession={false}
+            closeLabel={t("activity", "endShell", { pod: podName })}
+            connecting={isConnecting || (!listenersReady && !error)}
+          />
+        </div>
       )}
-      <Terminal
-        sessionId={sessionId}
-        metadata={metadata}
-        onClose={handleClose}
-        onSize={onSize}
-        replay={replay}
-        ownsSession={false}
-        closeLabel={t("activity", "endShell", { pod: podName })}
-        connecting={isConnecting}
-      />
     </div>
   );
 }

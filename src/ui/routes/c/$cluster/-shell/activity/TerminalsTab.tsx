@@ -12,8 +12,6 @@ import {
 import { Spinner } from "@/components/ui/spinner";
 import { Reading } from "@/components/ui/states";
 import { Unknown } from "@/components/ui/unknown";
-import { commands } from "@/lib/commands";
-import { errorToShow } from "@/lib/error-utils";
 import { toastWriteError } from "@/lib/toast-error";
 import { cn } from "@/lib/utils";
 import { RealtimeAge } from "@/components/ui/realtime";
@@ -79,12 +77,7 @@ export function TerminalsTab({ onClose }: TerminalsTabProps) {
       );
   };
 
-  const readAgain = () => {
-    const { replace, fail } = useTerminalSessionStore.getState();
-    return commands
-      .listTerminalSessions()
-      .then(replace, (error: unknown) => fail(errorToShow(error)));
-  };
+  const readAgain = () => useTerminalSessionStore.getState().refresh();
 
   // Back to the page a shell is on, on its Shell tab: its own scope tab when
   // one keeps it, and never by taking a tab that keeps another shell away.
@@ -108,36 +101,44 @@ export function TerminalsTab({ onClose }: TerminalsTabProps) {
     else void navigate(link);
   };
 
-  if (sessions === null) {
-    return failed ? (
-      <div className="p-3">
-        <Unknown
-          question={t("activity", "terminalsUnread")}
-          error={failed}
-          onRetry={readAgain}
-        />
-      </div>
-    ) : (
-      <Reading className="justify-center py-10">
-        {t("activity", "readingTerminals")}
-      </Reading>
+  const warning = failed ? (
+    <div className="p-3">
+      <Unknown
+        question={t(
+          "activity",
+          sessions === null ? "terminalsUnread" : "terminalsStale"
+        )}
+        error={failed}
+        onRetry={readAgain}
+      />
+    </div>
+  ) : null;
+  if (sessions === null)
+    return (
+      warning ?? (
+        <Reading className="justify-center py-10">
+          {t("activity", "readingTerminals")}
+        </Reading>
+      )
     );
-  }
 
   // Every shell, whichever tab or cluster holds it: each is a process in
   // somebody's container, and the count in the status bar is all of them.
   if (sessions.length === 0) {
     return (
-      <ActivityEmpty
-        icon={SquareTerminal}
-        title={t("empty", "noShellsOpen")}
-        hint={t("empty", "openFromPodPage")}
-      />
+      warning ?? (
+        <ActivityEmpty
+          icon={SquareTerminal}
+          title={t("empty", "noShellsOpen")}
+          hint={t("empty", "openFromPodPage")}
+        />
+      )
     );
   }
 
   return (
     <div className="pb-3">
+      {warning}
       <ActivityGroup title={t("activity", "sessions")} count={sessions.length}>
         {sessions.map((session) => (
           // One place to go from anywhere on the row, the pod name included:

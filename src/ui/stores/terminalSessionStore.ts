@@ -1,5 +1,7 @@
 import { create } from "zustand";
 
+import { commands } from "@/lib/commands";
+import { errorToShow } from "@/lib/error-utils";
 import type { TerminalSessionInfo } from "@/generated/types";
 
 /**
@@ -15,15 +17,31 @@ interface TerminalSessionState {
   /** Why the list could not be read, while nothing newer has arrived. */
   failed: string | null;
   replace: (sessions: TerminalSessionInfo[]) => void;
-  fail: (why: string) => void;
+  refresh: (signal?: AbortSignal) => Promise<void>;
 }
 
-export const useTerminalSessionStore = create<TerminalSessionState>((set) => ({
-  sessions: null,
-  failed: null,
-  replace: (sessions) => set({ sessions, failed: null }),
-  fail: (failed) => set({ failed }),
-}));
+export const useTerminalSessionStore = create<TerminalSessionState>((set) => {
+  // A pushed snapshot supersedes every outstanding read, including a manual retry.
+  let revision = 0;
+  return {
+    sessions: null,
+    failed: null,
+    replace: (sessions) => {
+      revision++;
+      set({ sessions, failed: null });
+    },
+    refresh: async (signal) => {
+      const request = ++revision;
+      const current = () => !signal?.aborted && request === revision;
+      try {
+        const sessions = await commands.listTerminalSessions();
+        if (current()) set({ sessions, failed: null });
+      } catch (error) {
+        if (current()) set({ failed: errorToShow(error) });
+      }
+    },
+  };
+});
 
 const NONE: TerminalSessionInfo[] = [];
 

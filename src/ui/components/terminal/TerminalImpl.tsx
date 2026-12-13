@@ -45,6 +45,8 @@ export interface TerminalProps {
   metadata?: TerminalMetadata;
   /** Close handler */
   onClose?: () => void;
+  /** The backend confirmed that this session ended, even if its exit status was lost. */
+  onSessionEnd?: (id: string) => void;
   /**
    * Whatever the session printed before this pane was mounted, for a pane
    * that opens after its session started. See `useGenericTerminalSession`.
@@ -68,6 +70,7 @@ export function Terminal({
   sessionId,
   metadata,
   onClose,
+  onSessionEnd,
   replay,
   onSize,
   ownsSession = true,
@@ -88,6 +91,7 @@ export function Terminal({
 
   const onSessionClose = useCallback(
     (closureStatus?: string | null) => {
+      if (sessionId) onSessionEnd?.(sessionId);
       if (xtermRef.current && closureStatus) {
         xtermRef.current.writeln(
           `\r\n\x1b[33m${t("empty", "terminalSessionEnded", {
@@ -96,7 +100,7 @@ export function Terminal({
         );
       }
     },
-    [t]
+    [t, sessionId, onSessionEnd]
   );
 
   const { status, error, send, resize, disconnect } = useGenericTerminalSession(
@@ -274,7 +278,9 @@ export function Terminal({
       case "connecting":
         return ["Connecting", "connecting", "pending"];
       case "connected":
-        return ["Connected", "connected", "ok"];
+        return error
+          ? ["Unknown", "unknownLower", "warn"]
+          : ["Connected", "connected", "ok"];
       case "closed":
         return ["Ended", "ended", "neutral"];
       case "error":
@@ -307,7 +313,7 @@ export function Terminal({
           <StatusBadge status={statusCode} roleOverride={statusRoleOverride}>
             {t("action", statusLabelKey)}
           </StatusBadge>
-          {error && status !== "connected" && (
+          {error && (
             <span
               className="max-w-[240px] truncate text-xs text-fg-mut"
               title={error}

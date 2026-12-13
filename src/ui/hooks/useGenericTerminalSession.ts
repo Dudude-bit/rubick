@@ -1,4 +1,5 @@
 import { useState, useRef, useCallback, useEffect } from "react";
+import { ERROR_CODES, errorCode, errorToShow } from "@/lib/error-utils";
 import { commands } from "@/lib/commands";
 import { useT } from "@/i18n/useT";
 import { listenEvent } from "@/lib/events";
@@ -173,10 +174,16 @@ export function useGenericTerminalSession({
       if (cleanupCalled) return;
 
       try {
+        let probe = 0;
+        let unverified = false;
         const unlistenOutput = await listenEvent("terminal-output", (event) => {
-          if (event.payload.session_id === sessionId && onOutputRef.current) {
-            onOutputRef.current(event.payload.data);
+          if (cleanupCalled || event.payload.session_id !== sessionId) return;
+          if (unverified) {
+            probe++;
+            unverified = false;
+            setError(null);
           }
+          onOutputRef.current?.(event.payload.data);
         });
         if (cleanupCalled) {
           unlistenOutput();
@@ -192,10 +199,13 @@ export function useGenericTerminalSession({
         }
 
         const closed = (status: string | null) => {
+          if (cleanupCalled || currentSessionIdRef.current !== sessionId)
+            return;
           unlistenRef.current.forEach((u) => u());
           unlistenRef.current = [];
           currentSessionIdRef.current = null;
           if (isMountedRef.current) {
+            setError(null);
             setStatus("closed");
           }
           if (onCloseRef.current) onCloseRef.current(status);
@@ -213,9 +223,25 @@ export function useGenericTerminalSession({
         // A dropped `terminal-closed` leaves this pane connected to nothing.
         // Saying "still listening" is refused for a session that is gone.
         const unlistenLagged = await listenEvent("event-bridge-lagged", () => {
-          commands.terminalSubscribed(sessionId).catch(() => {
-            if (currentSessionIdRef.current === sessionId) closed(null);
-          });
+          const attempt = ++probe;
+          unverified = true;
+          const current = () =>
+            !cleanupCalled &&
+            currentSessionIdRef.current === sessionId &&
+            attempt === probe;
+          void commands.terminalSubscribed(sessionId).then(
+            () => {
+              if (!current()) return;
+              unverified = false;
+              setError(null);
+            },
+            (reason: unknown) => {
+              if (!current()) return;
+              // mark_subscribed returns a terminal error only for an absent id.
+              if (errorCode(reason) === ERROR_CODES.TERMINAL) closed(null);
+              else setError(errorToShow(reason));
+            }
+          );
         });
         if (cleanupCalled) {
           unlistenLagged();
@@ -239,12 +265,17 @@ export function useGenericTerminalSession({
         try {
           await commands.terminalSubscribed(sessionId);
         } catch (subscribeErr) {
+          if (errorCode(subscribeErr) === ERROR_CODES.TERMINAL) {
+            closed(null);
+            return;
+          }
           console.warn(
             "terminalSubscribed rejected (session likely closed already, listeners still installed):",
             subscribeErr
           );
         }
       } catch (err) {
+        if (cleanupCalled) return;
         console.error("Failed to setup terminal listeners:", err);
         if (isMountedRef.current) {
           setStatus("error");

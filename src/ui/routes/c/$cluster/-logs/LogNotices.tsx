@@ -66,6 +66,7 @@ export function StreamFailureNotice({
   const t = useT();
   const restarting = reading === "restarting";
   const gone = failure.kind === "gone";
+  const refused = failure.kind === "refused";
   // The container runs on; the node let go of it. Its earlier exits are not
   // this run's, so they are not drawn beside it.
   const unfollowed = failure.kind === "follow-stopped";
@@ -74,6 +75,7 @@ export function StreamFailureNotice({
   // The pod's own status has the reason in one word, and a stream that
   // could never have attached is not a stream that was lost.
   const unstarted =
+    !refused &&
     !unfollowed &&
     info !== undefined &&
     info.state.type === "waiting" &&
@@ -94,7 +96,8 @@ export function StreamFailureNotice({
   // Why it is gone, which the stream error never says: it reports that
   // the container is no longer running, and the exit code, the reason
   // and the time are sitting in the pod's own status the whole while.
-  const termination = info && !unfollowed ? lastTermination(info) : null;
+  const termination =
+    info && !unfollowed && !refused ? lastTermination(info) : null;
   const exitTone =
     termination?.exitCode !== 0
       ? "text-err"
@@ -129,7 +132,8 @@ export function StreamFailureNotice({
         )}
       </Button>
     ) : (
-      !restarting && (
+      !restarting &&
+      !refused && (
         <span className="shrink-0 whitespace-nowrap pt-0.5 text-caption text-fg-fnt">
           {t("empty", "nothingToReconnectTo")}
         </span>
@@ -194,7 +198,7 @@ export function StreamFailureNotice({
       {/* A stream that died under intake leaves two gaps, not one: the
             minutes it was down, and everything intake dropped before
             that. Reconnecting closes neither. */}
-      {intake && !gone && !absent && !notKept && (
+      {intake && !gone && !refused && !absent && !notKept && (
         <p className="mt-0.5 text-caption text-fg-fnt">
           {t("empty", "intakeStillSet")}
         </p>

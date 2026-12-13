@@ -131,6 +131,7 @@ const STOPPED_FOLLOW_HINT: Record<StoppedFollow, keyof typeof en.action> = {
   resumes: "followResumeHint",
   previousRun: "followPreviousRunHint",
   ended: "followEndedHint",
+  refused: "followRefusedHint",
 };
 
 /**
@@ -299,7 +300,9 @@ export function LogToolbar({
                 ? t("action", "streamLivePartlyHint", { ...followed })
                 : isStreaming
                   ? t("action", "stopStreamHint")
-                  : t("action", "startStreamHint")
+                  : stoppedFollow === "resumes"
+                    ? t("action", "startStreamHint")
+                    : t("action", STOPPED_FOLLOW_HINT[stoppedFollow])
           }
           className="gap-1.5"
         >

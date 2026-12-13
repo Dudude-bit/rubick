@@ -927,7 +927,9 @@ export function LogViewer({
       ? "previousRun"
       : resumable.length > 0
         ? "resumes"
-        : "ended";
+        : failures.some((f) => f.kind === "refused")
+          ? "refused"
+          : "ended";
   const handleAutoScrollToggle = useCallback(() => {
     // Turning it back on is the same act as jumping to the foot: the list
     // pins itself the moment `follow` flips true.
@@ -1150,7 +1152,7 @@ export function LogViewer({
         onClearLogs={clearLogs}
         onCopyLogs={handleCopyLogs}
         onDownloadLogs={handleDownloadLogs}
-        onToggleStreaming={togglePause}
+        onToggleStreaming={streamUp ? togglePause : handleAutoScrollToggle}
         stripMode={stripMode}
         onStripModeChange={setStripMode}
       />

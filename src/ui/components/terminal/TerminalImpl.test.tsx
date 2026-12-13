@@ -2,6 +2,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 import { act, render, screen } from "@testing-library/react";
 
 const session = vi.hoisted(() => ({
+  closed: undefined as undefined | ((status: string | null) => void),
   error: null as string | null,
   resize: vi.fn(async (_cols: number, _rows: number) => undefined),
 }));
@@ -11,9 +12,12 @@ vi.mock("@/hooks/useGenericTerminalSession", async () => {
   return {
     useGenericTerminalSession: ({
       sessionId,
+      onClose,
     }: {
       sessionId: string | null;
+      onClose: (status: string | null) => void;
     }) => {
+      session.closed = onClose;
       const [status, setStatus] = useState("idle");
       useEffect(
         () =>
@@ -116,4 +120,12 @@ it("keeps the whole connection error readable in a tooltip", () => {
     screen.getByTitle(/failed to upgrade to a WebSocket connection: 500/)
   ).toBeInTheDocument();
   session.error = null;
+});
+
+/** The shell pane needs the id even if no exit status crossed the bridge. */
+it("forwards a confirmed terminal end without a status to the owner", () => {
+  const onSessionEnd = vi.fn();
+  render(<Terminal sessionId="term-1" onSessionEnd={onSessionEnd} />);
+  act(() => session.closed?.(null));
+  expect(onSessionEnd).toHaveBeenCalledWith("term-1");
 });

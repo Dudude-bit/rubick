@@ -313,7 +313,7 @@ describe("a terminal pane when the event bridge drops events", () => {
   it("closes over a session the backend no longer has", async () => {
     const { result, onClose } = await pane();
     vi.mocked(commands.terminalSubscribed).mockRejectedValue({
-      code: "TERMINAL",
+      code: "TERMINAL_ERROR",
       message: "Session term-1 not found",
     });
 
@@ -321,6 +321,24 @@ describe("a terminal pane when the event bridge drops events", () => {
 
     await waitFor(() => expect(result.current.status).toBe("closed"));
     expect(onClose).toHaveBeenCalledOnce();
+  });
+
+  /** An unanswered status probe cannot prove that a shell has ended. */
+  it("keeps an unverified shell attached after a failed lag probe", async () => {
+    const { result, onClose } = await pane();
+    vi.mocked(commands.terminalSubscribed).mockRejectedValueOnce({
+      code: "NO_ANSWER",
+      message: "bridge timeout",
+    });
+    lagged();
+    await waitFor(() =>
+      expect(result.current.error).toContain("bridge timeout")
+    );
+    expect(result.current.status).not.toBe("closed");
+    expect(onClose).not.toHaveBeenCalled();
+    lagged();
+    await waitFor(() => expect(result.current.error).toBeNull());
+    expect(result.current.status).toBe("connected");
   });
 
   /** Fails if dropped events alone end a session that is still there. */

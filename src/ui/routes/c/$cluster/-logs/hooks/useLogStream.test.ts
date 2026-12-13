@@ -150,6 +150,101 @@ afterEach(() => {
 describe("useLogStream deferred-start handshake", () => {
   beforeEach(reset);
 
+  /** The words "not found" in an RBAC denial do not mean a pod disappeared. */
+  it.each([
+    ["PERMISSION_DENIED", "not found in pods/log", "refused"],
+    ["NO_ANSWER", "forbidden-proxy returned 503", "broken"],
+    ["NOT_FOUND", "no such Pod", "gone"],
+  ])(
+    "classifies an opening error by its IPC code %s",
+    async (code, message, kind) => {
+      vi.mocked(commands.streamPodLogs).mockRejectedValueOnce(
+        Object.assign(new Error(message), { code })
+      );
+      const { result } = renderHook(() => useLogStream(baseProps));
+      await waitFor(() => expect(result.current.failures).toHaveLength(1));
+      expect(result.current.failures[0]).toMatchObject({
+        kind,
+        message: expect.stringContaining(message),
+      });
+      expect(result.current.isStreaming).toBe(false);
+    }
+  );
+
+  /** A rejected gate must release its id and must never admit its late batches after retry. */
+  it("detaches a failed subscription and ignores the old id after retry", async () => {
+    vi.mocked(commands.logStreamSubscribed).mockRejectedValueOnce(
+      new Error("gate closed")
+    );
+    const { result } = renderHook(() => useLogStream(baseProps));
+    await waitFor(() => expect(result.current.failures).toHaveLength(1));
+    expect(result.current.isStreaming).toBe(false);
+    expect(commands.stopLogStream).toHaveBeenCalledWith("stream-c");
+    vi.mocked(commands.streamPodLogs).mockResolvedValueOnce("stream-new");
+    act(() => result.current.retrySource("p", "c"));
+    await waitFor(() => expect(result.current.isStreaming).toBe(true));
+    holdTheClock();
+    act(() => {
+      listeners["log-batch"]!(logEvent("c", "late"));
+      listeners["log-batch"]!(logEvent("new", "valid"));
+    });
+    await pastTheWindow();
+    expect(result.current.logs.map((l) => l.message)).toEqual(["valid"]);
+  });
+
+  /** The gate from an old id can reject after a retry has already attached the same lane. */
+  it("ignores a late subscription rejection after a replacement is live", async () => {
+    let fail!: (error: Error) => void;
+    vi.mocked(commands.logStreamSubscribed).mockImplementationOnce(
+      () =>
+        new Promise((_, reject) => {
+          fail = reject;
+        })
+    );
+    const { result } = renderHook(() => useLogStream(baseProps));
+    await waitFor(() =>
+      expect(commands.logStreamSubscribed).toHaveBeenCalledTimes(1)
+    );
+    vi.mocked(commands.streamPodLogs).mockResolvedValueOnce("stream-new");
+    act(() => result.current.retrySource("p", "c"));
+    await waitFor(() => expect(result.current.isStreaming).toBe(true));
+    await act(async () => fail(new Error("earlier gate closed")));
+    expect(result.current.failures).toEqual([]);
+    expect(result.current.isStreaming).toBe(true);
+    expect(commands.stopLogStream).not.toHaveBeenCalledWith("stream-new");
+  });
+
+  /** A terminal event may cross the bridge before its own subscribe RPC returns. */
+  it("stays stopped when a failure arrives before the gate confirms", async () => {
+    vi.mocked(commands.logStreamSubscribed).mockImplementationOnce(async () => {
+      listeners["stream-failed"]!(failureEvent("c", "broken", "early"));
+    });
+    const { result } = renderHook(() => useLogStream(baseProps));
+    await waitFor(() => expect(result.current.failures).toHaveLength(1));
+    expect(result.current.isStreaming).toBe(false);
+  });
+
+  /** Awaiting shutdown belongs to the previous session, never the current one. */
+  it("keeps a new session live when the previous stop finishes late", async () => {
+    let finish!: () => void;
+    vi.mocked(commands.stopLogStream).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finish = resolve;
+        })
+    );
+    const { result } = renderHook(() => useLogStream(baseProps));
+    await waitFor(() => expect(result.current.isStreaming).toBe(true));
+    vi.mocked(commands.streamPodLogs).mockResolvedValueOnce("stream-new");
+    act(() => result.current.retry());
+    await waitFor(() =>
+      expect(commands.logStreamSubscribed).toHaveBeenCalledWith("stream-new")
+    );
+    expect(result.current.isStreaming).toBe(true);
+    await act(async () => finish());
+    expect(result.current.isStreaming).toBe(true);
+  });
+
   it("registers the log-batch listener before every logStreamSubscribed", async () => {
     renderHook(() => useLogStream({ ...baseProps, containers: FIVE }));
 
@@ -847,6 +942,52 @@ describe("useLogStream on a workload whose pods are replaced", () => {
       return `stream-${config.podName}-${config.container}-${streamConfigs.length}`;
     });
 
+  /** A pod being recreated while its first open is pending must still replace the lane. */
+  it("supersedes an unfinished opening when the pod UID changes", async () => {
+    const db = { pod: "db-0", namespace: "n", container: "app", started: true };
+    let late!: (id: string) => void;
+    vi.mocked(commands.streamPodLogs)
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            late = resolve;
+          })
+      )
+      .mockResolvedValue("stream-second");
+    const { result, rerender } = workloadPane([{ ...db, uid: "first" }]);
+    await waitFor(() => expect(late).toBeDefined());
+    rerender({ sources: [{ ...db, uid: "second" }] });
+    await act(async () => late("stream-first"));
+    await waitFor(() =>
+      expect(commands.logStreamSubscribed).toHaveBeenCalledWith("stream-second")
+    );
+    expect(commands.logStreamSubscribed).not.toHaveBeenCalledWith(
+      "stream-first"
+    );
+    expect(commands.stopLogStream).toHaveBeenCalledWith("stream-first");
+    expect(result.current.isStreaming).toBe(true);
+  });
+
+  /** A later Running status changes nothing about an explicit access denial. */
+  it("keeps a denied read from retrying on container startup", async () => {
+    const waiting = {
+      pod: "db-0",
+      namespace: "n",
+      container: "app",
+      started: false,
+    };
+    vi.mocked(commands.streamPodLogs).mockRejectedValueOnce(
+      Object.assign(new Error("refused"), { code: "PERMISSION_DENIED" })
+    );
+    const { result, rerender } = workloadPane([waiting]);
+    await waitFor(() =>
+      expect(result.current.failures[0]?.kind).toBe("refused")
+    );
+    rerender({ sources: [{ ...waiting, started: true }] });
+    expect(commands.streamPodLogs).toHaveBeenCalledTimes(1);
+    expect(result.current.failures[0]?.kind).toBe("refused");
+  });
+
   /**
    * The command opens the stream and the API server says "waiting to start"
    * through it, so the lane is held as opened. Dropping its notice without
@@ -1108,7 +1249,7 @@ describe("useLogStream on a workload whose pods are replaced", () => {
     expect(result.current.failures[0]).toMatchObject({
       pod: "api-b",
       container: "app",
-      kind: "broken",
+      kind: "refused",
     });
     expect(result.current.isStreaming).toBe(true);
   });

@@ -11,6 +11,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 
 import type { TerminalSessionInfo } from "@/generated/types";
+import { useClusterStore } from "@/stores/clusterStore";
 import { useTerminalSessionStore } from "@/stores/terminalSessionStore";
 import { useTerminalSessionSync } from "./useTerminalSessionSync";
 
@@ -102,6 +103,76 @@ describe("the list of open shells", () => {
       )
     );
     expect(useTerminalSessionStore.getState().sessions).toBeNull();
+  });
+
+  /** A list from the old connection cannot replace a newer snapshot, even for the same context name. */
+  it("reads the list after a client switch and ignores the old request", async () => {
+    let finish!: () => void;
+    answer = () =>
+      new Promise((resolve) => {
+        finish = () => resolve([]);
+      });
+    renderHook(() => useTerminalSessionSync());
+    await waitFor(() => expect(finish).toBeDefined());
+    const latest = [shell("fresh", "pod")];
+    answer = async () => latest;
+    act(() =>
+      useClusterStore.setState((s) => ({
+        connectionAttemptId: s.connectionAttemptId + 1,
+      }))
+    );
+    await waitFor(() =>
+      expect(useTerminalSessionStore.getState().sessions).toEqual(latest)
+    );
+    await act(async () => finish());
+    expect(useTerminalSessionStore.getState().sessions).toEqual(latest);
+  });
+
+  /** A delayed resync cannot overwrite the authoritative push that arrived after it. */
+  it.each(["empty", "failed"])(
+    "keeps the newer event over a lag reread that returned %s",
+    async (outcome) => {
+      answer = async () => [];
+      renderHook(() => useTerminalSessionSync());
+      await waitFor(() =>
+        expect(useTerminalSessionStore.getState().sessions).toEqual([])
+      );
+      let settle!: () => void;
+      answer = () =>
+        new Promise((resolve, reject) => {
+          settle = () =>
+            outcome === "empty"
+              ? resolve([])
+              : reject(new Error("outdated failure"));
+        });
+      act(() => lagged!({ payload: { missed: 4 } }));
+      await waitFor(() => expect(settle).toBeDefined());
+      const fresh = [shell("new", "current")];
+      act(() => send!({ payload: { sessions: fresh } }));
+      await act(async () => settle());
+      expect(useTerminalSessionStore.getState().sessions).toEqual(fresh);
+      expect(useTerminalSessionStore.getState().failed).toBeNull();
+    }
+  );
+
+  /** A failed recovery keeps the list, but it can no longer be represented as current. */
+  it("marks retained terminal sessions stale after an unsuccessful lag refresh", async () => {
+    const retained = [shell("old", "old-pod")];
+    answer = async () => retained;
+    renderHook(() => useTerminalSessionSync());
+    await waitFor(() =>
+      expect(useTerminalSessionStore.getState().sessions).toEqual(retained)
+    );
+    answer = async () => {
+      throw new Error("offline");
+    };
+    act(() => lagged!({ payload: { missed: 2 } }));
+    await waitFor(() =>
+      expect(useTerminalSessionStore.getState().failed).toMatch(/offline/)
+    );
+    expect(useTerminalSessionStore.getState().sessions).toEqual(retained);
+    act(() => send!({ payload: { sessions: [] } }));
+    expect(useTerminalSessionStore.getState().failed).toBeNull();
   });
 
   /**

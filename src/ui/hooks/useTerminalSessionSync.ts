@@ -1,7 +1,6 @@
 import { useEffect } from "react";
 
-import { commands } from "@/lib/commands";
-import { errorToShow } from "@/lib/error-utils";
+import { useClusterStore } from "@/stores/clusterStore";
 import { listenEvent } from "@/lib/events";
 import { useTerminalSessionStore } from "@/stores/terminalSessionStore";
 
@@ -10,41 +9,32 @@ import { useTerminalSessionStore } from "@/stores/terminalSessionStore";
  * list, and the first read covers whatever opened before the window did.
  */
 export function useTerminalSessionSync(): void {
+  const client = useClusterStore((state) => state.connectionAttemptId);
   useEffect(() => {
-    let live = true;
+    const { replace, refresh } = useTerminalSessionStore.getState();
+    const controller = new AbortController();
+    const { signal } = controller;
     let heard = false;
-    const { replace, fail } = useTerminalSessionStore.getState();
-    const off = listenEvent("terminal-sessions", (event) => {
+    const off = listenEvent("terminal-sessions", ({ payload }) => {
+      if (signal.aborted) return;
       heard = true;
-      replace(event.payload.sessions);
+      replace(payload.sessions);
     });
-    // The list that went with the dropped events may have been the last one.
     const lagged = listenEvent("event-bridge-lagged", () => {
-      void commands.listTerminalSessions().then(
-        (sessions) => {
-          if (live) replace(sessions);
-        },
-        () => undefined
-      );
+      if (!signal.aborted) void refresh(signal);
     });
     void off
       .catch(() => undefined)
-      .then(() => commands.listTerminalSessions())
-      .then(
-        (sessions) => {
-          if (live && !heard) replace(sessions);
-        },
-        (error: unknown) => {
-          if (live && !heard) fail(errorToShow(error));
-        }
-      );
+      .then(() => {
+        if (!heard && !signal.aborted) void refresh(signal);
+      });
     return () => {
-      live = false;
+      controller.abort();
       for (const each of [off, lagged])
         void each.then(
           (unlisten) => unlisten(),
           () => undefined
         );
     };
-  }, []);
+  }, [client]);
 }
