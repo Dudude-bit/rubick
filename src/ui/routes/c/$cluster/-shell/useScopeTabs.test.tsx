@@ -283,6 +283,27 @@ describe("the keyboard", () => {
     expect(state().tabs).toHaveLength(1);
   });
 
+  /** IME confirmation and a consumed keyboard event belong to the focused control. */
+  it("ignores composed and already handled tab shortcuts", async () => {
+    useScopeTabStore.setState({
+      tabs: [tab({ id: "a" }), tab({ id: "b" })],
+      activeId: "a",
+    });
+    await mount("/");
+    const handled = new KeyboardEvent("keydown", {
+      key: "Tab",
+      ctrlKey: true,
+      cancelable: true,
+    });
+    handled.preventDefault();
+    await act(async () => {
+      window.dispatchEvent(handled);
+    });
+    expect(state().activeId).toBe("a");
+    await press({ key: "2", ctrlKey: true, isComposing: true });
+    expect(state().activeId).toBe("a");
+  });
+
   it("steps with ctrl+Tab in both directions", async () => {
     useScopeTabStore.setState({
       tabs: [tab({ id: "a" }), tab({ id: "b" }), tab({ id: "c" })],

@@ -678,6 +678,12 @@ describe("the rail as one tab stop", () => {
     expect(document.activeElement).toBe(rows[1]);
     expect(rows[1].tabIndex).toBe(0);
     expect(rows[0].tabIndex).toBe(-1);
+    fireEvent.keyDown(rows[1], { key: "ArrowUp", keyCode: 229 });
+    expect(rows[1]).toHaveFocus();
+    fireEvent.keyDown(rows[1], { key: "Unidentified", keyCode: 38 });
+    expect(rows[0]).toHaveFocus();
+    fireEvent.keyDown(rows[0], { key: "Unidentified", keyCode: 40 });
+    expect(rows[1]).toHaveFocus();
     fireEvent.keyDown(rows[1], { key: "ArrowUp" });
     expect(document.activeElement).toBe(rows[0]);
   });

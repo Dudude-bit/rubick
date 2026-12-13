@@ -12,16 +12,17 @@ use serde::{Deserialize, Serialize};
 /// than only on the enclosing batch) because the frontend flattens
 /// hits from every cluster into one ranked list and would otherwise
 /// lose the provenance.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SearchHit {
     pub context: String,
     pub kind: String,
     /// Where the kind is served, which is how a kind with no page of its own opens.
     pub group: String,
-    pub plural: String,
-    pub name: String,
     pub namespace: Option<String>,
+    pub name: String,
+    pub plural: String,
+    pub uid: String,
 }
 
 /// A kind whose names a search compared.

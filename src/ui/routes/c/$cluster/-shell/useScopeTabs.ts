@@ -13,6 +13,7 @@ import { useQueryClient } from "@tanstack/react-query";
 
 import { useLocationHref } from "@/hooks/useLocationHref";
 import { clusterOf } from "@/lib/links";
+import { navigationKey } from "@/lib/keyboard";
 import { useClusterStore } from "@/stores/clusterStore";
 import { useScopeTabStore } from "@/stores/scopeTabStore";
 
@@ -177,6 +178,8 @@ export function useScopeTabs(): void {
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
+      const key = navigationKey(event).toLowerCase();
+      if (event.defaultPrevented || !key || event.altKey) return;
       const store = useScopeTabStore.getState();
       // Settings is an opaque layer over the whole window, so a tab opened,
       // closed or switched behind it happens where the reader cannot see it.
@@ -189,14 +192,13 @@ export function useScopeTabs(): void {
       };
       // Ctrl+Tab on both platforms — Cmd+Tab is the macOS app switcher and
       // never reaches a window, which is why browsers use Ctrl there too.
-      if (event.ctrlKey && event.key === "Tab") {
+      if (event.ctrlKey && !event.metaKey && key === "tab") {
         event.preventDefault();
         reveal();
         void store.activateRelative(event.shiftKey ? -1 : 1);
         return;
       }
-      if (!(event.metaKey || event.ctrlKey) || event.altKey) return;
-      const key = event.key.toLowerCase();
+      if (!(event.metaKey || event.ctrlKey)) return;
       if (key === "t") {
         event.preventDefault();
         reveal();
@@ -209,13 +211,11 @@ export function useScopeTabs(): void {
         void store.closeTab(store.activeId);
         return;
       }
-      if (/^[1-9]$/.test(event.key)) {
+      if (/^[1-9]$/.test(key)) {
         event.preventDefault();
         // 9 is the last tab, however many there are — the browser rule.
         reveal();
-        void store.activateIndex(
-          event.key === "9" ? -1 : Number(event.key) - 1
-        );
+        void store.activateIndex(key === "9" ? -1 : Number(key) - 1);
       }
     };
     window.addEventListener("keydown", onKeyDown);

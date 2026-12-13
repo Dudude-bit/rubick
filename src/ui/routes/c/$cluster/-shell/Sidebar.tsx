@@ -52,6 +52,7 @@ import {
   forwardOf,
   useClusterForwardStore,
 } from "@/stores/clusterForwardStore";
+import { navigationKey } from "@/lib/keyboard";
 import { detectProvider } from "@/lib/cluster-identity";
 import {
   ResourceType,
@@ -406,19 +407,26 @@ function useRovingRows(rail: React.RefObject<HTMLElement | null>) {
       apply();
     };
     const onKey = (event: KeyboardEvent) => {
+      const key = navigationKey(event);
       const keys = ["ArrowDown", "ArrowUp", "Home", "End"];
-      if (!keys.includes(event.key) || event.altKey || event.metaKey) return;
+      if (
+        !keys.includes(key) ||
+        event.defaultPrevented ||
+        event.altKey ||
+        event.metaKey
+      )
+        return;
       const all = rows();
       const at = all.indexOf(document.activeElement as HTMLElement);
       if (at === -1) return;
       event.preventDefault();
       const next =
-        event.key === "Home"
+        key === "Home"
           ? 0
-          : event.key === "End"
+          : key === "End"
             ? all.length - 1
             : Math.min(
-                Math.max(at + (event.key === "ArrowDown" ? 1 : -1), 0),
+                Math.max(at + (key === "ArrowDown" ? 1 : -1), 0),
                 all.length - 1
               );
       all[next].focus();

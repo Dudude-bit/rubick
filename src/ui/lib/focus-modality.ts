@@ -1,3 +1,5 @@
+import { navigationKey } from "./keyboard";
+
 /**
  * WebKitGTK matches no :focus-visible after a click, later Tab presses
  * included, so index.css also rings :focus while this attribute is set.
@@ -45,36 +47,42 @@ function tabbables(root: ParentNode): HTMLElement[] {
   );
 }
 
-function faded(el: HTMLElement): boolean {
-  for (let up: HTMLElement | null = el; up; up = up.parentElement)
-    if (getComputedStyle(up).opacity === "0") return true;
-  return false;
+function revealedByFocus(node: HTMLElement, stop: HTMLElement): boolean {
+  const classes = node.classList;
+  return (
+    (node === stop &&
+      (classes.contains("focus-visible:opacity-100") ||
+        classes.contains("focus:opacity-100"))) ||
+    classes.contains("focus-within:opacity-100") ||
+    (classes.contains("group-focus-within:opacity-100") &&
+      !!node.parentElement?.closest(".group"))
+  );
 }
 
-/** A stop the browser would visit that is painted at no opacity, or that an `overflow: hidden` ancestor has cut out of sight. */
+const clips = (overflow: string) =>
+  overflow === "hidden" || overflow === "clip";
+const scrolls = (overflow: string) =>
+  overflow === "auto" || overflow === "scroll";
+
+/** Outside a scroller, test its viewport on the scrollable axis. Focus can bring the stop back into that viewport. */
 function clippedAway(el: HTMLElement): boolean {
-  if (faded(el)) return true;
   const box = el.getBoundingClientRect();
-  if (box.width === 0 && box.height === 0) return false;
-  for (let up = el.parentElement; up; up = up.parentElement) {
-    const { overflowX, overflowY } = getComputedStyle(up);
-    if (!/hidden|clip/.test(overflowX + overflowY)) continue;
+  let { left, right, top, bottom } = box;
+  for (let up: HTMLElement | null = el; up; up = up.parentElement) {
+    const style = getComputedStyle(up);
+    if (style.opacity === "0" && !revealedByFocus(up, el)) return true;
+    if (up === el || (box.width === 0 && box.height === 0)) continue;
+    const x = style.overflowX || style.overflow;
+    const y = style.overflowY || style.overflow;
+    if (!clips(x) && !clips(y) && !scrolls(x) && !scrolls(y)) continue;
     const edge = up.getBoundingClientRect();
-    if (
-      box.right <= edge.left ||
-      box.left >= edge.right ||
-      box.bottom <= edge.top ||
-      box.top >= edge.bottom
-    )
-      return true;
+    if (clips(x) && (right <= edge.left || left >= edge.right)) return true;
+    if (clips(y) && (bottom <= edge.top || top >= edge.bottom)) return true;
+    if (scrolls(x)) ({ left, right } = edge);
+    if (scrolls(y)) ({ top, bottom } = edge);
   }
   return false;
 }
-
-const isTab = (event: KeyboardEvent) =>
-  event.key === "Tab" ||
-  event.code === "Tab" ||
-  (event.key === "Unidentified" && event.shiftKey && event.keyCode === 9);
 
 /**
  * Tab past the last stop, or Shift+Tab past the first, wraps inside the
@@ -92,42 +100,35 @@ export function startFocusWrap(root: Document = document) {
     pressed = event.target instanceof Node ? event.target : null;
   };
   const onKey = (event: KeyboardEvent) => {
-    if (!isTab(event)) return;
+    if (navigationKey(event) !== "Tab") return;
     const from = pressed;
     pressed = null;
     if (event.defaultPrevented) return;
     if (event.metaKey || event.ctrlKey || event.altKey) return;
     const native = tabbables(root);
-    const stops = native.filter((el) => !clippedAway(el));
-    if (stops.length === 0) return;
     const active = root.activeElement;
     const nowhere = !active || active === root.body;
-    const at = active ? stops.indexOf(active as HTMLElement) : -1;
-    const last = stops.length - 1;
-    const next = event.shiftKey
-      ? nowhere || at === 0
-        ? stops[last]
-        : at > 0 && from && active?.contains(from)
-          ? stops[at - 1]
-          : null
-      : nowhere || at === last
-        ? stops[0]
-        : null;
+    // On macOS a click on a button can leave focus on the body.
+    const anchor =
+      nowhere && from instanceof Element ? from.closest(TABBABLE) : active;
+    const at = native.indexOf(anchor as HTMLElement);
+    if (!nowhere && at < 0) return;
     const step = event.shiftKey ? -1 : 1;
-    const aside = active ? native.indexOf(active as HTMLElement) : -1;
-    const fromHere = (): HTMLElement | undefined => {
-      const ahead =
-        step > 0 ? native.slice(aside + 1) : native.slice(0, aside).reverse();
-      return ahead.find((el) => !clippedAway(el)) ?? stops[step > 0 ? 0 : last];
-    };
-    const target =
-      next ??
-      (aside >= 0 && native[aside + step] && clippedAway(native[aside + step])
-        ? fromHere()
-        : null);
-    if (!target) return;
-    event.preventDefault();
-    target.focus();
+    const start = at < 0 && event.shiftKey ? 0 : at;
+    for (let offset = 1; offset <= native.length; offset++) {
+      const index = (start + step * offset + native.length) % native.length;
+      const target = native[index];
+      if (clippedAway(target)) continue;
+      if (
+        !nowhere &&
+        index === at + step &&
+        !(event.shiftKey && from && active.contains(from))
+      )
+        return;
+      event.preventDefault();
+      target.focus();
+      return;
+    }
   };
   window.addEventListener("pointerdown", onPointer, { capture: true });
   window.addEventListener("keydown", onKey);

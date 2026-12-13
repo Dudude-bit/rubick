@@ -1,5 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 
+import { useRenewals } from "@/hooks/useCredentialRenewal";
+import { useClusterStore } from "@/stores/clusterStore";
 import { commands } from "@/lib/commands";
 import { errorToShow } from "@/lib/error-utils";
 import { listenAll, listenEvent } from "@/lib/events";
@@ -80,6 +82,8 @@ export interface UseResourceSearchOptions {
 }
 
 export interface ResourceSearchResult {
+  /** Identifies a request across debounce, streaming and its terminal answer. */
+  key: string;
   hits: SearchHit[];
   /** Every requested cluster, in request order. */
   clusters: ClusterSearchState[];
@@ -90,6 +94,7 @@ export interface ResourceSearchResult {
 }
 
 const IDLE: ResourceSearchResult = {
+  key: "",
   hits: [],
   clusters: [],
   isSearching: false,
@@ -112,6 +117,14 @@ function fromTarget(target: SearchTarget): ClusterSearchState {
 
 function isTerminal(status: SearchContextStatus): boolean {
   return status === "done" || status === "failed" || status === "skipped";
+}
+
+/** Results and actions expire together, including on silent credential renewal. */
+export function useSearchClientKey() {
+  const context = useClusterStore((s) => s.currentContext);
+  const attempt = useClusterStore((s) => s.connectionAttemptId);
+  const renewals = useRenewals();
+  return JSON.stringify([context, attempt, renewals]);
 }
 
 /**
@@ -147,9 +160,10 @@ export function useResourceSearch({
   // Keeping them inside state lets the hook answer for a query it has
   // not run yet without resetting state from inside the effect (and
   // briefly showing the previous query's results under the new one).
-  const [state, setState] = useState<
-    ResourceSearchResult & { key: string; scope: string }
-  >({ ...IDLE, key: "", scope: "" });
+  const [state, setState] = useState<ResourceSearchResult & { scope: string }>({
+    ...IDLE,
+    scope: "",
+  });
 
   // Consumers build these arrays inline, so the effect depends on
   // their contents rather than their identity — and rebuilds the
@@ -162,20 +176,21 @@ export function useResourceSearch({
   const active = enabled && isSearchable(trimmed);
 
   /** Which clusters are being asked, regardless of what they are asked. */
-  const scope = [contextsKey, String(allContexts)].join(SEP);
+  const client = useSearchClientKey();
+  const scope = JSON.stringify([contextsKey, allContexts, client]);
 
   const key = active
-    ? [
+    ? JSON.stringify([
         trimmed,
-        contextsKey,
+        scope,
         kindsKey,
-        String(allContexts),
-        namespacesKey ?? "",
-        String(connect),
-        String(attempt),
-        session ?? "",
-        String(everything),
-      ].join(SEP)
+        namespacesKey,
+        connect,
+        attempt,
+        session,
+        everything,
+        limitPerContext,
+      ])
     : "";
 
   useEffect(() => {
@@ -231,7 +246,11 @@ export function useResourceSearch({
             if (event.payload.search_id !== searchId) return;
             setState((prev) => ({
               ...prev,
-              hits: [...prev.hits, ...event.payload.hits],
+              hits: event.payload.replace
+                ? prev.hits
+                    .filter((hit) => hit.context !== event.payload.context)
+                    .concat(event.payload.hits)
+                : [...prev.hits, ...event.payload.hits],
             }));
           }),
           listenEvent("search-status", (event) => {
@@ -328,9 +347,15 @@ export function useResourceSearch({
                   }
             )
           : [];
-      return { hits: [], clusters: carried, isSearching: active, error: null };
+      return {
+        key,
+        hits: [],
+        clusters: carried,
+        isSearching: active,
+        error: null,
+      };
     }
-    const { key: _key, scope: _scope, ...result } = state;
+    const { scope: _scope, ...result } = state;
     return result;
   }, [state, key, active, scope]);
 }

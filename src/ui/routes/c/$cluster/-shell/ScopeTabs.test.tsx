@@ -813,6 +813,70 @@ describe("watching several namespaces at once", () => {
       filterBox().getAttribute("aria-activedescendant") ?? ""
     );
 
+  /** A list arriving after a gesture must not put another namespace under Enter. */
+  it.each(["arrow", "pointer"])(
+    "keeps the namespace chosen by %s when the list arrives",
+    async (gesture) => {
+      const user = userEvent.setup();
+      await draw([]);
+      summary.namespaceList = "pending";
+      listNamespaces();
+      const recent = () =>
+        useNamespaceRecencyStore.setState({
+          recent: named({ "k3d-dev": ["shop"] }),
+        });
+      recent();
+      await openPicker(user);
+      if (gesture === "arrow") await user.keyboard("{ArrowDown}");
+      else fireEvent.mouseEnter(rowFor("shop"));
+      expect(activeRow()).toBe(rowFor("shop"));
+
+      listNamespaces("default", "shop");
+      summary.namespaceList = "listed";
+      act(recent);
+      expect(rowFor("default")).toBeVisible();
+      expect(activeRow()).toBe(rowFor("shop"));
+      expect(rowFor("shop")).toHaveClass("bg-hover");
+      await user.keyboard("{Enter}");
+      expect(scope()).toEqual(["shop"]);
+    }
+  );
+
+  /** Candidate navigation and acceptance belong to the IME, including WebKit's final keyCode 229. */
+  it.each([
+    ["ArrowUp", { isComposing: true }],
+    ["ArrowDown", { keyCode: 229 }],
+    ["Enter", { isComposing: true }],
+    ["Enter", { keyCode: 229 }],
+    ["Enter", { isComposing: true, ctrlKey: true }],
+    ["Enter", { keyCode: 229, metaKey: true }],
+  ] as const)(
+    "keeps the picker and scope unchanged during composition on %s with %o",
+    async (key, ime) => {
+      const user = userEvent.setup();
+      await draw([]);
+      await openPicker(user);
+      const input = filterBox();
+      await user.keyboard("{ArrowDown}");
+      expect(fireEvent.keyDown(input, { key, ...ime })).toBe(true);
+      expect(activeRow()).toBe(rowFor("ns-0"));
+      expect(scope()).toEqual([]);
+      expect(input).toHaveFocus();
+      await user.keyboard("{Enter}");
+      expect(scope()).toEqual(["ns-0"]);
+    }
+  );
+
+  /** Unknown key names can still identify both the move and the pick in WebKit. */
+  it("takes the arrowed namespace with WebKit key codes", async () => {
+    const user = userEvent.setup();
+    await draw([]);
+    await openPicker(user);
+    for (const keyCode of [40, 13])
+      fireEvent.keyDown(filterBox(), { key: "Unidentified", keyCode });
+    expect(scope()).toEqual(["ns-0"]);
+  });
+
   /**
    * "al" and Enter scoped the app to external-secrets, which holds the two
    * letters mid-word. Fails if two letters of "All namespaces" lose to a
@@ -1817,6 +1881,12 @@ describe("the tab bar as one tab stop", () => {
     expect(document.activeElement).toBe(next);
     expect(next.tabIndex).toBe(0);
     expect(stop.tabIndex).toBe(-1);
+    fireEvent.keyDown(next, { key: "ArrowLeft", isComposing: true });
+    expect(next).toHaveFocus();
+    fireEvent.keyDown(next, { key: "Unidentified", keyCode: 37 });
+    expect(stop).toHaveFocus();
+    fireEvent.keyDown(stop, { key: "Unidentified", keyCode: 39 });
+    expect(next).toHaveFocus();
     fireEvent.keyDown(next, { key: "Home" });
     expect(document.activeElement).toBe(buttons()[0]);
   });

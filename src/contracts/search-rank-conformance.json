@@ -1,0 +1,20 @@
+{
+  "cases": [
+    { "query": "lab api", "name": "api", "namespace": "lab-api", "rank": 0 },
+    { "query": "api lab", "name": "api", "namespace": "lab-api", "rank": 0 },
+    { "query": "LAB   api", "name": "api", "namespace": "lab", "rank": 0 },
+    { "query": "api", "name": "api", "namespace": null, "rank": 0 },
+    { "query": "lab api", "name": "api-7d9f", "namespace": "lab", "rank": 1 },
+    { "query": "cart api", "name": "cart-api", "namespace": "shop", "rank": 1 },
+    { "query": "api cart", "name": "cart-api", "namespace": null, "rank": 1 },
+    { "query": "api", "name": "cart-api", "namespace": null, "rank": 2 },
+    {
+      "query": "cart api",
+      "name": "my-cart-api",
+      "namespace": "shop",
+      "rank": 2
+    },
+    { "query": "lab api", "name": "my-api", "namespace": "lab-api", "rank": 2 },
+    { "query": "lab api", "name": "worker", "namespace": "lab-api", "rank": 3 }
+  ]
+}

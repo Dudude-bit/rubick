@@ -15,8 +15,7 @@ use std::collections::BTreeSet;
 /// to the same number.
 pub const MIN_QUERY_LEN: usize = 2;
 
-/// Hits kept per cluster before the search stops early. Past this the
-/// list is unreadable anyway, and the cluster stops paying for it.
+/// Best matches retained per cluster, across all kinds.
 pub const DEFAULT_LIMIT_PER_CONTEXT: u32 = 50;
 pub const MAX_LIMIT_PER_CONTEXT: u32 = 500;
 
@@ -35,19 +34,46 @@ pub const MAX_KIND_CONCURRENCY: usize = 3;
 /// fan out across a 200-context kubeconfig.
 pub const MAX_CONTEXTS: usize = 16;
 
-/// Every whitespace-separated word of the query is a case-insensitive
-/// substring of the name or of the namespace, each word on its own, so
-/// "lab api" finds `api` in `lab` and "api lab" does too.
+/// The same tiers as the palette, applied before the context cap.
+pub(super) struct Query(Vec<String>);
+
+impl Query {
+    pub(super) fn new(needle: &str) -> Self {
+        Self(needle.split_whitespace().map(str::to_lowercase).collect())
+    }
+
+    pub(super) fn rank(&self, name: &str, namespace: Option<&str>) -> Option<u8> {
+        if self.0.is_empty() {
+            return None;
+        }
+        let name = name.to_lowercase();
+        let namespace = namespace.unwrap_or_default().to_lowercase();
+        let mut exact = false;
+        let mut exact_possible = true;
+        let mut tier = 3;
+        for word in &self.0 {
+            let in_namespace = namespace.contains(word);
+            if name == *word {
+                exact = true;
+            } else if !in_namespace {
+                exact_possible = false;
+            }
+            if name.starts_with(word) {
+                tier = 1;
+            } else if name.contains(word) {
+                tier = tier.min(2);
+            } else if !in_namespace {
+                return None;
+            }
+        }
+        Some(if exact && exact_possible { 0 } else { tier })
+    }
+}
+
+/// Every word must occur in the name or the namespace, in any order.
 #[must_use]
 pub fn matches(needle: &str, name: &str, namespace: Option<&str>) -> bool {
-    let name = name.to_lowercase();
-    let namespace = namespace.map(str::to_lowercase);
-    let mut words = needle.split_whitespace().peekable();
-    words.peek().is_some()
-        && words.all(|word| {
-            let word = word.to_lowercase();
-            name.contains(&word) || namespace.as_ref().is_some_and(|ns| ns.contains(&word))
-        })
+    Query::new(needle).rank(name, namespace).is_some()
 }
 
 /// Validate and normalise the query text.
@@ -183,6 +209,25 @@ mod tests {
             everything: false,
             connect: false,
             limit_per_context: None,
+        }
+    }
+
+    /// The cap must keep the hits the palette will put first.
+    #[test]
+    fn the_context_cap_uses_the_palettes_name_ranking() {
+        let corpus: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../contracts/search-rank-conformance.json"
+        ))
+        .unwrap();
+        for item in corpus["cases"].as_array().unwrap() {
+            let query = Query::new(item["query"].as_str().unwrap());
+            assert_eq!(
+                query
+                    .rank(item["name"].as_str().unwrap(), item["namespace"].as_str())
+                    .map(u64::from),
+                item["rank"].as_u64(),
+                "{item}"
+            );
         }
     }
 
