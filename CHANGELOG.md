@@ -5,6 +5,77 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [5.2.0] - 2026-12-13
+
+### Added
+
+- **Activity has a Writes tab.** After a notification disappears, you can
+  still see which requests the cluster refused, which failed and which got
+  no answer. An unanswered request may have taken effect. Check the object
+  before trying again. Each entry appears under the cluster you chose when
+  you sent the request. (#347)
+
+- **Search by namespace and name together.** To find the object
+  `api` in `lab`, type `lab api` or `api lab`. An exact name ranks above
+  a prefix, even when the exact match arrives later.
+
+- **Restart a stopped watch from Changes.** The page shows when the watch
+  stopped and why. Choose **Watch again** to resume recording.
+
+- **Preview a row with Space.** Select a row with the arrow keys and press
+  Space to open its details beside the list. Home and End bring the selected
+  row into view even in a table inside a scrolling page.
+
+### Changed
+
+- **Lists keep the last rows they could read.** If a refresh fails or the
+  cluster refuses it, you can see when the rows were last checked and what
+  prevented a fresh read. A problem keeps its severity while the check is
+  out of date. Overview and the status bar flag incomplete counts.
+
+- **Rows stay under the pointer.** During live updates, tables wait for the
+  pointer to leave before reordering rows or changing column widths. You can
+  still sort and filter immediately.
+
+- **Scaling shows the effect of your change.** Before you confirm, the
+  dialog shows how many Pods would start or stop and warns when scaling to
+  zero would stop them all.
+
+- **Overview puts a down Node first** and groups the affected Pods under
+  it. Problems reported in the last 24 hours come before undated and older
+  ones.
+
+### Fixed
+
+- **Actions check the identity of the selected object.** If a new object
+  takes the same name, Rubick asks you to select it again before deleting,
+  restarting or scaling it.
+
+- Pressing Enter while search results are loading waits for a match. If
+  your selection disappears or another object takes its name, you can
+  choose again. Expanding results remembers which clusters you opted to
+  connect to for this search.
+
+- When access expands from a few namespaces to the whole cluster, Changes
+  no longer repeats old entries or hides gaps in recording.
+
+- Rubick distinguishes a metrics API that stopped answering from one that
+  is missing. Shells, log streams and node drains say when the cluster
+  refused the request.
+
+- Starting a CronJob keeps the name you entered while checks finish.
+  Pressing Enter twice in Helm no longer repeats a pending chart search.
+
+- A new Pod joining a workload no longer restarts a log stream that has
+  already delivered lines. If Rubick cannot replace a download's destination
+  file, it removes the temporary file.
+
+### Security
+
+- Rubick masks common credential patterns in a container's last log line
+  before quoting it as a likely cause, copying it for an agent or using it
+  in a web search.
+
 ## [5.1.0] - 2026-11-18
 
 Five pages asked for in #331: a map of the cluster, who talks to whom, what
