@@ -760,4 +760,147 @@ describe("probes belong to one saved connection", () => {
     await waitFor(() => expect(result.current.power.state).toBe("unreachable"));
     expect(probe).toHaveBeenCalledTimes(3);
   });
+
+  const draft = { ...original, token: "" };
+
+  /** An older test only belongs in its own closed dialog, whichever promise resolves first. */
+  it.each([true, false])(
+    "allows only the latest manual test to publish (older finishes first: %s)",
+    async (olderFirst) => {
+      const { result } = open();
+      await waitFor(() => expect(result.current.power.state).toBe("ready"));
+      let finishFirst!: () => void;
+      let finishSecond!: () => void;
+      probe
+        .mockImplementationOnce(
+          () =>
+            new Promise((resolve) => {
+              finishFirst = () => resolve(olderFirst ? failed : healthy);
+            })
+        )
+        .mockImplementationOnce(
+          () =>
+            new Promise((resolve) => {
+              finishSecond = () => resolve(olderFirst ? healthy : failed);
+            })
+        );
+      const first = result.current.editor.test(draft);
+      const reopened = renderHook(() => useConnectionEditor("prometheus"), {
+        wrapper,
+      });
+      const second = reopened.result.current.test(draft);
+      const finish = async (older: boolean) =>
+        act(async () => {
+          if (older) {
+            finishFirst();
+            await first;
+          } else {
+            finishSecond();
+            await second;
+          }
+        });
+      const latest = () =>
+        renderHook(() => useCapabilityState("usage.history"), { wrapper })
+          .result.current.state;
+      await finish(olderFirst);
+      expect(latest()).toBe(olderFirst ? "ready" : "unreachable");
+      await finish(!olderFirst);
+      expect(latest()).toBe(olderFirst ? "ready" : "unreachable");
+    }
+  );
+
+  /** Manual results are obsolete after a successful save or when a newer background probe started. */
+  it.each(["save", "refetch"])(
+    "discards the manual answer that predates a %s",
+    async (next) => {
+      const { result } = open();
+      await waitFor(() => expect(result.current.power.state).toBe("ready"));
+      let finish!: () => void;
+      probe.mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            finish = () => resolve(failed);
+          })
+      );
+      const pending = result.current.editor.test(draft);
+      await act(async () => {
+        if (next === "save") await result.current.editor.save(draft);
+        else
+          await client.refetchQueries({
+            queryKey: queryKeys.integrationProbe("prometheus", "test"),
+          });
+        finish();
+        await pending;
+      });
+      const again = renderHook(() => useCapabilityState("usage.history"), {
+        wrapper,
+      });
+      expect(again.result.current.state).toBe("ready");
+    }
+  );
+
+  /** A background probe can still be in flight when Test answers. */
+  it("keeps a late automatic answer from undoing a newer manual check", async () => {
+    const { result } = open();
+    await waitFor(() => expect(result.current.power.state).toBe("ready"));
+    let finish!: () => void;
+    probe
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            finish = () => resolve(healthy);
+          })
+      )
+      .mockResolvedValueOnce(failed);
+    const automatic = client.refetchQueries({
+      queryKey: queryKeys.integrationProbe("prometheus", "test"),
+    });
+    await waitFor(() => expect(finish).toBeDefined());
+    await act(async () => {
+      await result.current.editor.test(draft);
+    });
+    await waitFor(() => expect(result.current.power.state).toBe("unreachable"));
+    await act(async () => {
+      finish();
+      await automatic;
+    });
+    const next = renderHook(() => useCapabilityState("usage.history"), {
+      wrapper,
+    });
+    expect(next.result.current.state).toBe("unreachable");
+  });
+
+  /** Invalidating a still-empty query may otherwise join a request using the previous token. */
+  it("starts a fresh probe on token replacement even before the first probe answers", async () => {
+    const bearer = { ...original, authType: "bearer" as const, hasToken: true };
+    read.mockResolvedValue(bearer);
+    let finish!: () => void;
+    probe
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            finish = () => resolve(healthy);
+          })
+      )
+      .mockResolvedValueOnce(failed);
+    const { result } = open();
+    await waitFor(() => expect(finish).toBeDefined());
+    await waitFor(() => expect(result.current.editor.canWrite).toBe(true));
+    const saving = result.current.editor.save({
+      ...bearer,
+      token: "new-test-value",
+    });
+    try {
+      await waitFor(() => expect(probe).toHaveBeenCalledTimes(2));
+      await waitFor(() =>
+        expect(result.current.power.state).toBe("unreachable")
+      );
+    } finally {
+      await act(async () => {
+        finish();
+        await saving;
+      });
+    }
+    expect(result.current.power.state).toBe("unreachable");
+  });
 });

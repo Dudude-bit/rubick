@@ -271,6 +271,9 @@ export type ConnectionState =
 // Structural sharing keeps the same object for unchanged settings. An opaque
 // key keeps URLs with credentials out of query logs.
 const probeIds = new WeakMap<SavedConnection, number>();
+// Dialogs can close and reopen while Test is running. The saved object is
+// shared across openings, even after a change to the token alone.
+const latestTest = new WeakMap<SavedConnection, symbol>();
 let nextProbeId = 0;
 function probeKey(
   vendor: string,
@@ -317,7 +320,11 @@ function useConnections(): Map<string, ConnectionState> {
   const probes = useQueries({
     queries: CONNECTED.map((vendor, index) => ({
       queryKey: probeKey(vendor.id, context, saved[index]?.data),
-      queryFn: () => vendor.connect.probe(),
+      queryFn: () => {
+        const connection = saved[index]?.data;
+        if (connection) latestTest.delete(connection);
+        return vendor.connect.probe();
+      },
       // The same connected gate the read above has, and it matters more
       // here: a probe fired between sessions comes back as an *answer* —
       // "did not answer, no cluster is connected" — and a failure that is
@@ -888,12 +895,14 @@ export function useConnectionEditor(vendorId: string): {
         throw new Error(t("settings", "couldNotReadSavedConnection"));
       if (draft === null) await vendor.connect.forget(on);
       else await vendor.connect.save(on, draft);
+      if (expected) latestTest.delete(expected);
       await client.invalidateQueries({ queryKey: key });
       // A replacement token is the only change that can leave every visible
       // field identical. A changed address or TLS setting gets its own probe.
       if (draft?.token && expected && client.getQueryData(key) === expected)
-        await client.invalidateQueries({
+        await client.resetQueries({
           queryKey: probeKey(vendorId, on, expected),
+          exact: true,
         });
     },
   });
@@ -918,36 +927,40 @@ export function useConnectionEditor(vendorId: string): {
     saved,
     save: (draft) => saving.mutateAsync({ on: context, draft, expected }),
     forget: () => saving.mutateAsync({ on: context, draft: null, expected }),
-    test: async (draft) =>
-      vendor
-        ? vendor.connect.probe(draft).then((result) => {
-            // Seeds the shared probe answer, so pressing Test and watching
-            // it succeed does not leave the row behind the dialog showing
-            // "no answer" from the cached probe. Only when the tested draft
-            // *is* the saved connection: a test against an edited address is
-            // about a different address.
-            if (
-              expected &&
-              !draft.token &&
-              expected.url === draft.url &&
-              expected.authType === draft.authType &&
-              expected.insecureTls === draft.insecureTls
-            ) {
-              client.setQueryData(
-                probeKey(vendorId, context, expected),
-                result
-              );
-            }
-            return result;
-          })
-        : Promise.resolve({
-            ok: false as const,
-            at: Date.now(),
-            reason: {
-              key: "verbatimLine" as const,
-              values: { said: t("empty", "noSuchIntegration") },
-            },
-          }),
+    test: async (draft) => {
+      if (!vendor)
+        return {
+          ok: false as const,
+          at: Date.now(),
+          reason: {
+            key: "verbatimLine" as const,
+            values: { said: t("empty", "noSuchIntegration") },
+          },
+        };
+      const attempt = Symbol();
+      if (saved) latestTest.set(saved, attempt);
+      const result = await vendor.connect.probe(draft);
+      if (
+        expected &&
+        !draft.token &&
+        expected.url === draft.url &&
+        expected.authType === draft.authType &&
+        expected.insecureTls === draft.insecureTls &&
+        latestTest.get(expected) === attempt
+      ) {
+        const queryKey = probeKey(vendorId, context, expected);
+        // A background request that started before Test can still be in flight.
+        await client.cancelQueries({ queryKey, exact: true });
+        if (
+          latestTest.get(expected) === attempt &&
+          client.getQueryData(
+            queryKeys.integrationConnection(vendorId, context)
+          ) === expected
+        )
+          client.setQueryData(queryKey, result);
+      }
+      return result;
+    },
     isSaving: saving.isPending,
     canWrite: expected !== undefined,
     readError: read.error,

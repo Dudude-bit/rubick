@@ -17,6 +17,7 @@ const listCustomResources =
   vi.fn<(crdName: string) => Promise<CustomResourceInfo[]>>();
 const resolveIngressClass = vi.fn();
 const getPrometheusConnection = vi.fn();
+const probePrometheus = vi.fn();
 const savePrometheusConnection = vi.fn();
 const forgetPrometheusConnection = vi.fn();
 
@@ -31,12 +32,7 @@ vi.mock("@/lib/commands", () => ({
       savePrometheusConnection(...args),
     forgetPrometheusConnection: () => forgetPrometheusConnection(),
     getLokiConnection: async () => null,
-    probePrometheus: async () => ({
-      ok: true,
-      at: 5,
-      version: null,
-      latencyMs: 1,
-    }),
+    probePrometheus: () => probePrometheus(),
     forgetDiscovery: async () => undefined,
   },
 }));
@@ -108,6 +104,9 @@ beforeEach(() => {
   });
   listCustomResources.mockResolvedValue([]);
   getPrometheusConnection.mockResolvedValue(null);
+  probePrometheus
+    .mockReset()
+    .mockResolvedValue({ ok: true, at: 5, version: null, latencyMs: 1 });
 });
 
 const { useClusterStore } = await import("@/stores/clusterStore");
@@ -530,5 +529,53 @@ describe("the saved connection in the catalog", () => {
         true
       )
     );
+  });
+
+  /** Esc closes the first form while its Test still has the old credential. */
+  it("keeps a new token's refusal when Test from the previous dialog finally succeeds", async () => {
+    detectInClusterExtensions.mockResolvedValue([]);
+    getPrometheusConnection.mockResolvedValue({
+      ...saved,
+      authType: "bearer",
+      hasToken: true,
+    });
+    const { rerender } = await wrap(<IntegrationsCatalog />);
+    const edit = async () => {
+      fireEvent.click(await row().findByRole("button", { name: "Edit" }));
+      return within(await screen.findByRole("dialog"));
+    };
+    const first = await edit();
+    let finish!: () => void;
+    probePrometheus.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finish = () =>
+            resolve({ ok: true, at: 1, version: "old", latencyMs: 1 });
+        })
+    );
+    fireEvent.click(first.getByRole("button", { name: "Test" }));
+    await waitFor(() => expect(finish).toBeDefined());
+    fireEvent.keyDown(screen.getByRole("dialog"), {
+      key: "Escape",
+      code: "Escape",
+    });
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    const second = await edit();
+    fireEvent.change(second.getByLabelText("Token"), {
+      target: { value: "new-test-value" },
+    });
+    probePrometheus.mockResolvedValueOnce({
+      ok: false,
+      at: 2,
+      reason: "new credential refused",
+      noAddress: false,
+    });
+    fireEvent.click(second.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(await row().findByText("no answer")).toBeVisible();
+    await act(async () => finish());
+    await rerender(<IntegrationsCatalog key="checked" />);
+    expect(row().getByText("no answer")).toBeVisible();
+    expect(row().queryByText("old")).toBeNull();
   });
 });
