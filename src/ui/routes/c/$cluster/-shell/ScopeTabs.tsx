@@ -81,6 +81,7 @@ import {
 import { namespaceShownBy, pageLink, retargetHref } from "@/lib/links";
 import { splitName } from "@/lib/resource-identity";
 import { nameCut } from "@/components/object/ResourceName";
+import { navigationKey } from "@/lib/keyboard";
 import { formatShortcut } from "@/lib/platform";
 import { cn } from "@/lib/utils";
 import { useClusterMark } from "@/stores/clusterIdentityStore";
@@ -153,22 +154,26 @@ function useRovingBar(bar: RefObject<HTMLElement | null>) {
       apply();
     };
     const onKey = (event: KeyboardEvent) => {
+      const key = navigationKey(event);
       const keys = ["ArrowLeft", "ArrowRight", "Home", "End"];
-      if (!keys.includes(event.key) || event.altKey || event.metaKey) return;
+      if (
+        !keys.includes(key) ||
+        event.defaultPrevented ||
+        event.altKey ||
+        event.metaKey
+      )
+        return;
       const all = stops();
       const at = all.indexOf(document.activeElement as HTMLElement);
       if (at === -1) return;
       event.preventDefault();
       const last = all.length - 1;
       const next =
-        event.key === "Home"
+        key === "Home"
           ? 0
-          : event.key === "End"
+          : key === "End"
             ? last
-            : Math.min(
-                Math.max(at + (event.key === "ArrowRight" ? 1 : -1), 0),
-                last
-              );
+            : Math.min(Math.max(at + (key === "ArrowRight" ? 1 : -1), 0), last);
       all[next].focus();
     };
     apply();
@@ -1178,7 +1183,7 @@ function NamespacePopover({
     alsoCount: seeds,
   });
   const [filter, setFilter] = useState("");
-  const [cursor, setCursor] = useState(-1);
+  const [cursor, setCursor] = useState<string | null>(null);
   /** The namespace the ceiling has just turned down, until anything else
    *  happens. A refusal nobody is told about is a control that broke. */
   const [refused, setRefused] = useState<string | null>(null);
@@ -1198,7 +1203,7 @@ function NamespacePopover({
       setDrawn([]);
     } else {
       setFilter("");
-      setCursor(-1);
+      setCursor(null);
       setRefused(null);
       setShowBlocked(false);
     }
@@ -1273,8 +1278,6 @@ function NamespacePopover({
 
   const full = scope.length >= SCOPE_LIMIT;
 
-  // One array, so the cursor is an index into what is actually on screen and
-  // "All namespaces" is arrowed onto like any other row.
   const rows: NamespaceOption[] = [
     {
       key: "",
@@ -1332,8 +1335,9 @@ function NamespacePopover({
           : rows.length > 1
             ? 1
             : -1;
-  // A cursor left pointing past a list the filter has shortened is not a row.
-  const at = cursor >= 0 && cursor < rows.length ? cursor : pick;
+  // A late namespace list can insert rows ahead of a deliberate choice.
+  const at =
+    cursor === null ? pick : rows.findIndex((row) => row.key === cursor);
 
   // The caret stays in the input, so the browser will not bring the arrowed
   // row into view. Optional call because jsdom does not implement it.
@@ -1416,17 +1420,20 @@ function NamespacePopover({
             value={filter}
             onChange={(event) => {
               setFilter(event.target.value);
-              setCursor(-1);
+              setCursor(null);
             }}
             onKeyDown={(event) => {
-              if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+              const key = navigationKey(event.nativeEvent);
+              if (key === "ArrowDown" || key === "ArrowUp") {
                 event.preventDefault();
-                const step = event.key === "ArrowDown" ? 1 : -1;
+                const step = key === "ArrowDown" ? 1 : -1;
                 const next = at + step;
-                setCursor(next < 0 ? rows.length - 1 : next % rows.length);
+                setCursor(
+                  rows[next < 0 ? rows.length - 1 : next % rows.length].key
+                );
                 return;
               }
-              if (event.key !== "Enter") return;
+              if (key !== "Enter") return;
               // Enter with nothing arrowed onto is the filter's own answer,
               // the row drawn active above: type three letters, press it, and
               // you are in that namespace without touching the mouse.
@@ -1472,7 +1479,7 @@ function NamespacePopover({
                   row={row}
                   active={index === at}
                   noteId={noteId}
-                  onHover={() => setCursor(index)}
+                  onHover={() => setCursor(row.key)}
                   onReplace={() => replace(row)}
                   onToggle={() => toggle(row)}
                 />
