@@ -240,7 +240,7 @@ export function ScopeTabs() {
   return (
     <div
       ref={barRef}
-      className="flex h-[38px] flex-none select-none items-center gap-1 border-b border-hair px-2.5"
+      className="@container flex h-[38px] flex-none select-none items-center gap-1 border-b border-hair px-2.5"
     >
       <NewTabButton />
 
@@ -284,7 +284,7 @@ export function ScopeTabs() {
         className="flex flex-none items-center gap-1 rounded-md px-2 py-1 text-caption leading-[14px] text-fg-mut transition-colors hover:bg-hover hover:text-fg"
       >
         {t("action", "search")}
-        <Kbd shortcut="mod+K" className="leading-[13px]" />
+        <Kbd shortcut="mod+K" className="leading-[13px] @max-[26rem]:sr-only" />
       </button>
     </div>
   );
