@@ -122,7 +122,7 @@ function logEvent(
 
 function failureEvent(
   container: string,
-  kind: "gone" | "broken",
+  kind: "gone" | "broken" | "refused",
   message: string
 ) {
   return { payload: { stream_id: `stream-${container}`, kind, message } };
@@ -1015,6 +1015,65 @@ describe("useLogStream on a workload whose pods are replaced", () => {
     expect(result.current.failures).toHaveLength(0);
     expect(streamConfigs[1].sinceTime).not.toBeNull();
   });
+
+  /** A pod watch can say Running while the old request's failure is still crossing the bridge. */
+  it("retries once when Running beats the waiting failure", async () => {
+    byPod();
+    const waiting = {
+      pod: "api-new",
+      namespace: "n",
+      container: "app",
+      started: false,
+    };
+    const { result, rerender } = workloadPane([waiting]);
+    await waitFor(() => expect(subscribedCalls).toHaveLength(1));
+    rerender({ sources: [{ ...waiting, started: true }] });
+    expect(streamConfigs).toHaveLength(1);
+    act(() =>
+      listeners["stream-failed"]!(
+        failureEvent("api-new-app-1", "broken", "is waiting to start")
+      )
+    );
+    await waitFor(() => expect(subscribedCalls).toHaveLength(2));
+    expect(result.current.failures).toHaveLength(0);
+    expect(streamConfigs[1].sinceTime).not.toBeNull();
+    act(() =>
+      listeners["stream-failed"]!(
+        failureEvent("api-new-app-2", "broken", "still unavailable")
+      )
+    );
+    await waitFor(() =>
+      expect(result.current.failures[0]?.message).toBe("still unavailable")
+    );
+    expect(streamConfigs).toHaveLength(2);
+  });
+
+  /** An attached stream that delivered bytes or was refused cannot owe a retry to an old transition. */
+  it.each(["delivered", "refused"])(
+    "does not retry a %s lane after Running",
+    async (answer) => {
+      byPod();
+      const waiting = {
+        pod: "api-new",
+        namespace: "n",
+        container: "app",
+        started: false,
+      };
+      const { result, rerender } = workloadPane([waiting]);
+      await waitFor(() => expect(subscribedCalls).toHaveLength(1));
+      rerender({ sources: [{ ...waiting, started: true }] });
+      if (answer === "delivered")
+        act(() => listeners["log-batch"]!(logEvent("api-new-app-1", "hello")));
+      const kind = answer === "refused" ? "refused" : "broken";
+      act(() =>
+        listeners["stream-failed"]!(
+          failureEvent("api-new-app-1", kind, "closed")
+        )
+      );
+      await waitFor(() => expect(result.current.failures[0]?.kind).toBe(kind));
+      expect(streamConfigs).toHaveLength(1);
+    }
+  );
 
   /**
    * A stream that broke under a running container is the reader's to

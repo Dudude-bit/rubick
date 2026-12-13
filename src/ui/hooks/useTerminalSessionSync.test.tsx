@@ -6,13 +6,21 @@ import {
   it,
   vi,
 } from "vite-plus/test";
-import { act, renderHook, waitFor } from "@testing-library/react";
+import {
+  act,
+  renderHook,
+  waitFor,
+  fireEvent,
+  screen,
+} from "@testing-library/react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 
 import type { TerminalSessionInfo } from "@/generated/types";
 import { useClusterStore } from "@/stores/clusterStore";
 import { useTerminalSessionStore } from "@/stores/terminalSessionStore";
+import { renderWithRouter } from "@/test/render";
+import { TerminalsTab } from "@/routes/c/$cluster/-shell/activity/TerminalsTab";
 import { useTerminalSessionSync } from "./useTerminalSessionSync";
 
 const shell = (id: string, pod: string): TerminalSessionInfo => ({
@@ -50,7 +58,51 @@ afterEach(() => {
   vi.mocked(invoke).mockImplementation(async () => undefined);
 });
 
+function SyncedShells() {
+  useTerminalSessionSync();
+  return <TerminalsTab />;
+}
+
 describe("the list of open shells", () => {
+  /** The first snapshot can succeed even when there will be no events to keep it accurate. */
+  it.each(["terminal-sessions", "event-bridge-lagged"])(
+    "keeps a subscription failure visible and retries %s with the list",
+    async (failedChannel) => {
+      const register = vi.mocked(listen).getMockImplementation()!;
+      let registrations = 0;
+      vi.mocked(listen).mockImplementation(async (channel, handler) => {
+        if (channel === failedChannel && ++registrations === 1)
+          throw new Error("session events offline");
+        return register(channel, handler);
+      });
+      let reads = 0;
+      answer = async () => {
+        reads++;
+        return reads === 1 ? [] : [shell("fresh", "new-pod")];
+      };
+      const { unmount } = await renderWithRouter(<SyncedShells />);
+      await waitFor(() =>
+        expect(useTerminalSessionStore.getState().sessions).toEqual([])
+      );
+      expect(screen.queryByText("No shells are open")).toBeNull();
+      expect(await screen.findByText(/session events offline/)).toBeVisible();
+      fireEvent.click(
+        screen.getByRole("button", { name: "Try the read again" })
+      );
+      await screen.findByRole("link", { name: /new-pod/ });
+      expect(screen.queryByText(/session events offline/)).toBeNull();
+      expect(registrations).toBe(2);
+      expect(reads).toBe(2);
+      act(() => send!({ payload: { sessions: [] } }));
+      expect(await screen.findByText("No shells are open")).toBeVisible();
+      act(() => lagged!({ payload: { missed: 2 } }));
+      await waitFor(() => expect(reads).toBe(3));
+      unmount();
+      act(() => lagged!({ payload: { missed: 2 } }));
+      expect(reads).toBe(3);
+    }
+  );
+
   /**
    * Shells opened before the window was, or by a pane long gone, are in the
    * backend and nowhere else. Fails if the store waits for an event.

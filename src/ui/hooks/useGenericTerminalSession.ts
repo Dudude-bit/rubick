@@ -222,7 +222,9 @@ export function useGenericTerminalSession({
 
         // A dropped `terminal-closed` leaves this pane connected to nothing.
         // Saying "still listening" is refused for a session that is gone.
-        const unlistenLagged = await listenEvent("event-bridge-lagged", () => {
+        const verify = () => {
+          if (cleanupCalled || currentSessionIdRef.current !== sessionId)
+            return;
           const attempt = ++probe;
           unverified = true;
           const current = () =>
@@ -242,38 +244,16 @@ export function useGenericTerminalSession({
               else setError(errorToShow(reason));
             }
           );
-        });
+        };
+        const unlistenLagged = await listenEvent("event-bridge-lagged", verify);
         if (cleanupCalled) {
           unlistenLagged();
           return;
         }
         unlistenRef.current.push(unlistenLagged);
 
-        // Both listeners are now installed. Tell the backend it's safe
-        // to start reading from the adapter — without this signal the
-        // I/O loop blocks (or, after the 60s safety timeout, fires into
-        // the void). See `terminal::manager::create_session`.
-        //
-        // A failure HERE is benign: the listeners are installed and
-        // will catch whatever events do fire. The most likely cause
-        // is a race where the auth flow already finished (success or
-        // error) before we got to subscribe, so the backend removed
-        // the session and `mark_subscribed` returns "Session not
-        // found". Surfacing that as "Failed to setup terminal
-        // listeners" is misleading — the listeners are fine. Log and
-        // move on.
-        try {
-          await commands.terminalSubscribed(sessionId);
-        } catch (subscribeErr) {
-          if (errorCode(subscribeErr) === ERROR_CODES.TERMINAL) {
-            closed(null);
-            return;
-          }
-          console.warn(
-            "terminalSubscribed rejected (session likely closed already, listeners still installed):",
-            subscribeErr
-          );
-        }
+        // Release the backend gate only after all listeners are ready.
+        verify();
       } catch (err) {
         if (cleanupCalled) return;
         console.error("Failed to setup terminal listeners:", err);

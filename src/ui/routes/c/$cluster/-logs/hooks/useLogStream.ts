@@ -507,16 +507,18 @@ export function useLogStream({
         const lane = s.opened.get(key);
         if (!replaced && lane && lane.id === undefined) return false;
         if (source.uid !== undefined) s.uidOf.set(key, source.uid);
+        if (replaced) s.unstarted.delete(key);
         if (source.started === false) s.unstarted.add(key);
-        const started = source.started === true && s.unstarted.delete(key);
         if (replaced) return true;
-        if (!started) return false;
+        if (source.started !== true || !s.unstarted.has(key)) return false;
         const last = failuresRef.current.find((failure) =>
           sameSource(failure, source)
         );
+        if (!last) return false;
+        s.unstarted.delete(key);
         return (
-          last?.kind === "broken" ||
-          (s.refused.has(key) && last?.kind !== "refused")
+          last.kind === "broken" ||
+          (s.refused.has(key) && last.kind !== "refused")
         );
       });
       for (const source of again) {
@@ -862,6 +864,7 @@ export function useLogStream({
           // header said "1 of 5" over four containers' arriving lines.
           const lane = s.opened.get(sourceKey(source));
           if (!s.active || lane?.id !== streamId) return;
+          s.unstarted.delete(sourceKey(source));
           if (lane.state === "stopped") {
             lane.state = "attached";
             publishStatus(s);
@@ -998,6 +1001,23 @@ export function useLogStream({
     if (!s || !s.listening || isPaused) return;
     void sync(s, sources, false);
   }, [sources, sync, isPaused]);
+
+  // Running may arrive before the initial stream reports that the container was still waiting.
+  useEffect(() => {
+    const s = session.current;
+    if (!s?.listening || isPaused || !s.unstarted.size || !failures.length)
+      return;
+    const ready = sourcesRef.current.some((source) => {
+      const key = sourceKey(source);
+      return (
+        source.started &&
+        s.unstarted.has(key) &&
+        (s.opened.get(key)?.state === "stopped" || s.refused.has(key)) &&
+        failures.some((failure) => sameSource(failure, source))
+      );
+    });
+    if (ready) void sync(s, sourcesRef.current, false);
+  }, [failures, isPaused, sync]);
 
   const previousRead = useMemo<PreviousRead | null>(() => {
     if (!previous) return null;

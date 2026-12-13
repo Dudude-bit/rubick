@@ -58,7 +58,10 @@ export function TerminalsTab({ onClose }: TerminalsTabProps) {
   const navigate = useNavigate();
   const currentContext = useClusterStore((state) => state.currentContext);
   const sessions = useTerminalSessionStore((state) => state.sessions);
-  const failed = useTerminalSessionStore((state) => state.failed);
+  const failed = useTerminalSessionStore(
+    (state) => state.subscriptionFailed ?? state.failed
+  );
+  const readAgain = useTerminalSessionStore((state) => state.retry);
   const kept = useKeptShellStore((state) => state.shells);
   const [ending, setEnding] = useState<ReadonlySet<string>>(new Set());
 
@@ -76,8 +79,6 @@ export function TerminalsTab({ onClose }: TerminalsTabProps) {
         })
       );
   };
-
-  const readAgain = () => useTerminalSessionStore.getState().refresh();
 
   // Back to the page a shell is on, on its Shell tab: its own scope tab when
   // one keeps it, and never by taking a tab that keeps another shell away.
