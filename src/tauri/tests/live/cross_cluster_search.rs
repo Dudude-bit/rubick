@@ -89,6 +89,7 @@ async fn fan_out_reports_every_cluster() {
 
     let started = std::time::Instant::now();
     let mut terminal = 0usize;
+    let mut counts = std::collections::BTreeMap::<String, usize>::new();
     let expected = handle.targets.iter().filter(|t| t.is_active()).count();
 
     // The whole budget, not a quiet spell: an unreachable context can take
@@ -109,7 +110,13 @@ async fn fan_out_reports_every_cluster() {
                 search_id,
                 context,
                 hits,
+                replace,
             } if search_id == handle.search_id => {
+                let count = counts.entry(context.clone()).or_default();
+                if replace {
+                    *count = 0;
+                }
+                *count += hits.len();
                 for hit in hits {
                     println!(
                         "[{:>6}ms] hit    {context} :: {}/{} {}",
@@ -136,6 +143,9 @@ async fn fan_out_reports_every_cluster() {
                     started.elapsed().as_millis(),
                     message.unwrap_or_else(|| "-".to_string()),
                 );
+                if status == k8s_gui_lib::search::SearchContextStatus::Done {
+                    assert_eq!(counts.get(&context).copied().unwrap_or(0), matched as usize);
+                }
                 if !matches!(
                     status,
                     k8s_gui_lib::search::SearchContextStatus::Searching
