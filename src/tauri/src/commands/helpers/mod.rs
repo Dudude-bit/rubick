@@ -25,6 +25,7 @@ pub use namespaced::{
     delete_resource, get_resource, get_resource_info, list_resource_infos, list_resources,
     restart_resource, scale_resource,
 };
+pub(crate) use params::deletion_for;
 pub use params::{build_label_selector, build_list_params};
 pub(crate) use scope::list_in_scope;
 pub use scope::{across, api_in, gathered, infos_in, reaches, scope_of, Scoped, UnreadNamespace};

@@ -12,7 +12,8 @@ use tauri::State;
 
 use crate::commands::filters::ResourceFilters;
 use crate::commands::helpers::{
-    get_cluster_resource_info, get_resource_info, list_cluster_resource_infos, list_in_scope,
+    delete_cluster_resource, delete_resource, get_cluster_resource_info, get_resource_info,
+    list_cluster_resource_infos, list_in_scope,
 };
 
 /// List all `PersistentVolumes` in the cluster
@@ -68,8 +69,12 @@ pub async fn get_persistent_volume(
 
 /// Delete a `PersistentVolume`
 #[tauri::command]
-pub async fn delete_persistent_volume(name: String, state: State<'_, AppState>) -> Result<()> {
-    crate::commands::helpers::delete_cluster_resource::<PersistentVolume>(name, state, None).await
+pub async fn delete_persistent_volume(
+    name: String,
+    expected_uid: String,
+    state: State<'_, AppState>,
+) -> Result<()> {
+    delete_cluster_resource::<PersistentVolume>(name, state, expected_uid, None).await
 }
 
 /// Get a single `PersistentVolumeClaim` by name
@@ -96,10 +101,10 @@ pub async fn get_persistent_volume_claim(
 pub async fn delete_persistent_volume_claim(
     name: String,
     namespace: Option<String>,
+    expected_uid: String,
     state: State<'_, AppState>,
 ) -> Result<()> {
-    crate::commands::helpers::delete_resource::<PersistentVolumeClaim>(name, namespace, state, None)
-        .await
+    delete_resource::<PersistentVolumeClaim>(name, namespace, state, expected_uid, None).await
 }
 
 /// Get a single `StorageClass` by name
@@ -118,6 +123,10 @@ pub async fn get_storage_class(
 
 /// Delete a `StorageClass`
 #[tauri::command]
-pub async fn delete_storage_class(name: String, state: State<'_, AppState>) -> Result<()> {
-    crate::commands::helpers::delete_cluster_resource::<StorageClass>(name, state, None).await
+pub async fn delete_storage_class(
+    name: String,
+    expected_uid: String,
+    state: State<'_, AppState>,
+) -> Result<()> {
+    delete_cluster_resource::<StorageClass>(name, state, expected_uid, None).await
 }

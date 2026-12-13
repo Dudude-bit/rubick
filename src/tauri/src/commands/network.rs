@@ -22,7 +22,8 @@ use tauri::State;
 
 use crate::commands::filters::ResourceFilters;
 use crate::commands::helpers::{
-    across, api_in, get_resource_info, list_in_scope, list_resource_infos, ResourceContext, Scoped,
+    across, api_in, delete_resource, get_resource_info, list_in_scope, list_resource_infos,
+    ResourceContext, Scoped,
 };
 use crate::commands::other_policies::Discovery;
 use crate::commands::overview::OverviewUnread;
@@ -160,9 +161,10 @@ pub async fn get_network_policy(
 pub async fn delete_network_policy(
     name: String,
     namespace: Option<String>,
+    expected_uid: String,
     state: State<'_, AppState>,
 ) -> Result<()> {
-    crate::commands::helpers::delete_resource::<NetworkPolicy>(name, namespace, state, None).await
+    delete_resource::<NetworkPolicy>(name, namespace, state, expected_uid, None).await
 }
 
 list_in_scope!(list_endpoints_in, Endpoints, EndpointsInfo);
@@ -864,9 +866,10 @@ pub async fn resolve_ingress_class(
 pub async fn delete_ingress(
     name: String,
     namespace: Option<String>,
+    expected_uid: String,
     state: State<'_, AppState>,
 ) -> Result<()> {
-    crate::commands::helpers::delete_resource::<Ingress>(name, namespace, state, None).await
+    delete_resource::<Ingress>(name, namespace, state, expected_uid, None).await
 }
 
 /// Get a single Endpoints resource by name
@@ -889,9 +892,10 @@ pub async fn get_endpoints(
 pub async fn delete_endpoints(
     name: String,
     namespace: Option<String>,
+    expected_uid: String,
     state: State<'_, AppState>,
 ) -> Result<()> {
-    crate::commands::helpers::delete_resource::<Endpoints>(name, namespace, state, None).await
+    delete_resource::<Endpoints>(name, namespace, state, expected_uid, None).await
 }
 
 #[cfg(test)]

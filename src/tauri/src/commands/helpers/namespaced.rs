@@ -8,7 +8,7 @@ use kube::api::{DeleteParams, Patch, PatchParams};
 use tauri::State;
 
 use super::context::ResourceContext;
-use super::params::build_list_params;
+use super::params::{build_list_params, deletion_for, require_uid};
 
 /// Get a single namespaced resource
 pub async fn get_resource<K>(
@@ -36,6 +36,7 @@ pub async fn delete_resource<K>(
     name: String,
     namespace: Option<String>,
     state: State<'_, AppState>,
+    expected_uid: String,
     delete_params: Option<DeleteParams>,
 ) -> Result<()>
 where
@@ -47,9 +48,32 @@ where
 {
     crate::validation::validate_name::<K>(&name)?;
     let ctx = ResourceContext::for_command(&state, namespace)?;
-    let params = delete_params.unwrap_or_default();
+    let params = deletion_for(expected_uid, delete_params)?;
     ctx.namespaced_api::<K>().delete(&name, &params).await?;
     Ok(())
+}
+
+fn scale_patch(expected_uid: String, replicas: i32) -> Result<serde_json::Value> {
+    Ok(serde_json::json!({
+        "metadata": { "uid": require_uid(expected_uid)? },
+        "spec": { "replicas": replicas }
+    }))
+}
+
+fn restart_patch(expected_uid: String) -> Result<serde_json::Value> {
+    Ok(serde_json::json!({
+        "metadata": { "uid": require_uid(expected_uid)? },
+        "spec": {
+            "template": {
+                "metadata": {
+                    "annotations": {
+                        "kubectl.kubernetes.io/restartedAt":
+                            chrono::Utc::now().to_rfc3339()
+                    }
+                }
+            }
+        }
+    }))
 }
 
 /// Set a namespaced workload's replica count.
@@ -63,6 +87,7 @@ pub async fn scale_resource<K>(
     replicas: i32,
     namespace: Option<String>,
     state: State<'_, AppState>,
+    expected_uid: String,
 ) -> Result<()>
 where
     K: kube::Resource<Scope = k8s_openapi::NamespaceResourceScope>
@@ -73,7 +98,7 @@ where
 {
     crate::validation::validate_name::<K>(&name)?;
     let ctx = ResourceContext::for_command(&state, namespace)?;
-    let patch = serde_json::json!({ "spec": { "replicas": replicas } });
+    let patch = scale_patch(expected_uid, replicas)?;
     ctx.namespaced_api::<K>()
         .patch(&name, &PatchParams::default(), &Patch::Merge(&patch))
         .await?;
@@ -90,6 +115,7 @@ pub async fn restart_resource<K>(
     name: String,
     namespace: Option<String>,
     state: State<'_, AppState>,
+    expected_uid: String,
 ) -> Result<()>
 where
     K: kube::Resource<Scope = k8s_openapi::NamespaceResourceScope>
@@ -100,18 +126,7 @@ where
 {
     crate::validation::validate_name::<K>(&name)?;
     let ctx = ResourceContext::for_command(&state, namespace)?;
-    let patch = serde_json::json!({
-        "spec": {
-            "template": {
-                "metadata": {
-                    "annotations": {
-                        "kubectl.kubernetes.io/restartedAt":
-                            chrono::Utc::now().to_rfc3339()
-                    }
-                }
-            }
-        }
-    });
+    let patch = restart_patch(expected_uid)?;
     ctx.namespaced_api::<K>()
         .patch(&name, &PatchParams::default(), &Patch::Strategic(&patch))
         .await?;
@@ -183,4 +198,29 @@ where
 {
     let resource: K = get_resource(name, namespace, state).await?;
     Ok(Info::from(&resource))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A workload created after the dialog opened must not inherit its replica count.
+    #[test]
+    fn scaling_pins_the_selected_uid_alongside_the_new_replica_count() {
+        let patch = scale_patch("selected".into(), 0).unwrap();
+        assert_eq!(patch["metadata"]["uid"], "selected");
+        assert_eq!(patch["spec"]["replicas"], 0);
+        assert!(scale_patch(String::new(), 2).is_err());
+    }
+
+    /// Only the workload has the selected UID. Writing it to the template protects nothing.
+    #[test]
+    fn a_restart_pins_the_selected_uid_on_the_workload_itself() {
+        let patch = restart_patch("selected".into()).unwrap();
+        assert_eq!(patch["metadata"]["uid"], "selected");
+        let template = &patch["spec"]["template"]["metadata"];
+        assert!(template["uid"].is_null());
+        assert!(template["annotations"]["kubectl.kubernetes.io/restartedAt"].is_string());
+        assert!(restart_patch(String::new()).is_err());
+    }
 }

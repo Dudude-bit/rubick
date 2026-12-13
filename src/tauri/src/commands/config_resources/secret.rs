@@ -3,7 +3,7 @@
 //! private keys for every kind.
 
 use super::data::ConfigData;
-use crate::commands::helpers::{get_resource_info, list_in_scope};
+use crate::commands::helpers::{delete_resource, get_resource_info, list_in_scope};
 use crate::error::Result;
 use crate::resources::SecretInfo;
 use crate::state::AppState;
@@ -70,7 +70,8 @@ pub async fn get_secret_data(
 pub async fn delete_secret(
     name: String,
     namespace: Option<String>,
+    expected_uid: String,
     state: State<'_, AppState>,
 ) -> Result<()> {
-    crate::commands::helpers::delete_resource::<Secret>(name, namespace, state, None).await
+    delete_resource::<Secret>(name, namespace, state, expected_uid, None).await
 }

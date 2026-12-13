@@ -15,7 +15,8 @@ use tauri::State;
 
 use crate::commands::filters::ResourceFilters;
 use crate::commands::helpers::{
-    get_resource_info, list_in_scope, list_resource_infos, ResourceContext,
+    delete_resource, get_resource_info, list_in_scope, list_resource_infos, restart_resource,
+    scale_resource, ResourceContext,
 };
 
 /// A workload's verdict with its own pods asked, where its counts alone say
@@ -141,9 +142,10 @@ pub async fn scale_statefulset(
     name: String,
     replicas: i32,
     namespace: Option<String>,
+    expected_uid: String,
     state: State<'_, AppState>,
 ) -> Result<()> {
-    crate::commands::helpers::scale_resource::<StatefulSet>(name, replicas, namespace, state).await
+    scale_resource::<StatefulSet>(name, replicas, namespace, state, expected_uid).await
 }
 
 /// Restart a `StatefulSet` (rolling restart)
@@ -151,18 +153,20 @@ pub async fn scale_statefulset(
 pub async fn restart_statefulset(
     name: String,
     namespace: Option<String>,
+    expected_uid: String,
     state: State<'_, AppState>,
 ) -> Result<()> {
-    crate::commands::helpers::restart_resource::<StatefulSet>(name, namespace, state).await
+    restart_resource::<StatefulSet>(name, namespace, state, expected_uid).await
 }
 
 #[tauri::command]
 pub async fn delete_statefulset(
     name: String,
     namespace: Option<String>,
+    expected_uid: String,
     state: State<'_, AppState>,
 ) -> Result<()> {
-    crate::commands::helpers::delete_resource::<StatefulSet>(name, namespace, state, None).await
+    delete_resource::<StatefulSet>(name, namespace, state, expected_uid, None).await
 }
 
 // ============= DaemonSet =============
@@ -201,18 +205,20 @@ pub async fn get_daemonset(
 pub async fn restart_daemonset(
     name: String,
     namespace: Option<String>,
+    expected_uid: String,
     state: State<'_, AppState>,
 ) -> Result<()> {
-    crate::commands::helpers::restart_resource::<DaemonSet>(name, namespace, state).await
+    restart_resource::<DaemonSet>(name, namespace, state, expected_uid).await
 }
 
 #[tauri::command]
 pub async fn delete_daemonset(
     name: String,
     namespace: Option<String>,
+    expected_uid: String,
     state: State<'_, AppState>,
 ) -> Result<()> {
-    crate::commands::helpers::delete_resource::<DaemonSet>(name, namespace, state, None).await
+    delete_resource::<DaemonSet>(name, namespace, state, expected_uid, None).await
 }
 
 // ============= Job =============
@@ -250,10 +256,10 @@ pub async fn get_job(
 pub async fn delete_job(
     name: String,
     namespace: Option<String>,
+    expected_uid: String,
     state: State<'_, AppState>,
 ) -> Result<()> {
-    crate::commands::helpers::delete_resource::<Job>(name, namespace, state, Some(job_deletion()))
-        .await
+    delete_resource::<Job>(name, namespace, state, expected_uid, Some(job_deletion())).await
 }
 
 /// batch/v1 orphans a Job's pods unless told otherwise; kubectl and the
@@ -376,9 +382,10 @@ fn job_from_cronjob(cronjob: &DynamicObject, job_name: &str) -> Result<DynamicOb
 pub async fn delete_cronjob(
     name: String,
     namespace: Option<String>,
+    expected_uid: String,
     state: State<'_, AppState>,
 ) -> Result<()> {
-    crate::commands::helpers::delete_resource::<CronJob>(name, namespace, state, None).await
+    delete_resource::<CronJob>(name, namespace, state, expected_uid, None).await
 }
 
 #[cfg(test)]

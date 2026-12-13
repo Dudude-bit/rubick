@@ -20,6 +20,7 @@ use crate::resources::{
 pub struct CronJobInfo {
     pub name: String,
     pub namespace: String,
+    pub uid: String,
     pub schedule: String,
     pub suspend: bool,
     pub active: i32,
@@ -37,6 +38,7 @@ impl From<&CronJob> for CronJobInfo {
         Self {
             name: meta.name.clone().unwrap_or_default(),
             namespace: meta.namespace.clone().unwrap_or_default(),
+            uid: cj.uid().unwrap_or_default(),
             schedule: spec.map(|s| s.schedule.clone()).unwrap_or_default(),
             suspend: spec.and_then(|s| s.suspend).unwrap_or(false),
             active: status
@@ -131,6 +133,15 @@ impl From<&CronJob> for CronJobDetailInfo {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Deleting a row must not hit the next job to take its name.
+    #[test]
+    fn a_cronjob_row_carries_the_uid_of_the_job_it_names() {
+        let mut job = CronJob::default();
+        job.metadata.uid = Some("original".into());
+        let row = serde_json::to_value(CronJobInfo::from(&job)).unwrap();
+        assert_eq!(row["uid"], "original");
+    }
 
     /// The list judges a `CronJob`'s newest run by its last success against its
     /// last schedule. Fails if a row stops carrying the success, which would

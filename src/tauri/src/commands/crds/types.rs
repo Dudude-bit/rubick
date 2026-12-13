@@ -9,6 +9,7 @@ use std::collections::BTreeMap;
 #[serde(rename_all = "camelCase")]
 pub struct CrdInfo {
     pub name: String,
+    pub uid: String,
     pub group: String,
     pub kind: String,
     pub plural: String,

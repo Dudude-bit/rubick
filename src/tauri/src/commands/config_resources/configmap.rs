@@ -1,7 +1,7 @@
 //! `ConfigMap` commands — list / get / get-data / set-key / delete.
 
 use super::data::ConfigData;
-use crate::commands::helpers::{get_resource_info, list_in_scope};
+use crate::commands::helpers::{delete_resource, get_resource_info, list_in_scope};
 use crate::error::Result;
 use crate::resources::ConfigMapInfo;
 use crate::state::AppState;
@@ -95,7 +95,8 @@ pub async fn set_configmap_key(
 pub async fn delete_configmap(
     name: String,
     namespace: Option<String>,
+    expected_uid: String,
     state: State<'_, AppState>,
 ) -> Result<()> {
-    crate::commands::helpers::delete_resource::<ConfigMap>(name, namespace, state, None).await
+    delete_resource::<ConfigMap>(name, namespace, state, expected_uid, None).await
 }

@@ -5,10 +5,10 @@
 
 use std::future::Future;
 
-use kube::api::{Api, DeleteParams, DynamicObject, ListParams, Patch, PatchParams};
+use kube::api::{Api, DynamicObject, ListParams, Patch, PatchParams};
 use tauri::State;
 
-use crate::commands::helpers::{across, build_list_params, ResourceContext, Scoped};
+use crate::commands::helpers::{across, build_list_params, deletion_for, ResourceContext, Scoped};
 use crate::error::{Error, Result};
 use crate::state::AppState;
 
@@ -252,6 +252,7 @@ pub async fn delete_custom_resource(
     crd_name: String,
     name: String,
     namespace: Option<String>,
+    expected_uid: String,
     state: State<'_, AppState>,
 ) -> Result<()> {
     names(&crd_name, &name)?;
@@ -259,8 +260,9 @@ pub async fn delete_custom_resource(
         crate::validation::validate_namespace(ns)?;
     }
 
+    let params = deletion_for(expected_uid, None)?;
     on_served(&state, &crd_name, namespace, false, |api| async move {
-        api.delete(&name, &DeleteParams::default()).await
+        api.delete(&name, &params).await
     })
     .await?;
 

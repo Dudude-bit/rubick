@@ -1,7 +1,6 @@
-//! Tiny stateless helpers for building kube `ListParams` and label
-//! selector strings.
+//! Request options shared by the typed and dynamic Kubernetes clients.
 
-use kube::api::ListParams;
+use kube::api::{DeleteParams, ListParams};
 use std::collections::BTreeMap;
 
 /// Build `ListParams` from optional selectors and limit
@@ -37,4 +36,49 @@ pub fn build_label_selector(labels: &BTreeMap<String, String>) -> String {
     crate::resources::Selector::Equality(labels)
         .query_text()
         .unwrap_or_default()
+}
+
+pub(crate) fn require_uid(uid: String) -> crate::error::Result<String> {
+    if uid.trim().is_empty() {
+        return Err(crate::error::Error::InvalidInput("metadata.uid".into()));
+    }
+    Ok(uid)
+}
+
+pub(crate) fn deletion_for(
+    expected_uid: String,
+    params: Option<DeleteParams>,
+) -> crate::error::Result<DeleteParams> {
+    let mut params = params.unwrap_or_default();
+    params.preconditions.get_or_insert_default().uid = Some(require_uid(expected_uid)?);
+    Ok(params)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A pod or job can be replaced between the last watch update and Delete.
+    #[test]
+    fn deletion_names_the_selected_uid_and_preserves_the_deletion_policy() {
+        let options = DeleteParams::background().grace_period(0);
+        let params = deletion_for("original".into(), Some(options)).unwrap();
+        let body = serde_json::to_value(params).unwrap();
+        assert_eq!(body["preconditions"]["uid"], "original");
+        assert_eq!(body["gracePeriodSeconds"], 0);
+        assert_eq!(body["propagationPolicy"], "Background");
+        let default = serde_json::to_value(deletion_for("first".into(), None).unwrap()).unwrap();
+        assert_eq!(default["preconditions"]["uid"], "first");
+    }
+
+    /// Omitting the precondition when a row has no UID would allow any namesake.
+    #[test]
+    fn deletion_without_a_selected_uid_is_refused() {
+        for uid in ["", "   "] {
+            assert!(matches!(
+                deletion_for(uid.into(), None),
+                Err(crate::error::Error::InvalidInput(_))
+            ));
+        }
+    }
 }

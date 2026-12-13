@@ -1,7 +1,10 @@
 //! Deployment-specific commands
 
 use crate::commands::filters::ResourceFilters;
-use crate::commands::helpers::{list_in_scope, list_resource_infos, ResourceContext};
+use crate::commands::helpers::{
+    delete_resource, list_in_scope, list_resource_infos, restart_resource, scale_resource,
+    ResourceContext,
+};
 use crate::error::Result;
 use crate::resources::{runs_for, DeploymentInfo, Owners, PodInfo};
 use crate::state::AppState;
@@ -68,9 +71,10 @@ pub async fn get_deployment(
 pub async fn delete_deployment(
     name: String,
     namespace: Option<String>,
+    expected_uid: String,
     state: State<'_, AppState>,
 ) -> Result<()> {
-    crate::commands::helpers::delete_resource::<Deployment>(name, namespace, state, None).await
+    delete_resource::<Deployment>(name, namespace, state, expected_uid, None).await
 }
 
 /// Scale a deployment
@@ -79,9 +83,10 @@ pub async fn scale_deployment(
     name: String,
     replicas: i32,
     namespace: Option<String>,
+    expected_uid: String,
     state: State<'_, AppState>,
 ) -> Result<()> {
-    crate::commands::helpers::scale_resource::<Deployment>(name, replicas, namespace, state).await
+    scale_resource::<Deployment>(name, replicas, namespace, state, expected_uid).await
 }
 
 /// Restart a deployment (rolling restart)
@@ -89,9 +94,10 @@ pub async fn scale_deployment(
 pub async fn restart_deployment(
     name: String,
     namespace: Option<String>,
+    expected_uid: String,
     state: State<'_, AppState>,
 ) -> Result<()> {
-    crate::commands::helpers::restart_resource::<Deployment>(name, namespace, state).await
+    restart_resource::<Deployment>(name, namespace, state, expected_uid).await
 }
 
 /// Update deployment image

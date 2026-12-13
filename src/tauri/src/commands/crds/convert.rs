@@ -30,6 +30,7 @@ impl From<&CustomResourceDefinition> for CrdInfo {
 
         CrdInfo {
             name: crd.name_any(),
+            uid: crd.uid().unwrap_or_default(),
             group: spec.group.clone(),
             kind: names.kind.clone(),
             plural: names.plural.clone(),
@@ -263,8 +264,7 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    /// Its Events tab keeps an earlier definition's events off the one there
-    /// now by its uid. Fails if the detail stops carrying it.
+    /// The list acts on this definition and its Events tab filters by the same UID.
     #[test]
     fn a_definition_carries_its_uid() {
         let crd: CustomResourceDefinition = serde_json::from_value(json!({
@@ -280,6 +280,8 @@ mod tests {
         }))
         .expect("a definition this test wrote");
         assert_eq!(CrdDetailInfo::from(&crd).uid, "4afe41e6");
+        let row = serde_json::to_value(CrdInfo::from(&crd)).unwrap();
+        assert_eq!(row["uid"], "4afe41e6");
     }
 
     /// An `EndpointSlice` keeps its endpoints at the top level; without them
