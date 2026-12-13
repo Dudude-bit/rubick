@@ -223,6 +223,7 @@ export function graphSections(
             name: row.outside?.name ?? null,
             detail: [
               ...row.ways,
+              ...(row.foldedKeys?.ways ?? []),
               ...(row.missingKeys ?? []).map((missing) =>
                 t(
                   "nav",

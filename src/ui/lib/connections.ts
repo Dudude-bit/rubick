@@ -1801,8 +1801,8 @@ export interface ConnRow {
   unasked?: boolean;
   /** Keys this row reads that the subject was read and found not to hold. */
   missingKeys?: { key: string; optional: boolean; from: string }[];
-  /** How many keys of the object this row's usages name, for a summary of the missing ones. */
-  keysReferenced?: number;
+  /** Only named keys fold; mounts and other uses stay on the row. */
+  foldedKeys?: { count: number; ways: string[] };
   /** Every use says `optional: true`: missing, the pod starts without it. */
   optional?: boolean;
 }
@@ -2113,10 +2113,7 @@ function needsToRun(conns: ResourceConnections, t: T): ConnRow[] {
     .filter((edge) => sameObject(edge.from, conns.subject))
     .map((edge) => ({
       ...rowFor(needLabel(edge, t), edge.to, t),
-      ways: describeUsages(edge.relation.usages, t),
-      missingKeys: missingKeysOf(edge.relation.usages, edge.to.kind),
-      keysReferenced: edge.relation.usages.filter((use) => use.how === "env")
-        .length,
+      ...usageDetails(edge.relation.usages, edge.to.kind, t),
       optional: onlyOptional(edge.relation.usages),
       verifiable: true,
       rank: needRank(edge),
@@ -2133,20 +2130,45 @@ function usedBy(conns: ResourceConnections, t: T): ConnRow[] {
       .filter((edge) => sameObject(edge.to, conns.subject))
       .map((edge) => ({
         ...rowFor(edge.from.kind, edge.from, t),
-        ways: describeUsages(edge.relation.usages, t),
-        missingKeys: missingKeysOf(edge.relation.usages, conns.subject.kind),
+        ...usageDetails(edge.relation.usages, conns.subject.kind, t),
       }))
   );
 }
 
-/** Only a key the subject was read and found without; an unread one is not missing. */
-function missingKeysOf(usages: Usage[], from: string): ConnRow["missingKeys"] {
-  const missing = usages.flatMap((use) =>
-    use.how === "env" && use.keyPresent === false
-      ? [{ key: use.key, optional: use.optional, from }]
-      : []
-  );
-  return missing.length > 0 ? missing : undefined;
+const MANY_KEY_LINES = 6;
+
+function usageDetails(usages: Usage[], from: string, t: T) {
+  const env = usages.filter((use) => use.how === "env");
+  if (!env.length) return { ways: describeUsages(usages, t) };
+  const keys = new Map<string, boolean>();
+  const absent = new Set<string>();
+  for (const use of env) {
+    keys.set(use.key, use.optional && keys.get(use.key) !== false);
+    if (use.keyPresent === false) absent.add(use.key);
+  }
+  const missingKeys = absent.size
+    ? [...absent].map((key) => ({
+        key,
+        optional: keys.get(key) === true,
+        from,
+      }))
+    : undefined;
+  const ways = describeUsages(env, t);
+  const fold = ways.length + absent.size > MANY_KEY_LINES;
+  if (fold) {
+    return {
+      ways: describeUsages(
+        usages.filter((use) => use.how !== "env"),
+        t
+      ),
+      foldedKeys: { count: keys.size, ways },
+      missingKeys,
+    };
+  }
+  return {
+    ways: env.length === usages.length ? ways : describeUsages(usages, t),
+    missingKeys,
+  };
 }
 
 /**

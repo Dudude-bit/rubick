@@ -283,6 +283,82 @@ describe("ConnectionsPanel", () => {
     expect(mark).toHaveClass("text-err");
   });
 
+  /** The ConfigMap end of a connection said "0 keys", counting neither its users' keys nor repeated reads correctly. */
+  it("counts distinct keys at both ends and keeps required omissions visible", async () => {
+    const configMap = { ...subject, kind: "ConfigMap", name: "params" };
+    const usages = Array.from({ length: 8 }, (_, n) => ({
+      how: "env" as const,
+      container: "api",
+      name: `VAR_${n}`,
+      key: `setting.${n % 7}`,
+      keyPresent: n % 7 !== 0,
+      optional: n === 0,
+    }));
+    const edge = {
+      from: subject,
+      to: configMap,
+      relation: { verb: "uses" as const, usages },
+    };
+    for (const end of [configMap, subject]) {
+      const { unmount } = await wrap(
+        <ConnectionsPanel
+          query={query({
+            data: { ...answered({ edges: [edge] }), subject: end },
+          })}
+        />
+      );
+      expect(screen.getByText("7 keys referenced, 1 absent")).toBeVisible();
+      const line = screen.getByText("key setting.0 is not in this ConfigMap");
+      expect(line).toBeVisible();
+      expect(line).toHaveClass("text-err");
+      unmount();
+    }
+  });
+
+  /** A row of mounts folded into "0 keys referenced" and hid the paths. */
+  it("leaves mount paths visible even beside a folded list of keys", async () => {
+    const mounts = Array.from({ length: 7 }, (_, n) => ({
+      how: "mount" as const,
+      container: "app",
+      path: `/etc/cfg/${n}`,
+      readOnly: false,
+      subPath: null,
+      volume: "config",
+      projected: false,
+      optional: false,
+    }));
+    const keys = Array.from({ length: 7 }, (_, n) => ({
+      how: "env" as const,
+      container: "app",
+      name: `VAR_${n}`,
+      key: `setting.${n}`,
+      keyPresent: true,
+      optional: false,
+    }));
+    for (const extra of [[], keys]) {
+      const { unmount } = await wrap(
+        <ConnectionsPanel
+          query={query({
+            data: answered({
+              edges: [
+                {
+                  from: subject,
+                  to: { ...subject, kind: "ConfigMap", name: "params" },
+                  relation: { verb: "uses", usages: [...mounts, ...extra] },
+                },
+              ],
+            }),
+          })}
+        />
+      );
+      expect(screen.getByText(/mounted at \/etc\/cfg\/6/)).toBeVisible();
+      if (extra.length)
+        expect(screen.getByText("7 keys referenced")).toBeVisible();
+      else expect(screen.queryByText(/keys referenced/)).toBeNull();
+      unmount();
+    }
+  });
+
   /**
    * argocd-cmd-params-cm drew thirty env lines by default, every key present.
    * Fails if a reference to many keys stops folding into one line that counts

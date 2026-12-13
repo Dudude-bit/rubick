@@ -377,6 +377,41 @@ describe("what the graph says about objects it could not check", () => {
     expect(byName("unread")).toMatchObject({ existence: "nav.notChecked" });
   });
 
+  /** A shared file has no disclosure to open. It must include even the keys folded on screen. */
+  it("includes every folded key in the connection detail", () => {
+    const deployment = object("Deployment", "web");
+    const usages = Array.from({ length: 7 }, (_, n) => ({
+      how: "env" as const,
+      container: "api",
+      name: `VAR_${n}`,
+      key: `setting.${n}`,
+      keyPresent: true,
+      optional: false,
+    }));
+    const { sections } = graphSections(
+      read({
+        subject: deployment,
+        edges: [
+          {
+            from: deployment,
+            to: object("ConfigMap", "params"),
+            relation: { verb: "uses", usages },
+          },
+        ],
+      }),
+      t,
+      false
+    );
+    const { body } = sections.find((section) => section.id === "connections")!;
+    const row =
+      body.type === "connections"
+        ? body.groups
+            .flatMap((group) => group.rows)
+            .find((item) => item.ref?.kind === "ConfigMap")
+        : null;
+    for (const usage of usages) expect(row?.detail).toContain(usage.key);
+  });
+
   /**
    * The Connections tab says a missing object the pod may start without is
    * optional, in the warning tone. Fails if the file tags it red as broken,

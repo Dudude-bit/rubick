@@ -123,17 +123,11 @@ function Chevron() {
   );
 }
 
-const MANY_MISSING = 4;
-const MANY_KEYS = 6;
-
-const keysFolded = (row: ConnRow) =>
-  Math.max(
-    row.keysReferenced ?? 0,
-    row.ways.length + (row.missingKeys?.length ?? 0)
-  ) > MANY_KEYS;
-
-function missingLines(row: ConnRow, t: ReturnType<typeof useT>) {
-  return (row.missingKeys ?? []).map((key) => (
+function missingLines(
+  keys: ConnRow["missingKeys"],
+  t: ReturnType<typeof useT>
+) {
+  return (keys ?? []).map((key) => (
     <p
       key={key.key}
       className={cn(
@@ -150,51 +144,32 @@ function missingLines(row: ConnRow, t: ReturnType<typeof useT>) {
   ));
 }
 
-function MissingKeys({ row }: { row: ConnRow }) {
-  const t = useT();
-  const missing = row.missingKeys ?? [];
-  const lines = missingLines(row, t);
-  if (missing.length < MANY_MISSING || !missing.every((key) => key.optional))
-    return <>{lines}</>;
-  return (
-    <details className="group text-caption text-fg-fnt">
-      <summary className="flex cursor-pointer select-none list-none items-center gap-1 rounded py-0.5 hover:text-fg-mut [&::-webkit-details-marker]:hidden">
-        <Chevron />
-        {t("nav", "keysSummaryOptional", {
-          n: row.keysReferenced ?? missing.length,
-          absent: missing.length,
-        })}
-      </summary>
-      {lines}
-    </details>
-  );
-}
-
 /** A reference to many keys is one line with a disclosure; absent keys that are required stay outside it. */
-function KeysFolded({ row }: { row: ConnRow }) {
+function KeyDetails({ row }: { row: ConnRow }) {
   const t = useT();
   const missing = row.missingKeys ?? [];
+  if (!row.foldedKeys) return <>{missingLines(missing, t)}</>;
   const required = missing.filter((key) => !key.optional);
   return (
     <>
       <details className="group text-caption text-fg-fnt">
         <summary className="flex cursor-pointer select-none list-none items-center gap-1 rounded py-0.5 hover:text-fg-mut [&::-webkit-details-marker]:hidden">
           <Chevron />
-          {t("count", "keysReferenced", { n: row.keysReferenced ?? 0 })}
+          {t("count", "keysReferenced", { n: row.foldedKeys.count })}
           {missing.length > 0 &&
             `, ${t("count", "keysReferencedAbsent", { absent: missing.length })}`}
         </summary>
-        {row.ways.map((way) => (
+        {row.foldedKeys.ways.map((way) => (
           <p key={way} className="text-caption text-fg-fnt">
             {way}
           </p>
         ))}
         {missingLines(
-          { ...row, missingKeys: missing.filter((key) => key.optional) },
+          missing.filter((key) => key.optional),
           t
         )}
       </details>
-      {missingLines({ ...row, missingKeys: required }, t)}
+      {missingLines(required, t)}
     </>
   );
 }
@@ -249,19 +224,13 @@ function Row({ row }: { row: ConnRow }) {
             {row.refused}
           </p>
         )}
-        {keysFolded(row) && !inline ? (
-          <KeysFolded row={row} />
-        ) : (
-          <>
-            {!inline &&
-              row.ways.map((way) => (
-                <p key={way} className="text-caption text-fg-fnt">
-                  {way}
-                </p>
-              ))}
-            <MissingKeys row={row} />
-          </>
-        )}
+        {!inline &&
+          row.ways.map((way) => (
+            <p key={way} className="text-caption text-fg-fnt">
+              {way}
+            </p>
+          ))}
+        <KeyDetails row={row} />
       </div>
     </div>
   );
