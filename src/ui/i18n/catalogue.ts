@@ -8305,7 +8305,14 @@ export const en = {
     stillSearchingFor: "Still reading names for “{query}”…",
     nothingToOpenYet: "Nothing to open yet: the names are still being read.",
     opensWhenRead:
-      "Enter is kept: it opens the first match as soon as one is read.",
+      "Enter is kept. The first matching object will open when the search finishes.",
+    incompleteInline: "incomplete search",
+    searchIncomplete:
+      "Only part of the search for “{query}” was completed. Unchecked objects may match.",
+    searchTimedOut:
+      "The search for “{query}” timed out while reading some kinds. Try again.",
+    noOpenableMatches:
+      "Matches for “{query}” were found, but they cannot be opened here.",
     nothingSearchedNoCluster:
       "Nothing has been searched: no cluster here is connected yet.",
     nothingSearchedAnywhere:
@@ -9851,6 +9858,10 @@ export const en = {
     kindsSearchedOfServed: {
       one: "Names searched in {searched} of {n} kind served",
       other: "Names searched in {searched} of {n} kinds served",
+    },
+    kindsTimedOut: {
+      one: "{n} kind timed out",
+      other: "{n} kinds timed out",
     },
     kindsStillLoading: {
       one: "{n} kind still loading",

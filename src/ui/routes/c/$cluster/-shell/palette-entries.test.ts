@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
-import { beforeAll, describe, expect, it } from "vite-plus/test";
+import rankCorpus from "../../../../../contracts/search-rank-conformance.json";
+import { beforeAll, describe, expect, it, vi } from "vite-plus/test";
 import { createMemoryHistory, createRouter } from "@tanstack/react-router";
 import { QueryClient } from "@tanstack/react-query";
 
@@ -15,6 +16,7 @@ import {
   buildActionEntries,
   buildPaletteEntries,
   hitKey,
+  hitTier,
   isSelectable,
   ROWS_PER_CLUSTER,
   type Entry,
@@ -80,6 +82,7 @@ function cluster(
 function pods(context: string, n: number): SearchHit[] {
   return Array.from({ length: n }, (_, i) => ({
     context,
+    uid: `pod-${i}`,
     kind: "Pod",
     group: "",
     plural: "pods",
@@ -133,12 +136,54 @@ describe("the palette's order between a kind and an object", () => {
   ];
   const hit = (name: string, kindName = "Deployment"): SearchHit => ({
     context: "k3d-dev",
+    uid: name,
     kind: kindName,
     group: kindName === "Deployment" ? "apps" : "",
     plural: kindName === "Deployment" ? "deployments" : "services",
     name,
     namespace: "default",
   });
+  /** The cluster and the window must both keep exact hits above the search cap. */
+  it.each(rankCorpus.cases)(
+    "ranks $name in $namespace for $query as $rank",
+    ({ query, name, namespace, rank }) => {
+      expect(hitTier({ ...hit(name), namespace }, query)).toBe(rank);
+    }
+  );
+
+  /** Enter lands on the first selectable row, which includes navigation links. */
+  it.each(["api", "serv"])(
+    "puts the exact %s object above navigation shortcuts",
+    (text) => {
+      const entries = buildPaletteEntries(
+        state({
+          text,
+          kinds,
+          shownClusters: [cluster("k3d-dev")],
+          hitsByContext: byContext([hit(text, "Service")]),
+        })
+      );
+      expect(entries.some((e) => e.kind === "link")).toBe(true);
+      expect(entries.find(isSelectable)).toMatchObject({
+        kind: "hit",
+        hit: { name: text },
+      });
+    }
+  );
+
+  /** Discovery names are data, even when they name a property of Object.prototype. */
+  it("accepts a kind named constructor from discovery", () => {
+    const entries = buildPaletteEntries(
+      state({
+        text: "constructor",
+        kinds: [kind("constructor", "example.io", "constructors")],
+      })
+    );
+    expect(entries.find((e) => e.kind === "kind")).toMatchObject({
+      entry: { kind: "constructor" },
+    });
+  });
+
   const order = (text: string, hits: SearchHit[]) =>
     buildPaletteEntries(
       state({
@@ -402,6 +447,7 @@ describe("the palette's resource rows", () => {
   it("ranks the matches that only the namespace made after the name matches, under a caption", () => {
     const hit = (name: string, namespace: string): SearchHit => ({
       context: "k3d-dev",
+      uid: name,
       kind: "Pod",
       group: "",
       plural: "pods",
@@ -482,6 +528,7 @@ describe("the palette's resource rows", () => {
       { length: ROWS_PER_CLUSTER },
       (_, i) => ({
         context: "k3d-dev",
+        uid: `widget-${i}`,
         kind: "Pod",
         group: "",
         plural: "pods",
@@ -566,6 +613,7 @@ describe("the palette's resource rows", () => {
         hitsByContext: byContext([
           {
             context: "k3d-dev",
+            uid: "pod-0",
             kind: "Pod",
             group: "",
             plural: "pods",
@@ -574,6 +622,7 @@ describe("the palette's resource rows", () => {
           },
           {
             context: "k3d-dev",
+            uid: "ns",
             kind: "Namespace",
             group: "",
             plural: "namespaces",
@@ -582,6 +631,7 @@ describe("the palette's resource rows", () => {
           },
           {
             context: "k3d-dev",
+            uid: "sa",
             kind: "ServiceAccount",
             group: "",
             plural: "serviceaccounts",
@@ -590,6 +640,7 @@ describe("the palette's resource rows", () => {
           },
           {
             context: "k3d-dev",
+            uid: "lease",
             kind: "Lease",
             group: "coordination.k8s.io",
             plural: "leases",
@@ -789,6 +840,52 @@ describe("the palette's resource rows", () => {
     );
   });
 
+  /** Truncated pages cannot rule out a matching object on the next page. */
+  it("reports an incomplete search when the first page had no matches", () => {
+    const entries = buildPaletteEntries(
+      state({
+        text: "api",
+        shownClusters: [
+          { ...cluster("k3d-dev"), searched: [read("Pod")], truncated: true },
+        ],
+      })
+    );
+    expect(hintTone(entries)).toBe("unread");
+    expect(hintText(entries)).toContain("Only part");
+  });
+
+  /** Omitting an unaddressable hit must leave evidence that a match was found. */
+  it("explains why none of the matches can be opened", () => {
+    const entries = buildPaletteEntries(
+      state({
+        text: "api",
+        shownClusters: [
+          { ...cluster("k3d-dev"), searched: [read("Pod")], matched: 1 },
+        ],
+        hitsByContext: byContext([
+          { ...pods("k3d-dev", 1)[0], namespace: null },
+        ]),
+      })
+    );
+    expect(hintTone(entries)).toBe("unread");
+    expect(hintText(entries)).toContain("cannot be opened");
+  });
+
+  /** After Done there is no next result to wait for, only another search. */
+  it("offers a retry for a kind that never finished loading", () => {
+    const entries = buildPaletteEntries(
+      state({
+        text: "api",
+        shownClusters: [{ ...cluster("k3d-dev"), loading: [read("Widget")] }],
+      })
+    );
+    expect(hintTone(entries)).toBe("unread");
+    expect(hintText(entries)).toContain("timed out");
+    expect(
+      entries.find((e) => e.kind === "group" && isSelectable(e))
+    ).toMatchObject({ kind: "group", action: "retry" });
+  });
+
   /**
    * One cluster still reading has said nothing yet; "0 of 1 clusters have
    * answered" was the only sentence it had, and a kind still loading is
@@ -806,7 +903,7 @@ describe("the palette's resource rows", () => {
         text: "api",
         shownClusters: [
           {
-            ...cluster("k3d-dev"),
+            ...cluster("k3d-dev", "searching"),
             searched: [read("Pod")],
             loading: [read("Widget", "demo.example.com")],
           },
@@ -1677,6 +1774,7 @@ describe("the order the palette draws hits in", () => {
   const hit = (kind: string, name: string, namespace: string | null) => ({
     hit: {
       context: "acme",
+      uid: name,
       kind,
       group: "",
       plural: `${kind.toLowerCase()}s`,
@@ -1740,15 +1838,33 @@ describe("the order the palette draws hits in", () => {
     }
   });
 
+  /** If the namespace answers both words, the object still has an exact name. */
+  it.each(["lab api", "api lab"])(
+    "keeps an exact name above prefixes and namespace-only hits for %s",
+    (needle) => {
+      const found = [
+        hit("Pod", "api-7", "lab"),
+        hit("Pod", "worker", "lab-api"),
+        hit("Service", "api", "lab-api"),
+      ];
+      expect(orderHits(found, needle).map(({ hit }) => hit.name)).toEqual([
+        "api",
+        "api-7",
+        "worker",
+      ]);
+    }
+  );
+
   /** Fails if a hit found through its namespace alone claims to be named by the query. */
   it("says a hit matched by namespace only when no word of the query is in its name", () => {
     const own = (name: string): SearchHit => ({
       context: "k3d-dev",
+      uid: name,
       kind: "Pod",
       group: "",
       plural: "pods",
       name,
-      namespace: "lab",
+      namespace: "lab-api",
     });
     const entries = buildPaletteEntries(
       state({
@@ -1828,6 +1944,58 @@ describe("the kinds a search could not read", () => {
       namespaces: [],
       message: reason,
     }) as unknown as ClusterSearchState["unreadable"][number];
+
+  /** Two failed namespaces are one partly read kind, with two distinct causes. */
+  it.each([false, true])(
+    "counts mixed failures once in either order (reverse %s)",
+    (reverse) => {
+      const refused = {
+        ...unread("deployments", "forbidden"),
+        namespaces: ["lab"],
+      };
+      const failed = {
+        ...unread("deployments", "other"),
+        namespaces: ["prod"],
+        message: "503",
+      };
+      const own = {
+        ...cluster("k3d-dev"),
+        searched: [read("Deployment", "apps")],
+        unreadable: reverse ? [failed, refused] : [refused, failed],
+      };
+      expect(unreadParts(own)).toEqual([
+        { partly: true, refused: false, kinds: [failed] },
+      ]);
+      const entries = buildPaletteEntries(
+        state({ text: "api", shownClusters: [own] })
+      );
+      expect(entries.find((e) => e.kind === "group")).toMatchObject({
+        unreadHover: "Refused in lab: deployments\ndeployments in prod: 503",
+      });
+    }
+  );
+
+  /** A large group of CRDs shares one prepared hover text between header and coverage. */
+  it("prepares the unread tooltip once for a hundred different kinds", () => {
+    const unreadable = Array.from({ length: 100 }, (_, i) =>
+      unread("kind-" + i, "forbidden")
+    );
+    const translateOnce = vi.fn(t);
+    const entries = buildPaletteEntries(
+      state({
+        text: "api",
+        shownClusters: [{ ...cluster("k3d-dev"), unreadable }],
+        t: translateOnce as T,
+      })
+    );
+    expect(
+      translateOnce.mock.calls.filter(([, key]) => key === "kindsRefusedHover")
+    ).toHaveLength(1);
+    for (const kind of ["group", "coverage"])
+      expect(entries.find((e) => e.kind === kind)).toMatchObject({
+        unreadHover: expect.stringContaining("kind-99"),
+      });
+  });
 
   /** Fails if a 500 is counted with the refusals, and so worded as "refused" beside a lock. */
   it("keeps a refused kind apart from one that failed", () => {

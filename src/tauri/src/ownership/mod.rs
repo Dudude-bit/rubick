@@ -583,11 +583,11 @@ impl ClusterIndex {
     /// # Errors
     ///
     /// The kind is not live here: still listing, refused, stale or unwatched.
-    pub fn names(
+    pub(crate) fn names(
         &self,
         kind: &KindKey,
         namespace: Option<&str>,
-    ) -> std::result::Result<Vec<(String, Option<String>)>, Reading> {
+    ) -> std::result::Result<Vec<ObjectName>, Reading> {
         let slots = self.slots_now();
         let whole = SlotKey {
             kind: kind.clone(),
@@ -609,10 +609,17 @@ impl ClusterIndex {
         let graph = self.graph.read();
         Ok(graph
             .of_kind(kind)
-            .iter()
-            .filter_map(|uid| graph.node(uid))
-            .filter(|node| namespace.is_none() || node.namespace.as_deref() == namespace)
-            .map(|node| (node.name.clone(), node.namespace.clone()))
+            .into_iter()
+            .filter_map(|uid| {
+                let node = graph.node(&uid)?;
+                (namespace.is_none() || node.namespace.as_deref() == namespace).then(|| {
+                    ObjectName {
+                        uid,
+                        name: node.name.clone(),
+                        namespace: node.namespace.clone(),
+                    }
+                })
+            })
             .collect())
     }
 
@@ -883,6 +890,13 @@ impl Held {
                 .map(|owner| owner.uid.clone()),
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ObjectName {
+    pub uid: String,
+    pub name: String,
+    pub namespace: Option<String>,
 }
 
 /// What other readers of the index ask of it, without changing it.
@@ -1809,7 +1823,11 @@ mod tests {
         }
         assert_eq!(
             index.names(&widgets, None),
-            Ok(vec![("one".to_string(), None)])
+            Ok(vec![ObjectName {
+                name: "one".to_string(),
+                namespace: None,
+                uid: "w1".to_string()
+            }])
         );
         assert!(!named(&index));
         state.ownership.forget_all();
@@ -1873,7 +1891,11 @@ mod tests {
         }
         assert_eq!(
             index.names(&widgets, None),
-            Ok(vec![("one".to_string(), None)])
+            Ok(vec![ObjectName {
+                name: "one".to_string(),
+                namespace: None,
+                uid: "w1".to_string()
+            }])
         );
         assert_eq!(reading(&index), None);
         state.ownership.forget_all();
@@ -2027,7 +2049,11 @@ mod tests {
         }
         assert_eq!(
             index.names(&gauges, None),
-            Ok(vec![("one".to_string(), None)])
+            Ok(vec![ObjectName {
+                name: "one".to_string(),
+                namespace: None,
+                uid: "g1".to_string()
+            }])
         );
         assert!(!unread(&index));
         state.ownership.forget_all();

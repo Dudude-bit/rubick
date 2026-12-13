@@ -62,6 +62,7 @@ import type { ActionsRunner } from "./PaletteActionsHost";
 import { ResourceRef } from "@/components/object/ResourceRef";
 import {
   useResourceSearch,
+  useSearchClientKey,
   type ClusterSearchState,
   type SearchHit,
 } from "./useResourceSearch";
@@ -72,18 +73,18 @@ import { hrefOf, type AppLink } from "@/lib/links";
 import { cn } from "@/lib/utils";
 import { useClusterIdentityStore } from "@/stores/clusterIdentityStore";
 import { useNamespaceScope } from "@/hooks/useNamespaceScope";
+import { isComposing, navigationKey } from "@/lib/keyboard";
 import { useClusterStore } from "@/stores/clusterStore";
 import { useScopeTabStore } from "@/stores/scopeTabStore";
 import { SETTINGS_SHORTCUT, useSettingsStore } from "@/stores/settingsStore";
 import type { RecentItem } from "@/generated/types";
-import { useT, type T } from "@/i18n/useT";
+import { useT } from "@/i18n/useT";
 import { catalogQuery } from "../-object/served";
 import {
   buildActionEntries,
   buildPaletteEntries,
   english,
   hasAnswered,
-  byKindName,
   crdOfHit,
   hitKey,
   isCold,
@@ -137,14 +138,14 @@ interface Wake {
   attempt: number;
 }
 
-const WIDENS_SEARCH = new Set<Entry["kind"]>([
-  "search-more",
-  "search-all-namespaces",
-  "group",
-  "more",
-]);
-
 export function CommandPalette() {
+  const tab = useScopeTabStore((s) => s.activeId);
+  const client = useSearchClientKey();
+  // An action dialog and a pending Enter both belong to the original tab and client.
+  return <PaletteSession key={JSON.stringify([tab, client])} />;
+}
+
+function PaletteSession() {
   const t = useT();
   const [open, setOpen] = useState(false);
   const [text, setText] = useState("");
@@ -153,15 +154,17 @@ export function CommandPalette() {
   const [wake, setWake] = useState<Wake | null>(null);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [enterTried, setEnterTried] = useState(false);
-  const [queuedEnter, setQueuedEnter] = useState<{ newTab: boolean } | null>(
-    null
-  );
+  const [queuedEnter, setQueuedEnter] = useState<{
+    key: string;
+    newTab: boolean;
+  } | null>(null);
   const [recentItems, setRecentItems] = useState<RecentItem[]>([]);
   const [opening, setOpening] = useState("");
   const [everything, setEverything] = useState(false);
   const [allNamespaces, setAllNamespaces] = useState(false);
   const [actionsOf, setActionsOf] = useState<ActionsOf | null>(null);
   const [actionText, setActionText] = useState("");
+  const [alert, setAlert] = useState<AlertReading | null>(null);
   // The object an action ran on stays mounted after the palette closes, so
   // the dialog it opened outlives the palette.
   const [pinned, setPinned] = useState<ActionTarget | null>(null);
@@ -231,7 +234,13 @@ export function CommandPalette() {
 
   const requestContexts = wake ? wake.searched : scopeContexts;
 
-  const { hits, clusters, isSearching, error } = useResourceSearch({
+  const {
+    key: searchKey,
+    hits,
+    clusters,
+    isSearching,
+    error,
+  } = useResourceSearch({
     query,
     contexts: requestContexts,
     // Another cluster's namespaces are not this one's, so a scoped search
@@ -242,7 +251,7 @@ export function CommandPalette() {
     // A retry is a question asked again, so it lists again too.
     session: `${opening}:${wake?.attempt ?? 0}`,
     everything: everything && !scoped,
-    enabled: open && bang === null && (scoped || isConnected),
+    enabled: open && !alert && bang === null && (scoped || isConnected),
   });
 
   const pageActions = useMemo(
@@ -386,9 +395,16 @@ export function CommandPalette() {
   // Selection follows the row, not its position: groups arrive as each
   // cluster answers, and an index would slide the highlight onto whatever
   // the slowest cluster pushed into that slot.
+  const [first, next] = selectable;
+  const initial =
+    first?.kind === "group" &&
+    first.cluster.status === "done" &&
+    next?.kind === "hit"
+      ? next
+      : first;
   const activeId =
     selectable.find((entry) => entry.id === selectedId)?.id ??
-    selectable[0]?.id ??
+    initial?.id ??
     null;
   const settling = text !== deferredText;
 
@@ -403,6 +419,7 @@ export function CommandPalette() {
 
   const showActions = useCallback(
     (target: ActionTarget, from: string | null) => {
+      setQueuedEnter(null);
       setActionsOf({ target, selected: from });
       setActionText("");
       setSelectedId(null);
@@ -418,15 +435,6 @@ export function CommandPalette() {
     inputRef.current?.focus();
   }, [actionsOf]);
 
-  /**
-   * An alert somebody pasted, instead of a search.
-   *
-   * It has to be caught on paste rather than read out of the field: an
-   * `input` drops the newlines on the way in, and the newlines are the whole
-   * grammar. Nothing is opened by arriving here, and `esc` puts the search
-   * back.
-   */
-  const [alert, setAlert] = useState<AlertReading | null>(null);
   const arriveFromAlert = useAlertArrivalStore((s) => s.arrive);
   const openFromAlert = useCallback(
     (target: AlertTarget) => {
@@ -559,6 +567,7 @@ export function CommandPalette() {
 
   const activate = useCallback(
     (entry: Entry, newTab: boolean) => {
+      setQueuedEnter(null);
       // Once here rather than in each arm that moves the reader: Settings is
       // an opaque layer over the window, and this listener is on `window`,
       // which a Radix modal does not stop. Anything that moves the reader has
@@ -692,6 +701,7 @@ export function CommandPalette() {
 
   const move = useCallback(
     (delta: number) => {
+      setQueuedEnter(null);
       if (selectable.length === 0) return;
       const at = selectable.findIndex((entry) => entry.id === activeId);
       const next = Math.min(
@@ -705,25 +715,31 @@ export function CommandPalette() {
 
   const handleKeyDown = useCallback(
     (event: React.KeyboardEvent<HTMLInputElement>) => {
+      const key = navigationKey(event.nativeEvent);
+      if (
+        !key ||
+        (key === "Tab" && (event.ctrlKey || event.metaKey || event.altKey))
+      )
+        return;
       const entry = selectable.find((item) => item.id === activeId);
 
       if (actionsOf) {
         if (
-          (event.key === "Tab" && event.shiftKey) ||
-          (event.key === "Backspace" && actionText === "")
+          (key === "Tab" && event.shiftKey) ||
+          (key === "Backspace" && actionText === "")
         ) {
           event.preventDefault();
           backToSearch();
           return;
         }
-        if (event.key === "Tab") {
+        if (key === "Tab") {
           event.preventDefault();
           return;
         }
       } else if (
         !bang &&
-        ((event.key === "Tab" && !event.shiftKey) ||
-          (event.key === "ArrowRight" && caretAtEnd(event.currentTarget)))
+        ((key === "Tab" && !event.shiftKey) ||
+          (key === "ArrowRight" && caretAtEnd(event.currentTarget)))
       ) {
         const target = actionTargetOf(entry);
         if (target && entry) {
@@ -733,32 +749,38 @@ export function CommandPalette() {
         }
       }
 
-      if (event.key === "ArrowDown") {
+      if (key === "ArrowDown") {
         event.preventDefault();
         move(1);
         return;
       }
-      if (event.key === "ArrowUp") {
+      if (key === "ArrowUp") {
         event.preventDefault();
         move(-1);
         return;
       }
       // Tab writes the whole cluster name into the field, so the next
       // keystroke narrows from a name that is certainly real.
-      if (event.key === "Tab" && bang) {
+      if (key === "Tab" && bang) {
         event.preventDefault();
         if (entry?.kind === "cluster") setText(`!${entry.context}`);
         else if (entry?.kind === "all-clusters") setText("!*");
         return;
       }
-      if (event.key === "Enter") {
+      if (key === "Enter") {
         event.preventDefault();
         const newTab = event.metaKey || event.ctrlKey;
-        const waiting = !actionsOf && (settling || isSearching);
-        if (entry && !settling) {
+        const provisional =
+          entry?.kind === "hit" && selectedId !== entry.id && isSearching;
+        if (entry && !settling && !provisional) {
           activate(entry, newTab);
-        } else if (waiting) {
-          setQueuedEnter({ newTab });
+        } else if (
+          !actionsOf &&
+          !bang &&
+          searchKey &&
+          (settling || isSearching)
+        ) {
+          setQueuedEnter({ key: searchKey, newTab });
         } else {
           setEnterTried(true);
         }
@@ -766,7 +788,7 @@ export function CommandPalette() {
       }
       // The chip is a token in the field, and every token field in the app
       // gives it back to backspace at an empty caret.
-      if (event.key === "Backspace" && text === "" && scoped && !actionsOf) {
+      if (key === "Backspace" && text === "" && scoped && !actionsOf) {
         event.preventDefault();
         setScope({ kind: "current" });
         setWake(null);
@@ -783,6 +805,8 @@ export function CommandPalette() {
       isSearching,
       move,
       scoped,
+      searchKey,
+      selectedId,
       selectable,
       settling,
       showActions,
@@ -790,22 +814,28 @@ export function CommandPalette() {
     ]
   );
 
-  const queuedEntry =
-    queuedEnter && !settling
-      ? selectable.find((entry) => !WIDENS_SEARCH.has(entry.kind))
-      : undefined;
+  const enterQueued =
+    !!queuedEnter &&
+    queuedEnter.key === searchKey &&
+    open &&
+    !alert &&
+    !actionsOf &&
+    !bang;
   /* oxlint-disable react-hooks/set-state-in-effect */
   useEffect(() => {
-    if (!queuedEnter || !queuedEntry) return;
+    if (!queuedEnter || (enterQueued && (settling || isSearching))) return;
     setQueuedEnter(null);
-    activate(queuedEntry, queuedEnter.newTab);
-  }, [queuedEnter, queuedEntry, activate]);
+    if (!enterQueued) return;
+    const hit = selectable.find((entry) => entry.kind === "hit");
+    if (hit) activate(hit, queuedEnter.newTab);
+  }, [queuedEnter, enterQueued, settling, isSearching, selectable, activate]);
   /* oxlint-enable react-hooks/set-state-in-effect */
 
   // ----- lifecycle -----
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || isComposing(event)) return;
       if ((event.metaKey || event.ctrlKey) && event.key === "k") {
         event.preventDefault();
         setOpen((previous) => !previous);
@@ -884,6 +914,10 @@ export function CommandPalette() {
         <DialogContent
           className="top-[14vh] z-60 max-h-[calc(100vh-14vh-1rem)] max-w-[620px] translate-y-0 gap-0 overflow-hidden p-0"
           onEscapeKeyDown={(event) => {
+            if (isComposing(event)) {
+              event.preventDefault();
+              return;
+            }
             if (!actionsOf) return;
             // Out of one object's actions, back to the search it came from.
             event.preventDefault();
@@ -953,11 +987,12 @@ export function CommandPalette() {
                 // The field would swallow the newlines, and the newlines are
                 // the grammar this is read by.
                 event.preventDefault();
+                setQueuedEnter(null);
                 setAlert(parseAlert(pasted));
               }}
               onKeyDown={(event) => {
                 if (alert !== null) {
-                  if (event.key === "Escape") {
+                  if (navigationKey(event.nativeEvent) === "Escape") {
                     event.preventDefault();
                     event.stopPropagation();
                     setAlert(null);
@@ -990,6 +1025,13 @@ export function CommandPalette() {
               aria-label={t("action", "results")}
               className="max-h-[380px] overflow-y-auto p-1 scrollbar-lane"
             >
+              {enterQueued &&
+                isSearching &&
+                entries.some((entry) => entry.kind === "hit") && (
+                  <p role="status" className="px-2 py-1.5 text-xs text-fg-mut">
+                    {t("empty", "opensWhenRead")}
+                  </p>
+                )}
               {entries.map((entry) => (
                 <EntryRow
                   key={entry.id}
@@ -999,7 +1041,7 @@ export function CommandPalette() {
                   selected={entry.id === activeId}
                   actionable={actionable && entry.id === activeId}
                   enterTried={enterTried}
-                  enterQueued={queuedEnter !== null}
+                  enterQueued={enterQueued}
                   onHover={(event) => {
                     // A row that slid under a resting pointer, as results
                     // arrive, is not one the reader pointed at.
@@ -1007,7 +1049,10 @@ export function CommandPalette() {
                     const moved =
                       pointer.current !== null && pointer.current !== at;
                     pointer.current = at;
-                    if (moved && isSelectable(entry)) setSelectedId(entry.id);
+                    if (moved && isSelectable(entry)) {
+                      setQueuedEnter(null);
+                      setSelectedId(entry.id);
+                    }
                   }}
                   onPick={(event) =>
                     activate(
@@ -1578,7 +1623,7 @@ function Coverage({ entry }: { entry: Extract<Entry, { kind: "coverage" }> }) {
               "flex items-center gap-1",
               partly ? "text-fg-fnt" : "text-warn"
             )}
-            title={unreadHover(cluster, t)}
+            title={entry.unreadHover}
           >
             <Mark className="h-3 w-3 flex-none" aria-hidden />
             {t("count", unreadKey(refused, partly, true), { n })}
@@ -1593,11 +1638,22 @@ function Coverage({ entry }: { entry: Extract<Entry, { kind: "coverage" }> }) {
       )}
       {cluster.loading.length > 0 && (
         <span
-          className="flex items-center gap-1 text-info"
+          className={cn(
+            "flex items-center gap-1",
+            cluster.status === "done" ? "text-warn" : "text-info"
+          )}
           title={kindNames(cluster.loading)}
         >
-          <span className="h-1.5 w-1.5 flex-none animate-pulse-subtle rounded-full bg-info" />
-          {t("count", "kindsStillLoading", { n: cluster.loading.length })}
+          {cluster.status === "done" ? (
+            <TriangleAlert className="h-3 w-3 flex-none" aria-hidden />
+          ) : (
+            <span className="h-1.5 w-1.5 flex-none animate-pulse-subtle rounded-full bg-info" />
+          )}
+          {t(
+            "count",
+            cluster.status === "done" ? "kindsTimedOut" : "kindsStillLoading",
+            { n: cluster.loading.length }
+          )}
         </span>
       )}
       {notSearched === null ? (
@@ -1645,40 +1701,6 @@ function unreadKey(refused: boolean, partly: boolean, ofSearched = false) {
   return partly ? "kindsUnreadSomewhere" : "kindsUnreadWherever";
 }
 
-/** Every refused kind on one line, and any other failure with its own words. */
-function unreadHover(cluster: ClusterSearchState, t: T): string {
-  const unreadable = byKindName(cluster.unreadable);
-  const labels = new Map(
-    unreadable.map((unread, at) => [unread, kindLabels(unreadable)[at]])
-  );
-  const refused = unreadable.filter((unread) => unread.reason === "forbidden");
-  const failed = unreadable.filter((unread) => unread.reason !== "forbidden");
-  const where = new Map<string, string[]>();
-  for (const unread of refused) {
-    const key = unread.namespaces.join(", ");
-    where.set(key, [...(where.get(key) ?? []), labels.get(unread)!]);
-  }
-  return [
-    ...[...where].map(([namespaces, kinds]) =>
-      namespaces === ""
-        ? t("cluster", "kindsRefusedHover", { kinds: kinds.join(", ") })
-        : t("cluster", "kindsRefusedInHover", {
-            namespaces,
-            kinds: kinds.join(", "),
-          })
-    ),
-    ...failed.map((unread) =>
-      unread.namespaces.length === 0
-        ? `${labels.get(unread)}: ${unread.message}`
-        : t("cluster", "kindFailedInHover", {
-            kind: labels.get(unread)!,
-            namespaces: unread.namespaces.join(", "),
-            message: unread.message,
-          })
-    ),
-  ].join("\n");
-}
-
 /**
  * One cluster's own line: which cluster, and what it has said so far.
  *
@@ -1701,7 +1723,7 @@ function ClusterGroup({
   onPick: (event: ReactMouseEvent) => void;
 }) {
   const t = useT();
-  const { cluster, action } = entry;
+  const { cluster, action, partial } = entry;
   const working =
     cluster.status === "searching" || cluster.status === "connecting";
 
@@ -1734,10 +1756,11 @@ function ClusterGroup({
   } else {
     state =
       cluster.matched === 0
-        ? t("empty", "noMatchesInline")
+        ? t("empty", partial ? "incompleteInline" : "noMatchesInline")
         : t("count", "matchCount", { n: cluster.matched });
-    if (cluster.truncated)
+    if (cluster.truncated && cluster.matched > 0)
       state = t("count", "matchesCapped", { n: cluster.matched });
+    if (partial) tone = "text-warn";
     if (cluster.unreadable.length > 0) {
       // The one place the palette names what it could not read: cut to the
       // row, whole on hover. Refusals share one line: forty 403 sentences
@@ -1746,7 +1769,7 @@ function ClusterGroup({
       // and refused in another is not one the cluster refused outright.
       const groups = unreadParts(cluster);
       state = (
-        <span className="min-w-0 truncate" title={unreadHover(cluster, t)}>
+        <span className="min-w-0 truncate" title={entry.unreadHover}>
           {state} ·{" "}
           {groups.map(({ refused, partly, kinds }, at) => {
             const Mark = refused ? Lock : TriangleAlert;
@@ -1762,13 +1785,17 @@ function ClusterGroup({
             );
           })}
           {": "}
-          {kindNames(groups.flatMap((group) => group.kinds))}
+          {entry.unreadLabels}
         </span>
       );
-      tone = "text-warn";
     }
+    if (action === "retry")
+      state = (
+        <>
+          {state} (<Kbd shortcut="↵" /> {t("cluster", "retryInline")})
+        </>
+      );
   }
-  const partial = cluster.status === "done" && cluster.unreadable.length > 0;
 
   return (
     <div

@@ -310,6 +310,7 @@ pub enum AppEvent {
     SearchHits {
         search_id: String,
         context: String,
+        replace: bool,
         hits: Vec<crate::search::SearchHit>,
     },
     /// One cluster's state within a search.
@@ -641,6 +642,7 @@ mod tests {
             AppEvent::SearchHits {
                 search_id: "search-1".into(),
                 context: "prod".into(),
+                replace: false,
                 hits: vec![],
             },
             AppEvent::SearchStatus {

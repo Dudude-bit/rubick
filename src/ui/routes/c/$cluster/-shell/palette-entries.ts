@@ -39,11 +39,11 @@ import {
 } from "@/lib/links";
 import {
   isResourceType,
-  RESOURCE_REGISTRY,
   ResourceType,
   getResourceIcon,
   toKind,
 } from "@/lib/resource-registry";
+import kindsFile from "../../../../../contracts/kinds.json";
 import { aliasOf, type ClusterMark } from "@/stores/clusterIdentityStore";
 import type { CatalogEntry, RecentItem } from "@/generated/types";
 import type { T } from "@/i18n/useT";
@@ -160,7 +160,7 @@ export const english: T = (section, key, values) =>
 
 /** The words a page or kind is found by besides its title, in both languages. */
 export function wordsOf(key: string, t: T): string[] {
-  if (!(key in en.paletteWords)) return [];
+  if (!Object.hasOwn(en.paletteWords, key)) return [];
   const words = key as Words;
   return [t("paletteWords", words), english("paletteWords", words)]
     .flatMap((list) => list.split(","))
@@ -282,6 +282,9 @@ export type Entry =
   | {
       id: string;
       kind: "group";
+      partial: boolean;
+      unreadLabels: string;
+      unreadHover: string;
       cluster: ClusterSearchState;
       action: GroupAction;
     }
@@ -295,6 +298,7 @@ export type Entry =
   | {
       id: string;
       kind: "coverage";
+      unreadHover: string;
       cluster: ClusterSearchState;
       /** The window's namespaces; null for a search of another cluster, which reads all of it. */
       scope: string | null;
@@ -464,10 +468,18 @@ export function unreadParts(cluster: ClusterSearchState): UnreadGroup[] {
   const read = new Set(
     cluster.searched.map((kind) => `${kind.group}/${kind.plural}`)
   );
+  // A kind can be refused in one namespace and fail in another. Count
+  // it once as unread, retaining every cause in the hover text.
+  const unique = new Map<string, ClusterSearchState["unreadable"][number]>();
+  for (const kind of cluster.unreadable) {
+    const key = `${kind.group}/${kind.plural}`;
+    if (!unique.has(key) || kind.reason !== "forbidden") unique.set(key, kind);
+  }
+  const unread = [...unique.values()];
   const groups: UnreadGroup[] = [];
   for (const partly of [false, true])
     for (const refused of [true, false]) {
-      const kinds = cluster.unreadable.filter(
+      const kinds = unread.filter(
         (kind) =>
           read.has(`${kind.group}/${kind.plural}`) === partly &&
           (kind.reason === "forbidden") === refused
@@ -481,15 +493,60 @@ export function unreadParts(cluster: ClusterSearchState): UnreadGroup[] {
 export function kindLabels(
   kinds: ReadonlyArray<{ kind: string; group?: string }>
 ): string[] {
-  const sorted = byKindName(kinds);
-  const shared = new Set(
-    sorted
-      .filter((kind, at) => sorted.findIndex((o) => o.kind === kind.kind) < at)
-      .map((kind) => kind.kind)
-  );
+  return labelsOfSorted(byKindName(kinds));
+}
+
+function labelsOfSorted(
+  sorted: ReadonlyArray<{ kind: string; group?: string }>
+): string[] {
+  const shared = new Set<string>();
+  for (let i = 1; i < sorted.length; i++) {
+    const a = sorted[i - 1];
+    const b = sorted[i];
+    if (a.kind === b.kind && a.group !== b.group) shared.add(a.kind);
+  }
   return sorted.map((kind) =>
     shared.has(kind.kind) ? `${kind.kind} (${kind.group || "core"})` : kind.kind
   );
+}
+
+/** Every refused kind on one line, and any other failure with its own words. */
+function unreadSummary(cluster: ClusterSearchState, t: T) {
+  const unreadable = byKindName(cluster.unreadable);
+  const labels = labelsOfSorted(unreadable);
+  const refused = new Map<string, string[]>();
+  const failures: string[] = [];
+  for (const [at, unread] of unreadable.entries()) {
+    const namespaces = unread.namespaces.join(", ");
+    const kind = labels[at];
+    if (unread.reason === "forbidden") {
+      const kinds = refused.get(namespaces) ?? [];
+      kinds.push(kind);
+      refused.set(namespaces, kinds);
+    } else {
+      failures.push(
+        namespaces === ""
+          ? `${kind}: ${unread.message}`
+          : t("cluster", "kindFailedInHover", {
+              kind,
+              namespaces,
+              message: unread.message,
+            })
+      );
+    }
+  }
+  const hover = [
+    ...[...refused].map(([namespaces, kinds]) =>
+      namespaces === ""
+        ? t("cluster", "kindsRefusedHover", { kinds: kinds.join(", ") })
+        : t("cluster", "kindsRefusedInHover", {
+            namespaces,
+            kinds: kinds.join(", "),
+          })
+    ),
+    ...failures,
+  ].join("\n");
+  return { unreadHover: hover, unreadLabels: [...new Set(labels)].join(", ") };
 }
 
 /** Listable kinds the cluster serves that this search compared no name of. */
@@ -557,11 +614,14 @@ function emptyHint({
           : t("empty", "nothingSearchedAnywhere"),
     };
   }
+  if (done.some((cluster) => cluster.matched > 0)) {
+    return { tone: "unread", text: t("empty", "noOpenableMatches", { query }) };
+  }
   if (loading.size > 0) {
-    return {
-      tone: "loading",
-      text: t("count", "noObjectWhileLoading", { query, n: loading.size }),
-    };
+    return { tone: "unread", text: t("empty", "searchTimedOut", { query }) };
+  }
+  if (done.some((cluster) => cluster.truncated)) {
+    return { tone: "unread", text: t("empty", "searchIncomplete", { query }) };
   }
   // The kinds are named on the cluster's own line; here they are only why
   // "no object" is not "none".
@@ -655,20 +715,23 @@ export function byKindName<Kind extends { kind: string; group?: string }>(
 }
 
 const KIND_ORDER = new Map<string, number>(
-  RESOURCE_REGISTRY.map((entry, at) => [entry.kind, at])
+  kindsFile.kinds.map((entry, at) => [entry.kind, at])
 );
 
-/**
- * What of the query is meant for the object's name: the words its namespace
- * already answers are the namespace's, so "lab api" asks for `api` in `lab`.
- * Words that only the name holds, or all of them when the namespace holds
- * every one, stay.
- */
-export function nameNeedleOf(hit: SearchHit, needle: string): string {
-  const words = needle.split(/\s+/).filter(Boolean);
+/** The backend applies the same rank before capping the results. */
+export function hitTier(hit: SearchHit, query: string): number {
+  const words = query.trim().toLowerCase().split(/\s+/);
+  const name = hit.name.toLowerCase();
   const namespace = hit.namespace?.toLowerCase() ?? "";
-  const rest = words.filter((word) => !namespace.includes(word));
-  return (rest.length > 0 ? rest : words).join(" ");
+  if (!words.every((word) => name.includes(word) || namespace.includes(word)))
+    return 3;
+  if (
+    words.includes(name) &&
+    words.every((word) => word === name || namespace.includes(word))
+  )
+    return 0;
+  if (words.some((word) => name.startsWith(word))) return 1;
+  return words.some((word) => name.includes(word)) ? 2 : 3;
 }
 
 /**
@@ -679,17 +742,11 @@ export function orderHits<Found extends { hit: SearchHit }>(
   found: readonly Found[],
   needle: string
 ): Found[] {
-  const tier = (hit: SearchHit) => {
-    const lower = hit.name.toLowerCase();
-    const wanted = nameNeedleOf(hit, needle);
-    if (lower === wanted) return 0;
-    if (lower.startsWith(wanted)) return 1;
-    return lower.includes(wanted) ? 2 : 3;
-  };
+  const tiers = new Map(found.map(({ hit }) => [hit, hitTier(hit, needle)]));
   const kindAt = (kind: string) => KIND_ORDER.get(kind) ?? KIND_ORDER.size;
   return [...found].sort(
     ({ hit: a }, { hit: b }) =>
-      tier(a) - tier(b) ||
+      tiers.get(a)! - tiers.get(b)! ||
       kindAt(a.kind) - kindAt(b.kind) ||
       byText(a.kind, b.kind) ||
       byText(a.group, b.group) ||
@@ -741,7 +798,8 @@ export function buildPaletteEntries({
     );
 
   const out: Entry[] = [];
-  let laterKindRows: Entry[] = [];
+  let wholeKind = false;
+  let navStart = 0;
 
   if (bang) {
     out.push({
@@ -850,6 +908,7 @@ export function buildPaletteEntries({
       }
     }
 
+    navStart = out.length;
     const links = quickActions
       .map((action) => ({
         ...action,
@@ -916,16 +975,10 @@ export function buildPaletteEntries({
           path: servedListLink(entry),
         })),
       ];
-      const wholeKind = served.some(
+      wholeKind = served.some(
         (entry) => kindTier(entry, needle, wordsOf(entry.kind, t)) === 0
       );
-      const wholeObject = shownClusters.some((cluster) =>
-        [...(hitsByContext.get(cluster.context)?.values() ?? [])].some(
-          (hit) => hit.name.toLowerCase() === needle
-        )
-      );
-      if (wholeObject && !wholeKind) laterKindRows = kindRows;
-      else out.push(...kindRows);
+      out.push(...kindRows);
     }
 
     // Under their own caption, not Navigation: they open a panel over the
@@ -961,6 +1014,7 @@ export function buildPaletteEntries({
     }
   }
 
+  const navEnd = out.length;
   if (!hasQuery) {
     if (scoped) {
       out.push({
@@ -1014,16 +1068,6 @@ export function buildPaletteEntries({
   }
 
   for (const cluster of shownClusters) {
-    out.push({
-      id: `grp:${cluster.context}`,
-      kind: "group",
-      cluster,
-      action: isCold(cluster)
-        ? "search-it"
-        : cluster.status === "failed"
-          ? "retry"
-          : "none",
-    });
     // The search can list kinds the router serves no detail page for, and
     // there is no address to give them. A Namespace has a page, but here it
     // offers the stronger action: the scope the window is read under.
@@ -1037,15 +1081,30 @@ export function buildPaletteEntries({
       const path = servedObjectLink(hit, { cluster: hit.context });
       return path ? [{ hit, path }] : [];
     });
-    const named = (hit: SearchHit) =>
-      nameNeedleOf(hit, needle)
-        .split(" ")
-        .every((word) => hit.name.toLowerCase().includes(word));
+    const unread = unreadSummary(cluster, t);
+    out.push({
+      id: `grp:${cluster.context}`,
+      kind: "group",
+      ...unread,
+      partial:
+        cluster.status === "done" &&
+        (cluster.truncated ||
+          cluster.unreadable.length > 0 ||
+          cluster.loading.length > 0 ||
+          (cluster.matched > 0 && found.length === 0)),
+      cluster,
+      action: isCold(cluster)
+        ? "search-it"
+        : cluster.status === "failed" ||
+            (cluster.status === "done" && cluster.loading.length > 0)
+          ? "retry"
+          : "none",
+    });
     const ranked = orderHits(found, needle);
     const cap = shownClusters.length > 1 ? ROWS_PER_CLUSTER : found.length;
     let viaNamespace = false;
     for (const { hit, path } of ranked.slice(0, cap)) {
-      if (!viaNamespace && !named(hit)) {
+      if (!viaNamespace && hitTier(hit, needle) === 3) {
         viaNamespace = true;
         out.push({
           id: `cap:ns:${cluster.context}`,
@@ -1076,6 +1135,7 @@ export function buildPaletteEntries({
     out.push({
       id: `cov:${cluster.context}`,
       kind: "coverage",
+      unreadHover: unread.unreadHover,
       cluster,
       scope: scoped ? null : scopeLabel,
       notSearched,
@@ -1095,9 +1155,17 @@ export function buildPaletteEntries({
     }
   }
 
-  if (laterKindRows.length > 0) {
+  if (
+    !scoped &&
+    !wholeKind &&
+    navEnd > navStart &&
+    out.some(
+      (entry) => entry.kind === "hit" && hitTier(entry.hit, needle) === 0
+    )
+  ) {
+    const navigation = out.splice(navStart, navEnd - navStart);
     const lastHit = out.map((entry) => entry.kind).lastIndexOf("hit");
-    out.splice(lastHit < 0 ? out.length : lastHit + 1, 0, ...laterKindRows);
+    out.splice(lastHit + 1, 0, ...navigation);
   }
 
   // Rows, not hits: a cluster whose every match was a kind with nowhere to

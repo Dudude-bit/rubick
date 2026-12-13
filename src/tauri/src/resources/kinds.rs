@@ -41,7 +41,6 @@ pub fn facts_of(kind: &str) -> Option<&'static KindFacts> {
     KINDS.iter().find(|facts| facts.kind == kind)
 }
 
-#[cfg(test)]
 pub(crate) fn every_kind() -> &'static [KindFacts] {
     &KINDS
 }

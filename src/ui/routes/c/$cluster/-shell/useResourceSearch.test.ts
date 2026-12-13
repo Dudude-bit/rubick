@@ -47,7 +47,9 @@ vi.mock("@/lib/commands", () => ({
   },
 }));
 
+import { useClusterStore } from "@/stores/clusterStore";
 import { commands } from "@/lib/commands";
+import { credentialsRenewed } from "@/lib/credentials";
 import { useResourceSearch } from "./useResourceSearch";
 
 // ----- Helpers -----
@@ -68,7 +70,15 @@ function searching(...contexts: string[]) {
 }
 
 function hit(context: string, name: string) {
-  return { context, kind: "Pod", name, namespace: "default" };
+  return {
+    context,
+    kind: "Pod",
+    group: "",
+    plural: "pods",
+    uid: name,
+    name,
+    namespace: "default",
+  };
 }
 
 describe("useResourceSearch", () => {
@@ -85,6 +95,72 @@ describe("useResourceSearch", () => {
   afterEach(() => {
     vi.useRealTimers();
   });
+
+  /** A late exact hit can displace a streamed prefix without disturbing other clusters. */
+  it("replaces only the named cluster and still accepts following chunks", async () => {
+    targetsForNextStart = searching("dev", "prod");
+    const { result } = renderHook(() =>
+      useResourceSearch({ query: "api", contexts: ["dev", "prod"] })
+    );
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(300);
+    });
+    const send = (context: string, name: string, replace = false) =>
+      emit("search-hits", {
+        search_id: "search-1",
+        context,
+        replace,
+        hits: [hit(context, name)],
+      });
+    send("dev", "api-9");
+    send("prod", "api-7");
+    send("dev", "api", true);
+    send("dev", "api-1");
+    expect(result.current.hits).toEqual([
+      hit("prod", "api-7"),
+      hit("dev", "api"),
+      hit("dev", "api-1"),
+    ]);
+  });
+
+  /** During the debounce an old result must never reopen the cluster we just left. */
+  it.each(["context", "client", "renewal"])(
+    "hides the previous implicit search on a %s change",
+    async (change) => {
+      useClusterStore.setState({
+        currentContext: "dev",
+        connectionAttemptId: 1,
+      });
+      const { result } = renderHook(() =>
+        useResourceSearch({ query: "api", contexts: [] })
+      );
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(300);
+      });
+      emit("search-hits", {
+        search_id: "search-1",
+        context: "dev",
+        hits: [hit("dev", "api-0")],
+      });
+      expect(result.current.hits).toHaveLength(1);
+      act(() =>
+        change === "renewal"
+          ? credentialsRenewed()
+          : useClusterStore.setState(
+              change === "context"
+                ? { currentContext: "prod" }
+                : { connectionAttemptId: 2 }
+            )
+      );
+      expect(result.current.hits).toEqual([]);
+      expect(result.current.clusters).toEqual([]);
+      expect(result.current.isSearching).toBe(true);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(300);
+      });
+      expect(startedRequests).toHaveLength(2);
+    }
+  );
 
   it("streams hits from every cluster, each tagged with where it came from", async () => {
     targetsForNextStart = searching("dev", "prod");
