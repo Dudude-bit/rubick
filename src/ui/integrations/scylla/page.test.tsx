@@ -7,7 +7,7 @@ import {
 } from "@testing-library/react";
 import { beforeEach, expect, it, vi } from "vite-plus/test";
 import type { CustomResourceInfo } from "@/generated/types";
-import { renderWithRouter } from "@/test/render";
+import { renderWithRouter, testQueryClient } from "@/test/render";
 import { useClusterStore } from "@/stores/clusterStore";
 import { CLUSTERS_CRD, CLUSTERS_KEY } from "./data";
 import ScyllaPage from "./page";
@@ -156,4 +156,53 @@ it("shows an unread rack size instead of zero and leaves its resize disabled", a
   expect(button).toBeDisabled();
   expect(button).toHaveTextContent(/rack size/i);
   expect(screen.queryByText(/0 declared/)).toBeNull();
+});
+
+/** A successful first read must not keep Upgrade active between automatic attempts. */
+it("cancels Upgrade and blocks new actions while the next attempt is still pending", async () => {
+  const client = testQueryClient();
+  client.setQueryDefaults(queryKey, { retry: 2, retryDelay: 0 });
+  await renderWithRouter(<ScyllaPage />, {
+    client,
+    at: "/c/test/integrations/scylla",
+    route: "/c/$cluster/integrations/$vendor",
+  });
+  const upgrade = await screen.findByRole("button", { name: /Upgrade…/ });
+  fireEvent.click(upgrade);
+  expect(
+    within(screen.getByRole("alertdialog")).getByRole("button", {
+      name: "Upgrade",
+    })
+  ).toBeEnabled();
+  let answer!: () => void;
+  list
+    .mockRejectedValueOnce(new Error("connection timed out"))
+    .mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          answer = () => resolve([cluster()]);
+        })
+    );
+  const refresh = client.refetchQueries({ queryKey });
+  try {
+    await waitFor(() => expect(answer).toBeDefined());
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    expect(upgrade).toBeDisabled();
+    expect(scale()).toBeDisabled();
+    expect(await screen.findByText(/connection timed out/)).toBeVisible();
+    await act(async () => {
+      fireEvent.click(
+        screen.getByRole("button", { name: "Try the read again" })
+      );
+    });
+    expect(list).toHaveBeenCalledTimes(3);
+    expect(upgrade).toBeDisabled();
+  } finally {
+    await act(async () => {
+      answer();
+      await refresh;
+    });
+  }
+  await waitFor(() => expect(upgrade).toBeEnabled());
+  expect(screen.queryByRole("alertdialog")).toBeNull();
 });

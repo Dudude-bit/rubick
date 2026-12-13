@@ -31,7 +31,11 @@ export function useOperatorWrites<T>(
   const client = useQueryClient();
   const generation = commandOrigin().generation;
   const known =
-    connected && context !== null && read.isSuccess && !read.isPlaceholderData;
+    connected &&
+    context !== null &&
+    read.isSuccess &&
+    read.failureCount === 0 &&
+    !read.isPlaceholderData;
   const data = read.data;
   return {
     known,
@@ -45,6 +49,7 @@ export function useOperatorWrites<T>(
         live.currentContext === context &&
         commandOrigin().generation === generation &&
         state?.status === "success" &&
+        state.fetchFailureCount === 0 &&
         state.data === data
       );
     },

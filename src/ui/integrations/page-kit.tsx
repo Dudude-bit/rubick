@@ -225,9 +225,10 @@ export function ReadingMark({ words = false }: { words?: boolean }) {
 
 interface ReadOf {
   error: unknown;
+  freshness?: { failure: unknown };
   data: unknown;
   dataUpdatedAt: number;
-  refetch: () => unknown;
+  refetch: (options?: { cancelRefetch: boolean }) => unknown;
 }
 
 /**
@@ -235,15 +236,16 @@ interface ReadOf {
  * this line says it is from the last read that answered.
  */
 export function StaleRead({ read, label }: { read: ReadOf; label: string }) {
-  if (!read.error || failedWithNothing(read)) return null;
+  const error = read.error ?? read.freshness?.failure;
+  if (!error || failedWithNothing({ error, data: read.data })) return null;
   return (
     <StaleRows
       label={label}
       object
       shared={false}
       since={read.dataUpdatedAt}
-      error={read.error}
-      onRetry={() => void read.refetch()}
+      error={error}
+      onRetry={() => void read.refetch({ cancelRefetch: false })}
       className=""
     />
   );

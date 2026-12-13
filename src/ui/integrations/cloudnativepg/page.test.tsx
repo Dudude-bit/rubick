@@ -8,7 +8,7 @@ import {
 import { beforeEach, expect, it, vi } from "vite-plus/test";
 
 import type { CustomResourceInfo } from "@/generated/types";
-import { renderWithRouter } from "@/test/render";
+import { renderWithRouter, testQueryClient } from "@/test/render";
 import { useClusterStore } from "@/stores/clusterStore";
 import { CLUSTERS_CRD, CLUSTERS_KEY } from "./data";
 import { FENCED } from "./model";
@@ -21,9 +21,11 @@ vi.mock("@/components/ui/use-toast", () => ({
 }));
 const list = vi.fn();
 const patch = vi.fn();
+const backup = vi.fn();
 vi.mock("@/lib/commands", () => ({
   commands: {
     listCustomResources: () => list(),
+    applyManifest: (...args: unknown[]) => backup(...args),
     patchCustomResource: (...args: unknown[]) => patch(...args),
     forgetDiscovery: async () => undefined,
   },
@@ -162,4 +164,64 @@ it("does not submit a confirmation from the previous context", async () => {
   });
   expect(patch).not.toHaveBeenCalled();
   await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+});
+
+/** The first failed attempt is in the cache before React can close a Backup dialog. */
+it("blocks Backup from the first timeout, including the instant before a retry renders", async () => {
+  const client = testQueryClient();
+  client.setQueryDefaults(queryKey, { retry: 2, retryDelay: 0 });
+  const resource = {
+    ...cluster(),
+    spec: { instances: 3, backup: { barmanObjectStore: {} } },
+  };
+  list.mockResolvedValue([resource]);
+  backup.mockRejectedValue(new Error("unexpected write"));
+  await renderWithRouter(<CloudNativePgPage />, {
+    client,
+    at: "/c/test/integrations/cloudnativepg",
+    route: "/c/$cluster/integrations/$vendor",
+  });
+  const button = await screen.findByRole("button", { name: "Backup now" });
+  expect(button).toBeEnabled();
+  fireEvent.click(button);
+  const held = within(screen.getByRole("alertdialog")).getByRole("button", {
+    name: "Backup now",
+  });
+  let pressed = false;
+  const stop = client.getQueryCache().subscribe((event) => {
+    if (
+      event.type === "updated" &&
+      event.action.type === "failed" &&
+      !pressed
+    ) {
+      pressed = true;
+      fireEvent.click(held);
+    }
+  });
+  let answer!: () => void;
+  list
+    .mockRejectedValueOnce(new Error("connection timed out"))
+    .mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          answer = () => resolve([resource]);
+        })
+    );
+  const refresh = client.refetchQueries({ queryKey });
+  try {
+    await waitFor(() => expect(answer).toBeDefined());
+    expect(pressed).toBe(true);
+    expect(backup).not.toHaveBeenCalled();
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    expect(button).toBeDisabled();
+    expect(await screen.findByText(/connection timed out/)).toBeVisible();
+  } finally {
+    stop();
+    await act(async () => {
+      answer();
+      await refresh;
+    });
+  }
+  await waitFor(() => expect(button).toBeEnabled());
+  expect(screen.queryByRole("alertdialog")).toBeNull();
 });

@@ -268,6 +268,25 @@ export type ConnectionState =
       asking: boolean;
     };
 
+// Structural sharing keeps the same object for unchanged settings. An opaque
+// key keeps URLs with credentials out of query logs.
+const probeIds = new WeakMap<SavedConnection, number>();
+let nextProbeId = 0;
+function probeKey(
+  vendor: string,
+  context: string | null,
+  saved: SavedConnection | null | undefined
+) {
+  const key = queryKeys.integrationProbe(vendor, context);
+  if (!saved) return key;
+  let id = probeIds.get(saved);
+  if (id === undefined) {
+    id = ++nextProbeId;
+    probeIds.set(saved, id);
+  }
+  return [...key, id];
+}
+
 /**
  * The saved address and the probe, for every tier-3 vendor.
  *
@@ -297,7 +316,7 @@ function useConnections(): Map<string, ConnectionState> {
 
   const probes = useQueries({
     queries: CONNECTED.map((vendor, index) => ({
-      queryKey: queryKeys.integrationProbe(vendor.id, context),
+      queryKey: probeKey(vendor.id, context, saved[index]?.data),
       queryFn: () => vendor.connect.probe(),
       // The same connected gate the read above has, and it matters more
       // here: a probe fired between sessions comes back as an *answer* —
@@ -503,7 +522,7 @@ function useCapabilityStateNow<K extends CapabilityKey>(
       };
     }
     if (connection.state === "unreachable") {
-      const probe = queryKeys.integrationProbe(vendor.id, context);
+      const probe = probeKey(vendor.id, context, connection.saved);
       return {
         state: "unreachable",
         vendor: vendor.name,
@@ -844,19 +863,6 @@ export function useConnectionEditor(vendorId: string): {
   const isConnected = useClusterStore((state) => state.isConnected);
   const vendor = CONNECTED.find((candidate) => candidate.id === vendorId);
 
-  // Both keys, because saving an address changes what is stored *and*
-  // whether it answers, and a row still reading "not configured" after a
-  // successful save would be the app disagreeing with itself.
-  const refresh = (on: string) =>
-    Promise.all([
-      client.invalidateQueries({
-        queryKey: queryKeys.integrationConnection(vendorId, on),
-      }),
-      client.invalidateQueries({
-        queryKey: queryKeys.integrationProbe(vendorId, on),
-      }),
-    ]).then(() => undefined);
-
   // The cluster is taken when Save is pressed: the write can wait behind
   // another, and the window may have moved on by the time it runs.
   const saving = useMutation({
@@ -871,9 +877,8 @@ export function useConnectionEditor(vendorId: string): {
     }) => {
       if (!vendor || on === null)
         throw new Error(t("cluster", "noClusterSelected"));
-      const latest = client.getQueryState(
-        queryKeys.integrationConnection(vendorId, on)
-      );
+      const key = queryKeys.integrationConnection(vendorId, on);
+      const latest = client.getQueryState(key);
       if (
         expected === undefined ||
         latest?.status !== "success" ||
@@ -883,7 +888,13 @@ export function useConnectionEditor(vendorId: string): {
         throw new Error(t("settings", "couldNotReadSavedConnection"));
       if (draft === null) await vendor.connect.forget(on);
       else await vendor.connect.save(on, draft);
-      await refresh(on);
+      await client.invalidateQueries({ queryKey: key });
+      // A replacement token is the only change that can leave every visible
+      // field identical. A changed address or TLS setting gets its own probe.
+      if (draft?.token && expected && client.getQueryData(key) === expected)
+        await client.invalidateQueries({
+          queryKey: probeKey(vendorId, on, expected),
+        });
     },
   });
 
@@ -917,12 +928,13 @@ export function useConnectionEditor(vendorId: string): {
             // about a different address.
             if (
               expected &&
+              !draft.token &&
               expected.url === draft.url &&
               expected.authType === draft.authType &&
               expected.insecureTls === draft.insecureTls
             ) {
               client.setQueryData(
-                queryKeys.integrationProbe(vendorId, context),
+                probeKey(vendorId, context, expected),
                 result
               );
             }
