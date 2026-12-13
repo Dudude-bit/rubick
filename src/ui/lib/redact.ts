@@ -37,16 +37,14 @@ const CREDENTIAL_SHAPES: Shape[] = [URL_USERINFO, JWT, PREFIXED, QUERY_SECRET];
  * so instead of promising.
  */
 const SECRET_SHAPES: Shape[] = [
-  URL_USERINFO,
+  ...CREDENTIAL_SHAPES,
   // Authorization: Bearer …, and a bare JWT; before the keys below, which
   // would otherwise take "Bearer" for the value and leave the token
-  [/\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,}/gi, "$1 …"],
-  JWT,
-  PREFIXED,
+  [/\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]+/gi, "$1 …"],
   // password=…, DB_PASSWORD=…, "apiKey": "…", in query strings, env, logfmt
   // and JSON; a prefix or a quote before the colon is how most of them look
   [
-    /([\w.-]*(?:pass(?:word|wd)?|pwd|token|secret|api[-_]?key|access[-_]?key|auth)[\w.-]*)(["']?\s*[=:]\s*)(?!(?:bearer|basic) )("[^"]*"|'[^']*'|[^\s&,;)}"']+)/gi,
+    /(?<![\w.-])([\w.-]*(?:pass(?:word|wd)?|pwd|token|secret|api[-_]?key|access[-_]?key|auth)[\w.-]*)(["']?\s*[=:]\s*)(?!(?:bearer|basic) )("(?:\\.|[^"\\])*(?:"|\\?$)|'(?:\\.|[^'\\])*(?:'|\\?$)|[^\s&,;)}"']+)/gi,
     "$1$2…",
   ],
 ];

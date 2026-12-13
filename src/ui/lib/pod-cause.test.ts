@@ -146,6 +146,30 @@ describe("causeWords", () => {
       "abcdefghijklmnop123456",
       "upstream said 401",
     ],
+    [
+      "a signed URL",
+      "download failed https://store.example/file?X-Amz-Signature=sample-signature&part=2",
+      "sample-signature",
+      "https://store.example/file?X-Amz-Signature=…&part=2",
+    ],
+    [
+      "a quoted password with an escaped quote",
+      String.raw`{"password":"part\"trailing","user":"app"}`,
+      "trailing",
+      '"user":"app"',
+    ],
+    [
+      "a truncated quoted field",
+      'fatal: apiToken="truncated value',
+      "truncated",
+      "fatal: apiToken=",
+    ],
+    [
+      "a short bearer token",
+      "request refused: Authorization: Bearer sample",
+      "sample",
+      "Authorization: Bearer …",
+    ],
   ])("never quotes %s from a container", (_, line, secret, kept) => {
     for (const ended of [
       run({ log: { says: "line", text: line, last: true } }),
