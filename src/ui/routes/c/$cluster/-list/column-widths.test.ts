@@ -101,7 +101,7 @@ const PAGES: [string, Column[]][] = [
   ["Jobs", jobs()],
   ["Namespaces", namespaces],
   ["NetworkPolicies", networkPolicyColumns],
-  ["Nodes", nodes(new Map())],
+  ["Nodes", nodes],
   [
     "PersistentVolumeClaims",
     persistentVolumeClaims({ classes: [], volumes: [] }),
@@ -433,7 +433,7 @@ describe("the cells a narrow port draws at their floors", () => {
   ] as const)(
     "Nodes and CronJobs keep their short values whole in %s",
     (_language, t) => {
-      const nodeColumns = nodes(new Map());
+      const nodeColumns = nodes;
       const node = laidOut(nodeColumns, 640, t).px;
       const at = (id: string) => nodeColumns.findIndex((c) => nameOf(c) === id);
       expect(node[at("status")]).toBeGreaterThanOrEqual(
@@ -658,7 +658,7 @@ describe("a value a cell says in words", () => {
 
   /** Fails if a metric column stops holding the could-not-look glyph it draws when there is no value. */
   it.each([
-    ["Nodes", nodes(new Map())],
+    ["Nodes", nodes],
     ["Pods", pods],
   ] as const)(
     "%s holds a metric's could-not-look glyph in Russian",
@@ -691,7 +691,7 @@ describe("a value a cell says in words", () => {
    * none of them says, or of a figure none of them has.
    */
   it.each([
-    ["Nodes", nodes(new Map())],
+    ["Nodes", nodes],
     ["Pods", pods],
     ["CronJobs", cronJobs() as Column[]],
   ] as const)(
@@ -755,7 +755,7 @@ describe("a short value a row holds, in a 1024px window in Russian", () => {
       { name: "k3d-rubick-live-agent-0", version: "v1.35.5+k3s1" },
       { name: "k3d-rubick-live-server-0", version: "v1.35.5+k3s1" },
     ];
-    const columns = nodes(new Map());
+    const columns = nodes;
     const { px } = laidOut(columns, PORT_1024, ru, rows);
     expect(px[at(columns, "version")]).toBeGreaterThanOrEqual(
       "v1.35.5+k3s1".length * 6.6 + 20

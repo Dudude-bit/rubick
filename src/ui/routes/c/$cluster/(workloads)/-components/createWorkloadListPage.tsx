@@ -27,7 +27,6 @@ import { useResourceList } from "@/hooks/useResource";
 import { usePodsWithMetrics } from "@/hooks/usePodsWithMetrics";
 import { useScopeRefusals } from "@/hooks/useRefusals";
 import { attachAggregatedPodMetrics, type PodOwner } from "@/lib/metrics";
-import { MetricsStatusBanner } from "../../-metrics";
 import { queryKeys } from "@/lib/query-keys";
 import { hrefOf, objectLink } from "@/lib/links";
 import { getResourceRowId } from "@/lib/table-utils";
@@ -201,7 +200,7 @@ export function createWorkloadListPage<T extends Workload>(
           rows,
           pods,
           config.matchPods,
-          podsRead
+          causePods?.unread ?? null
         ).map((row): WorkloadRow<T> => {
           const owner = ownerOf(row);
           const refused = rowRefusal(
@@ -228,7 +227,7 @@ export function createWorkloadListPage<T extends Workload>(
             ),
           };
         }),
-      [rows, pods, podsRead, causePods, causeAt, refusalsIn, problems]
+      [rows, pods, causePods, causeAt, refusalsIn, problems]
     );
 
     const columns = useMemo(() => config.columns(), []);
@@ -261,16 +260,11 @@ export function createWorkloadListPage<T extends Workload>(
         unread={listQuery.data?.unread}
         placeholder={listQuery.isPlaceholderData}
         onRetry={() => void listQuery.refetch()}
-        // A resync holds the rows it has until the new state is complete, so
-        // there is normally something to show. With nothing to show, "still
-        // finding out" is the skeleton — the empty state would be claiming the
-        // scope holds none of these while the answer is still arriving.
-        isLoading={
-          listQuery.isLoading || (resyncing && dataWithMetrics.length === 0)
-        }
+        isLoading={listQuery.isLoading}
         error={listQuery.error}
         dataUpdatedAt={listQuery.dataUpdatedAt}
         live={live}
+        resyncing={resyncing}
         slowed={listQuery.freshness.slowed}
         waitingSince={listQuery.freshness.waitingSince}
         getRowId={getResourceRowId}
@@ -280,14 +274,11 @@ export function createWorkloadListPage<T extends Workload>(
         emptyStateLabel={
           config.emptyStateLabel ?? toPlural(config.resourceType)
         }
-        // Inside the list, as the Nodes page has it — see `PodList`.
-        headerContent={
-          <MetricsStatusBanner
-            status={podStatus}
-            unread={podUnread}
-            onRetry={() => void refetchPodMetrics()}
-          />
-        }
+        metricsNotice={{
+          status: podStatus,
+          unread: podUnread,
+          onRetry: () => void refetchPodMetrics(),
+        }}
         getRowHref={(row) => hrefOf(linkOf(row))}
         deleteConfig={{
           mutationFn: async (item) => {

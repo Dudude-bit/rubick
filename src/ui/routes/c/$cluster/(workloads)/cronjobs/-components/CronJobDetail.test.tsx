@@ -38,6 +38,11 @@ vi.mock("@/lib/commands", () => ({
     deleteCronjob: vi.fn(),
     listJobs: vi.fn(async () => []),
     listPods: vi.fn(async () => []),
+    getPodsMetrics: vi.fn(async () => ({
+      data: [],
+      unread: [],
+      status: { status: "available", message: null },
+    })),
     listEvents: vi.fn(async () => []),
     triggerCronjob: vi.fn(async () => "nightly-backup-1"),
     checkAccess: vi.fn(),
@@ -418,6 +423,89 @@ describe("CronJobDetail", () => {
     );
   });
 
+  /** A controller may not yet see a new Job. Until the runs answer there is no count or idle verdict. */
+  it("waits for its runs before declaring an idle CronJob", async () => {
+    vi.mocked(commands.listJobs).mockImplementationOnce(
+      () => new Promise(() => {})
+    );
+    await renderPage();
+    expect(await usageSection()).toHaveTextContent("still reading");
+    expect(
+      screen.queryByText(/nothing running|jobs kept|No run of this CronJob/)
+    ).toBeNull();
+  });
+
+  /** Switching objects used to put another schedule's runs and count under the new title. */
+  it("keeps the previous CronJob's runs out of a pending Jobs tab", async () => {
+    mockDetail(buildCronJob(), "jobs");
+    vi.mocked(commands.listJobs).mockResolvedValueOnce([
+      run("manual-first-job", "Complete"),
+    ]);
+    const view = await renderPage();
+    await screen.findByText("manual-first-job");
+    mockDetail(buildCronJob({ name: "next-job", uid: "next-uid" }), "jobs");
+    vi.mocked(commands.listJobs).mockImplementationOnce(
+      () => new Promise(() => {})
+    );
+    await view.rerender(<CronJobDetail />);
+    expect(screen.queryByText("manual-first-job")).toBeNull();
+    expect(
+      screen.queryByText(/kept · history limits|has not run yet/)
+    ).toBeNull();
+    expect(screen.getByText("Reading…")).toBeVisible();
+  });
+
+  /** Two namespaces may have a run with the same Job name. Its pods belong only to the one that answered. */
+  it("waits for the new namespace's pods after switching between identically named active runs", async () => {
+    mockDetail(buildCronJob({ active: 1 }));
+    vi.mocked(commands.listJobs).mockImplementation(async (filter) => [
+      {
+        ...run(ownedByRun.name, "Running"),
+        namespace: filter?.namespace ?? "ops",
+      },
+    ]);
+    vi.mocked(commands.listPods).mockImplementation(async (filters) =>
+      filters?.labelSelector
+        ? []
+        : filters?.namespace === "team"
+          ? new Promise(() => {})
+          : [
+              {
+                name: "nightly-backup-29000000-x",
+                namespace: "ops",
+                uid: "pod-x",
+                status: { phase: "Running", display: "Running", ready: true },
+                containers: [],
+                initContainers: [],
+                ownerReferences: [ownedByRun],
+                workload: { kind: "Job", name: ownedByRun.name },
+              } as never,
+            ]
+    );
+    try {
+      const view = await renderPage();
+      await waitFor(async () =>
+        expect(await usageSection()).toHaveTextContent("summed over 1 pod")
+      );
+      mockDetail(
+        buildCronJob({ active: 1, namespace: "team", uid: "other-cron" })
+      );
+      await view.rerender(<CronJobDetail />);
+      await waitFor(() =>
+        expect(commands.listPods).toHaveBeenCalledWith(
+          expect.objectContaining({ namespace: "team", labelSelector: null })
+        )
+      );
+      expect(await usageSection()).toHaveTextContent("still reading");
+      expect(await usageSection()).not.toHaveTextContent(
+        /summed over|nothing running/
+      );
+    } finally {
+      vi.mocked(commands.listPods).mockResolvedValue([]);
+      vi.mocked(commands.listJobs).mockResolvedValue([]);
+    }
+  });
+
   /** The other side: a list that was read and is empty says so. */
   it("says on the Jobs tab that a CronJob with no runs has not run", async () => {
     mockDetail(buildCronJob(), "jobs");
@@ -460,6 +548,7 @@ describe("CronJobDetail", () => {
       run("nightly-backup-29863555", "Complete"),
     ]);
     await renderPage();
+    await screen.findByText(/job kept/);
     const usage = await usageSection();
     expect(usage).toHaveTextContent("nothing running");
     expect(usage).toHaveTextContent("No run of this CronJob is in flight.");

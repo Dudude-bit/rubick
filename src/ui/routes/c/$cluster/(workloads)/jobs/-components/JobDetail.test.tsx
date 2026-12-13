@@ -1,5 +1,5 @@
 import { describe, it, expect, vi } from "vite-plus/test";
-import { screen } from "@testing-library/react";
+import { screen, waitFor } from "@testing-library/react";
 import type { JobDetailInfo } from "@/generated/types";
 
 vi.mock("@/hooks", async (importOriginal) => ({
@@ -100,6 +100,21 @@ const renderPage = () =>
   });
 
 describe("JobDetail", () => {
+  /** Filtering the last Job's pods by a different uid returned an empty array until the new read arrived. */
+  it("waits for the new Job's pods instead of calling it idle on navigation", async () => {
+    mockDetail(buildJob());
+    const view = await renderPage();
+    const usage = () => screen.getByText("Usage").closest("section")!;
+    await waitFor(() => expect(usage()).toHaveTextContent("nothing running"));
+    mockDetail(buildJob({ name: "another-job", uid: "another-uid" }));
+    vi.mocked(commands.listPods).mockImplementationOnce(
+      () => new Promise(() => {})
+    );
+    await view.rerender(<JobDetail />);
+    expect(usage()).toHaveTextContent("still reading");
+    expect(usage()).not.toHaveTextContent("nothing running");
+  });
+
   /**
    * The Job's header said Running after its watch had delivered it Complete.
    * Fails if the header draws the read where the watch holds the same Job,

@@ -88,13 +88,17 @@ function lastRunStat(
 
 /** The runs the Jobs tab already read, newest first, with each one's own outcome. */
 export function jobsSection(
-  jobs: readonly JobInfo[],
+  jobs: readonly JobInfo[] | undefined,
   error: unknown,
   capturedAt: string,
   t: T
 ): PlacedSection {
-  const unread = error ? t("empty", "couldNotReadCronJobRuns") : null;
-  const rows = jobs.map((job) => {
+  const unread = error
+    ? t("empty", "couldNotReadCronJobRuns")
+    : jobs === undefined
+      ? t("share", "stillReading")
+      : null;
+  const rows = (jobs ?? []).map((job) => {
     const cells: ReportValue[] = [
       {
         text: job.name,
@@ -118,7 +122,7 @@ export function jobsSection(
     order: ORDER.own,
     title: t("action", "runs"),
     icon: iconSvg(kindIcon("Job")),
-    count: jobs.length,
+    count: unread ? null : rows.length,
     unread,
     body: {
       type: "table",
@@ -141,7 +145,7 @@ export function jobsSection(
  */
 export function useCronJobShare(
   cronJob: CronJobDetailInfo | undefined,
-  jobs: readonly JobInfo[],
+  jobs: readonly JobInfo[] | undefined,
   jobsError: unknown,
   /** The Audit tab's answer, which the file carries as the tab shows it. */
   audit?: AuditRead
@@ -152,9 +156,10 @@ export function useCronJobShare(
       if (!cronJob) return {};
       const { capturedAt } = frame;
       const jobs_ = jobsSection(jobs, jobsError, capturedAt, t);
+      const refused = jobs !== undefined && lastRunRefused(jobs);
       return {
-        status: cronJobStatusOf(cronJob, t, lastRunRefused(jobs)),
-        stats: cronJobStatsOf(cronJob, capturedAt, t, lastRunRefused(jobs)),
+        status: cronJobStatusOf(cronJob, t, refused),
+        stats: cronJobStatsOf(cronJob, capturedAt, t, refused),
         sections: [
           templateContainersSection(cronJob, t),
           jobs_,

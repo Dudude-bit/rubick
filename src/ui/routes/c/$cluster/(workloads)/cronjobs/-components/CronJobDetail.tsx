@@ -1,11 +1,7 @@
 import { changesTab } from "../../../-changes/changes-tab";
 import { useCallback, useMemo, useState } from "react";
 import { DeleteAction } from "../../../-object/DeleteAction";
-import {
-  keepPreviousData,
-  useMutation,
-  useQueryClient,
-} from "@tanstack/react-query";
+import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { useLiveQuery } from "@/hooks/useLiveQuery";
 import { ResourceRef } from "@/components/object/ResourceRef";
 import { parts } from "@/i18n/parts";
@@ -18,6 +14,7 @@ import { AlignLeft, Info, Layers2, Play } from "lucide-react";
 import { LogViewer } from "../../../-logs/LogViewer";
 import { lanePodOf } from "../../../-logs/lanes";
 import { Section, SectionHeader } from "@/components/ui/section";
+import { Reading } from "@/components/ui/states";
 import { StatusBadge } from "@/components/ui/status-badge";
 import { cronBadge, cronOutcome, outcomeWords } from "@/lib/cron-outcome";
 import { cronJobRunsKey, isPodOfRun, isRunOf } from "@/lib/cron-runs";
@@ -395,6 +392,7 @@ export function CronJobDetail() {
   // said "could not read this CronJob's runs" beside a page claiming none.
   const {
     data: jobsRead,
+    isPending: jobsPending,
     error: jobsError,
     refetch: refetchJobs,
   } = useCronJobRuns(namespace, name);
@@ -462,7 +460,6 @@ export function CronJobDetail() {
       return all.filter((pod) => pod.workload?.kind === "Job");
     },
     enabled: !!namespace && !!name && inFlight,
-    placeholderData: keepPreviousData,
     staleTime: STALE_TIMES.resourceList,
     refresh: "resourceList",
   });
@@ -473,6 +470,7 @@ export function CronJobDetail() {
     [jobPods, jobs]
   );
   const podsError = listError ?? jobsError;
+  const waitingForPods = !cronJob || jobsPending || (inFlight && podsPending);
 
   const deliveryQuery = deliveryOfKind(ResourceType.CronJob, cronJob);
   const intercept = useDeliveryIntercept(deliveryQuery);
@@ -486,7 +484,12 @@ export function CronJobDetail() {
     cronJob ? cronJob.uid : null,
     !!cronJob
   );
-  const share = useCronJobShare(cronJob, told, jobsError, audit);
+  const share = useCronJobShare(
+    cronJob,
+    jobsRead ? told : undefined,
+    jobsError,
+    audit
+  );
 
   const tabs = useMemo(
     () => [
@@ -529,6 +532,8 @@ export function CronJobDetail() {
                       error={jobsError}
                       onRetry={() => void refetchJobs()}
                     />
+                  ) : jobsPending ? (
+                    <Reading>{t("action", "reading")}</Reading>
                   ) : (
                     <Composition
                       total={jobs.length}
@@ -569,7 +574,7 @@ export function CronJobDetail() {
                   template={cronJob}
                   pods={pods}
                   podsError={podsError}
-                  podsPending={inFlight ? podsPending : !cronJob}
+                  podsPending={waitingForPods}
                   onRetryPods={() =>
                     Promise.all([refetchJobPods(), refetchJobs()])
                   }
@@ -623,6 +628,7 @@ export function CronJobDetail() {
         id: toPlural(ResourceType.Job),
         label: "Jobs",
         glyph: kindGlyph(ResourceType.Job),
+        reading: jobsPending,
         mark: jobsError
           ? readCountMark(
               null,
@@ -635,7 +641,7 @@ export function CronJobDetail() {
             <SectionHeader
               title="Jobs"
               count={
-                jobsError
+                jobsError || jobsPending
                   ? undefined
                   : t("action", "keptHistoryLimits", { n: jobs.length })
               }
@@ -646,6 +652,8 @@ export function CronJobDetail() {
                 error={jobsError}
                 onRetry={() => void refetchJobs()}
               />
+            ) : jobsPending ? (
+              <Reading>{t("action", "reading")}</Reading>
             ) : (
               <JobRows jobs={told} />
             )}
@@ -657,21 +665,24 @@ export function CronJobDetail() {
         label: t("action", "logs"),
         glyph: viewGlyph(AlignLeft),
         kind: "surface" as const,
-        content: (
-          <div className="flex h-full flex-col">
-            <div className="min-h-0 flex-1">
-              <LogViewer
-                key={`${namespace}/${name}`}
-                namespace={namespace || ""}
-                pods={pods.map(lanePodOf)}
-                podsError={podsError}
-                laneRule="run"
-                workload={name ? { owner: name, ownerKind: "CronJob" } : null}
-                idle={cronJob ? idle : null}
-              />
+        content:
+          waitingForPods && !podsError ? (
+            <Reading>{t("action", "reading")}</Reading>
+          ) : (
+            <div className="flex h-full flex-col">
+              <div className="min-h-0 flex-1">
+                <LogViewer
+                  key={`${namespace}/${name}`}
+                  namespace={namespace || ""}
+                  pods={pods.map(lanePodOf)}
+                  podsError={podsError}
+                  laneRule="run"
+                  workload={name ? { owner: name, ownerKind: "CronJob" } : null}
+                  idle={cronJob ? idle : null}
+                />
+              </div>
             </div>
-          </div>
-        ),
+          ),
       },
       auditTab(audit, t),
       eventsTab(events, t, { kind: ResourceType.CronJob, name: name ?? "" }),
@@ -703,12 +714,13 @@ export function CronJobDetail() {
       told,
       tally,
       jobsRead,
+      jobsPending,
       jobsError,
       refetchJobs,
       refetchJobPods,
       pods,
       podsError,
-      podsPending,
+      waitingForPods,
       inFlight,
       runInFlight,
       idle,

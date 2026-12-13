@@ -21,10 +21,13 @@ export interface ResourceMetrics {
   idle?: boolean;
 }
 
-/** Nothing of it is running now, between crashes or still starting: metrics-server has no sample for it and will not until a container runs. */
+const stopped = ({ state }: PodRow["containers"][number]) =>
+  state.type === "waiting" || state.type === "terminated";
+
 const runsNothing = (pod: PodRow) =>
   pod.containers.length > 0 &&
-  !pod.containers.some((container) => container.state.type === "running");
+  pod.containers.every(stopped) &&
+  pod.initContainers.every(stopped);
 
 const podRows = new WeakMap<PodRow, PodWithMetrics>();
 
@@ -54,7 +57,9 @@ export function mergePodsWithMetrics(
       cpuMillicores,
       memoryBytes,
       ...((hasTerminated(pod) ||
-        (runsNothing(pod) && memoryBytes === null)) && {
+        (cpuMillicores === null &&
+          memoryBytes === null &&
+          runsNothing(pod))) && {
         idle: true,
       }),
     };
@@ -62,6 +67,8 @@ export function mergePodsWithMetrics(
     return row;
   });
 }
+
+const nodeRows = new WeakMap<NodeInfo, NodeWithMetrics>();
 
 export function mergeNodesWithMetrics(
   nodes: NodeInfo[],
@@ -74,11 +81,18 @@ export function mergeNodesWithMetrics(
 
   return nodes.map((node) => {
     const metric = metricsByName.get(node.name);
-    return {
-      ...node,
-      cpuMillicores: metric?.cpuMillicores ?? null,
-      memoryBytes: metric?.memoryBytes ?? null,
-    };
+    const cpuMillicores = metric?.cpuMillicores ?? null;
+    const memoryBytes = metric?.memoryBytes ?? null;
+    const cached = nodeRows.get(node);
+    if (
+      cached &&
+      cached.cpuMillicores === cpuMillicores &&
+      cached.memoryBytes === memoryBytes
+    )
+      return cached;
+    const row = { ...node, cpuMillicores, memoryBytes };
+    nodeRows.set(node, row);
+    return row;
   });
 }
 
@@ -131,8 +145,8 @@ export function attachAggregatedPodMetrics<
   resources: T[],
   pods: PodWithMetrics[],
   ownerOf: PodOwner,
-  /** The pod list answered: a workload with none of them running then has nothing to measure, not an unknown amount. */
-  podsRead = false
+  /** Null until the pod list answers. An empty set means every namespace answered. */
+  unread: Pick<ReadonlySet<string>, "has"> | null
 ): Array<T & ResourceMetrics> {
   const byOwner = new Map<string, PodWithMetrics[]>();
   for (const pod of pods) {
@@ -148,13 +162,16 @@ export function attachAggregatedPodMetrics<
   }
 
   return resources.map((resource) => {
-    const own = byOwner.get(key(resource.namespace, resource.name)) ?? [];
+    const read = unread?.has(resource.namespace) === false;
+    const own = read
+      ? (byOwner.get(key(resource.namespace, resource.name)) ?? [])
+      : [];
     const aggregated = aggregatePodMetrics(own);
     return {
       ...resource,
       cpuMillicores: aggregated.cpuMillicores,
       memoryBytes: aggregated.memoryBytes,
-      ...(podsRead && own.every((pod) => pod.idle) && { idle: true }),
+      ...(read && own.every((pod) => pod.idle) && { idle: true }),
     };
   });
 }

@@ -1,8 +1,12 @@
-import { describe, expect, it, vi } from "vite-plus/test";
+import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { QueryClient } from "@tanstack/react-query";
+import {
+  ScreenShareProvider,
+  useScreenSections,
+} from "@/components/share/screen-share";
 import { renderWithRouter } from "@/test/render";
-import type { NodeInfo } from "@/generated/types";
+import type { NodeInfo, NodeMetrics, Scoped } from "@/generated/types";
 import { queryKeys } from "@/lib/query-keys";
 import { ResourceType } from "@/lib/resource-registry";
 
@@ -27,14 +31,16 @@ vi.mock("@/lib/commands", () => ({
 vi.mock("@tauri-apps/api/event", () => ({
   listen: vi.fn(async () => () => {}),
 }));
+const readings = vi.hoisted(() => ({ rows: [] as NodeMetrics[] }));
 vi.mock("@/hooks/useMetrics", () => ({
-  useMetrics: () => ({ nodeMetrics: [], nodeStatus: null }),
+  useMetrics: () => ({ nodeMetrics: readings.rows, nodeStatus: null }),
 }));
 const nodeActions = vi.hoisted(() => ({
   value: {
     dialogs: null,
     draining: () => false,
     pending: () => false,
+    denied: () => undefined,
   } as Record<string, unknown>,
 }));
 vi.mock("./useNodeActions", () => ({
@@ -193,6 +199,84 @@ function oneNode() {
   });
   return client;
 }
+
+describe("a metric sort while the node watch is quiet", () => {
+  afterEach(() => {
+    readings.rows = [];
+  });
+
+  /** A fresh sample changed the cells, but TanStack kept the old order until a node object changed too. */
+  it.each(["CPU", "Memory"])(
+    "reorders %s and its shared rows when only the readings change",
+    async (label) => {
+      const client = oneNode();
+      const key = queryKeys.resources(ResourceType.Node, null);
+      const first = client.getQueryData<Scoped<NodeInfo>>(key)!.rows[0];
+      client.setQueryData(key, {
+        rows: [first, { ...first, name: "node02", uid: "n2" }],
+        unread: [],
+      });
+      const sample = (name: string, amount: number) => ({
+        name,
+        cpuMillicores: amount,
+        memoryBytes: amount * 1024 * 1024,
+      });
+      readings.rows = [sample("node01", 10), sample("node02", 80)];
+      let collect: ReturnType<typeof useScreenSections> = null;
+      function Probe() {
+        collect = useScreenSections();
+        return null;
+      }
+      const page = () => (
+        <ScreenShareProvider>
+          <NodeList />
+          <Probe />
+        </ScreenShareProvider>
+      );
+      const { rerender } = await renderWithRouter(page(), {
+        client,
+        at: "/c/prod/nodes",
+        route: "/c/$cluster/nodes",
+      });
+      const names = () =>
+        screen
+          .getAllByRole("row")
+          .slice(1)
+          .map((row) => row.textContent?.match(/node0[12]/)?.[0]);
+      fireEvent.click(
+        await screen.findByRole("button", {
+          name: new RegExp("^" + label + ":"),
+        })
+      );
+      expect(names()).toEqual(["node02", "node01"]);
+      readings.rows = [sample("node01", 90), sample("node02", 70)];
+      await rerender(page());
+      expect(names()).toEqual(["node01", "node02"]);
+      const body = collect!().find(
+        (section) => section.body.type === "table"
+      )!.body;
+      if (body.type !== "table") throw new Error("missing Nodes table");
+      expect(body.rows.map((row) => row.cells[0].text)).toEqual([
+        "node01",
+        "node02",
+      ]);
+      expect(body.rows[0].cells[body.columns.indexOf(label)].text).toBe(
+        label === "CPU" ? "90m" : "90Mi"
+      );
+      fireEvent.click(
+        screen.getByRole("button", { name: new RegExp("^" + label + ":") })
+      );
+      expect(names()).toEqual(["node02", "node01"]);
+      fireEvent.change(screen.getByRole("textbox"), {
+        target: { value: "node01" },
+      });
+      await waitFor(() => expect(names()).toEqual(["node01"]));
+      expect(
+        client.getQueryData<Scoped<NodeInfo>>(key)!.rows[0]
+      ).not.toHaveProperty("cpuMillicores");
+    }
+  );
+});
 
 describe("NodeList for a node this window is draining", () => {
   /**

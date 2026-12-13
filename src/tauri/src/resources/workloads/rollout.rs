@@ -23,7 +23,7 @@ const ON_DELETE: &str = "OnDelete";
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "camelCase")]
 pub enum Rollout {
-    /// Scaled to zero, or a `DaemonSet` no node is asked to run.
+    /// The controller has observed a zero target and no longer reports any pods.
     Idle,
     /// `Progressing=False` with `ProgressDeadlineExceeded`, whatever is still
     /// serving: the controller stopped waiting for the new pods.
@@ -139,16 +139,47 @@ fn behind(generation: Option<i64>, observed: Option<i64>) -> bool {
     generation.is_some_and(|g| observed.is_none_or(|o| o < g))
 }
 
+fn scaling_to_zero(
+    generation: Option<i64>,
+    observed: Option<i64>,
+    current: i32,
+    available: i32,
+) -> Rollout {
+    if observed.is_none() || behind(generation, observed) {
+        return Rollout::Unobserved {
+            available,
+            desired: 0,
+        };
+    }
+    let current = current.max(available);
+    if current > 0 {
+        Rollout::ScalingDown {
+            current,
+            desired: 0,
+        }
+    } else {
+        Rollout::Idle
+    }
+}
+
 #[must_use]
 pub fn deployment_rollout(deployment: &Deployment) -> Rollout {
     let spec = deployment.spec.as_ref();
     let status = deployment.status.as_ref();
     let desired = spec.and_then(|s| s.replicas).unwrap_or(1);
-    if desired <= 0 {
-        return Rollout::Idle;
-    }
     let available = status.and_then(|s| s.available_replicas).unwrap_or(0);
     let observed = status.and_then(|s| s.observed_generation);
+    let existing = status.and_then(|s| s.replicas).unwrap_or(0);
+    let ready = status.and_then(|s| s.ready_replicas).unwrap_or(0);
+    let updated = status.and_then(|s| s.updated_replicas).unwrap_or(0);
+    if desired <= 0 {
+        return scaling_to_zero(
+            deployment.metadata.generation,
+            observed,
+            existing.max(ready).max(updated),
+            available,
+        );
+    }
     if observed.is_none() {
         return Rollout::Unobserved { available, desired };
     }
@@ -156,8 +187,6 @@ pub fn deployment_rollout(deployment: &Deployment) -> Rollout {
         .and_then(|s| s.conditions.as_deref())
         .unwrap_or_default();
     let progressing = conditions.iter().find(|c| c.type_ == "Progressing");
-    let updated = status.and_then(|s| s.updated_replicas).unwrap_or(0);
-    let existing = status.and_then(|s| s.replicas).unwrap_or(0);
     let older_template = existing > updated;
 
     if let Some(stalled) = progressing
@@ -197,7 +226,6 @@ pub fn deployment_rollout(deployment: &Deployment) -> Rollout {
     }
     // A scale never moves the Progressing reason off NewReplicaSetAvailable,
     // so whether a short count is still coming up is for the pods to say.
-    let ready = status.and_then(|s| s.ready_replicas).unwrap_or(0);
     let min_ready = spec.and_then(|s| s.min_ready_seconds).unwrap_or(0);
     if (updated < desired && !refused) || settling(min_ready, ready, available, desired) {
         return Rollout::ComingUp { available, desired };
@@ -213,13 +241,19 @@ pub fn statefulset_rollout(set: &StatefulSet) -> Rollout {
     let spec = set.spec.as_ref();
     let status = set.status.as_ref();
     let desired = spec.and_then(|s| s.replicas).unwrap_or(1);
-    if desired <= 0 {
-        return Rollout::Idle;
-    }
     let ready = status.and_then(|s| s.ready_replicas).unwrap_or(0);
     // Clusters before 1.25 never write `availableReplicas`.
     let available = status.and_then(|s| s.available_replicas).unwrap_or(ready);
     let observed = status.and_then(|s| s.observed_generation);
+    let current = status.map_or(0, |s| s.replicas);
+    if desired <= 0 {
+        return scaling_to_zero(
+            set.metadata.generation,
+            observed,
+            current.max(ready),
+            available,
+        );
+    }
     if observed.is_none() {
         return Rollout::Unobserved { available, desired };
     }
@@ -260,7 +294,6 @@ pub fn statefulset_rollout(set: &StatefulSet) -> Rollout {
             }
         }
     }
-    let current = status.map_or(0, |s| s.replicas);
     if current > desired {
         return Rollout::ScalingDown { current, desired };
     }
@@ -289,11 +322,19 @@ pub fn daemonset_rollout(set: &DaemonSet) -> Rollout {
     };
     let desired = status.desired_number_scheduled;
     let available = status.number_available.unwrap_or(0);
+    if desired <= 0 {
+        let current = status
+            .current_number_scheduled
+            .saturating_add(status.number_misscheduled);
+        return scaling_to_zero(
+            set.metadata.generation,
+            status.observed_generation,
+            current.max(status.number_ready),
+            available,
+        );
+    }
     if status.observed_generation.is_none() {
         return Rollout::Unobserved { available, desired };
-    }
-    if desired <= 0 {
-        return Rollout::Idle;
     }
     let min_ready = set
         .spec
@@ -1372,6 +1413,102 @@ mod tests {
                 updated_number_scheduled: Some(updated),
                 ..Default::default()
             }),
+        }
+    }
+
+    /// A zero target can still have live replicas. Reporting Idle also settles a pending notification.
+    #[test]
+    fn a_deployment_scaling_to_zero_waits_for_the_last_replica() {
+        let mut app = deployment(
+            &Counts {
+                desired: 0,
+                ..settled(1)
+            },
+            vec![],
+        );
+        assert_eq!(
+            deployment_rollout(&app),
+            Rollout::ScalingDown {
+                current: 1,
+                desired: 0
+            }
+        );
+        app.status.as_mut().unwrap().replicas = None;
+        assert_eq!(
+            deployment_rollout(&app),
+            Rollout::ScalingDown {
+                current: 1,
+                desired: 0
+            }
+        );
+        app.status = Some(DeploymentStatus {
+            observed_generation: Some(2),
+            ..Default::default()
+        });
+        assert_eq!(deployment_rollout(&app), Rollout::Idle);
+    }
+
+    /// The last unready pod still exists while the StatefulSet scales to zero.
+    #[test]
+    fn a_statefulset_scaling_to_zero_waits_for_its_unready_pods() {
+        let mut set = statefulset(0, sts_status(0, 0, "db-1", "db-1"), None);
+        assert_eq!(
+            statefulset_rollout(&set),
+            Rollout::ScalingDown {
+                current: 3,
+                desired: 0
+            }
+        );
+        set.status.as_mut().unwrap().replicas = 0;
+        assert_eq!(statefulset_rollout(&set), Rollout::Idle);
+    }
+
+    /// A node no longer selected can still be running a daemon pod, counted as misscheduled.
+    #[test]
+    fn a_daemonset_scaling_to_zero_counts_nodes_still_running_its_pods() {
+        let mut set = daemonset(0, 0, 0);
+        set.status.as_mut().unwrap().number_misscheduled = 1;
+        assert_eq!(
+            daemonset_rollout(&set),
+            Rollout::ScalingDown {
+                current: 1,
+                desired: 0
+            }
+        );
+        set.status.as_mut().unwrap().current_number_scheduled = 1;
+        set.status.as_mut().unwrap().number_misscheduled = 0;
+        assert_eq!(
+            daemonset_rollout(&set),
+            Rollout::ScalingDown {
+                current: 1,
+                desired: 0
+            }
+        );
+    }
+
+    /// A controller's zero for an older spec, or no observation at all, cannot certify the latest scale.
+    #[test]
+    fn scaling_to_zero_waits_for_each_controller_to_observe_the_change() {
+        let mut app = deployment(&settled(0), vec![]);
+        let mut set = statefulset(0, StatefulSetStatus::default(), None);
+        let mut agents = daemonset(0, 0, 0);
+        for observed in [None, Some(0)] {
+            app.status.as_mut().unwrap().observed_generation = observed;
+            set.status.as_mut().unwrap().observed_generation = observed;
+            agents.status.as_mut().unwrap().observed_generation = observed;
+            for verdict in [
+                deployment_rollout(&app),
+                statefulset_rollout(&set),
+                daemonset_rollout(&agents),
+            ] {
+                assert_eq!(
+                    verdict,
+                    Rollout::Unobserved {
+                        available: 0,
+                        desired: 0
+                    }
+                );
+            }
         }
     }
 

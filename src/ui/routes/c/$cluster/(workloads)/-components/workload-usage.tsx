@@ -30,7 +30,7 @@ import { aggregatePodMetrics, mergePodsWithMetrics } from "@/lib/metrics";
 import { hasTerminated } from "@/lib/pod-status";
 import type { UsageScope } from "@/integrations";
 import { useT } from "@/i18n/useT";
-import type { PodInfo, ResourceConnections } from "@/generated/types";
+import type { PodInfo, ResourceConnections, Rollout } from "@/generated/types";
 import type { WorkloadTemplate } from "./workload-ceiling";
 
 /** The API group of each kind this block is drawn for. */
@@ -51,12 +51,6 @@ function runningPods(pods: readonly PodInfo[]): PodInfo[] {
   return pods.filter((pod) => !hasTerminated(pod));
 }
 
-/** The pods a workload asks for, where its kind counts them: a Deployment's or StatefulSet's replicas, a DaemonSet's nodes. */
-type AsksFor = { replicas?: { desired: number } | null; desired?: number };
-
-const asksForNone = (workload: AsksFor | null | undefined) =>
-  (workload?.replicas?.desired ?? workload?.desired) === 0;
-
 export interface WorkloadUsageProps {
   kind: string;
   uid: string | null | undefined;
@@ -70,11 +64,14 @@ export interface WorkloadUsageProps {
    */
   name?: string | null;
   namespace: string | null | undefined;
-  /** The workload as read: its pod template, where its limits are declared, and how many pods it asks for. */
-  template: (WorkloadTemplate & AsksFor) | null | undefined;
+  /** The template gives the limits, the rollout or completion time can confirm a stop. */
+  template:
+    | (WorkloadTemplate & { rollout?: Rollout; completionTime?: string | null })
+    | null
+    | undefined;
   /** Every pod the page found, exited ones included. */
   pods: readonly PodInfo[];
-  /** The pod read failed; with no pods left from an earlier read, whether any runs is not known. */
+  /** A failed re-read cannot confirm that no pod still runs. */
   podsError?: unknown;
   /** The pod read has not answered yet. */
   podsPending?: boolean;
@@ -107,7 +104,6 @@ export function WorkloadUsage({
   billedTo = null,
 }: WorkloadUsageProps) {
   const t = useT();
-  const unread = Boolean(podsError) && pods.length === 0;
   // A template whose quantities would not parse has no sums to give, and
   // its missing limits are not "none declared".
   const replica = template?.replica?.known ? template.replica : null;
@@ -148,8 +144,12 @@ export function WorkloadUsage({
       ? { kind: "workload", namespace, owner: name, ownerKind: kind }
       : undefined;
 
-  // Asked for none, nothing runs, and that is known before its pods are read.
-  const waiting = podsPending && !(asksForNone(template) && pods.length === 0);
+  const noneRuns =
+    withMetrics.length > 0 && withMetrics.every((pod) => pod.idle);
+  const idleNow = running.length === 0 || noneRuns;
+  const unread = podsError && idleNow && !template?.completionTime;
+  const waiting =
+    podsPending && !(template?.rollout?.state === "idle" && pods.length === 0);
   if (unread || waiting) {
     return (
       <PodsUnknownUsage
@@ -162,9 +162,7 @@ export function WorkloadUsage({
 
   // The one case metrics-server and a Prometheus disagree about. Both are
   // right that nothing is running; only one of them still holds what ran.
-  const noneRuns =
-    withMetrics.length > 0 && withMetrics.every((pod) => pod.idle);
-  if (running.length === 0 || noneRuns) {
+  if (idleNow) {
     const note = noneRuns
       ? t("empty", "usageWorkloadNotRunningNote")
       : `${idle} ${t("empty", pods.length > 0 ? "usageIdleNote" : "usageNoPodsNote")}`;

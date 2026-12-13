@@ -1,4 +1,3 @@
-import { keepPreviousData } from "@tanstack/react-query";
 import { useMemo } from "react";
 
 import type { JobInfo } from "@/generated/types";
@@ -20,7 +19,6 @@ export function useCronJobRuns(
         ? readCronJobRuns(name, namespace)
         : Promise.resolve([]),
     enabled: !!namespace && !!name,
-    placeholderData: keepPreviousData,
     staleTime: STALE_TIMES.resourceList,
     refresh: "resourceList",
   });

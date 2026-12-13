@@ -20,6 +20,8 @@ interface ClusterState {
 const state = vi.hoisted(() => ({
   pods: [] as PodRow[],
   unread: [] as UnreadNamespace[],
+  error: null as Error | null,
+  resyncing: false,
   placeholder: false,
   answered: true,
   read: undefined as
@@ -57,7 +59,7 @@ vi.mock("@/hooks/useLiveQuery", () => ({
         : undefined,
       isPlaceholderData: state.placeholder,
       isLoading: false,
-      error: null,
+      error: state.error,
       freshness: { slowed: false, waitingSince: null },
     };
   },
@@ -83,10 +85,12 @@ vi.mock("@/hooks/useSilentNodes", () => ({
   useSilentNodes: () => state.silent,
 }));
 vi.mock("@/hooks/useResourceWatch", () => ({
-  useResourceWatch: () => ({ resyncing: false }),
+  useResourceWatch: () => ({ resyncing: state.resyncing }),
 }));
 
 beforeEach(() => {
+  state.error = null;
+  state.resyncing = false;
   state.unread = [];
   state.placeholder = false;
   state.answered = true;
@@ -220,6 +224,23 @@ it("says the pods were read only once this scope answered", () => {
   expect(renderHook(() => usePodsWithMetrics()).result.current.read).toBe(
     false
   );
+});
+
+/** Cached rows survive a broken re-read or a resync but cannot prove the current absence of pods. */
+it("keeps cached rows without certifying them through a failed read or a resync", () => {
+  const { result, rerender } = renderHook(() => usePodsWithMetrics());
+  state.error = new Error("pods is forbidden");
+  rerender();
+  expect(result.current.data).toHaveLength(2);
+  expect(result.current.read).toBe(false);
+  state.error = null;
+  state.resyncing = true;
+  rerender();
+  expect(result.current.data).toHaveLength(2);
+  expect(result.current.read).toBe(false);
+  state.resyncing = false;
+  rerender();
+  expect(result.current.read).toBe(true);
 });
 
 /**

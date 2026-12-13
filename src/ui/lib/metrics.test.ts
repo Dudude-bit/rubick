@@ -1,11 +1,12 @@
 import { describe, it, expect } from "vite-plus/test";
-import type { PodMetrics } from "@/generated/types";
+import type { NodeInfo, PodMetrics } from "@/generated/types";
 
 import {
   attachAggregatedPodMetrics,
   matchCronJobPods,
   matchDeploymentPods,
   matchStatefulSetPods,
+  mergeNodesWithMetrics,
   mergePodsWithMetrics,
   type PodWithMetrics,
 } from "./metrics";
@@ -19,7 +20,7 @@ interface PodSpec {
   cpu?: number | null;
   memory?: number | null;
   phase?: string;
-  state?: "running" | "waiting";
+  state?: "running" | "waiting" | "unknown";
 }
 
 function pod({
@@ -37,16 +38,68 @@ function pod({
     name,
     namespace,
     labels,
-    status: { phase },
-    containers: [{ state: { type: state } }],
-    workload: of ? { kind, name: owner } : null,
+    uid: [namespace, name].join("/"),
+    nodeName: null,
+    podIp: null,
+    createdAt: null,
+    restartCount: 0,
+    lastRestartAt: null,
+    cpuRequests: null,
+    cpuLimits: null,
+    memoryRequests: null,
+    memoryLimits: null,
+    start: { state: "settled" },
+    status: {
+      phase,
+      display: phase,
+      ready: state === "running",
+      exitUnreported: false,
+    },
+    containers: [
+      {
+        name: "app",
+        ready: state === "running",
+        started: state === "running",
+        phase: "app",
+        state:
+          state === "waiting"
+            ? { type: state, reason: null, message: null }
+            : { type: state },
+      },
+    ],
+    initContainers: [],
+    workload: kind && owner ? { kind, name: owner } : null,
     cpuMillicores: cpu,
     memoryBytes: memory,
-  } as PodWithMetrics;
+  };
 }
 
 const usage = (rows: Array<{ name: string; cpuMillicores: number | null }>) =>
   rows.map((row) => [row.name, row.cpuMillicores] as const);
+
+describe("node readings", () => {
+  /** A watch update of one node must not invalidate unrelated rows or leave the old sample on a missing node. */
+  it("changes only the node whose reading changed and clears a lost sample", () => {
+    const nodes = ["a", "b"].map((name) => ({ name }) as NodeInfo);
+    const samples = nodes.map(({ name }) => ({
+      name,
+      cpuMillicores: 10,
+      memoryBytes: 100,
+    }));
+    const first = mergeNodesWithMetrics(nodes, samples);
+    const next = mergeNodesWithMetrics(nodes, [
+      { ...samples[0], cpuMillicores: 0 },
+      { ...samples[1] },
+    ]);
+    expect(next[0]).not.toBe(first[0]);
+    expect(next[0].cpuMillicores).toBe(0);
+    expect(next[1]).toBe(first[1]);
+    const lost = mergeNodesWithMetrics(nodes, [samples[1]]);
+    expect(lost[0].cpuMillicores).toBeNull();
+    expect(lost[0].memoryBytes).toBeNull();
+    expect(lost[1]).toBe(first[1]);
+  });
+});
 
 describe("mergePodsWithMetrics", () => {
   const sample = (name: string, cpuMillicores = 10): PodMetrics => ({
@@ -131,6 +184,30 @@ describe("mergePodsWithMetrics", () => {
     expect(young.idle).toBeUndefined();
   });
 
+  /** A waiting app may have a running init container or an unread state. Neither proves the pod is idle. */
+  it("keeps a running init or sidecar, an unknown state and a CPU-only reading out of idle", () => {
+    const waiting = pod({ name: "p", state: "waiting" });
+    const init = pod({ name: "i" }).containers[0];
+    for (const phase of ["init", "sidecar"] as const) {
+      const [row] = mergePodsWithMetrics(
+        [{ ...waiting, initContainers: [{ ...init, phase }] }],
+        []
+      );
+      expect(row.idle).toBeUndefined();
+    }
+    const [unknown] = mergePodsWithMetrics(
+      [pod({ name: "u", state: "unknown" })],
+      []
+    );
+    expect(unknown.idle).toBeUndefined();
+    const [measured] = mergePodsWithMetrics(
+      [waiting],
+      [{ ...sample("p"), memoryBytes: null }]
+    );
+    expect(measured.idle).toBeUndefined();
+    expect(measured.cpuMillicores).toBe(10);
+  });
+
   /** A cache keyed only by name would hide watch updates or reuse rows from another namespace. */
   it("uses pod identity and namespace when reusing merged rows", () => {
     const pods = [pod({ name: "a" }), pod({ name: "a", namespace: "other" })];
@@ -147,6 +224,7 @@ describe("mergePodsWithMetrics", () => {
 });
 
 describe("attachAggregatedPodMetrics", () => {
+  const allRead = new Set<string>();
   /** A row is the sum of the pods its workload owns, and of no namesake's in another namespace. */
   it("sums each workload's own pods, a namespace at a time", () => {
     const deployments = [
@@ -162,7 +240,14 @@ describe("attachAggregatedPodMetrics", () => {
     ];
 
     expect(
-      usage(attachAggregatedPodMetrics(deployments, pods, matchDeploymentPods))
+      usage(
+        attachAggregatedPodMetrics(
+          deployments,
+          pods,
+          matchDeploymentPods,
+          allRead
+        )
+      )
     ).toEqual([
       ["web", 20],
       ["api", 10],
@@ -186,7 +271,14 @@ describe("attachAggregatedPodMetrics", () => {
       pod({ name: "db-replica-0", of: "StatefulSet/db-replica" }),
     ];
     expect(
-      usage(attachAggregatedPodMetrics(sets, replicas, matchStatefulSetPods))
+      usage(
+        attachAggregatedPodMetrics(
+          sets,
+          replicas,
+          matchStatefulSetPods,
+          allRead
+        )
+      )
     ).toEqual([
       ["db", 10],
       ["db-replica", 10],
@@ -202,7 +294,14 @@ describe("attachAggregatedPodMetrics", () => {
       pod({ name: "web-api-77b-aa", labels: app, of: "Deployment/web-api" }),
     ];
     expect(
-      usage(attachAggregatedPodMetrics(deployments, pods, matchDeploymentPods))
+      usage(
+        attachAggregatedPodMetrics(
+          deployments,
+          pods,
+          matchDeploymentPods,
+          allRead
+        )
+      )
     ).toEqual([
       ["web", 10],
       ["web-api", 10],
@@ -218,8 +317,12 @@ describe("attachAggregatedPodMetrics", () => {
     ];
 
     expect(
-      attachAggregatedPodMetrics(deployments, pods, matchDeploymentPods)[0]
-        .cpuMillicores
+      attachAggregatedPodMetrics(
+        deployments,
+        pods,
+        matchDeploymentPods,
+        allRead
+      )[0].cpuMillicores
     ).toBeNull();
   });
 
@@ -244,7 +347,7 @@ describe("attachAggregatedPodMetrics", () => {
     ];
 
     expect(
-      usage(attachAggregatedPodMetrics(crons, pods, matchCronJobPods))
+      usage(attachAggregatedPodMetrics(crons, pods, matchCronJobPods, allRead))
     ).toEqual([
       ["backup", 10],
       ["backup-nightly", 10],
@@ -254,7 +357,9 @@ describe("attachAggregatedPodMetrics", () => {
   /** A workload with no pods reports nothing, not zero. */
   it("reports unknown rather than zero for a workload with no pods", () => {
     const sets = [{ name: "db", namespace: "default" }];
-    expect(attachAggregatedPodMetrics(sets, [], matchStatefulSetPods)).toEqual([
+    expect(
+      attachAggregatedPodMetrics(sets, [], matchStatefulSetPods, null)
+    ).toEqual([
       {
         name: "db",
         namespace: "default",
@@ -273,10 +378,10 @@ describe("attachAggregatedPodMetrics", () => {
   it("says a workload with no pods has nothing to measure once the pods were read, and stays unknown when they were not", () => {
     const sets = [{ name: "idle", namespace: "shop" }];
     expect(
-      attachAggregatedPodMetrics(sets, [], matchStatefulSetPods, true)[0]
+      attachAggregatedPodMetrics(sets, [], matchStatefulSetPods, allRead)[0]
     ).toMatchObject({ cpuMillicores: null, memoryBytes: null, idle: true });
     expect(
-      attachAggregatedPodMetrics(sets, [], matchStatefulSetPods)[0].idle
+      attachAggregatedPodMetrics(sets, [], matchStatefulSetPods, null)[0].idle
     ).toBeUndefined();
   });
 
@@ -297,7 +402,7 @@ describe("attachAggregatedPodMetrics", () => {
         jobs,
         pods,
         (p) => p.workload?.name ?? null,
-        true
+        allRead
       )[0]
     ).toMatchObject({ cpuMillicores: null, idle: true });
   });
@@ -322,7 +427,7 @@ describe("attachAggregatedPodMetrics", () => {
         jobs,
         [looping],
         (p) => p.workload?.name ?? null,
-        true
+        allRead
       )[0]
     ).toMatchObject({ cpuMillicores: null, idle: true });
   });

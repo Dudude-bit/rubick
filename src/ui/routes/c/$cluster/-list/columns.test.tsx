@@ -49,7 +49,7 @@ const lists: [string, ColumnDef<never>[]][] = [
   ],
   ["StorageClass", storageClassColumns() as ColumnDef<never>[]],
   ["Namespace", namespaceColumns as ColumnDef<never>[]],
-  ["Node", nodeColumns(new Map()) as ColumnDef<never>[]],
+  ["Node", nodeColumns as ColumnDef<never>[]],
 ];
 
 describe("how a list says how old something is", () => {

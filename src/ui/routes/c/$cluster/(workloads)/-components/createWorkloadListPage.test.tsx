@@ -5,7 +5,7 @@
  */
 
 import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
-import { act, screen } from "@testing-library/react";
+import { act, screen, within } from "@testing-library/react";
 import type { ComponentType } from "react";
 import { QueryClient } from "@tanstack/react-query";
 
@@ -46,12 +46,12 @@ vi.mock("@/hooks/useAttention", () => ({
   useAttention: () => ({ items: attention.items }),
 }));
 
-const watch = vi.hoisted(() => ({ live: true }));
+const watch = vi.hoisted(() => ({ live: true, resyncing: false }));
 vi.mock("@/hooks/useWatchedList", () => ({
   useWatchedList: () => ({
     live: watch.live,
     refresh: false,
-    resyncing: false,
+    resyncing: watch.resyncing,
   }),
 }));
 
@@ -60,6 +60,11 @@ vi.mock("@/lib/commands", async (importOriginal) => {
   return { commands: { ...real.commands, listEvents: vi.fn() } };
 });
 
+import { createCpuColumn, createMemoryColumn } from "../../-list/columns";
+import {
+  ScreenShareProvider,
+  useScreenSections,
+} from "@/components/share/screen-share";
 import { renderWithRouter } from "@/test/render";
 import { commands } from "@/lib/commands";
 import { matchDeploymentPods } from "@/lib/metrics";
@@ -102,6 +107,7 @@ async function mount(client: QueryClient, List: ComponentType) {
 
 beforeEach(() => {
   watch.live = true;
+  watch.resyncing = false;
   podRead.data = [];
   podRead.read = false;
   podRead.error = null;
@@ -111,6 +117,24 @@ beforeEach(() => {
 });
 
 describe("a workload list under a live watch", () => {
+  /** A resync holds the last rows, but the stream cannot vouch for them until it finishes. */
+  it("keeps the old rows without calling them live during a resync", async () => {
+    const client = new QueryClient();
+    const List = page(async () => ({
+      rows: [{ name: "api", namespace: "prod" }],
+      unread: [],
+    }));
+    const rerender = await mount(client, List);
+    expect(await screen.findByText("live")).toBeVisible();
+    watch.resyncing = true;
+    await rerender();
+    expect(screen.getByText("api")).toBeVisible();
+    expect(screen.queryByText("live")).toBeNull();
+    watch.resyncing = false;
+    await rerender();
+    expect(screen.getByText("live")).toBeVisible();
+  });
+
   /**
    * The re-read timed out in staging, which the watch still streams. The
    * list dropped staging's rows and called it unread, and the watch went on
@@ -259,6 +283,54 @@ describe("the cause a workload list's row tells", () => {
 });
 
 describe("a workload list whose pod read failed", () => {
+  /** One namespace answered with no pods, the other refused: only the first may claim nothing runs, even in Share. */
+  it("keeps unread workloads distinct from idle neighbours on the screen and in Share", async () => {
+    podRead.read = true;
+    podRead.unread = [{ ...deadline, code: "FORBIDDEN" }];
+    const List = createWorkloadListPage<Item>({
+      resourceType: ResourceType.Deployment,
+      title: "Deployments",
+      fetchList: async () => ({
+        rows: [
+          { name: "api", namespace: "prod" },
+          { name: "worker", namespace: "staging" },
+        ],
+        unread: [],
+      }),
+      matchPods: matchDeploymentPods,
+      deleter: async () => undefined,
+      columns: () => [
+        { accessorKey: "name", header: "Name" },
+        createCpuColumn(),
+        createMemoryColumn(),
+      ],
+    });
+    let collect: ReturnType<typeof useScreenSections> = null;
+    function Probe() {
+      collect = useScreenSections();
+      return null;
+    }
+    await renderWithRouter(
+      <ScreenShareProvider>
+        <List />
+        <Probe />
+      </ScreenShareProvider>,
+      { at: "/c/prod/deployments", route: "/c/$cluster/deployments" }
+    );
+    const allowed = (await screen.findByText("api")).closest("tr")!;
+    const refused = screen.getByText("worker").closest("tr")!;
+    expect(within(allowed).getAllByTitle("nothing running")).toHaveLength(2);
+    expect(within(refused).queryByTitle("nothing running")).toBeNull();
+    expect(within(refused).getAllByRole("img")).toHaveLength(2);
+    const body = collect!().find(
+      (section) => section.body.type === "table"
+    )!.body;
+    if (body.type !== "table") throw new Error("missing workload table");
+    const words = body.rows.map((row) => row.cells.map((cell) => cell.text));
+    expect(words).toContainEqual(["api", "nothing running", "nothing running"]);
+    expect(words).toContainEqual(["worker", "n/a", "n/a"]);
+  });
+
   /**
    * A token that may list Deployments and not pods: the read of one
    * namespace fails whole, and every troubled row said "reading its pods"

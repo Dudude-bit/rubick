@@ -141,8 +141,9 @@ export function usePodsWithMetrics(options?: UsePodsWithMetricsOptions) {
     unread,
     /** The pods are the last scope's, standing in while this one is read. */
     isPlaceholderData,
-    /** This scope's pods answered, whatever came after; `unread` names the namespaces that did not. */
-    read: answer !== undefined && !isPlaceholderData,
+    /** The current list answered. `unread` names the namespaces it could not read. */
+    read:
+      answer !== undefined && !isPlaceholderData && !podsError && !resyncing,
     dataUpdatedAt,
     /** The pod watch is subscribed and has not fallen back to polling. */
     watchLive: live,

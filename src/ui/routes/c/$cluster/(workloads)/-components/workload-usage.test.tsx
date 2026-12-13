@@ -226,7 +226,10 @@ describe("WorkloadUsage whose pods were not read", () => {
       view({
         kind: "Deployment",
         podsPending: true,
-        template: { replica, replicas: { desired } },
+        template: {
+          replica,
+          rollout: desired === 0 ? { state: "idle" } : { state: "ready" },
+        },
         idle: "This Deployment is scaled to zero.",
       });
     const { unmount } = scaled(0);
@@ -239,6 +242,33 @@ describe("WorkloadUsage whose pods were not read", () => {
     scaled(2);
     expect(screen.getByTestId("section-count")).toHaveTextContent(
       "still reading"
+    );
+  });
+
+  /** A zero target alone cannot prove that the previous replicas are gone, or the controller has seen it. */
+  it.each([
+    { state: "scalingDown", current: 1, desired: 0 },
+    { state: "unobserved", available: 0, desired: 0 },
+  ] as const)("waits for pods when a zero target is still %j", (rollout) => {
+    const template = { replicas: { desired: 0 }, rollout };
+    view({ kind: "Deployment", podsPending: true, template });
+    expect(screen.queryByText(/nothing running/i)).toBeNull();
+    expect(screen.getByTestId("section-count")).toHaveTextContent(
+      "still reading"
+    );
+  });
+
+  /** An old completed pod cannot prove a controller still has no running pods after a new read failed. */
+  it("does not infer idle from a failed re-read holding only an old completed pod", () => {
+    view({
+      kind: "Deployment",
+      pods: [pod("old-api", "Succeeded")],
+      podsError: new Error("pods is forbidden"),
+      idle: "None of this Deployment's pods is running.",
+    });
+    expect(screen.queryByText(/nothing running/i)).toBeNull();
+    expect(screen.getByTestId("section-count")).toHaveTextContent(
+      "pods not read"
     );
   });
 
@@ -274,6 +304,7 @@ describe("WorkloadUsage whose pods were not read", () => {
   it("keeps the pods a read found before the next one failed", () => {
     view({
       kind: "Job",
+      template: { completionTime: "2026-11-12T10:00:00Z" },
       pods: [pod("job-demo-abc", "Succeeded")],
       podsError: new Error("timeout"),
       idle: "This Job has finished.",

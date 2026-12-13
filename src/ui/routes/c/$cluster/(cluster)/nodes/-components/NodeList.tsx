@@ -27,7 +27,6 @@ import { useMetrics } from "@/hooks/useMetrics";
 import { errorToShow } from "@/lib/error-utils";
 import { formatUsage, notMeasured } from "@/lib/metric-format";
 import { parseCPU, parseMemory } from "@/lib/k8s-quantity";
-import { MetricsStatusBanner } from "../../../-metrics";
 import { ResourceList } from "../../../-list/ResourceList";
 import { ResourceListHeader } from "../../../-list/ResourceListHeader";
 import { ShareScreenAction } from "@/components/share/ShareAction";
@@ -42,6 +41,7 @@ import { SpotMark } from "../../../-object/spot-mark";
 import type { RowGrouping } from "@/components/ui/row-grouping";
 import { describePool, poolFacts, poolOf, spotMark } from "@/lib/node-pool";
 import type { NodeInfo, NodeMetrics } from "@/generated/types";
+import { mergeNodesWithMetrics } from "@/lib/metrics";
 import { STALE_TIMES } from "@/lib/refresh";
 import { queryKeys } from "@/lib/query-keys";
 import { getResourceRowId } from "@/lib/table-utils";
@@ -79,13 +79,12 @@ function InternalIpCell({ address }: { address: string | undefined }) {
   return <CopyableAddress value={address} label={t("columns", "internalIp")} />;
 }
 
+type NodeRow = NodeInfo & Partial<NodeMetrics>;
+
 // Exported for `column-widths.test.ts`, at the cost of this file's fast
 // refresh: a save remounts the page instead of hot-swapping it.
 // oxlint-disable-next-line react-refresh/only-export-components
-export const columns = (
-  /** Keyed by node name; a node the metrics API missed gets an empty reading. */
-  nodeMetricsByName: Map<string, NodeMetrics>
-): ColumnDef<NodeInfo>[] => [
+export const columns: ColumnDef<NodeRow>[] = [
   createNameColumn<NodeInfo>(ResourceType.Node),
   {
     size: 110,
@@ -170,23 +169,20 @@ export const columns = (
     header: columnHeader("columns", "cpu"),
     meta: {
       yields: 3,
-      sort: (row: NodeInfo) => nodeMetricsByName.get(row.name)?.cpuMillicores,
-      floor: metricCellFloor(
-        (row: NodeInfo) => nodeMetricsByName.get(row.name)?.cpuMillicores
-      ),
-      share: (row: NodeInfo, t) => {
-        const used = nodeMetricsByName.get(row.name)?.cpuMillicores;
+      sort: (row: NodeRow) => row.cpuMillicores,
+      floor: metricCellFloor((row: NodeRow) => row.cpuMillicores),
+      share: (row: NodeRow, t) => {
+        const used = row.cpuMillicores;
         return typeof used === "number"
           ? formatUsage(used, "cpu")
           : notMeasured(t);
       },
     },
     cell: ({ row }) => {
-      const metrics = nodeMetricsByName.get(row.original.name);
       const capacity = row.original.capacity ? row.original.capacity.cpu : null;
       return (
         <MetricValue
-          used={metrics?.cpuMillicores ?? null}
+          used={row.original.cpuMillicores}
           limit={capacity ? parseCPU(capacity) : null}
           of="capacity"
           type="cpu"
@@ -200,25 +196,22 @@ export const columns = (
     header: columnHeader("columns", "memory"),
     meta: {
       yields: 2,
-      sort: (row: NodeInfo) => nodeMetricsByName.get(row.name)?.memoryBytes,
-      floor: metricCellFloor(
-        (row: NodeInfo) => nodeMetricsByName.get(row.name)?.memoryBytes
-      ),
-      share: (row: NodeInfo, t) => {
-        const used = nodeMetricsByName.get(row.name)?.memoryBytes;
+      sort: (row: NodeRow) => row.memoryBytes,
+      floor: metricCellFloor((row: NodeRow) => row.memoryBytes),
+      share: (row: NodeRow, t) => {
+        const used = row.memoryBytes;
         return typeof used === "number"
           ? formatUsage(used, "memory")
           : notMeasured(t);
       },
     },
     cell: ({ row }) => {
-      const metrics = nodeMetricsByName.get(row.original.name);
       const capacity = row.original.capacity
         ? row.original.capacity.memory
         : null;
       return (
         <MetricValue
-          used={metrics?.memoryBytes ?? null}
+          used={row.original.memoryBytes}
           limit={capacity ? parseMemory(capacity) : null}
           of="capacity"
           type="memory"
@@ -298,13 +291,10 @@ export function NodeList() {
     enabled: isConnected && view === "table",
   });
 
-  const nodeMetricsByName = useMemo(() => {
-    const metricsMap = new Map<string, (typeof nodeMetrics)[number]>();
-    for (const metric of nodeMetrics) {
-      metricsMap.set(metric.name, metric);
-    }
-    return metricsMap;
-  }, [nodeMetrics]);
+  const withMetrics = useCallback(
+    (rows: NodeInfo[]) => mergeNodesWithMetrics(rows, nodeMetrics),
+    [nodeMetrics]
+  );
 
   const actions = useNodeActions(null);
 
@@ -333,11 +323,6 @@ export function NodeList() {
         { value: "utilisation", label: t("columns", "utilisation") },
       ]}
     />
-  );
-
-  const nodeColumns = useMemo(
-    () => columns(nodeMetricsByName),
-    [nodeMetricsByName]
   );
 
   const quickActions = useMemo<QuickAction<NodeInfo>[]>(
@@ -439,13 +424,14 @@ export function NodeList() {
 
   return (
     <MetricsAbsenceContext.Provider value={absenceOf(nodeStatus)}>
-      <ResourceList<NodeInfo>
+      <ResourceList<NodeRow>
         title={NODES_TITLE}
         kind={ResourceType.Node}
         queryKey={queryKeys.resources(ResourceType.Node, null)}
         getRowId={getResourceRowId}
         queryFn={() => commands.listNodes(null).then(whole)}
-        columns={nodeColumns}
+        transformRows={withMetrics}
+        columns={columns}
         quickActions={quickActions}
         grouping={grouping}
         emptyStateLabel={toPlural(ResourceType.Node)}
@@ -454,10 +440,10 @@ export function NodeList() {
         live={live}
         resyncing={resyncing}
         headerActions={viewToggle}
-        headerContent={
-          nodeStatus?.status !== "available" ? (
-            <MetricsStatusBanner status={nodeStatus} />
-          ) : null
+        metricsNotice={
+          nodeStatus?.status !== "available"
+            ? { status: nodeStatus }
+            : undefined
         }
         getRowHref={(row) => hrefOf(linkOf(row))}
       />
