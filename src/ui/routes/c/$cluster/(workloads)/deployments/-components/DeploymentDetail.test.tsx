@@ -627,6 +627,23 @@ describe("the Pods tab", () => {
 });
 
 describe("the Revisions tab", () => {
+  /** No rows exist to check after the fact when a newly created Deployment has not rolled out yet. */
+  it("asks for the selected UID even when the history is empty", async () => {
+    vi.mocked(invoke).mockClear();
+    replicaSets.answer = () => Promise.resolve([]);
+    await open();
+    await waitFor(() =>
+      expect(invoke).toHaveBeenCalledWith(
+        "get_deployment_replicasets",
+        expect.objectContaining({
+          name: ledger.name,
+          namespace: ledger.namespace,
+          expectedUid: ledger.uid,
+        })
+      )
+    );
+  });
+
   const recorded = (uid: string) => ({
     name: `ledger-${uid}`,
     namespace: ledger.namespace,

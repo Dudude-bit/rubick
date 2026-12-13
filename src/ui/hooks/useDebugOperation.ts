@@ -1,8 +1,9 @@
 import { useState, useRef, useCallback, useEffect } from "react";
 import { useNowSeconds } from "@/hooks/useNow";
 import { commands } from "@/lib/commands";
+import { askAgain } from "@/lib/refusals";
 import { errorCode, errorToShow, isUnanswered } from "@/lib/error-utils";
-import { commandOrigin, fromCommand } from "@/lib/command-origin";
+import { commandOrigin, fromCommand, onOrigin } from "@/lib/command-origin";
 import { shownPath } from "@/lib/hide-paths";
 import { withoutCredentials } from "@/lib/redact";
 import {
@@ -114,7 +115,9 @@ async function discard(origin: Attempt["origin"], op: DebugOperation) {
     return false;
   }
   try {
-    await commands.cancelDebugOperation(op.id, op.podUid);
+    await onOrigin(origin, () =>
+      commands.cancelDebugOperation(op.id, op.podUid)
+    );
     return true;
   } catch (error) {
     const locale = currentLocale();
@@ -181,7 +184,9 @@ export function useDebugOperation({
         if (active.current !== attempt) return;
         let status: DebugStatus;
         try {
-          status = await commands.getDebugStatus(op.id);
+          status = await onOrigin(attempt.origin, () =>
+            commands.getDebugStatus(op.id)
+          );
         } catch (error) {
           if (active.current !== attempt) return;
           attempt.paused = "unread";
@@ -245,6 +250,7 @@ export function useDebugOperation({
         onError(error);
         return;
       }
+      attempt.origin = { ...attempt.origin, context: op.context };
       if (active.current !== attempt) {
         await discard(attempt.origin, op);
         return;
@@ -293,11 +299,21 @@ export function useDebugOperation({
   );
 
   const startNodeDebug = useCallback(
-    (nodeName: string, namespace: string, config: DebugConfig) =>
+    (
+      nodeName: string,
+      namespace: string,
+      config: DebugConfig,
+      expectedUid: string | undefined
+    ) =>
       start({ name: nodeName, namespace }, () =>
-        commands.debugNode(nodeName, namespace, config)
+        commands.debugNode(
+          nodeName,
+          namespace,
+          config,
+          requiredUid(expectedUid, t)
+        )
       ),
-    [start]
+    [start, t]
   );
 
   const cancel = useCallback(
@@ -341,7 +357,7 @@ export function useDebugOperation({
         return;
       }
     }
-    if (active.current === attempt) startPolling(attempt, op);
+    if (active.current === attempt) askAgain(() => startPolling(attempt, op));
   }, [startPolling, onTimeout]);
 
   useEffect(

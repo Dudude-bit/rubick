@@ -8,6 +8,7 @@ import { keepingWords } from "./changes-share";
 import { Section, SectionBody, SectionHeader } from "@/components/ui/section";
 import type { HelmRevision, Show } from "@/generated/types";
 import { commands } from "@/lib/commands";
+import { readDeploymentReplicaSets } from "@/lib/deployment-revisions";
 import { queryKeys } from "@/lib/query-keys";
 import { normalizeTauriError, errorToShow } from "@/lib/error-utils";
 import { formatWhen } from "@/lib/utils";
@@ -143,14 +144,12 @@ function RevisedChanges({
     queryFn: async (): Promise<Revision[] | null> => {
       try {
         if (subject.kind === "Deployment") {
-          const list = await commands.getDeploymentReplicasets(
+          const list = await readDeploymentReplicaSets(
             subject.name,
-            namespace
+            namespace,
+            subject.uid
           );
-          return (
-            revisionsOfOwner(list, subject.uid)?.map(revisionOfReplicaSet) ??
-            null
-          );
+          return list?.map(revisionOfReplicaSet) ?? null;
         }
         const list = await commands.getControllerRevisions(
           subject.kind,

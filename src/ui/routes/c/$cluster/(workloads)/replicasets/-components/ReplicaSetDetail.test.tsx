@@ -1,5 +1,5 @@
 import { describe, it, expect, vi } from "vite-plus/test";
-import { screen, waitFor } from "@testing-library/react";
+import { fireEvent, screen, waitFor } from "@testing-library/react";
 import type { ReplicaSetInfo } from "@/generated/types";
 
 vi.mock("@/hooks", async (importOriginal) => ({
@@ -10,6 +10,7 @@ vi.mock("@/hooks", async (importOriginal) => ({
 vi.mock("@/lib/commands", () => ({
   commands: {
     getReplicaset: vi.fn(),
+    forgetDiscovery: async () => undefined,
     getReplicasetPods: vi.fn(async () => []),
     getDeploymentReplicasets: vi.fn(async () => []),
     listPods: vi.fn(async () => []),
@@ -221,3 +222,53 @@ describe("ReplicaSetDetail", () => {
     expect(screen.queryByText(/has no pods/)).toBeNull();
   });
 });
+
+const owner = {
+  kind: "Deployment",
+  name: "web",
+  uid: "deploy-old",
+  controller: true,
+  api_version: "apps/v1",
+};
+
+/** A same-name Deployment's retired ReplicaSets are not siblings of this revision. */
+it("rejects a foreign sibling list and only credits a matching owner on retry", async () => {
+  mockDetail(buildReplicaSet({ ownerReferences: [owner] }));
+  const child = buildReplicaSet({
+    name: "web-old",
+    uid: "retired-rs",
+    replicas: { current: 0, ready: 0, available: 0, desired: 0 },
+  });
+  const list = vi.mocked(commands.getDeploymentReplicasets);
+  list.mockResolvedValue([
+    { ...child, ownerReferences: [{ ...owner, uid: "other" }] },
+  ]);
+  await renderPage();
+  expect(await screen.findByText(/This object was replaced/)).toBeVisible();
+  expect(screen.queryByText(/other revision.*scaled to zero/i)).toBeNull();
+  expect(list).toHaveBeenCalledWith("web", "shop", "deploy-old");
+  list.mockResolvedValue([{ ...child, ownerReferences: [owner] }]);
+  fireEvent.click(screen.getByRole("button", { name: "Try the read again" }));
+  expect(
+    await screen.findByText(/other revision.*scaled to zero/i)
+  ).toBeVisible();
+});
+
+/** A failed owner lookup is neither a current-revision verdict nor an empty history. */
+it.each([
+  ["NOT_FOUND", "gone"],
+  ["PERMISSION_DENIED", "not read"],
+])(
+  "reports %s for a Deployment instead of claiming an empty set of siblings",
+  async (code, word) => {
+    mockDetail(buildReplicaSet({ ownerReferences: [owner] }));
+    vi.mocked(commands.getDeploymentReplicasets).mockRejectedValue(
+      Object.assign(new Error("revision request rejected"), { code })
+    );
+    await renderPage();
+    expect(
+      await screen.findByText(new RegExp("Deployment web .*" + word))
+    ).toBeVisible();
+    expect(screen.queryByText("current revision")).toBeNull();
+  }
+);

@@ -221,10 +221,14 @@ describe("the report of any object", () => {
         : []
     );
     getDeploymentReplicasets.mockResolvedValue([
-      { uid: "rs", name: "capped-6d67" },
+      {
+        uid: "rs",
+        name: "capped-6d67",
+        ownerReferences: [{ controller: true, uid: "capped-uid" }],
+      },
     ]);
     const read = renderHook(
-      () => useObjectReport(deployment, {}, undefined, true),
+      () => useObjectReport(deployment, { uid: "capped-uid" }, undefined, true),
       { wrapper }
     );
     await waitFor(() =>
@@ -236,13 +240,18 @@ describe("the report of any object", () => {
         rows: [{ reason: "FailedCreate", ref: expect.anything() }],
       })
     );
+    expect(getDeploymentReplicasets).toHaveBeenCalledWith(
+      "capped",
+      "web",
+      "capped-uid"
+    );
     read.unmount();
 
     getDeploymentReplicasets.mockRejectedValue(
       new Error("replicasets.apps is forbidden")
     );
     const unread = renderHook(
-      () => useObjectReport(deployment, {}, undefined, true),
+      () => useObjectReport(deployment, { uid: "capped-uid" }, undefined, true),
       { wrapper }
     );
     await waitFor(() =>

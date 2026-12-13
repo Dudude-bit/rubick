@@ -64,6 +64,7 @@ function open() {
       open
       onOpenChange={() => {}}
       nodeName="node01"
+      expectedUid="node-uid"
       onDebugStart={() => {}}
     />
   );
@@ -197,7 +198,8 @@ describe("DebugNodeDialog where the cluster refuses this user", () => {
       expect(startNodeDebug).toHaveBeenCalledWith(
         "node01",
         "sandbox",
-        expect.objectContaining({ image: "busybox:latest" })
+        expect.objectContaining({ image: "busybox:latest" }),
+        "node-uid"
       )
     );
   });

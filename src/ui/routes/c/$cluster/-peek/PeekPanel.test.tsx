@@ -2241,6 +2241,8 @@ describe("PeekPanel on an object that is gone", () => {
     vi.mocked(commands.getDeploymentReplicasets).mockResolvedValue([
       underDeployment(0),
       buildReplicaSet({
+        ...underDeployment(1),
+        uid: "rs-current-uid",
         name: "crash-demo-7f9c",
         revision: "2",
         currentRevision: "2",
@@ -2248,6 +2250,11 @@ describe("PeekPanel on an object that is gone", () => {
     ]);
     await replacedAfterRead(buildPod());
     const notice = await screen.findByText(/What runs now comes from/);
+    expect(commands.getDeploymentReplicasets).toHaveBeenCalledWith(
+      "crash-demo",
+      "k8s-gui-test",
+      "deploy-uid"
+    );
     // Each link also carries its kind in a hidden span, hence the repeats.
     expect(notice).toHaveTextContent(
       /^Deployment (Deployment )?crash-demo owned it through ReplicaSet (ReplicaSet )?crash-demo-56588f6b8c, now scaled to 0\. What runs now comes from ReplicaSet (ReplicaSet )?crash-demo-7f9c\.$/

@@ -479,6 +479,8 @@ export function useObjectActions({
 
       {kind === "Node" && (
         <DebugNodeDialog
+          key={uid}
+          expectedUid={uid}
           open={dialog === "debug"}
           onOpenChange={(open) => setDialog(open ? "debug" : null)}
           nodeName={name}

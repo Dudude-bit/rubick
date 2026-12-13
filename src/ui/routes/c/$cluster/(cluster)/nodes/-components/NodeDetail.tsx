@@ -127,7 +127,7 @@ function NodePods({
 export function NodeDetail() {
   const t = useT();
   const navigate = useNavigate();
-  const [debugDialogOpen, setDebugDialogOpen] = useState(false);
+  const [debugUid, setDebugUid] = useState<string | null>(null);
 
   const {
     name,
@@ -146,6 +146,8 @@ export function NodeDetail() {
     fetchResource: (name) => commands.getNode(name),
     defaultTab: "overview",
   });
+
+  if (debugUid !== null && debugUid !== node?.uid) setDebugUid(null);
 
   // A Node is cluster-scoped, so its neighbourhood is read with no namespace
   // at all — the same query the drain dialog opens, and the same answer.
@@ -585,7 +587,7 @@ export function NodeDetail() {
             <ReasonedAction
               label={t("action", "debugNode")}
               icon={Bug}
-              onClick={() => setDebugDialogOpen(true)}
+              onClick={() => node && setDebugUid(node.uid)}
               disabled={!node}
               reason={debugDenied}
             />
@@ -598,8 +600,10 @@ export function NodeDetail() {
           and a dialog inside the open tab's panel would go with the tab. */}
       {node && (
         <DebugNodeDialog
-          open={debugDialogOpen}
-          onOpenChange={setDebugDialogOpen}
+          key={node.uid}
+          open={debugUid !== null}
+          onOpenChange={(open) => setDebugUid(open ? node.uid : null)}
+          expectedUid={node.uid}
           nodeName={node.name}
           onDebugStart={handleDebugStart}
         />

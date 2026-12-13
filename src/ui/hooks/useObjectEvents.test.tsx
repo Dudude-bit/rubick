@@ -5,6 +5,7 @@ import type { ReactNode } from "react";
 
 const answer = vi.hoisted(() => ({
   asked: [] as unknown[],
+  lists: [] as unknown[][],
   events: [] as unknown[],
   setEvents: [] as unknown[],
   sets: [] as unknown[] | Error,
@@ -29,10 +30,12 @@ vi.mock("@/lib/commands", () => ({
       return Promise.resolve({ events: answer.events, short: answer.short });
     },
     listJobs: () => Promise.resolve(answer.jobs),
-    getDeploymentReplicasets: () =>
-      answer.sets instanceof Error
+    getDeploymentReplicasets: (...args: unknown[]) => {
+      answer.lists.push(args);
+      return answer.sets instanceof Error
         ? Promise.reject(answer.sets)
-        : Promise.resolve(answer.sets),
+        : Promise.resolve(answer.sets);
+    },
   },
 }));
 
@@ -70,6 +73,7 @@ const event = (reason: string, uid: string | null): EventInfo => ({
 
 beforeEach(() => {
   useWindowActivity.setState({ visible: true });
+  answer.lists = [];
   useClusterStore.setState({ isConnected: true });
   answer.events = [
     event("Started", "current"),
@@ -112,7 +116,10 @@ it("asks nothing until the window has its cluster", async () => {
   const client = testQueryClient();
   const { result } = renderHook(
     () =>
-      useObjectEvents("Deployment", "web", "lena-sandbox", { refresh: "slow" }),
+      useObjectEvents("Deployment", "web", "lena-sandbox", {
+        refresh: "slow",
+        uid: "deploy",
+      }),
     {
       wrapper: ({ children }: { children: ReactNode }) => (
         <QueryClientProvider client={client}>{children}</QueryClientProvider>
@@ -285,12 +292,17 @@ const inGroup = (event: EventInfo, apiVersion: string): EventInfo => ({
   involvedObject: { ...event.involvedObject, apiVersion },
 });
 
-function mountDeployment(kind: EventsKind = "Deployment", name = "web") {
+function mountDeployment(
+  kind: EventsKind = "Deployment",
+  name = "web",
+  uid = "deploy"
+) {
   const client = testQueryClient();
   const { result } = renderHook(
     () =>
       useObjectEvents(kind, name, "lena-sandbox", {
         refresh: "slow",
+        uid: kind === "Deployment" ? uid : undefined,
       }),
     {
       wrapper: ({ children }: { children: ReactNode }) => (
@@ -361,7 +373,13 @@ it("carries the warnings of a Deployment's own ReplicaSets, newest first", async
   answer.events = [
     onObject("Deployment", "web", "deploy", "ScalingReplicaSet", 1),
   ];
-  answer.sets = [{ uid: "rs-web", name: "web-7d9f" }];
+  answer.sets = [
+    {
+      uid: "rs-web",
+      name: "web-7d9f",
+      ownerReferences: [{ controller: true, uid: "deploy" }],
+    },
+  ];
   answer.setEvents = [
     onObject("ReplicaSet", "web-7d9f", "rs-web", "FailedCreate", 5),
     onObject("ReplicaSet", "web-api-6c4b", "rs-other", "FailedCreate", 9),
@@ -436,7 +454,13 @@ it("reads a custom kind named like a built-in as itself, not as the built-in", a
     uid: "deploy",
   });
   answer.events = [onObject("Deployment", "web", "custom", "Reconciled", 2)];
-  answer.sets = [{ uid: "rs-web", name: "web-7d9f" }];
+  answer.sets = [
+    {
+      uid: "rs-web",
+      name: "web-7d9f",
+      ownerReferences: [{ controller: true, uid: "deploy" }],
+    },
+  ];
   answer.setEvents = [
     onObject("ReplicaSet", "web-7d9f", "rs-web", "FailedCreate", 5),
   ];
@@ -644,7 +668,13 @@ it("keeps an event that carries the object's own uid whatever group it names", a
     about("Deployment", "web", "custom", "apps/v1", "Reconciled", 3),
     about("Deployment", "web", null, "apps.example.io/v1", "Synced", 2),
   ];
-  answer.sets = [{ uid: "rs-web", name: "web-7d9f" }];
+  answer.sets = [
+    {
+      uid: "rs-web",
+      name: "web-7d9f",
+      ownerReferences: [{ controller: true, uid: "deploy" }],
+    },
+  ];
   answer.setEvents = [
     about(
       "ReplicaSet",
@@ -703,4 +733,41 @@ it("leaves a namesake kind's warning out of the warnings of the objects a CronJo
   const result = mountDeployment("CronJob", "nightly");
   await waitFor(() => expect(result.current.data).toHaveLength(1));
   expect(result.current.data?.[0].reason).toBe("FailedCreate");
+});
+
+/** A new Deployment's warnings were filed under the old UID while its detail was still on screen. */
+it("does not attach a namesake's ReplicaSet warnings to the selected Deployment", async () => {
+  answer.events = [onObject("Deployment", "web", "deploy", "Updated", 1)];
+  answer.sets = [
+    {
+      uid: "rs-new",
+      name: "web-1",
+      ownerReferences: [{ controller: true, uid: "replacement" }],
+    },
+  ];
+  answer.setEvents = [
+    onObject("ReplicaSet", "web-1", "rs-new", "FailedCreate", 3),
+  ];
+  const result = mountDeployment();
+  await waitFor(() => expect(result.current.data).toBeDefined());
+  expect(result.current.data?.map((event) => event.reason)).toEqual([
+    "Updated",
+  ]);
+  expect(result.current.ownedUnread?.unread).toBe("replicaSetWarningsUnread");
+  expect(answer.lists).toEqual([["web", "lena-sandbox", "deploy"]]);
+});
+
+/** Only a successful read for the selected UID establishes an empty list. */
+it("scopes an empty ReplicaSet read to the selected UID and waits for a known owner", async () => {
+  answer.events = [];
+  answer.sets = [];
+  const absent = mountDeployment();
+  await waitFor(() => expect(absent.current.data).toEqual([]));
+  expect(absent.current.ownedUnread).toBeNull();
+  expect(answer.lists).toEqual([["web", "lena-sandbox", "deploy"]]);
+  const unknown = mountDeployment("Deployment", "web", "");
+  await waitFor(() =>
+    expect(unknown.current.ownedUnread?.unread).toBe("replicaSetWarningsUnread")
+  );
+  expect(answer.lists).toHaveLength(1);
 });

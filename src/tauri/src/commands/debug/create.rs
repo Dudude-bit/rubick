@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use k8s_openapi::api::core::v1::{
-    Capabilities, Container, HostPathVolumeSource, Pod, PodSpec, SecurityContext, Toleration,
+    Capabilities, Container, HostPathVolumeSource, Node, Pod, PodSpec, SecurityContext, Toleration,
     Volume, VolumeMount,
 };
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
@@ -279,13 +279,27 @@ pub async fn debug_node(
     node_name: String,
     namespace: Option<String>,
     config: DebugConfig,
+    expected_uid: String,
     state: State<'_, AppState>,
 ) -> Result<DebugOperation> {
-    crate::validation::validate_name::<k8s_openapi::api::core::v1::Node>(&node_name)?;
+    debug_on_node(&state, node_name, namespace, config, &expected_uid).await
+}
 
-    let (ctx, context, session_id) = debug_context(&state, namespace)?;
+async fn debug_on_node(
+    state: &AppState,
+    node_name: String,
+    namespace: Option<String>,
+    config: DebugConfig,
+    expected_uid: &str,
+) -> Result<DebugOperation> {
+    crate::validation::validate_name::<Node>(&node_name)?;
+
+    let (ctx, context, session_id) = debug_context(state, namespace)?;
     let api: Api<Pod> = ctx.namespaced_api();
     let ns = require_namespace(ctx.namespace.clone(), "default".to_string())?;
+
+    let node = ctx.cluster_api::<Node>().get_metadata(&node_name).await?;
+    check_uid("Node", &node.metadata, expected_uid)?;
 
     let debug_pod_name = generate_debug_pod_name(&format!("node-{node_name}"));
     let container_name = "debugger".to_string();
@@ -422,6 +436,68 @@ mod tests {
                 .expect_err("the write was not confirmed");
             assert_eq!(err.code(), expected, "{code}: {err}");
         }
+    }
+
+    /// A node with the same name may now be a different machine. No Pod may be created there.
+    #[tokio::test]
+    async fn node_debug_checks_the_selected_node_before_creating_any_pod() {
+        use crate::client::served::{test_server, ServedIndex};
+        let (state, hits) = test_server::connected(ServedIndex::default(), |path, _| match path {
+            "/api/v1/nodes/node01" => (
+                200,
+                r#"{"kind":"Node","apiVersion":"v1","metadata":{"name":"node01","uid":"new"}}"#
+                    .to_string(),
+            ),
+            _ => test_server::failure(403, "Forbidden"),
+        })
+        .await;
+        let run = |uid| {
+            debug_on_node(
+                &state,
+                "node01".into(),
+                Some("shop".into()),
+                config(false),
+                uid,
+            )
+        };
+        let replaced = run("old").await;
+        assert!(matches!(
+            replaced,
+            Err(crate::error::Error::NotFound { .. })
+        ));
+        assert!(run("").await.is_err());
+        let creates = || {
+            hits.lock()
+                .unwrap()
+                .get("/api/v1/namespaces/shop/pods")
+                .copied()
+                .unwrap_or(0)
+        };
+        assert_eq!(creates(), 0);
+        assert!(run("new").await.unwrap_err().is_refusal());
+        assert_eq!(creates(), 1);
+    }
+
+    /// A failed read cannot authorise a debug pod on an unverified node.
+    #[tokio::test]
+    async fn node_debug_keeps_a_refused_node_read_without_trying_to_create_a_pod() {
+        use crate::client::served::{test_server, ServedIndex};
+        let (state, hits) = test_server::connected(ServedIndex::default(), |_, _| {
+            test_server::failure(403, "Forbidden")
+        })
+        .await;
+        let failed = debug_on_node(
+            &state,
+            "node01".into(),
+            Some("shop".into()),
+            config(false),
+            "old",
+        )
+        .await;
+        assert!(failed.unwrap_err().is_refusal());
+        let asked = hits.lock().unwrap();
+        assert_eq!(asked.get("/api/v1/nodes/node01"), Some(&1));
+        assert!(!asked.contains_key("/api/v1/namespaces/shop/pods"));
     }
 
     /// The initial GET must not hand a new pod to either debug mode.

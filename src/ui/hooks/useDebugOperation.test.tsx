@@ -387,6 +387,79 @@ describe("the decision about a debug Pod belongs to its own attempt", () => {
     vi.mocked(commands.debugPodCopy).mockResolvedValue(copy("a"));
   });
 
+  /** The selected Node is not the temporary Pod whose UID comes back after creation. */
+  it("keeps the selected node UID through the debug request", async () => {
+    const { result } = session();
+    vi.mocked(commands.debugNode).mockResolvedValueOnce({
+      ...copy("node-debug"),
+      operationType: "nodeDebug",
+    });
+    await act(() =>
+      result.current.startNodeDebug("node01", "shop", {} as never, "node-uid")
+    );
+    expect(commands.debugNode).toHaveBeenCalledExactlyOnceWith(
+      "node01",
+      "shop",
+      {},
+      "node-uid"
+    );
+    expect(result.current.operation?.podUid).toBe("uid-node-debug");
+  });
+
+  /** Cleanup after a late POST runs on the creating session even if a different tab is active. */
+  it.each(["development", "production"])(
+    "attributes a cleanup 401 while %s is active",
+    async (current) => {
+      const { wrapCommand } =
+        await vi.importActual<typeof import("@/lib/commands")>(
+          "@/lib/commands"
+        );
+      const { credentialsRestored, readExpiredCredentials } =
+        await import("@/lib/credentials");
+      const prior = useClusterStore.getState().currentContext;
+      const rejected = vi.fn(async (): Promise<void> => {
+        throw {
+          code: "CREDENTIALS_EXPIRED",
+          message: "CREDENTIALS_EXPIRED: development expired",
+        };
+      });
+      vi.mocked(commands.cancelDebugOperation).mockImplementationOnce(
+        wrapCommand(rejected, "cancelDebugOperation")
+      );
+      const create = deferred<DebugOperation>();
+      vi.mocked(commands.debugPodCopy).mockReturnValueOnce(create.promise);
+      credentialsRestored();
+      try {
+        useClusterStore.setState({ currentContext: "development" });
+        const { start, result } = session();
+        let pending!: Promise<void>;
+        act(() => {
+          pending = start();
+        });
+        await act(async () => {
+          await result.current.cancel();
+        });
+        useClusterStore.setState({ currentContext: current });
+        create.resolve(copy("late"));
+        await act(async () => {
+          await pending;
+        });
+        expect(rejected).toHaveBeenCalledExactlyOnceWith("late", "uid-late");
+        expect(readExpiredCredentials()?.reason ?? null).toBe(
+          current === "development" ? "development expired" : null
+        );
+        expect(shown).toHaveBeenCalledWith(
+          expect.objectContaining({
+            description: expect.stringContaining("development"),
+          })
+        );
+      } finally {
+        credentialsRestored();
+        useClusterStore.setState({ currentContext: prior });
+      }
+    }
+  );
+
   /** The next Cancel used the old state until a second POST returned. */
   it("leaves A, cancels B before it arrives, and can only delete B", async () => {
     const { result, start, unmount } = session();
@@ -519,6 +592,43 @@ describe("the decision about a debug Pod belongs to its own attempt", () => {
     expect(commands.debugPodCopy).toHaveBeenCalledTimes(1);
     expect(onReady).toHaveBeenCalledOnce();
     expect(commands.releaseDebugOperation).toHaveBeenCalledWith("a", "uid-a");
+  });
+
+  /** Manual Retry has to leave the 403 cache and ask about the same operation. */
+  it("rereads a refused status immediately after access is granted", async () => {
+    const { wrapCommand } =
+      await vi.importActual<typeof import("@/lib/commands")>("@/lib/commands");
+    const status = vi
+      .fn(async () => ready)
+      .mockRejectedValueOnce({
+        code: "PERMISSION_DENIED",
+        message: "cannot get pods",
+      });
+    const wrapped = wrapCommand(status, "getDebugStatus");
+    vi.mocked(commands.getDebugStatus)
+      .mockImplementationOnce(wrapped)
+      .mockImplementationOnce(wrapped);
+    vi.mocked(commands.debugPodCopy).mockResolvedValueOnce(
+      copy("retry-access")
+    );
+    const previous = useClusterStore.getState().currentContext;
+    useClusterStore.setState({ currentContext: "development" });
+    try {
+      const { start, result, onReady } = session();
+      await act(start);
+      expect(result.current.state).toBe("unread");
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(6000);
+      });
+      expect(status).toHaveBeenCalledOnce();
+      await act(() => result.current.continueWaiting());
+      expect(status).toHaveBeenCalledTimes(2);
+      expect(onReady).toHaveBeenCalledOnce();
+      expect(commands.debugPodCopy).toHaveBeenCalledOnce();
+      expect(commands.extendDebugTimeout).not.toHaveBeenCalled();
+    } finally {
+      useClusterStore.setState({ currentContext: previous });
+    }
   });
 
   /** A 5xx on creation can mean the server started the pod anyway. */

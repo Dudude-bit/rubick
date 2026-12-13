@@ -1194,11 +1194,13 @@ export async function getReplicasetPods(
 
 export async function getDeploymentReplicasets(
   name: string,
-  namespace: string | null
+  namespace: string | null,
+  expectedUid: string
 ): Promise<ReplicaSetInfo[]> {
   return invoke<ReplicaSetInfo[]>("get_deployment_replicasets", {
     name,
     namespace,
+    expectedUid,
   });
 }
 
@@ -2177,9 +2179,15 @@ export async function debugPodCopy(
 export async function debugNode(
   nodeName: string,
   namespace: string | null,
-  config: DebugConfig
+  config: DebugConfig,
+  expectedUid: string
 ): Promise<DebugOperation> {
-  return invoke<DebugOperation>("debug_node", { nodeName, namespace, config });
+  return invoke<DebugOperation>("debug_node", {
+    nodeName,
+    namespace,
+    config,
+    expectedUid,
+  });
 }
 
 export async function deleteDebugPod(

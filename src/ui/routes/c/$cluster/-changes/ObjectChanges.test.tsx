@@ -528,3 +528,20 @@ it("says nothing of the moment it was opened from when a read after the first fa
   ).toBeInTheDocument();
   expect(screen.queryByText(/^Nothing on this clock since/)).toBeNull();
 });
+
+/** A successful empty response cannot identify its owner unless the server checked the requested UID. */
+it("asks the controller for the selected Deployment's UID before showing empty history", async () => {
+  vi.mocked(invoke).mockClear();
+  answering(page());
+  await renderWithRouter(<ObjectChanges subject={LEDGER} />, { at: "/c/prod" });
+  await waitFor(() =>
+    expect(invoke).toHaveBeenCalledWith(
+      "get_deployment_replicasets",
+      expect.objectContaining({
+        name: LEDGER.name,
+        namespace: LEDGER.namespace,
+        expectedUid: LEDGER.uid,
+      })
+    )
+  );
+});

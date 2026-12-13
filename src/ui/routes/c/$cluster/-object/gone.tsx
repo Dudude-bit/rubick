@@ -12,6 +12,11 @@ import { queryKeys } from "@/lib/query-keys";
 import { STALE_TIMES } from "@/lib/refresh";
 import type { KnownOwners, Owner } from "@/hooks/useLastOwners";
 import { OwnerRef } from "../-peek/OwnerRef";
+import {
+  readDeploymentReplicaSets,
+  revisionOwnerIssue,
+} from "@/lib/deployment-revisions";
+import { RevisionOwnerNotice } from "./RevisionOwnerNotice";
 
 /**
  * A replaced pod's read is a 404, and the raw ApiError said only that. The
@@ -43,19 +48,17 @@ export function GoneNotice({
         })}
       </AlertTitle>
       <AlertDescription className="space-y-1.5">
-        {owner ? (
+        {owner?.kind === "ReplicaSet" && namespace ? (
+          <ReplicaSetSuccession owner={owner} namespace={namespace} />
+        ) : owner ? (
           <p>
-            {owner.kind === "ReplicaSet" && namespace ? (
-              <ReplicaSetSuccession owner={owner} namespace={namespace} />
-            ) : (
-              parts(
-                t(
-                  "empty",
-                  REPLACES.has(owner.kind) ? "goneReplacedBy" : "goneOwnedBy",
-                  { kind: owner.kind }
-                ),
-                { owner: ref }
-              )
+            {parts(
+              t(
+                "empty",
+                REPLACES.has(owner.kind) ? "goneReplacedBy" : "goneOwnedBy",
+                { kind: owner.kind }
+              ),
+              { owner: ref }
             )}
           </p>
         ) : (
@@ -81,12 +84,20 @@ function ReplicaSetSuccession({
   namespace: string;
 }) {
   const t = useT();
-  const replicaSet = useQuery({
+  const replicaSetRead = useQuery({
     queryKey: queryKeys.detail("ReplicaSet", namespace, owner.name),
     queryFn: () => commands.getReplicaset(owner.name, namespace),
     staleTime: STALE_TIMES.resourceDetail,
     retry: false,
-  }).data;
+    enabled: !!owner.uid?.trim(),
+  });
+  const replicaSetIssue = revisionOwnerIssue(
+    owner,
+    replicaSetRead,
+    t,
+    replicaSetRead.data ? (replicaSetRead.data.uid?.trim() ?? "") : undefined
+  );
+  const replicaSet = replicaSetIssue ? undefined : replicaSetRead.data;
   const deployment = replicaSet?.ownerReferences.find(
     (ref) => ref.controller && ref.kind === "Deployment"
   );
@@ -98,12 +109,30 @@ function ReplicaSetSuccession({
       deployment?.uid
     ),
     queryFn: () =>
-      commands.getDeploymentReplicasets(deployment!.name, namespace),
+      readDeploymentReplicaSets(deployment!.name, namespace, deployment?.uid),
     enabled: !!deployment && !wants,
     staleTime: STALE_TIMES.resourceList,
     retry: false,
-  }).data;
-  const current = siblings?.find(
+  });
+  const issue =
+    replicaSetIssue ??
+    (wants ? null : revisionOwnerIssue(deployment, siblings, t));
+  if (issue)
+    return (
+      <>
+        <p>
+          {parts(t("empty", "goneOwnedBy", { kind: owner.kind }), {
+            owner: replicaSetIssue ? (
+              owner.name
+            ) : (
+              <OwnerRef owner={owner} namespace={namespace} />
+            ),
+          })}
+        </p>
+        <RevisionOwnerNotice issue={issue} />
+      </>
+    );
+  const current = siblings.data?.find(
     (rs) =>
       rs.revision !== null &&
       rs.revision === rs.currentRevision &&
@@ -129,18 +158,19 @@ function ReplicaSetSuccession({
       />
     ),
   };
-  const key = !replicaSet
-    ? "goneOwnedBy"
-    : !deployment
-      ? wants
-        ? "goneReplacedBy"
-        : "goneScaledDown"
-      : wants
-        ? "goneThroughReplicaSet"
-        : current
-          ? "goneRolledTo"
-          : "goneRolledOn";
-  return parts(t("empty", key, { kind: owner.kind }), nodes);
+  const key =
+    !replicaSet || (!wants && deployment && siblings.isPending)
+      ? "goneOwnedBy"
+      : !deployment
+        ? wants
+          ? "goneReplacedBy"
+          : "goneScaledDown"
+        : wants
+          ? "goneThroughReplicaSet"
+          : current
+            ? "goneRolledTo"
+            : "goneRolledOn";
+  return <p>{parts(t("empty", key, { kind: owner.kind }), nodes)}</p>;
 }
 
 /** Controllers that make a new object when one of theirs disappears. */

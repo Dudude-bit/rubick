@@ -96,6 +96,7 @@ import { useHeldRead, useReadBehind } from "@/hooks/useHeldRead";
 import { useMetrics } from "@/hooks/useMetrics";
 import { useOwnedPodsWatch } from "@/hooks/usePodWatch";
 import { commands } from "@/lib/commands";
+import { readDeploymentReplicaSets } from "@/lib/deployment-revisions";
 import { queryKeys } from "@/lib/query-keys";
 import { normalizeTauriError } from "@/lib/error-utils";
 import { STALE_TIMES } from "@/lib/refresh";
@@ -222,7 +223,8 @@ export function DeploymentDetail() {
   );
   const revisionsQuery = useLiveQuery({
     queryKey: revisionsKey,
-    queryFn: () => commands.getDeploymentReplicasets(name!, namespace || null),
+    queryFn: () =>
+      readDeploymentReplicaSets(name!, namespace || null, deployment?.uid),
     enabled: !!namespace && !!name && !!deployment,
     staleTime: STALE_TIMES.resourceList,
     refresh: "resourceList",

@@ -43,6 +43,7 @@ export interface DebugNodeDialogProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   nodeName: string;
+  expectedUid: string | undefined;
   onDebugStart: (result: DebugResult) => void;
 }
 
@@ -50,6 +51,7 @@ export function DebugNodeDialog({
   open,
   onOpenChange,
   nodeName,
+  expectedUid,
   onDebugStart,
 }: DebugNodeDialogProps) {
   const t = useT();
@@ -65,10 +67,12 @@ export function DebugNodeDialog({
     const timer = setTimeout(() => setSettled(namespace), 400);
     return () => clearTimeout(timer);
   }, [namespace]);
-  const startDenied = useNodeDebugDenied(
+  const denied = useNodeDebugDenied(
     settled === namespace && isNamespaceName(namespace) ? namespace : null
   );
 
+  const startDenied =
+    denied ?? (expectedUid?.trim() ? undefined : t("action", "writeNeedsUid"));
   const image = selectedImage === "custom" ? customImage : selectedImage;
   const isImageValid = image.trim().length > 0;
 
@@ -156,7 +160,7 @@ export function DebugNodeDialog({
       timeoutSeconds: 120,
     };
 
-    await startNodeDebug(nodeName, namespace, config);
+    await startNodeDebug(nodeName, namespace, config, expectedUid);
   };
 
   const handleCancel = async () => {

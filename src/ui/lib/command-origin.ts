@@ -16,6 +16,27 @@ export function commandOrigin() {
 
 export type Origin = ReturnType<typeof commandOrigin>;
 const origins = new WeakMap<Error, Origin>();
+let bound: Origin | undefined;
+
+/** A background operation can ask its own cluster after the window has left it.
+ * The wrapper captures the origin synchronously, before it waits for IPC. */
+export function onOrigin<T>(origin: Origin, send: () => T): T {
+  const previous = bound;
+  bound = origin;
+  try {
+    return send();
+  } finally {
+    bound = previous;
+  }
+}
+
+export function sendingFrom() {
+  return bound ?? commandOrigin();
+}
+
+export function isCurrentOrigin(sent: Origin) {
+  return sent.generation === generation && sent.context === current();
+}
 
 export function fromCommand(error: Error, origin: Origin): Error {
   origins.set(error, origin);

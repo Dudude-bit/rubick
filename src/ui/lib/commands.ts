@@ -1,6 +1,11 @@
 import * as generatedCommands from "@/generated/commands";
 import { isRefusal, normalizeTauriError } from "@/lib/error-utils";
-import { commandOrigin, fromCommand } from "@/lib/command-origin";
+import {
+  sendingFrom,
+  isCurrentOrigin,
+  fromCommand,
+  type Origin,
+} from "@/lib/command-origin";
 import { logInfo } from "@/lib/logger";
 import { measured, perf } from "@/lib/perf";
 import {
@@ -44,7 +49,8 @@ export function wrapCommand<T extends AsyncFn>(fn: T, commandName?: string): T {
   const reads = isRead(name);
   const answers = reads && !streamed(name);
   return (async (...args: Parameters<T>) => {
-    const read = reads ? readOf(name, args) : null;
+    const sent = sendingFrom();
+    const read = reads && isCurrentOrigin(sent) ? readOf(name, args) : null;
     if (read !== null) forgetIfAskedAgain(read);
     const refused = read === null ? undefined : refusalOf(read);
     if (refused !== undefined) throw refused;
@@ -53,10 +59,10 @@ export function wrapCommand<T extends AsyncFn>(fn: T, commandName?: string): T {
     const startedAt = performance.now();
     try {
       const value = perf.recording
-        ? await measured(name, () => withErrors(...args))
-        : await withErrors(...args);
+        ? await measured(name, () => withErrors(sent, ...args))
+        : await withErrors(sent, ...args);
       stallWatch.noteAnswer(name, value);
-      if (answers) noteAnswer(name, args, askedAt, connection);
+      if (answers && read !== null) noteAnswer(name, args, askedAt, connection);
       return value;
     } catch (error) {
       if (read !== null && isRefusal(error))
@@ -73,10 +79,9 @@ export function wrapCommand<T extends AsyncFn>(fn: T, commandName?: string): T {
   }) as T;
 }
 
-function wrapErrors<T extends AsyncFn>(fn: T, commandName?: string): T {
-  return (async (...args: Parameters<T>) => {
+function wrapErrors<T extends AsyncFn>(fn: T, commandName?: string) {
+  return async (sent: Origin, ...args: Parameters<T>) => {
     const connection = currentConnection();
-    const sent = commandOrigin();
     try {
       return await fn(...args);
     } catch (error) {
@@ -87,7 +92,7 @@ function wrapErrors<T extends AsyncFn>(fn: T, commandName?: string): T {
       // session is over and every other request is failing too. Noticing it
       // once, centrally, is what stops the next command added from
       // forgetting to.
-      if (isCredentialsExpired(message)) {
+      if (isCredentialsExpired(message) && isCurrentOrigin(sent)) {
         credentialsExpired(expiryReason(message), connection);
       }
       // `cause` carries the backend's `{ code, message }`; `errorCode` reads it.
@@ -98,7 +103,7 @@ function wrapErrors<T extends AsyncFn>(fn: T, commandName?: string): T {
         sent
       );
     }
-  }) as T;
+  };
 }
 
 /**

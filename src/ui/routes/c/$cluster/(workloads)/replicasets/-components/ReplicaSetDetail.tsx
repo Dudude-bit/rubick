@@ -37,8 +37,13 @@ import { ResourceRef } from "@/components/object/ResourceRef";
 import { KeyValueSection, type KeyValue } from "../../../-object/detail-kv";
 import { recordToKeyValues } from "@/components/object/key-values";
 import { useResourceDetail } from "@/hooks";
+import { RevisionOwnerNotice } from "../../../-object/RevisionOwnerNotice";
 import { useReplicaSetShare } from "./useReplicaSetShare";
 import { commands } from "@/lib/commands";
+import {
+  readDeploymentReplicaSets,
+  revisionOwnerIssue,
+} from "@/lib/deployment-revisions";
 import { queryKeys } from "@/lib/query-keys";
 import { useOwnedPodsWatch } from "@/hooks/usePodWatch";
 import { deliveryOfKind } from "@/lib/delivery";
@@ -130,13 +135,14 @@ export function ReplicaSetDetail() {
   // Only to say how many other revisions the Deployment is holding on to.
   // Without it a page that is empty because it was superseded looks exactly
   // like a page that is empty because nothing ever ran.
-  const { data: siblings = [] } = useLiveQuery({
+  const siblings = useLiveQuery({
     queryKey: queryKeys.deploymentReplicaSets(
       namespace,
       owner?.name,
       owner?.uid
     ),
-    queryFn: () => commands.getDeploymentReplicasets(owner!.name, namespace!),
+    queryFn: () =>
+      readDeploymentReplicaSets(owner!.name, namespace!, owner?.uid),
     enabled: !!owner && !!namespace,
     staleTime: STALE_TIMES.resourceList,
     refresh: "resourceList",
@@ -151,7 +157,10 @@ export function ReplicaSetDetail() {
   const split = replicaSplit(current, ready, splitPods, startsNow, t);
 
   const revision = replicaSet?.revision ?? null;
-  const currentRevision = replicaSet?.currentRevision ?? null;
+  const ownerIssue = revisionOwnerIssue(owner, siblings, t);
+  const currentRevision = ownerIssue
+    ? null
+    : (replicaSet?.currentRevision ?? null);
   // No owner, or an owner that writes no revision: there is no newer
   // revision for this one to be behind, so "current" is a question with no
   // answer rather than a no.
@@ -162,9 +171,11 @@ export function ReplicaSetDetail() {
         ? "current"
         : "superseded";
 
-  const retired = siblings.filter(
-    (rs) => rs.replicas.desired === 0 && rs.name !== replicaSet?.name
-  ).length;
+  const retired = ownerIssue
+    ? null
+    : (siblings.data?.filter(
+        (rs) => rs.replicas.desired === 0 && rs.uid !== replicaSet?.uid
+      ).length ?? null);
 
   const events = useObjectEvents(ResourceType.ReplicaSet, name, namespace, {
     refresh: "slow",
@@ -176,7 +187,8 @@ export function ReplicaSetDetail() {
     owner,
     retired,
     pods,
-    podsError
+    podsError,
+    ownerIssue?.label
   );
 
   // Why there is nothing running here. Said twice because both places are on
@@ -195,7 +207,9 @@ export function ReplicaSetDetail() {
   const facts: KeyValue[] = [
     {
       label: t("columns", "ownedBy"),
-      value: owner ? (
+      value: ownerIssue ? (
+        owner?.name
+      ) : owner ? (
         <ResourceRef
           kind={ResourceType.Deployment}
           name={owner.name}
@@ -214,7 +228,7 @@ export function ReplicaSetDetail() {
         ) : (
           <>
             {revision}
-            {retired > 0 && (
+            {retired !== null && retired > 0 && (
               <span className="text-fg-fnt">
                 {" "}
                 · {t("count", "otherRevisionsAtZero", { n: retired })}
@@ -234,6 +248,7 @@ export function ReplicaSetDetail() {
       glyph: viewGlyph(Info),
       content: (
         <>
+          {ownerIssue && <RevisionOwnerNotice issue={ownerIssue} />}
           <WorkloadOverview
             alerts={
               <AlertsAbout
@@ -390,7 +405,7 @@ export function ReplicaSetDetail() {
       // There is no list of ReplicaSets to offer instead, so without an
       // owner the segment says the kind and goes nowhere.
       listLink={
-        owner
+        owner && !ownerIssue
           ? objectLink({
               kind: ResourceType.Deployment,
               name: owner.name,

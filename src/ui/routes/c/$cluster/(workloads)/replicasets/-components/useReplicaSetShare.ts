@@ -41,8 +41,9 @@ export function replicaSetStatusOf(
 export function replicaSetStatsOf(
   replicaSet: ReplicaSetInfo,
   owner: OwnerReference | undefined,
-  retired: number,
-  t: T
+  retired: number | null,
+  t: T,
+  ownerNotice?: string
 ): ReportStat[] {
   const { desired, current, ready } = replicaSet.replicas;
   const stats: ReportStat[] = [
@@ -58,17 +59,21 @@ export function replicaSetStatsOf(
       label: t("columns", "revision"),
       value: replicaSet.revision,
       note:
-        retired > 0 ? t("count", "otherRevisionsAtZero", { n: retired }) : null,
+        retired !== null && retired > 0
+          ? t("count", "otherRevisionsAtZero", { n: retired })
+          : null,
     });
   if (owner)
     stats.push({
       label: t("columns", "ownedBy"),
-      value: owner.name,
-      ref: refOf({
-        kind: owner.kind,
-        name: owner.name,
-        namespace: replicaSet.namespace,
-      }),
+      value: ownerNotice ?? owner.name,
+      ref: ownerNotice
+        ? undefined
+        : refOf({
+            kind: owner.kind,
+            name: owner.name,
+            namespace: replicaSet.namespace,
+          }),
     });
   return stats;
 }
@@ -82,9 +87,10 @@ export function useReplicaSetShare(
   replicaSet: ReplicaSetInfo | undefined,
   standing: ReplicaSetStanding,
   owner: OwnerReference | undefined,
-  retired: number,
+  retired: number | null,
   pods: readonly PodInfo[],
-  podsError: unknown
+  podsError: unknown,
+  ownerNotice?: string
 ): (frame: ShareFrame) => ShareContribution {
   const t = useT();
   return useCallback(
@@ -102,10 +108,10 @@ export function useReplicaSetShare(
       );
       return {
         status: replicaSetStatusOf(standing, ready, desired, t),
-        stats: replicaSetStatsOf(replicaSet, owner, retired, t),
+        stats: replicaSetStatsOf(replicaSet, owner, retired, t, ownerNotice),
         sections: [templateContainersSection(replicaSet, t), pods_],
       };
     },
-    [replicaSet, standing, owner, retired, pods, podsError, t]
+    [replicaSet, standing, owner, retired, pods, podsError, t, ownerNotice]
   );
 }
