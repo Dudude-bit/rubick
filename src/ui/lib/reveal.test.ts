@@ -23,6 +23,7 @@ function layout(rowTop: number) {
     Object.defineProperty(element, "scrollHeight", { value: scroll });
     Object.defineProperty(element, "clientHeight", { value: client });
   }
+  page.getBoundingClientRect = () => box(0, 800);
   port.getBoundingClientRect = () => box(0, 100);
   row.getBoundingClientRect = () => box(rowTop, 20);
   return { page, port, row };
@@ -42,6 +43,26 @@ describe("revealing a row", () => {
     expect(page.scrollTop).toBe(0);
     expect(scrollTo).not.toHaveBeenCalled();
     scrollTo.mockRestore();
+  });
+
+  /** An embedded table can show the last row inside its own port but below the page. */
+  it("reveals just the part still clipped by the surrounding page", () => {
+    const { page, port, row } = layout(130);
+    page.getBoundingClientRect = () => box(0, 75);
+    row.getBoundingClientRect = () => box(130 - port.scrollTop, 20);
+    revealInScroller(row, 24);
+    expect(port.scrollTop).toBe(50);
+    expect(page.scrollTop).toBe(25);
+  });
+
+  /** Home must expose the row above the fold without counting the sticky header twice. */
+  it("reveals the top of a table clipped by its parent", () => {
+    const { page, port, row } = layout(24);
+    page.getBoundingClientRect = () => box(60, 75);
+    page.scrollTop = 80;
+    revealInScroller(row, 24);
+    expect(port.scrollTop).toBe(0);
+    expect(page.scrollTop).toBe(44);
   });
 
   /** A row under the sticky header is hidden, not shown. */

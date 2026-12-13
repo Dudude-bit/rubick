@@ -2833,6 +2833,44 @@ describe("a list past the virtualisation threshold", () => {
     expect(screen.getByText("pod-499")).toBeInTheDocument();
   });
 
+  /** End lands before the last rows finish measuring. Only that jump may correct the offset. */
+  it.each(["measurement", "wheel", "pointer"] as const)(
+    "keeps the last row visible until the reader takes over (%s)",
+    async (source) => {
+      await long();
+      const port = scrollPort()!;
+      const bounds = (y: number, height: number) =>
+        new DOMRect(0, y, 300, height);
+      Object.defineProperty(port.querySelector("thead")!, "offsetHeight", {
+        value: 24,
+      });
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      try {
+        fireEvent.keyDown(rowAt(0)!, { key: "End" });
+        fireEvent.scroll(port);
+        const last = rowAt(499)!;
+        expect(last).toHaveFocus();
+        port.getBoundingClientRect = () => bounds(0, VIEWPORT_PX);
+        if (source === "wheel") fireEvent.wheel(port, { deltaY: -50 });
+        if (source === "pointer") fireEvent.pointerDown(port);
+        port.scrollTop -= 50;
+        fireEvent.scroll(port);
+        const bottom = port.scrollTop + 50;
+        last.getBoundingClientRect = () =>
+          bounds(
+            VIEWPORT_PX + bottom - port.scrollTop - rowHeight(),
+            rowHeight()
+          );
+        act(() => vi.advanceTimersByTime(250));
+        expect(port.scrollTop).toBe(
+          source === "measurement" ? bottom : bottom - 50
+        );
+      } finally {
+        vi.useRealTimers();
+      }
+    }
+  );
+
   /**
    * The jump is aimed at a line, and captions are lines too. Aim it at the row
    * number instead and every caption above the target shifts the scroll short

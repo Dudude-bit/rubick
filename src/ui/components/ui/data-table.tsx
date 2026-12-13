@@ -1232,6 +1232,7 @@ function DataTableInner<TData extends RowData>({
   // the fix lands upstream.
   // oxlint-disable-next-line react-hooks/incompatible-library
   const virtualizer = useVirtualizer({
+    useFlushSync: false,
     count: items.length,
     enabled: shouldVirtualScroll,
     getScrollElement: () => scrollRef.current,
@@ -1264,9 +1265,12 @@ function DataTableInner<TData extends RowData>({
   // A row the reader jumped to is not in the DOM yet at the moment the key is
   // pressed, so the focus is left pending until the virtualiser has drawn it
   // — and dropped once the list can no longer produce it.
-  const pendingFocus = React.useRef<{ row: number; until: number } | null>(
-    null
-  );
+  const pendingFocus = React.useRef<{
+    row: number;
+    id: string;
+    until: number;
+    focused?: HTMLElement;
+  } | null>(null);
   const headerRef = React.useRef<HTMLTableSectionElement>(null);
   const stickyHeader = fill || shouldVirtualScroll;
 
@@ -1275,28 +1279,43 @@ function DataTableInner<TData extends RowData>({
       `[data-row-index="${index}"]`
     ) ?? null;
 
-  // Never a bare `focus()`: it scrolls every ancestor that can, the window too.
-  const focusRow = (element: HTMLElement) => {
-    element.focus({ preventScroll: true });
+  const revealRow = (element: HTMLElement) =>
     revealInScroller(
       element,
       stickyHeader ? (headerRef.current?.offsetHeight ?? 0) : 0
     );
+
+  const focusRow = (element: HTMLElement) => {
+    element.focus({ preventScroll: true });
+    revealRow(element);
   };
 
   React.useEffect(() => {
     const pending = pendingFocus.current;
     if (!pending) return;
-    if (pending.row >= rows.length || Date.now() > pending.until) {
+    if (ordered[pending.row]?.id !== pending.id || Date.now() > pending.until) {
       pendingFocus.current = null;
+      return;
+    }
+    // Measuring the last window can move its bottom after End lands.
+    if (pending.focused) {
+      if (!virtualizer.isScrolling) {
+        pendingFocus.current = null;
+        if (pending.focused === document.activeElement)
+          revealRow(pending.focused);
+      }
       return;
     }
     const row = rowElement(pending.row);
     if (row) {
-      pendingFocus.current = null;
+      pending.focused = row;
       focusRow(row);
     }
   });
+
+  const cancelJump = () => {
+    pendingFocus.current = null;
+  };
 
   const firstWhenSettled = React.useRef(false);
   React.useEffect(() => {
@@ -1338,8 +1357,15 @@ function DataTableInner<TData extends RowData>({
     if (!row) return;
     setSelection({ id: row.id, index });
     const element = isDrawn(index) ? rowElement(index) : null;
-    if (element) return focusRow(element);
-    pendingFocus.current = { row: index, until: Date.now() + PENDING_FOCUS_MS };
+    if (element) {
+      pendingFocus.current = null;
+      return focusRow(element);
+    }
+    pendingFocus.current = {
+      row: index,
+      id: row.id,
+      until: Date.now() + PENDING_FOCUS_MS,
+    };
     virtualizer.scrollToIndex(rowLine[index], { align: "center" });
   };
 
@@ -1690,6 +1716,8 @@ function DataTableInner<TData extends RowData>({
     >
       <div
         data-pointer-hold={holdId}
+        onWheelCapture={cancelJump}
+        onPointerDownCapture={cancelJump}
         onClickCapture={guardHeldRow}
         onAuxClickCapture={guardHeldRow}
         onDoubleClickCapture={guardHeldRow}
