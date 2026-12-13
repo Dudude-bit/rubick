@@ -37,7 +37,7 @@ use event::{emit_failure, WatchBatch, FLUSH_INTERVAL};
 use failure::{paced, until, FailureLatch, Step};
 use scope::{Out, ScopeSync};
 
-pub(crate) use failure::{answered, backoff_for};
+pub(crate) use failure::{backoff_for, complete};
 
 /// Manages all active resource watches.
 pub struct WatchManager {
@@ -547,8 +547,13 @@ impl WatchManager {
             let (namespaces, apis): (Vec<_>, Vec<_>) = members.into_iter().unzip();
             let mut merged =
                 futures::stream::select_all(apis.into_iter().enumerate().map(|(at, api)| {
+                    let config = config.clone();
                     until(
-                        paced(watcher(api, config.clone()).boxed(), backoff_for).boxed(),
+                        paced(
+                            move || watcher(api.clone(), config.clone()).boxed(),
+                            backoff_for,
+                        )
+                        .boxed(),
                         |event| matches!(event, Err(e) if watch_refused(e)),
                     )
                     .map(move |event| (at, event))
@@ -649,6 +654,16 @@ mod tests {
     /// Fails if a told failure is not followed by a list that ends in one.
     #[tokio::test]
     async fn a_watch_that_was_told_failed_lists_again_and_says_synced() {
+        relists_after_failure(vec!["lab".into()]).await;
+    }
+
+    /// A quiet namespace cannot signal recovery by sending a changed object.
+    #[tokio::test]
+    async fn a_failed_member_of_a_scope_relists_even_when_nothing_changes() {
+        relists_after_failure(vec!["lab".into(), "shop".into()]).await;
+    }
+
+    async fn relists_after_failure(namespaces: Vec<String>) {
         use http::{Request, Response};
         use k8s_openapi::api::apps::v1::Deployment;
         use kube::client::Body;
@@ -672,7 +687,7 @@ mod tests {
             .subscribe::<Deployment, _, _>(
                 Client::new(service, "lab"),
                 "Deployment",
-                Some(vec!["lab".to_string()]),
+                Some(namespaces),
                 |d: &Deployment| d.metadata.name.clone(),
             )
             .expect("subscribed");

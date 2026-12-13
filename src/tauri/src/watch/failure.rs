@@ -31,6 +31,11 @@ pub(crate) fn answered<K>(event: &Event<K>) -> bool {
     !matches!(event, Event::Init)
 }
 
+/// The reflector does not replace its old collection until InitDone.
+pub(crate) fn complete<K>(event: &Event<K>) -> bool {
+    matches!(event, Event::InitDone | Event::Apply(_) | Event::Delete(_))
+}
+
 /// First wait after an error, doubled per error in the streak.
 const BACKOFF_BASE: Duration = Duration::from_secs(1);
 
@@ -52,24 +57,32 @@ pub(crate) fn backoff_for(errors: u32) -> Duration {
 /// A watcher that waits before each attempt following a failure, by its own
 /// streak. One per namespace of a scope stream, so a refused namespace backing
 /// off does not hold up the ones answering.
-pub(super) fn paced<S, K, E, W>(stream: S, wait: W) -> impl Stream<Item = Result<Event<K>, E>>
+pub(super) fn paced<S, K, E, W>(
+    fresh: impl Fn() -> S,
+    wait: W,
+) -> impl Stream<Item = Result<Event<K>, E>>
 where
     S: Stream<Item = Result<Event<K>, E>> + Unpin,
     W: Fn(u32) -> Duration + Copy,
 {
     futures::stream::unfold(
-        (stream, 0u32, false),
-        move |(mut stream, errors, failed)| async move {
+        (fresh(), fresh, 0u32, false),
+        move |(mut stream, fresh, errors, failed)| async move {
             if failed {
                 tokio::time::sleep(wait(errors)).await;
+                // A resumed watch can stay silent. The page needs a complete
+                // list to come back from polling even if nothing changed.
+                if errors == ERROR_THRESHOLD {
+                    stream = fresh();
+                }
             }
             let item = stream.next().await?;
             let (errors, failed) = match &item {
                 Err(_) => (errors + 1, true),
-                Ok(event) if answered(event) => (0, false),
+                Ok(event) if complete(event) => (0, false),
                 Ok(_) => (errors, false),
             };
-            Some((item, (stream, errors, failed)))
+            Some((item, (stream, fresh, errors, failed)))
         },
     )
 }
@@ -124,7 +137,7 @@ impl FailureLatch {
     /// forget it: only an answer clears a streak, and `Event::Init` — the
     /// marker kube sends before every list attempt — is not one.
     pub fn saw<K>(&mut self, event: &Event<K>) {
-        if answered(event) {
+        if complete(event) {
             self.record_success();
         }
     }
@@ -249,14 +262,18 @@ mod tests {
             Ok(Event::Init),
             Err("refused"),
             Ok(Event::InitApply(Pod::default())),
+            Ok(Event::InitDone),
             Err("refused"),
             Ok(Event::InitDone),
         ];
-        let paced = paced(futures::stream::iter(events), |streak| {
-            ASKED.lock().unwrap().push(streak);
-            Duration::ZERO
-        });
-        assert_eq!(paced.collect::<Vec<_>>().await.len(), 6);
+        let paced = paced(
+            || futures::stream::iter(events.clone()),
+            |streak| {
+                ASKED.lock().unwrap().push(streak);
+                Duration::ZERO
+            },
+        );
+        assert_eq!(paced.collect::<Vec<_>>().await.len(), 7);
         assert_eq!(*ASKED.lock().unwrap(), [1, 2, 1]);
     }
 

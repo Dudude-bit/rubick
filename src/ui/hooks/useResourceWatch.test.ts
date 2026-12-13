@@ -1095,9 +1095,11 @@ describe("useResourceWatch", () => {
     expect(onRecovered).not.toHaveBeenCalled();
     expect(result.current.resyncing).toBe(false);
 
-    // The list a reader would be shown is still the one polling fills, and
-    // the first real answer is what ends the failure.
+    // Until the last page, these rows are only staged.
     emit("stream-cm-1", "applied", { name: "x", namespace: "default" });
+    expect(onRecovered).not.toHaveBeenCalled();
+    expect(rowsIn(client)).toEqual([]);
+    emit("stream-cm-1", "synced", null);
     await waitFor(() => {
       expect(onRecovered).toHaveBeenCalledTimes(1);
     });

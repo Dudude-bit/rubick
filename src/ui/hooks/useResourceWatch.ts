@@ -321,26 +321,6 @@ export function useResourceWatch<
             return;
           }
           if (payload.changes.length === 0) return;
-          // A `restarted` marker says the watcher is trying again; it is
-          // not the cluster answering. kube emits one before every list
-          // attempt, so a refused watch sends a marker between every pair
-          // of failures — and recovering on it put the list back on
-          // "live", stopped the polling that was standing in for the
-          // watch, and drew a resync that never syncs. The same rule the
-          // other side of the boundary applies in `watch::answered`.
-          const answered = payload.changes.some(
-            (change) => change.op !== "restarted"
-          );
-          // The marker still does its work — it opens the staging map the
-          // resync is collected into, and skipping that left the objects
-          // deleted while the watch was down in the cache for good. What
-          // it must not do is end the failure.
-          if (inFailedState && answered) {
-            inFailedState = false;
-            failedFor.current = null;
-            onRecoveredRef.current?.();
-          }
-
           // Live changes accumulate and land as one cache write, so a
           // batch is one render no matter how many objects moved.
           let live: Array<ResourceChange<T>> = [];
@@ -409,6 +389,14 @@ export function useResourceWatch<
             else live.push(change);
           }
           stageBurst();
+
+          // The staged prefix may still fail on the next page. Until the
+          // list commits, polling is the only source of complete rows.
+          if (inFailedState && !staged) {
+            inFailedState = false;
+            failedFor.current = null;
+            onRecoveredRef.current?.();
+          }
 
           if (live.length > 0) {
             missed?.push(...live);
