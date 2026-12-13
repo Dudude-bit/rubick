@@ -166,6 +166,7 @@ beforeEach(() => {
       return POD;
     }
     if (command === "get_replicaset") return REPLICA_SET;
+    if (command === "get_deployment") return { uid: "dep-uid" };
     if (command === "open_pod_shell") return "term-1";
     // A string, as the command answers: `undefined` is no answer, and the
     // query it fails retries on this file's fake clock.
@@ -241,6 +242,8 @@ describe("a pod page whose pod is deleted while it is open", () => {
     await readDeletedPod();
     expect(screen.getByText("This Pod no longer exists.")).toBeInTheDocument();
     expect(calls("get_replicaset")).toBeGreaterThan(0);
+    await advance(1);
+    expect(calls("get_deployment")).toBeGreaterThan(0);
     await advance(1);
     expect(screen.getByText(/owned it through ReplicaSet/)).toHaveTextContent(
       /^Deployment (Deployment )?cart owned it through ReplicaSet (ReplicaSet )?cart-9df89489c, which replaces what it loses/

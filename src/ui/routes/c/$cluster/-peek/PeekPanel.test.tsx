@@ -2274,11 +2274,18 @@ describe("PeekPanel on an object that is gone", () => {
   /** A pod deleted inside the live ReplicaSet: that ReplicaSet does replace it. */
   it("names the live ReplicaSet as the replacement, under its Deployment", async () => {
     vi.mocked(commands.getReplicaset).mockResolvedValue(underDeployment(2));
+    vi.mocked(commands.getDeployment).mockResolvedValue({
+      uid: "deploy-uid",
+    } as never);
     await replacedAfterRead(buildPod());
     expect(
       await screen.findByText(/which replaces what it loses/)
     ).toHaveTextContent(
       /^Deployment (Deployment )?crash-demo owned it through ReplicaSet (ReplicaSet )?crash-demo-56588f6b8c, which replaces what it loses/
+    );
+    expect(commands.getDeployment).toHaveBeenCalledWith(
+      "crash-demo",
+      "k8s-gui-test"
     );
     expect(commands.getDeploymentReplicasets).not.toHaveBeenCalled();
   });

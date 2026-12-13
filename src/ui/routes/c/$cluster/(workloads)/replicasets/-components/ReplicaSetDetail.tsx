@@ -158,14 +158,13 @@ export function ReplicaSetDetail() {
 
   const revision = replicaSet?.revision ?? null;
   const ownerIssue = revisionOwnerIssue(owner, siblings, t);
-  const currentRevision = ownerIssue
-    ? null
-    : (replicaSet?.currentRevision ?? null);
+  const currentRevision =
+    !owner || ownerIssue ? null : (replicaSet?.currentRevision ?? null);
   // No owner, or an owner that writes no revision: there is no newer
   // revision for this one to be behind, so "current" is a question with no
   // answer rather than a no.
   const standing =
-    currentRevision === null
+    currentRevision === null || revision === null
       ? "unversioned"
       : revision === currentRevision
         ? "current"
@@ -197,10 +196,14 @@ export function ReplicaSetDetail() {
   const superseded = standing === "superseded";
   const whyEmpty = superseded
     ? t("empty", "supersededByRevision", { revision: currentRevision ?? "" })
-    : t("empty", "deploymentScaledToZeroNote");
+    : standing === "current"
+      ? t("empty", "deploymentScaledToZeroNote")
+      : t("empty", "revisionHasNoPods");
   const noPods = superseded
     ? t("empty", "noPodsSuperseded", { revision: currentRevision ?? "" })
-    : t("empty", "noPodsScaledToZero");
+    : standing === "current"
+      ? t("empty", "noPodsScaledToZero")
+      : whyEmpty;
 
   const emptyPods = desired === 0 && current === 0;
 

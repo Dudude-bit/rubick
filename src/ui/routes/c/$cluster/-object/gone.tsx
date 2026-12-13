@@ -102,6 +102,15 @@ function ReplicaSetSuccession({
     (ref) => ref.controller && ref.kind === "Deployment"
   );
   const wants = (replicaSet?.replicas.desired ?? 0) > 0;
+  // A live ReplicaSet may outlast its Deployment. Confirm that link with a
+  // single GET, without requiring permission to list the other revisions.
+  const parent = useQuery({
+    queryKey: queryKeys.detail("Deployment", namespace, deployment?.name),
+    queryFn: () => commands.getDeployment(deployment!.name, namespace),
+    enabled: wants && !!deployment?.uid?.trim(),
+    staleTime: 0,
+    retry: false,
+  });
   const siblings = useQuery({
     queryKey: queryKeys.deploymentReplicaSets(
       namespace,
@@ -116,18 +125,30 @@ function ReplicaSetSuccession({
   });
   const issue =
     replicaSetIssue ??
-    (wants ? null : revisionOwnerIssue(deployment, siblings, t));
+    (wants
+      ? revisionOwnerIssue(
+          deployment,
+          parent,
+          t,
+          parent.data ? (parent.data.uid?.trim() ?? "") : undefined
+        )
+      : revisionOwnerIssue(deployment, siblings, t));
   if (issue)
     return (
       <>
         <p>
-          {parts(t("empty", "goneOwnedBy", { kind: owner.kind }), {
-            owner: replicaSetIssue ? (
-              owner.name
-            ) : (
-              <OwnerRef owner={owner} namespace={namespace} />
-            ),
-          })}
+          {parts(
+            t("empty", wants ? "goneReplacedBy" : "goneOwnedBy", {
+              kind: owner.kind,
+            }),
+            {
+              owner: replicaSetIssue ? (
+                owner.name
+              ) : (
+                <OwnerRef owner={owner} namespace={namespace} />
+              ),
+            }
+          )}
         </p>
         <RevisionOwnerNotice issue={issue} />
       </>
@@ -161,12 +182,12 @@ function ReplicaSetSuccession({
   const key =
     !replicaSet || (!wants && deployment && siblings.isPending)
       ? "goneOwnedBy"
-      : !deployment
-        ? wants
-          ? "goneReplacedBy"
-          : "goneScaledDown"
-        : wants
+      : wants
+        ? deployment && parent.isSuccess && !parent.isFetching
           ? "goneThroughReplicaSet"
+          : "goneReplacedBy"
+        : !deployment
+          ? "goneScaledDown"
           : current
             ? "goneRolledTo"
             : "goneRolledOn";

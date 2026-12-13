@@ -2,10 +2,12 @@ import { describe, expect, it, vi } from "vite-plus/test";
 import { act, fireEvent, screen, waitFor } from "@testing-library/react";
 
 const child = vi.fn();
+const readDeployment = vi.fn();
 const siblings = vi.fn();
 vi.mock("@/lib/commands", () => ({
   commands: {
     getReplicaset: (...args: unknown[]) => child(...args),
+    getDeployment: (...args: unknown[]) => readDeployment(...args),
     getDeploymentReplicasets: (...args: unknown[]) => siblings(...args),
     listCrds: async () => [],
     forgetDiscovery: async () => undefined,
@@ -178,5 +180,51 @@ it("keeps a missing ReplicaSet UID distinct from a replacement", async () => {
   fireEvent.click(screen.getByRole("button", { name: "Try the read again" }));
   expect(await screen.findByText(/What runs now comes from/)).toHaveTextContent(
     "web-current"
+  );
+});
+
+/** A live ReplicaSet can outlast its Deployment and the next one can have the same name. */
+it.each(["replacement", "NOT_FOUND", "PERMISSION_DENIED"])(
+  "keeps the live ReplicaSet but never links an unverified Deployment (%s)",
+  async (reason) => {
+    child.mockResolvedValue({ ...old, replicas: { desired: 1 } });
+    if (reason === "replacement")
+      readDeployment.mockResolvedValue({ uid: "new" });
+    else
+      readDeployment.mockRejectedValue(
+        Object.assign(new Error("owner request stopped"), { code: reason })
+      );
+    await notice([owner]);
+    expect(
+      await screen.findByText(
+        reason === "PERMISSION_DENIED"
+          ? /Deployment web .*not read/
+          : /Deployment web .*gone/
+      )
+    ).toBeVisible();
+    expect(screen.getByRole("link", { name: /web-old$/ })).toBeVisible();
+    expect(screen.queryByRole("link", { name: /web$/ })).toBeNull();
+    expect(screen.getByText(/replaces what it loses/)).toBeVisible();
+  }
+);
+
+/** The historical ReplicaSet is known before the current Deployment is. */
+it("links the live ReplicaSet's Deployment only after its UID is confirmed", async () => {
+  child.mockResolvedValue({ ...old, replicas: { desired: 1 } });
+  let finish!: () => void;
+  readDeployment.mockImplementationOnce(
+    () =>
+      new Promise((resolve) => {
+        finish = () => resolve({ uid: deployment.uid });
+      })
+  );
+  await notice([owner]);
+  await waitFor(() => expect(finish).toBeDefined());
+  expect(screen.getByRole("link", { name: /web-old$/ })).toBeVisible();
+  expect(screen.queryByRole("link", { name: /web$/ })).toBeNull();
+  await act(async () => finish());
+  expect(await screen.findByRole("link", { name: /web$/ })).toHaveAttribute(
+    "href",
+    "/c/prod/deployments/storefront/web"
   );
 });

@@ -272,3 +272,43 @@ it.each([
     expect(screen.queryByText("current revision")).toBeNull();
   }
 );
+
+/** An unread controller revision does not establish why its ReplicaSet has no Pods. */
+it.each(["overview", "pods", "logs"])(
+  "keeps an unknown owner revision neutral in %s",
+  async (tab) => {
+    vi.mocked(commands.getReplicasetPods).mockResolvedValue([]);
+    vi.mocked(commands.getDeploymentReplicasets).mockRejectedValue(
+      Object.assign(new Error("history refused"), { code: "PERMISSION_DENIED" })
+    );
+    mockDetail(
+      buildReplicaSet({
+        ownerReferences: [owner],
+        revision: "1",
+        currentRevision: "2",
+        replicas: { desired: 0, current: 0, ready: 0, available: 0 },
+      }),
+      tab
+    );
+    await renderPage();
+    expect(
+      await screen.findByText("This revision has no pods right now")
+    ).toBeVisible();
+    expect(screen.queryByText(/Deployment is scaled to zero/)).toBeNull();
+  }
+);
+
+/** A known rollout still explains why the old revision is at zero. */
+it("keeps the explanation for a confirmed superseded revision", async () => {
+  vi.mocked(commands.getDeploymentReplicasets).mockResolvedValue([]);
+  mockDetail(
+    buildReplicaSet({
+      ownerReferences: [owner],
+      revision: "1",
+      currentRevision: "2",
+      replicas: { desired: 0, current: 0, ready: 0, available: 0 },
+    })
+  );
+  await renderPage();
+  expect(await screen.findByText(/Superseded by revision 2/)).toBeVisible();
+});
