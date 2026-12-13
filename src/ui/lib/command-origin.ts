@@ -14,7 +14,7 @@ export function commandOrigin() {
   return { context: current(), generation };
 }
 
-type Origin = ReturnType<typeof commandOrigin>;
+export type Origin = ReturnType<typeof commandOrigin>;
 const origins = new WeakMap<Error, Origin>();
 
 export function fromCommand(error: Error, origin: Origin): Error {
@@ -23,11 +23,15 @@ export function fromCommand(error: Error, origin: Origin): Error {
 }
 
 /** A different kubeconfig may put another cluster behind the very same name. */
+export function knownOrigin(sent: Origin): Origin | null {
+  return sent.generation === generation ? sent : null;
+}
+
 export function failureOrigin(error: unknown): Origin | null {
   let cause = error;
   for (let depth = 0; depth < 5 && cause instanceof Error; depth++) {
     const sent = origins.get(cause);
-    if (sent) return sent.generation === generation ? sent : null;
+    if (sent) return knownOrigin(sent);
     cause = cause.cause;
   }
   return commandOrigin();

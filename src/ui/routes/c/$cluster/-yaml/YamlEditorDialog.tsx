@@ -57,7 +57,11 @@ import { useAsk } from "../-object/useAsk";
 import { askableKind } from "@/lib/tell-me-when";
 import { AlertTriangle, Play, FileCheck } from "lucide-react";
 import { ERROR_CODES, errorToShow, isUnanswered } from "@/lib/error-utils";
-import { toastWriteError } from "@/lib/toast-error";
+import { toastWriteError, writeTitle } from "@/lib/toast-error";
+import { applyError } from "@/lib/apply-error";
+import { commandOrigin, knownOrigin } from "@/lib/command-origin";
+import { recordWriteFailure } from "@/stores/writeLogStore";
+import { withoutCredentials } from "@/lib/redact";
 import { credentialsExpired } from "@/lib/credentials";
 import { currentConnection } from "@/lib/refusals";
 
@@ -97,7 +101,8 @@ function applyShown(applied: Applied, t: T): ResultShown {
       .map((doc) =>
         t("action", APPLY_LINE[doc.outcome.says], {
           id: doc.id,
-          said: "said" in doc.outcome ? doc.outcome.said : "",
+          said:
+            "said" in doc.outcome ? withoutCredentials(doc.outcome.said) : "",
         })
       )
       .join("\n");
@@ -323,20 +328,33 @@ export function YamlEditorDialog() {
     setIsApplying(true);
     setApplyResult(null);
     const connection = currentConnection();
+    const sent = commandOrigin();
 
     try {
       const applied = await commands.applyManifest(
         editedContent,
         resourceKey?.namespace || currentNamespace || null
       );
+      const origin = knownOrigin(sent);
+      const sameConnection =
+        origin !== null &&
+        origin.context === commandOrigin().context &&
+        connection === currentConnection();
       const shown = applyShown(applied, t);
       if (mine()) setApplyResult(shown);
       const lines = [shown.stdout, shown.stderr].filter(Boolean).join("\n");
 
       if (shown.verdict === "ok") {
-        addHistoryEntry(editedContent, "Applied", { resourceKey, openedOn });
+        if (origin)
+          addHistoryEntry(editedContent, "Applied", { resourceKey, openedOn });
         const askable = resourceKey ? askableKind(resourceKey.kind) : null;
-        if (askable && resourceKey && askable !== "Pod" && askable !== "Job") {
+        if (
+          origin &&
+          askable &&
+          resourceKey &&
+          askable !== "Pod" &&
+          askable !== "Job"
+        ) {
           asking.ask(
             {
               kind: askable,
@@ -347,19 +365,36 @@ export function YamlEditorDialog() {
           );
         }
 
-        toast({ title: t("action", "applySucceeded"), description: lines });
+        toast({
+          title: writeTitle(t("action", "applySucceeded"), origin),
+          description: lines,
+        });
       } else {
+        for (const { id, outcome } of applied.documents) {
+          if (outcome.says === "refused" || outcome.says === "unanswered") {
+            recordWriteFailure(
+              `${t("action", "apply")} · ${id}`,
+              applyError(outcome, sent)
+            );
+          }
+        }
         const refusal = applied.documents.find(
           (doc) => doc.outcome.says === "refused"
         )?.outcome;
         // A session that ended after a document went in is that document's
         // answer, not a failed command, so the sign-in screen is told here.
         if (
+          sameConnection &&
           refusal?.says === "refused" &&
           refusal.code === ERROR_CODES.CREDENTIALS_EXPIRED
         )
           credentialsExpired(refusal.said, connection);
-        if (resourceKey && refusal?.says === "refused")
+        if (
+          sameConnection &&
+          resourceKey &&
+          applied.documents.length === 1 &&
+          refusal?.says === "refused"
+        )
           noteDenied(
             "patch",
             guardedOf(
@@ -374,9 +409,12 @@ export function YamlEditorDialog() {
         // verdict on something nobody saw, and invites a second apply.
         const unanswered = shown.verdict === "unanswered";
         toast({
-          title: unanswered
-            ? t("action", "applyUnanswered")
-            : t("action", "applyFailed"),
+          title: writeTitle(
+            unanswered
+              ? t("action", "applyUnanswered")
+              : t("action", "applyFailed"),
+            origin
+          ),
           description: lines,
           variant: unanswered ? "default" : "destructive",
         });

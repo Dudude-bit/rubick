@@ -14,7 +14,12 @@ import {
   type PgAction,
 } from "./actions";
 import type { BackupMethod, PgCluster } from "./model";
-import { isUnanswered } from "@/lib/error-utils";
+import { isRefusal, isUnanswered } from "@/lib/error-utils";
+import {
+  failureOrigin,
+  followCommandContext,
+  forgetCommandOrigins,
+} from "@/lib/command-origin";
 import { translate } from "@/i18n";
 import type { T } from "@/i18n/useT";
 
@@ -86,6 +91,34 @@ describe("taking a backup", () => {
       )
     ).toBe(false);
   });
+
+  /** A document-level reply resolves the IPC promise and still belongs to the sending tab. */
+  it.each(["refused", "unanswered"] as const)(
+    "keeps a %s Backup tied to the original cluster, with its code",
+    async (says) => {
+      let current = "dev";
+      followCommandContext(() => current);
+      try {
+        applyManifest.mockResolvedValue(
+          answered({
+            says,
+            code: "PERMISSION_DENIED",
+            said: "admission response",
+          })
+        );
+        const sent = perform(backup, cluster).catch((error: unknown) => error);
+        current = "prod";
+        const result = await sent;
+        expect(failureOrigin(result)?.context).toBe("dev");
+        expect(isUnanswered(result)).toBe(says === "unanswered");
+        expect(isRefusal(result)).toBe(says === "refused");
+        forgetCommandOrigins();
+        expect(failureOrigin(result)).toBeNull();
+      } finally {
+        followCommandContext(() => null);
+      }
+    }
+  );
 
   /** With no words from the cluster the caller says it in the reader's language. */
   it("leaves the sentence to the caller when the cluster gave none", async () => {

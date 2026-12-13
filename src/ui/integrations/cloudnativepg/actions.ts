@@ -1,5 +1,6 @@
 import { commands } from "@/lib/commands";
-import { ERROR_CODES } from "@/lib/error-utils";
+import { applyError } from "@/lib/apply-error";
+import { commandOrigin, fromCommand } from "@/lib/command-origin";
 import type { en } from "@/i18n/catalogue";
 import type { T } from "@/i18n/useT";
 import { CLUSTERS_CRD } from "./data";
@@ -242,20 +243,13 @@ export async function perform(
           ? ["  pluginConfiguration:", `    name: ${JSON.stringify(plugin)}`]
           : []),
       ].join("\n");
+      const sent = commandOrigin();
       const applied = await commands.applyManifest(manifest, cluster.namespace);
       const outcome = applied.documents[0]?.outcome;
-      if (outcome?.says !== "applied") {
-        // The cluster's own words when it has any; otherwise the caller
-        // says it in the reader's language — a literal here is invisible to
-        // every scanner in this project.
-        const words =
-          (outcome && "said" in outcome && outcome.said) || BACKUP_REFUSED;
-        // Nobody answering keeps its code: the Backup may have been created.
-        throw Object.assign(
-          new Error(words),
-          outcome?.says === "unanswered" && { code: ERROR_CODES.NO_ANSWER }
-        );
-      }
+      if (!outcome || outcome.says === "notSent")
+        throw fromCommand(new Error(BACKUP_REFUSED), sent);
+      if (outcome.says !== "applied")
+        throw applyError(outcome, sent, BACKUP_REFUSED);
       return;
     }
   }

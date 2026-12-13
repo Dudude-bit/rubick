@@ -30,6 +30,8 @@ import { marcoReview } from "@/test/marco";
 import { WITHHELD_MARKER } from "@/lib/withheld";
 import { credentialsRestored, readExpiredCredentials } from "@/lib/credentials";
 import { entryOf } from "@/lib/named";
+import { namesRebound } from "@/lib/kept-by-name";
+import { useWriteLog } from "@/stores/writeLogStore";
 
 const detectInClusterExtensions = vi.fn();
 const listCustomResources = vi.fn();
@@ -53,6 +55,13 @@ let connections: () => {
 vi.mock("@/lib/commands", () => ({
   commands: {
     detectInClusterExtensions: () => detectInClusterExtensions(),
+    detectGatewayApi: async () => ({
+      installed: false,
+      bundleVersion: null,
+      channel: null,
+      mixedBundle: null,
+      kinds: [],
+    }),
     forgetDiscovery: async () => undefined,
     listCustomResources: (...args: unknown[]) => listCustomResources(...args),
     applyManifest: (...args: unknown[]) => applyManifest(...args),
@@ -157,6 +166,7 @@ async function openWith(yamlText: string) {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  useWriteLog.setState({ records: [] });
   connections = () => ({ object: null, edges: [], notLookedAt: [] });
   useYamlEditorStore.getState().closeEditor();
   applyManifest.mockResolvedValue({
@@ -500,6 +510,13 @@ describe("what an apply says when it ends", () => {
       "configmap/shop b refused: exceeded quota"
     );
     expect(result).toHaveTextContent("configmap/shop c not sent");
+    expect(useWriteLog.getState().records).toMatchObject([
+      {
+        title: expect.stringContaining("configmap/shop b"),
+        outcome: "failed",
+        said: "exceeded quota",
+      },
+    ]);
     told("Apply failed", "destructive");
     expect(toast.mock.calls[0][0].description).toContain(
       "configmap/shop a applied"
@@ -587,6 +604,7 @@ describe("what an apply says when it ends", () => {
     }));
 
     expect(result).toHaveAttribute("data-verdict", "ok");
+    expect(useWriteLog.getState().records).toHaveLength(0);
     expect(result).toHaveTextContent("deployment/shop api applied");
     expect(toast).toHaveBeenCalledWith(
       expect.objectContaining({ title: "Apply succeeded" })
@@ -621,6 +639,70 @@ describe("an answer that comes back after its editor is gone", () => {
     await waitFor(() => expect(command).toHaveBeenCalledTimes(1));
     return { user, answer: (value: unknown) => act(async () => answer(value)) };
   }
+
+  /** The write log must outlive the editor without blaming stored or unsent documents. */
+  it.each(["refused", "unanswered"] as const)(
+    "keeps a late %s document on the original cluster",
+    async (says) => {
+      const { answer } = await pending(applyManifest, true);
+      expect(useWriteLog.getState().records).toHaveLength(0);
+      act(() => {
+        useYamlEditorStore.getState().closeEditor();
+        useClusterStore.setState((s) => ({
+          currentContext: "prod",
+          connectionAttemptId: s.connectionAttemptId + 1,
+        }));
+      });
+      checkAccess.mockClear().mockResolvedValue([]);
+      await answer({
+        documents: [
+          { id: "configmap/shop a", outcome: { says: "applied" } },
+          {
+            id: "deployment/shop api",
+            outcome: {
+              says,
+              code: "PERMISSION_DENIED",
+              said: "admission response",
+            },
+          },
+          { id: "configmap/shop c", outcome: { says: "notSent" } },
+        ],
+      });
+      expect(useWriteLog.getState().records).toMatchObject([
+        {
+          context: "test",
+          outcome: says,
+          title: expect.stringContaining("deployment/shop api"),
+          said: "admission response",
+        },
+      ]);
+      expect(toast).toHaveBeenCalledOnce();
+      expect(toast.mock.calls[0][0].title).toContain("test");
+      expect(checkAccess).not.toHaveBeenCalled();
+    }
+  );
+
+  /** A new kubeconfig may have rebound the same name between the request and its answer. */
+  it.each(["applied", "refused"] as const)(
+    "keeps a late %s reply out of a replacement cluster",
+    async (says) => {
+      const { answer } = await pending(applyManifest, true);
+      act(() => namesRebound());
+      checkAccess.mockClear().mockResolvedValue([]);
+      await answer({
+        documents: [
+          {
+            id: "deployment/shop api",
+            outcome: { says, code: "PERMISSION_DENIED", said: "policy" },
+          },
+        ],
+      });
+      expect(addYamlHistoryEntry).not.toHaveBeenCalled();
+      expect(useWriteLog.getState().records).toHaveLength(0);
+      expect(checkAccess).not.toHaveBeenCalled();
+      expect(toast.mock.calls.at(-1)?.[0].title).toContain("Previous cluster");
+    }
+  );
 
   /**
    * Close is live while an apply is out, and the history key was read from

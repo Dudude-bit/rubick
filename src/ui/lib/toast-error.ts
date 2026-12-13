@@ -1,4 +1,8 @@
-import { commandOrigin, failureOrigin } from "@/lib/command-origin";
+import {
+  commandOrigin,
+  failureOrigin,
+  type Origin,
+} from "@/lib/command-origin";
 import { withoutCredentials } from "@/lib/redact";
 import { toast } from "@/components/ui/use-toast";
 import { translate } from "@/i18n";
@@ -8,8 +12,7 @@ import { writeToastsHeld } from "@/lib/write-hold";
 import { currentLocale } from "@/stores/localeStore";
 import { recordWriteFailure } from "@/stores/writeLogStore";
 
-function writeTitle(title: string, error: unknown) {
-  const origin = failureOrigin(error);
+export function writeTitle(title: string, origin: Origin | null) {
   const label = shownPath(withoutCredentials(title));
   if (!origin)
     return translate(currentLocale(), "action", "previousClusterWrite", {
@@ -43,7 +46,10 @@ export function toastedUnanswered(error: unknown, action?: string): boolean {
   );
   if (writeToastsHeld()) return true;
   toast({
-    title: writeTitle(translate(locale, "action", "writeUnanswered"), error),
+    title: writeTitle(
+      translate(locale, "action", "writeUnanswered"),
+      failureOrigin(error)
+    ),
     description: translate(locale, "action", "writeUnansweredDetail", {
       said: shownPath(errorToShow(error)),
     }),
@@ -59,5 +65,5 @@ export function toastWriteError(
 ) {
   if (toastedUnanswered(error, action)) return;
   recordWriteFailure(title, error);
-  toastError(writeTitle(title, error), error);
+  toastError(writeTitle(title, failureOrigin(error)), error);
 }
