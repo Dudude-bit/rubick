@@ -611,9 +611,15 @@ export async function patchCustomResourceJson(
 export async function deleteCustomResource(
   crdName: string,
   name: string,
-  namespace: string | null
+  namespace: string | null,
+  expectedUid: string
 ): Promise<void> {
-  return invoke<void>("delete_custom_resource", { crdName, name, namespace });
+  return invoke<void>("delete_custom_resource", {
+    crdName,
+    name,
+    namespace,
+    expectedUid,
+  });
 }
 
 export async function listCrds(grouped: boolean | null): Promise<CrdGroup[]> {
@@ -628,8 +634,11 @@ export async function getCrdYaml(name: string): Promise<string> {
   return invoke<string>("get_crd_yaml", { name });
 }
 
-export async function deleteCrd(name: string): Promise<void> {
-  return invoke<void>("delete_crd", { name });
+export async function deleteCrd(
+  name: string,
+  expectedUid: string
+): Promise<void> {
+  return invoke<void>("delete_crd", { name, expectedUid });
 }
 
 export async function listStatefulsets(
@@ -648,23 +657,31 @@ export async function getStatefulset(
 export async function scaleStatefulset(
   name: string,
   replicas: number,
-  namespace: string | null
+  namespace: string | null,
+  expectedUid: string
 ): Promise<void> {
-  return invoke<void>("scale_statefulset", { name, replicas, namespace });
+  return invoke<void>("scale_statefulset", {
+    name,
+    replicas,
+    namespace,
+    expectedUid,
+  });
 }
 
 export async function restartStatefulset(
   name: string,
-  namespace: string | null
+  namespace: string | null,
+  expectedUid: string
 ): Promise<void> {
-  return invoke<void>("restart_statefulset", { name, namespace });
+  return invoke<void>("restart_statefulset", { name, namespace, expectedUid });
 }
 
 export async function deleteStatefulset(
   name: string,
-  namespace: string | null
+  namespace: string | null,
+  expectedUid: string
 ): Promise<void> {
-  return invoke<void>("delete_statefulset", { name, namespace });
+  return invoke<void>("delete_statefulset", { name, namespace, expectedUid });
 }
 
 export async function listDaemonsets(
@@ -682,16 +699,18 @@ export async function getDaemonset(
 
 export async function restartDaemonset(
   name: string,
-  namespace: string | null
+  namespace: string | null,
+  expectedUid: string
 ): Promise<void> {
-  return invoke<void>("restart_daemonset", { name, namespace });
+  return invoke<void>("restart_daemonset", { name, namespace, expectedUid });
 }
 
 export async function deleteDaemonset(
   name: string,
-  namespace: string | null
+  namespace: string | null,
+  expectedUid: string
 ): Promise<void> {
-  return invoke<void>("delete_daemonset", { name, namespace });
+  return invoke<void>("delete_daemonset", { name, namespace, expectedUid });
 }
 
 export async function listJobs(
@@ -709,9 +728,10 @@ export async function getJob(
 
 export async function deleteJob(
   name: string,
-  namespace: string | null
+  namespace: string | null,
+  expectedUid: string
 ): Promise<void> {
-  return invoke<void>("delete_job", { name, namespace });
+  return invoke<void>("delete_job", { name, namespace, expectedUid });
 }
 
 export async function getCronjob(
@@ -724,16 +744,23 @@ export async function getCronjob(
 export async function triggerCronjob(
   name: string,
   jobName: string,
-  namespace: string | null
+  namespace: string | null,
+  expectedUid: string
 ): Promise<string> {
-  return invoke<string>("trigger_cronjob", { name, jobName, namespace });
+  return invoke<string>("trigger_cronjob", {
+    name,
+    jobName,
+    namespace,
+    expectedUid,
+  });
 }
 
 export async function deleteCronjob(
   name: string,
-  namespace: string | null
+  namespace: string | null,
+  expectedUid: string
 ): Promise<void> {
-  return invoke<void>("delete_cronjob", { name, namespace });
+  return invoke<void>("delete_cronjob", { name, namespace, expectedUid });
 }
 
 export async function collectDiagnostics(
@@ -845,13 +872,15 @@ export async function rollbackWorkload(
   kind: string,
   name: string,
   namespace: string | null,
-  revision: number
+  revision: number,
+  expectedUid: string
 ): Promise<RollbackOutcome> {
   return invoke<RollbackOutcome>("rollback_workload", {
     kind,
     name,
     namespace,
     revision,
+    expectedUid,
   });
 }
 
@@ -1143,9 +1172,10 @@ export async function getService(
 
 export async function deleteService(
   name: string,
-  namespace: string | null
+  namespace: string | null,
+  expectedUid: string
 ): Promise<void> {
-  return invoke<void>("delete_service", { name, namespace });
+  return invoke<void>("delete_service", { name, namespace, expectedUid });
 }
 
 export async function getReplicaset(
@@ -1192,8 +1222,11 @@ export async function getGatewayClass(name: string): Promise<GatewayClassInfo> {
   return invoke<GatewayClassInfo>("get_gateway_class", { name });
 }
 
-export async function deleteGatewayClass(name: string): Promise<void> {
-  return invoke<void>("delete_gateway_class", { name });
+export async function deleteGatewayClass(
+  name: string,
+  expectedUid: string
+): Promise<void> {
+  return invoke<void>("delete_gateway_class", { name, expectedUid });
 }
 
 export async function listListenerSets(): Promise<ListenerSetInfo[]> {
@@ -1221,9 +1254,10 @@ export async function getGateway(
 
 export async function deleteGateway(
   name: string,
-  namespace: string | null
+  namespace: string | null,
+  expectedUid: string
 ): Promise<void> {
-  return invoke<void>("delete_gateway", { name, namespace });
+  return invoke<void>("delete_gateway", { name, namespace, expectedUid });
 }
 
 export async function listGatewayRoutes(
@@ -1251,9 +1285,15 @@ export async function getGatewayRoute(
 export async function deleteGatewayRoute(
   kind: string,
   name: string,
-  namespace: string | null
+  namespace: string | null,
+  expectedUid: string
 ): Promise<void> {
-  return invoke<void>("delete_gateway_route", { kind, name, namespace });
+  return invoke<void>("delete_gateway_route", {
+    kind,
+    name,
+    namespace,
+    expectedUid,
+  });
 }
 
 export async function probeResolveHost(
@@ -1452,16 +1492,18 @@ export async function getPod(
 export async function deletePod(
   name: string,
   namespace: string | null,
-  force: boolean | null
+  force: boolean | null,
+  expectedUid: string
 ): Promise<void> {
-  return invoke<void>("delete_pod", { name, namespace, force });
+  return invoke<void>("delete_pod", { name, namespace, force, expectedUid });
 }
 
 export async function restartPod(
   name: string,
-  namespace: string | null
+  namespace: string | null,
+  expectedUid: string
 ): Promise<void> {
-  return invoke<void>("restart_pod", { name, namespace });
+  return invoke<void>("restart_pod", { name, namespace, expectedUid });
 }
 
 export async function checkKubectlAvailability(): Promise<CliAvailability> {
@@ -1613,8 +1655,11 @@ export async function getPersistentVolume(
   return invoke<PersistentVolumeInfo>("get_persistent_volume", { name });
 }
 
-export async function deletePersistentVolume(name: string): Promise<void> {
-  return invoke<void>("delete_persistent_volume", { name });
+export async function deletePersistentVolume(
+  name: string,
+  expectedUid: string
+): Promise<void> {
+  return invoke<void>("delete_persistent_volume", { name, expectedUid });
 }
 
 export async function getPersistentVolumeClaim(
@@ -1629,17 +1674,25 @@ export async function getPersistentVolumeClaim(
 
 export async function deletePersistentVolumeClaim(
   name: string,
-  namespace: string | null
+  namespace: string | null,
+  expectedUid: string
 ): Promise<void> {
-  return invoke<void>("delete_persistent_volume_claim", { name, namespace });
+  return invoke<void>("delete_persistent_volume_claim", {
+    name,
+    namespace,
+    expectedUid,
+  });
 }
 
 export async function getStorageClass(name: string): Promise<StorageClassInfo> {
   return invoke<StorageClassInfo>("get_storage_class", { name });
 }
 
-export async function deleteStorageClass(name: string): Promise<void> {
-  return invoke<void>("delete_storage_class", { name });
+export async function deleteStorageClass(
+  name: string,
+  expectedUid: string
+): Promise<void> {
+  return invoke<void>("delete_storage_class", { name, expectedUid });
 }
 
 export async function setAutoscalerBounds(
@@ -1687,37 +1740,47 @@ export async function getDeployment(
 
 export async function deleteDeployment(
   name: string,
-  namespace: string | null
+  namespace: string | null,
+  expectedUid: string
 ): Promise<void> {
-  return invoke<void>("delete_deployment", { name, namespace });
+  return invoke<void>("delete_deployment", { name, namespace, expectedUid });
 }
 
 export async function scaleDeployment(
   name: string,
   replicas: number,
-  namespace: string | null
+  namespace: string | null,
+  expectedUid: string
 ): Promise<void> {
-  return invoke<void>("scale_deployment", { name, replicas, namespace });
+  return invoke<void>("scale_deployment", {
+    name,
+    replicas,
+    namespace,
+    expectedUid,
+  });
 }
 
 export async function restartDeployment(
   name: string,
-  namespace: string | null
+  namespace: string | null,
+  expectedUid: string
 ): Promise<void> {
-  return invoke<void>("restart_deployment", { name, namespace });
+  return invoke<void>("restart_deployment", { name, namespace, expectedUid });
 }
 
 export async function updateDeploymentImage(
   name: string,
   containerName: string,
   image: string,
-  namespace: string | null
+  namespace: string | null,
+  expectedUid: string
 ): Promise<void> {
   return invoke<void>("update_deployment_image", {
     name,
     containerName,
     image,
     namespace,
+    expectedUid,
   });
 }
 
@@ -1763,9 +1826,14 @@ export async function getNetworkPolicy(
 
 export async function deleteNetworkPolicy(
   name: string,
-  namespace: string | null
+  namespace: string | null,
+  expectedUid: string
 ): Promise<void> {
-  return invoke<void>("delete_network_policy", { name, namespace });
+  return invoke<void>("delete_network_policy", {
+    name,
+    namespace,
+    expectedUid,
+  });
 }
 
 export async function listServiceEndpoints(
@@ -1803,9 +1871,10 @@ export async function resolveIngressClass(
 
 export async function deleteIngress(
   name: string,
-  namespace: string | null
+  namespace: string | null,
+  expectedUid: string
 ): Promise<void> {
-  return invoke<void>("delete_ingress", { name, namespace });
+  return invoke<void>("delete_ingress", { name, namespace, expectedUid });
 }
 
 export async function getEndpoints(
@@ -1817,9 +1886,10 @@ export async function getEndpoints(
 
 export async function deleteEndpoints(
   name: string,
-  namespace: string | null
+  namespace: string | null,
+  expectedUid: string
 ): Promise<void> {
-  return invoke<void>("delete_endpoints", { name, namespace });
+  return invoke<void>("delete_endpoints", { name, namespace, expectedUid });
 }
 
 export async function getConfigmap(
@@ -1847,9 +1917,10 @@ export async function setConfigmapKey(
 
 export async function deleteConfigmap(
   name: string,
-  namespace: string | null
+  namespace: string | null,
+  expectedUid: string
 ): Promise<void> {
-  return invoke<void>("delete_configmap", { name, namespace });
+  return invoke<void>("delete_configmap", { name, namespace, expectedUid });
 }
 
 export async function getSecret(
@@ -1868,9 +1939,10 @@ export async function getSecretData(
 
 export async function deleteSecret(
   name: string,
-  namespace: string | null
+  namespace: string | null,
+  expectedUid: string
 ): Promise<void> {
-  return invoke<void>("delete_secret", { name, namespace });
+  return invoke<void>("delete_secret", { name, namespace, expectedUid });
 }
 
 export async function getClusterOverview(
@@ -2075,24 +2147,28 @@ export async function appEventTypes(): Promise<AppEvent | null> {
 export async function debugPodEphemeral(
   podName: string,
   namespace: string | null,
-  config: DebugConfig
+  config: DebugConfig,
+  expectedUid: string
 ): Promise<DebugOperation> {
   return invoke<DebugOperation>("debug_pod_ephemeral", {
     podName,
     namespace,
     config,
+    expectedUid,
   });
 }
 
 export async function debugPodCopy(
   podName: string,
   namespace: string | null,
-  config: DebugConfig
+  config: DebugConfig,
+  expectedUid: string
 ): Promise<DebugOperation> {
   return invoke<DebugOperation>("debug_pod_copy", {
     podName,
     namespace,
     config,
+    expectedUid,
   });
 }
 
@@ -2106,9 +2182,10 @@ export async function debugNode(
 
 export async function deleteDebugPod(
   podName: string,
-  namespace: string | null
+  namespace: string | null,
+  expectedUid: string
 ): Promise<void> {
-  return invoke<void>("delete_debug_pod", { podName, namespace });
+  return invoke<void>("delete_debug_pod", { podName, namespace, expectedUid });
 }
 
 export async function getDebugStatus(

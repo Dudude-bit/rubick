@@ -4,6 +4,7 @@
 export interface CronJobInfo {
   name: string;
   namespace: string;
+  uid: string;
   schedule: string;
   suspend: boolean;
   active: number;
@@ -128,6 +129,7 @@ export interface DebugOperation {
   id: string;
   operationType: DebugOperationType;
   podName: string;
+  podUid: string;
   containerName: string;
   namespace: string;
   createdAt: number;
@@ -378,9 +380,10 @@ export interface SearchHit {
   context: string;
   kind: string;
   group: string;
-  plural: string;
-  name: string;
   namespace: string | null;
+  name: string;
+  plural: string;
+  uid: string;
 }
 
 export interface WatchChange {
@@ -2597,6 +2600,7 @@ export interface CrdGroup {
 
 export interface CrdInfo {
   name: string;
+  uid: string;
   group: string;
   kind: string;
   plural: string;
@@ -3170,6 +3174,7 @@ export type AppEvent =
       channel: "search-hits";
       search_id: string;
       context: string;
+      replace: boolean;
       hits: SearchHit[];
     }
   | {

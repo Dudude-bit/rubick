@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import rankCorpus from "../../../../../contracts/search-rank-conformance.json";
-import { beforeAll, describe, expect, it, vi } from "vite-plus/test";
+import { beforeAll, describe, expect, it } from "vite-plus/test";
 import { createMemoryHistory, createRouter } from "@tanstack/react-router";
 import { QueryClient } from "@tanstack/react-query";
 
@@ -1980,17 +1980,19 @@ describe("the kinds a search could not read", () => {
     const unreadable = Array.from({ length: 100 }, (_, i) =>
       unread("kind-" + i, "forbidden")
     );
-    const translateOnce = vi.fn(t);
+    let hovers = 0;
+    const translateOnce: T = (section, key, values) => {
+      if (key === "kindsRefusedHover") hovers++;
+      return t(section, key, values);
+    };
     const entries = buildPaletteEntries(
       state({
         text: "api",
         shownClusters: [{ ...cluster("k3d-dev"), unreadable }],
-        t: translateOnce as T,
+        t: translateOnce,
       })
     );
-    expect(
-      translateOnce.mock.calls.filter(([, key]) => key === "kindsRefusedHover")
-    ).toHaveLength(1);
+    expect(hovers).toBe(1);
     for (const kind of ["group", "coverage"])
       expect(entries.find((e) => e.kind === kind)).toMatchObject({
         unreadHover: expect.stringContaining("kind-99"),
