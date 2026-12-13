@@ -15,7 +15,8 @@ import {
 } from "@/components/object/detail-tab";
 import { crdInstancesLink, objectLink } from "@/lib/links";
 import { errorToShow } from "@/lib/error-utils";
-import { toastedUnanswered } from "@/lib/toast-error";
+import { toastedUnanswered, writeTitle } from "@/lib/toast-error";
+import { failureOrigin } from "@/lib/command-origin";
 import { recordWriteFailure } from "@/stores/writeLogStore";
 import { ResourceType } from "@/lib/resource-registry";
 import { TONE_TEXT } from "@/lib/tone";
@@ -41,6 +42,7 @@ import {
 } from "../page-kit";
 import {
   BACKUP_REFUSED,
+  NO_FENCE_VERSION,
   actionsFor,
   explain,
   labelOf,
@@ -52,6 +54,7 @@ import { backupsSection } from "./share";
 import {
   BACKUPS_CRD,
   CLUSTERS_CRD,
+  CLUSTERS_KEY,
   POOLERS_CRD,
   allowedOn,
   useClusters,
@@ -74,6 +77,11 @@ import { useNow } from "@/hooks/useNow";
 import { useSearchParam } from "@/hooks/useSearchParam";
 import { useT } from "@/i18n/useT";
 import { ControllerLine, Fact, OperatorActionButton } from "../operator-kit";
+import {
+  operatorFailure,
+  useOperatorWrites,
+  type OperatorWrites,
+} from "../operator-writes";
 import { None } from "@/components/ui/none";
 
 /**
@@ -84,6 +92,7 @@ import { None } from "@/components/ui/none";
  */
 function sentenceFor(error: unknown, t: ReturnType<typeof useT>): string {
   const said = error instanceof Error ? error.message : "";
+  if (said === NO_FENCE_VERSION) return t("operators", "fencingVersionUnknown");
   if (said === BACKUP_REFUSED) return t("operators", "backupNotCreated");
   if (said.startsWith("the fenced-instances annotation was not read"))
     return t("operators", "fencingUnknown");
@@ -96,6 +105,7 @@ export default function CloudNativePgPage() {
   const t = useT();
   const [tab, setTab] = useSearchParam("tab", "clusters");
   const clustersQuery = useClusters();
+  const writes = useOperatorWrites(clustersQuery, CLUSTERS_KEY);
   const companions = useCompanions();
 
   const clusters = useMemo(
@@ -130,6 +140,7 @@ export default function CloudNativePgPage() {
         <ClustersTab
           clusters={clusters}
           loading={clustersQuery.isPending}
+          writes={writes}
           companions={companions.data}
           operator={operator.data}
         />
@@ -218,7 +229,9 @@ const sameAction = (a: PgAction | null, b: PgAction) =>
   a !== null &&
   a.id === b.id &&
   a.instance === b.instance &&
-  a.label === b.label;
+  a.label === b.label &&
+  a.method?.method === b.method?.method &&
+  a.method?.plugin === b.method?.plugin;
 
 export function OperatorStrip({
   operator,
@@ -321,11 +334,13 @@ function pgFindingDetail(finding: PgFinding): string | null {
 
 function ClustersTab({
   clusters,
+  writes,
   loading,
   companions,
   operator,
 }: {
   clusters: PgCluster[];
+  writes: OperatorWrites;
   loading: boolean;
   companions: Companions | undefined;
   operator: OperatorInfo | undefined;
@@ -374,8 +389,9 @@ function ClustersTab({
     <div>
       {clusters.map((cluster, index) => (
         <ClusterRow
-          key={cluster.uid}
+          key={`${writes.scope}:${cluster.uid}`}
           cluster={cluster}
+          writes={writes}
           companions={companions}
           operator={operator}
           openByDefault={cluster.worst !== null && index < 3}
@@ -394,12 +410,14 @@ const TONE_OF: Record<"err" | "warn" | "none", "err" | "warn" | "ok"> = {
 
 function ClusterRow({
   cluster,
+  writes,
   companions,
   operator,
   openByDefault,
   last,
 }: {
   cluster: PgCluster;
+  writes: OperatorWrites;
   companions: Companions | undefined;
   operator: OperatorInfo | undefined;
   openByDefault: boolean;
@@ -417,8 +435,18 @@ function ClusterRow({
     ? schedulesOf(cluster, companions.scheduled)
     : null;
   const actions = actionsFor(cluster, allowedOn(operator, cluster));
+  if (
+    pending &&
+    (!writes.known ||
+      !actions.some((action) => !action.reason && sameAction(pending, action)))
+  )
+    setPending(null);
 
   const run = async (action: PgAction) => {
+    if (busy || !writes.current()) {
+      setPending(null);
+      return;
+    }
     setBusy(true);
     try {
       await perform(action, cluster);
@@ -447,7 +475,10 @@ function ClusterRow({
       ) {
         recordWriteFailure(title, error);
         toast({
-          title,
+          title: writeTitle(
+            operatorFailure(title, error, t),
+            failureOrigin(error)
+          ),
           description: sentenceFor(error, t),
           variant: "destructive",
         });
@@ -574,31 +605,41 @@ function ClusterRow({
             </div>
           )}
           <div className="flex flex-wrap gap-x-3 gap-y-1 text-caption">
-            {actions
-              .filter((a) => a.id !== "fence" && a.id !== "unfence")
-              .map((action) => (
-                <OperatorActionButton
-                  key={`${action.id}:${action.method ? methodName(action.method) : ""}`}
-                  action={action}
-                  label={labelOf(action, cluster.backupMethods.length > 1, t)}
-                  explained={explain(action, t)}
-                  busy={busy}
-                  running={busy && sameAction(pending, action)}
-                  onPick={setPending}
-                />
-              ))}
-            {actions
-              .filter((a) => a.id === "fence" || a.id === "unfence")
-              .map((action) => (
-                <OperatorActionButton
-                  key={`${action.id}:${action.instance}`}
-                  action={action}
-                  label={labelOf(action, false, t)}
-                  busy={busy}
-                  running={busy && sameAction(pending, action)}
-                  onPick={setPending}
-                />
-              ))}
+            {!cluster.uid?.trim() ? (
+              t("action", "writeNeedsUid")
+            ) : (
+              <>
+                {actions
+                  .filter((a) => a.id !== "fence" && a.id !== "unfence")
+                  .map((action) => (
+                    <OperatorActionButton
+                      key={`${action.id}:${action.method ? methodName(action.method) : ""}`}
+                      action={action}
+                      label={labelOf(
+                        action,
+                        cluster.backupMethods.length > 1,
+                        t
+                      )}
+                      explained={explain(action, t)}
+                      busy={busy || !writes.known}
+                      running={busy && sameAction(pending, action)}
+                      onPick={setPending}
+                    />
+                  ))}
+                {actions
+                  .filter((a) => a.id === "fence" || a.id === "unfence")
+                  .map((action) => (
+                    <OperatorActionButton
+                      key={`${action.id}:${action.instance}`}
+                      action={action}
+                      label={labelOf(action, false, t)}
+                      busy={busy || !writes.known}
+                      running={busy && sameAction(pending, action)}
+                      onPick={setPending}
+                    />
+                  ))}
+              </>
+            )}
           </div>
         </div>
       </TroubleRow>

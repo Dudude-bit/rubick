@@ -36,6 +36,7 @@ export interface PgCluster {
   name: string;
   namespace: string;
   uid: string;
+  resourceVersion: string | null;
   /** `status.phase`, verbatim: "Cluster in healthy state", "Switchover in progress", … */
   phase: string | null;
   phaseReason: string | null;
@@ -315,6 +316,7 @@ export function readCluster(resource: CustomResourceInfo): PgCluster {
     name: resource.name,
     namespace: resource.namespace ?? "",
     uid: resource.uid,
+    resourceVersion: resource.resourceVersion ?? null,
     phase,
     phaseReason: text(status.phaseReason),
     primary,

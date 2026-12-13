@@ -1,8 +1,12 @@
 import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
 const applyManifest = vi.fn();
+const patch = vi.fn();
 vi.mock("@/lib/commands", () => ({
-  commands: { applyManifest: (...args: unknown[]) => applyManifest(...args) },
+  commands: {
+    applyManifest: (...args: unknown[]) => applyManifest(...args),
+    patchCustomResource: (...args: unknown[]) => patch(...args),
+  },
 }));
 
 import {
@@ -207,4 +211,62 @@ describe("the method a Backup is created with", () => {
       )
     ).toBe(translate("en", "operators", "actionReloadExplained"));
   });
+});
+
+describe("writing Cluster annotations", () => {
+  beforeEach(() => patch.mockClear());
+
+  /** The object can be recreated under the same name between a click and the PATCH. */
+  it.each(["restart", "reload", "hibernate", "wake"] as const)(
+    "carries the chosen UID for %s",
+    async (id) => {
+      await perform({ id } as PgAction, { ...cluster, uid: "uid-1" });
+      expect(patch).toHaveBeenCalledWith(
+        "clusters.postgresql.cnpg.io",
+        "pg",
+        "shop",
+        expect.objectContaining({
+          metadata: { uid: "uid-1", annotations: expect.any(Object) },
+        })
+      );
+      await expect(
+        perform({ id } as PgAction, { ...cluster, uid: " " })
+      ).rejects.toThrow();
+      expect(patch).toHaveBeenCalledTimes(1);
+    }
+  );
+
+  /** Fencing replaces an entire annotation, including when the reader saw no previous value. */
+  it.each(["fence", "unfence"] as const)(
+    "guards the UID and resource version for %s",
+    async (id) => {
+      const target = {
+        ...cluster,
+        uid: "uid-1",
+        resourceVersion: "r17",
+        fencedKnown: true,
+        fenced: id === "fence" ? [] : ["pg-2"],
+      };
+      const action = { id, instance: "pg-2" } as PgAction;
+      await perform(action, target);
+      expect(patch).toHaveBeenCalledWith(
+        "clusters.postgresql.cnpg.io",
+        "pg",
+        "shop",
+        {
+          metadata: {
+            uid: "uid-1",
+            resourceVersion: "r17",
+            annotations: {
+              "cnpg.io/fencedInstances": id === "fence" ? '["pg-2"]' : null,
+            },
+          },
+        }
+      );
+      await expect(
+        perform(action, { ...target, resourceVersion: " " })
+      ).rejects.toThrow();
+      expect(patch).toHaveBeenCalledTimes(1);
+    }
+  );
 });

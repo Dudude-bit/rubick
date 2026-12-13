@@ -31,6 +31,7 @@ import { actionsFor, perform, type ScyllaAction } from "./actions";
 import { nodeConfigsSection } from "./share";
 import {
   CLUSTERS_CRD,
+  CLUSTERS_KEY,
   useClusters,
   useNodeConfigs,
   patchAllowedOn,
@@ -48,6 +49,11 @@ import {
 import { useSearchParam } from "@/hooks/useSearchParam";
 import { useT, type T } from "@/i18n/useT";
 import { ControllerLine, Fact, OperatorActionButton } from "../operator-kit";
+import {
+  operatorFailure,
+  useOperatorWrites,
+  type OperatorWrites,
+} from "../operator-writes";
 import { troubleMark, reachWord, failedWithNothing } from "../kit";
 import { toastWriteError } from "@/lib/toast-error";
 import { ShareScreenAction } from "@/components/share/ShareAction";
@@ -59,6 +65,7 @@ export default function ScyllaPage() {
   const t = useT();
   const [tab, setTab] = useSearchParam("tab", "clusters");
   const clustersQuery = useClusters();
+  const writes = useOperatorWrites(clustersQuery, CLUSTERS_KEY);
   const nodeConfigs = useNodeConfigs();
 
   const clusters = useMemo(
@@ -98,6 +105,7 @@ export default function ScyllaPage() {
         <ClustersTab
           clusters={clusters}
           loading={clustersQuery.isPending}
+          writes={writes}
           operator={operator.data}
         />
       ),
@@ -255,10 +263,12 @@ export function OperatorStrip({
 
 function ClustersTab({
   clusters,
+  writes,
   loading,
   operator,
 }: {
   clusters: ScyllaCluster[];
+  writes: OperatorWrites;
   loading: boolean;
   operator: OperatorInfo | undefined;
 }) {
@@ -304,8 +314,9 @@ function ClustersTab({
     <div>
       {clusters.map((cluster, index) => (
         <ClusterRow
-          key={cluster.uid}
+          key={`${writes.scope}:${cluster.uid}`}
           cluster={cluster}
+          writes={writes}
           operator={operator}
           openByDefault={cluster.worst !== null && index < 3}
           last={index === clusters.length - 1}
@@ -323,11 +334,13 @@ const TONE_OF: Record<"err" | "warn" | "none", "err" | "warn" | "ok"> = {
 
 function ClusterRow({
   cluster,
+  writes,
   operator,
   openByDefault,
   last,
 }: {
   cluster: ScyllaCluster;
+  writes: OperatorWrites;
   operator: OperatorInfo | undefined;
   openByDefault: boolean;
   last: boolean;
@@ -339,6 +352,25 @@ function ClusterRow({
   const [value, setValue] = useState("");
   const [busy, setBusy] = useState(false);
   const actions = actionsFor(cluster, patchAllowedOn(operator, cluster));
+  if (
+    pending &&
+    (!writes.known ||
+      !actions.some(
+        (action) =>
+          !action.reason &&
+          action.id === pending.id &&
+          action.input?.current === pending.input?.current &&
+          (pending.input?.kind !== "members" ||
+            (action.input?.kind === "members" &&
+              action.input.rack === pending.input.rack))
+      ))
+  )
+    setPending(null);
+  const declared = cluster.racks.reduce<number | null>(
+    (sum, rack) =>
+      sum === null || rack.members === null ? null : sum + rack.members,
+    0
+  );
   const stateText = cluster.silent
     ? t("operators", "noStatusYet")
     : cluster.upgrade
@@ -359,6 +391,10 @@ function ClusterRow({
                 : t("operators", "rolledOut");
 
   const run = async (action: ScyllaAction) => {
+    if (busy || !writes.current()) {
+      setPending(null);
+      return;
+    }
     setBusy(true);
     try {
       await perform(action, cluster, value);
@@ -373,11 +409,16 @@ function ClusterRow({
       });
     } catch (error) {
       toastWriteError(
-        t("operators", "actionFailed", {
-          action: t("operators", action.label),
-          cluster: cluster.name,
-        }),
-        error
+        operatorFailure(
+          t("operators", "actionFailed", {
+            action: t("operators", action.label),
+            cluster: cluster.name,
+          }),
+          error,
+          t
+        ),
+        error,
+        `${t("operators", action.label)} · ${cluster.name}`
       );
     } finally {
       setBusy(false);
@@ -437,9 +478,7 @@ function ClusterRow({
                 ? t("operators", "notWritten")
                 : t("operators", "readyMembersOfDeclared", {
                     ready: cluster.readyMembers,
-                    n:
-                      cluster.members ??
-                      cluster.racks.reduce((sum, r) => sum + r.members, 0),
+                    n: cluster.members ?? declared ?? "?",
                   })}
             </Fact>
             <Fact label={t("operators", "specSeenFact")}>
@@ -487,24 +526,30 @@ function ClusterRow({
                 <span
                   className={cn(
                     rack.ready !== null &&
+                      rack.members !== null &&
                       rack.ready < rack.members &&
                       !cluster.silent &&
                       "text-warn",
                     // Unknown is its own tone: not the green of a full rack
                     // and not the warn of a short one.
-                    rack.ready === null && "text-fg-fnt"
+                    (rack.ready === null || rack.members === null) &&
+                      "text-fg-fnt"
                   )}
                 >
-                  {rack.ready === null
-                    ? t("operators", "membersNotWritten", { n: rack.members })
-                    : t("operators", "readyMembersOfDeclared", {
-                        ready: rack.ready,
-                        n: rack.members,
-                      })}
+                  {rack.members === null
+                    ? `${rack.ready ?? "?"}/?`
+                    : rack.ready === null
+                      ? t("operators", "membersNotWritten", { n: rack.members })
+                      : t("operators", "readyMembersOfDeclared", {
+                          ready: rack.ready,
+                          n: rack.members,
+                        })}
                 </span>
                 {rack.version && (
                   <span className="text-fg-fnt">
-                    {rack.updated !== null && rack.updated < rack.members
+                    {rack.updated !== null &&
+                    rack.members !== null &&
+                    rack.updated < rack.members
                       ? t("operators", "rackUpdated", {
                           updated: rack.updated,
                           members: rack.members,
@@ -518,16 +563,18 @@ function ClusterRow({
             ))}
           </div>
           <div className="flex flex-wrap gap-x-3 gap-y-1 text-caption">
-            {actions.map((action, i) => (
-              <OperatorActionButton
-                key={`${action.id}:${i}`}
-                action={action}
-                label={scyllaActionLabel(action, t)}
-                busy={busy}
-                running={busy && pending?.id === action.id}
-                onPick={pick}
-              />
-            ))}
+            {!cluster.uid?.trim()
+              ? t("action", "writeNeedsUid")
+              : actions.map((action, i) => (
+                  <OperatorActionButton
+                    key={`${action.id}:${i}`}
+                    action={action}
+                    label={scyllaActionLabel(action, t)}
+                    busy={busy || !writes.known}
+                    running={busy && pending?.id === action.id}
+                    onPick={pick}
+                  />
+                ))}
           </div>
         </div>
       </TroubleRow>
@@ -549,7 +596,7 @@ function ClusterRow({
             ? pending.id === "restart"
               ? t("operators", "rollingRestartConfirm", {
                   cluster: cluster.name,
-                  members: cluster.racks.reduce((n, r) => n + r.members, 0),
+                  members: declared ?? "?",
                 })
               : t("operators", pending.explains)
             : undefined

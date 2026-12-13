@@ -223,6 +223,7 @@ pub fn dynamic_object_to_custom_resource_info(obj: &DynamicObject) -> CustomReso
         name: f.name,
         namespace: f.namespace,
         uid: f.uid,
+        resource_version: obj.metadata.resource_version.clone(),
         api_version: f.api_version,
         kind: f.kind,
         spec: f.spec,
@@ -282,6 +283,19 @@ mod tests {
         assert_eq!(CrdDetailInfo::from(&crd).uid, "4afe41e6");
         let row = serde_json::to_value(CrdInfo::from(&crd)).unwrap();
         assert_eq!(row["uid"], "4afe41e6");
+    }
+
+    /// An annotation edited from a list must be conditional on the exact version read.
+    #[test]
+    fn a_listed_custom_resource_carries_the_same_resource_version_as_the_detail() {
+        let obj: DynamicObject = serde_json::from_value(json!({
+            "apiVersion": "demo.io/v1", "kind": "Widget",
+            "metadata": { "name": "api", "namespace": "shop", "uid": "w1", "resourceVersion": "014abc" },
+        })).unwrap();
+        let list = serde_json::to_value(dynamic_object_to_custom_resource_info(&obj)).unwrap();
+        let detail = serde_json::to_value(dynamic_object_to_detail_info(&obj)).unwrap();
+        assert_eq!(list["resourceVersion"], "014abc");
+        assert_eq!(list["resourceVersion"], detail["resourceVersion"]);
     }
 
     /// An `EndpointSlice` keeps its endpoints at the top level; without them

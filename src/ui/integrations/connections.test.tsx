@@ -28,10 +28,12 @@ vi.mock("@/lib/commands", () => ({
     })),
     getLokiConnection: vi.fn(async () => null),
     savePrometheusConnection: vi.fn(async () => undefined),
+    forgetPrometheusConnection: vi.fn(async () => undefined),
   },
 }));
 
 import { commands } from "@/lib/commands";
+import { queryKeys } from "@/lib/query-keys";
 import { useClusterStore } from "@/stores/clusterStore";
 import {
   useCapabilityState,
@@ -70,6 +72,110 @@ describe("the configured vendors' probe", () => {
 
   afterEach(() => {
     useClusterStore.setState({ isConnected: false, currentContext: null });
+  });
+
+  /** A callback retained while the dialog was open cannot overwrite settings once a refresh failed. */
+  it("checks the saved address at write time, including for held callbacks", async () => {
+    const editor = renderHook(() => useConnectionEditor("prometheus"), {
+      wrapper,
+    });
+    await waitFor(() => expect(editor.result.current.saved).not.toBeNull());
+    const previous = editor.result.current;
+    vi.mocked(commands.savePrometheusConnection).mockClear();
+    vi.mocked(commands.forgetPrometheusConnection).mockClear();
+    vi.mocked(commands.getPrometheusConnection).mockRejectedValueOnce(
+      new Error("config refused")
+    );
+    await act(() =>
+      client.refetchQueries({
+        queryKey: queryKeys.integrationConnection("prometheus", "prod-eu"),
+      })
+    );
+    await waitFor(() =>
+      expect(editor.result.current.readError?.message).toBe("config refused")
+    );
+    const draft = {
+      url: "https://edited.example.com",
+      authType: "none" as const,
+      token: "",
+      insecureTls: false,
+    };
+    await act(async () => {
+      await expect(previous.save(draft)).rejects.toThrow();
+      await expect(previous.forget()).rejects.toThrow();
+    });
+    expect(commands.savePrometheusConnection).not.toHaveBeenCalled();
+    expect(commands.forgetPrometheusConnection).not.toHaveBeenCalled();
+    vi.mocked(commands.getPrometheusConnection).mockResolvedValueOnce(null);
+    await act(async () => {
+      await editor.result.current.reread();
+    });
+    await waitFor(() => expect(editor.result.current.saved).toBeNull());
+    await act(async () => {
+      await expect(previous.save(draft)).rejects.toThrow();
+    });
+    expect(commands.savePrometheusConnection).not.toHaveBeenCalled();
+  });
+
+  /** Save may be clicked before React has rendered a pending refresh from another reader. */
+  it("blocks old Save and Disconnect callbacks as soon as a reread starts", async () => {
+    const editor = renderHook(() => useConnectionEditor("prometheus"), {
+      wrapper,
+    });
+    await waitFor(() => expect(editor.result.current.saved).not.toBeNull());
+    const previous = editor.result.current;
+    vi.mocked(commands.savePrometheusConnection).mockClear();
+    vi.mocked(commands.forgetPrometheusConnection).mockClear();
+    let answer!: () => void;
+    vi.mocked(commands.getPrometheusConnection).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          answer = () => resolve(null);
+        })
+    );
+    let refresh: unknown;
+    act(() => {
+      refresh = previous.reread();
+    });
+    await waitFor(() => expect(editor.result.current.canWrite).toBe(false));
+    await act(async () => {
+      await expect(
+        previous.save({
+          url: "https://other.example.com",
+          authType: "none",
+          token: "",
+          insecureTls: false,
+        })
+      ).rejects.toThrow();
+      await expect(previous.forget()).rejects.toThrow();
+      answer();
+      await refresh;
+    });
+    expect(commands.savePrometheusConnection).not.toHaveBeenCalled();
+    expect(commands.forgetPrometheusConnection).not.toHaveBeenCalled();
+    await waitFor(() => expect(editor.result.current.canWrite).toBe(true));
+  });
+
+  /** A broken settings read must not masquerade as a missing supplier or a probe of the last address. */
+  it("retries the saved address before probing after a failed read", async () => {
+    vi.mocked(commands.getPrometheusConnection).mockRejectedValueOnce(
+      new Error("cannot read address")
+    );
+    const supplier = renderHook(() => useCapabilityState("usage.history"), {
+      wrapper,
+    });
+    await waitFor(() =>
+      expect(supplier.result.current).toMatchObject({
+        state: "unreachable",
+        reason: "cannot read address",
+      })
+    );
+    expect(commands.probePrometheus).not.toHaveBeenCalled();
+    const unread = supplier.result.current;
+    if (unread.state !== "unreachable") throw new Error("unreachable");
+    act(() => unread.askAgain());
+    await waitFor(() => expect(supplier.result.current.state).toBe("ready"));
+    expect(commands.probePrometheus).toHaveBeenCalledTimes(1);
   });
 
   /**
@@ -189,6 +295,7 @@ describe("saving a connection while the window moves", () => {
     const editor = renderHook(() => useConnectionEditor("prometheus"), {
       wrapper,
     });
+    await waitFor(() => expect(editor.result.current.saved).not.toBeNull());
     vi.mocked(commands.savePrometheusConnection).mockClear();
 
     await act(async () => {

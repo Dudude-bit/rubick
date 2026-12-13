@@ -8,6 +8,7 @@ import {
   EXTENSION_NAMES,
   useIntegrations,
   type IntegrationStatus,
+  type ConnectionState,
   type VendorFact,
 } from "@/integrations";
 import { cn } from "@/lib/utils";
@@ -221,7 +222,8 @@ function ExtensionRow({
   // A configured vendor is never "looking…": nothing is being detected, and
   // its own state says whether the address has been read yet.
   const configured =
-    connection !== null && connection.state !== "notConfigured";
+    connection?.state === "connected" || connection?.state === "unreachable";
+  const unread = connection?.state === "unread";
   const pending = connection ? connection.state === "reading" : isPending;
   // The facts belong under a configured row even when it is not answering —
   // that is where its address and its refusal are printed.
@@ -234,7 +236,7 @@ function ExtensionRow({
         "grid grid-cols-[16px_minmax(0,1fr)_auto] items-start gap-x-3 border-b border-hair py-2.5",
         // Dimmed rather than hidden: the absent ones are the list of what
         // this cluster could gain, and that is worth reading once.
-        !installed && !configured && !pending && "opacity-55",
+        !installed && !configured && !pending && !unread && "opacity-55",
         // A ring rather than a fill, and it stays: the reader came here for
         // this row and may sit on it for a while, so a flash that has already
         // faded by the time the pane settles would have said nothing.
@@ -258,6 +260,15 @@ function ExtensionRow({
           <span className="text-fg-mut">{t("vendor", extension.gives)}</span>
         </div>
         {showFacts && <Facts facts={facts} />}
+        {unread && (
+          <Unknown
+            compact
+            question={t("settings", "couldNotReadSavedConnection")}
+            error={connection.error}
+            onRetry={connection.retry}
+            className="mt-1"
+          />
+        )}
       </div>
       <div className="flex items-center gap-2.5">
         <span
@@ -290,22 +301,25 @@ function ExtensionRow({
         </span>
         {connection && (
           <>
-            <Button
-              variant="outline"
-              size="sm"
-              className="h-6 px-2 text-caption"
-              disabled={pending}
-              onClick={() => setEditing(true)}
-            >
-              {configured ? t("action", "edit") : t("action", "connect")}
-            </Button>
-            <ConnectIntegration
-              vendorId={vendor.id}
-              vendorName={vendor.name}
-              gives={t("vendor", extension.gives)}
-              open={editing}
-              onOpenChange={setEditing}
-            />
+            {!unread && !pending && (
+              <Button
+                variant="outline"
+                size="sm"
+                className="h-6 px-2 text-caption"
+                onClick={() => setEditing(true)}
+              >
+                {configured ? t("action", "edit") : t("action", "connect")}
+              </Button>
+            )}
+            {editing && (
+              <ConnectIntegration
+                vendorId={vendor.id}
+                vendorName={vendor.name}
+                gives={t("vendor", extension.gives)}
+                open={editing}
+                onOpenChange={setEditing}
+              />
+            )}
           </>
         )}
       </div>
@@ -314,17 +328,19 @@ function ExtensionRow({
 }
 
 /**
- * The word for each state, and there are four because there are four.
+ * The word for each saved-connection state.
  *
  * "not configured" is not "not installed": the app has no idea whether the
  * thing exists, only that nobody has given it an address.
  */
-const CONNECTION_WORD: Record<string, keyof typeof en.empty> = {
-  reading: "asking",
-  notConfigured: "notConfigured",
-  connected: "connected",
-  unreachable: "noAnswer",
-};
+const CONNECTION_WORD: Record<ConnectionState["state"], keyof typeof en.empty> =
+  {
+    reading: "asking",
+    unread: "couldNotTell",
+    notConfigured: "notConfigured",
+    connected: "connected",
+    unreachable: "noAnswer",
+  };
 
 /**
  * What it is doing for you, as the second half of the sentence "gives"

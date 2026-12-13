@@ -1,6 +1,7 @@
 import { commands } from "@/lib/commands";
 import type { en } from "@/i18n/catalogue";
 import { CLUSTERS_CRD } from "./data";
+import { operatorUid } from "../operator-writes";
 import type { ScyllaCluster } from "./model";
 
 type OperatorsKey = keyof typeof en.operators;
@@ -14,7 +15,7 @@ export interface ScyllaAction {
   danger: boolean;
   /** Scale and upgrade take a value from the reader. */
   input?:
-    | { kind: "members"; rack: string; current: number }
+    | { kind: "members"; rack: string; current: number | null }
     | { kind: "version"; current: string | null };
 }
 
@@ -41,7 +42,10 @@ export function actionsFor(
       id: "scale",
       label: "actionScaleRack",
       explains: "actionScaleRackExplained",
-      reason: noPatch ?? upgrading,
+      reason:
+        noPatch ??
+        upgrading ??
+        (rack.members === null ? "rackSizeUnknown" : null),
       danger: false,
       input: { kind: "members", rack: rack.name, current: rack.members },
     });
@@ -87,11 +91,19 @@ export function opsFor(
   }
   const at = cluster.racks.findIndex((rack) => rack.name === input.rack);
   if (at < 0) throw new Error(`no rack named ${input.rack}`);
+  if (input.current === null || input.current !== cluster.racks[at].members)
+    throw new Error("Scylla rack size unavailable");
   return [
+    { op: "test", path: "/metadata/uid", value: operatorUid(cluster.uid) },
     {
       op: "test",
       path: `/spec/datacenter/racks/${at}/name`,
       value: input.rack,
+    },
+    {
+      op: "test",
+      path: `/spec/datacenter/racks/${at}/members`,
+      value: input.current,
     },
     {
       op: "replace",
@@ -149,6 +161,6 @@ export async function perform(
     CLUSTERS_CRD,
     cluster.name,
     cluster.namespace,
-    patchFor(action, value)
+    { metadata: { uid: operatorUid(cluster.uid) }, ...patchFor(action, value) }
   );
 }

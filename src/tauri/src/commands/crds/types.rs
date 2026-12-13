@@ -103,6 +103,8 @@ pub struct CustomResourceInfo {
     pub name: String,
     pub namespace: Option<String>,
     pub uid: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resource_version: Option<String>,
     pub api_version: String,
     pub kind: String,
     pub spec: serde_json::Value,

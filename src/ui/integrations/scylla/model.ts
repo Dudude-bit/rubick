@@ -12,7 +12,7 @@ import { conditionOf, getValueByPath } from "../kit";
 export interface Rack {
   name: string;
   /** Declared in spec. */
-  members: number;
+  members: number | null;
   /** `null` where the operator has not written this rack's status. */
   ready: number | null;
   /** Members on `spec.version`; `null` where the operator has not written it. */
@@ -32,6 +32,7 @@ export interface Rack {
 export function storageWords(racks: Rack[], t: T): string {
   const members = new Map<string | null, number>();
   for (const rack of racks) {
+    if (rack.members === null) return t("operators", "rackSizeUnknown");
     members.set(
       rack.capacity,
       (members.get(rack.capacity) ?? 0) + rack.members
@@ -166,7 +167,7 @@ export function readScyllaCluster(
     const storage = (rack.storage ?? {}) as Record<string, unknown>;
     return {
       name,
-      members: num(rack.members) ?? 0,
+      members: num(rack.members),
       // `null`, not 0: a rack the operator has not written a status for has
       // an unknown number of ready members, and "0 ready of 3" in warn is a
       // claim about a read nobody got.
@@ -265,7 +266,9 @@ export function readScyllaCluster(
   }
   // Only a rack the operator reported on can be short of members; one it has
   // not written about is unknown, and `conditionsUnwritten` above says so.
-  const missing = racks.filter((r) => r.ready !== null && r.ready < r.members);
+  const missing = racks.filter(
+    (r) => r.ready !== null && r.members !== null && r.ready < r.members
+  );
   if (!silent && missing.length > 0 && degraded?.status !== "True") {
     findings.push({
       kind: "membersMissing",

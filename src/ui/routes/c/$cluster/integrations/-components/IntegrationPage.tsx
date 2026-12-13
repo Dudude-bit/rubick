@@ -16,6 +16,7 @@ import { Link, useParams } from "@tanstack/react-router";
 import { PackageOpen } from "lucide-react";
 
 import { Unknown } from "@/components/ui/unknown";
+import { ReadAgain } from "@/components/ui/read-again";
 import { Section } from "@/components/ui/section";
 import { PageSkeleton } from "@/components/ui/skeleton";
 import { useIntegrationPage } from "@/integrations";
@@ -48,25 +49,34 @@ export function IntegrationPage() {
     );
   }
 
-  // Refused rather than answered. Saying "not installed" here would put a
-  // fact about the cluster behind a fact about this account's rights.
+  // Only an explicit unknown from detection suggests a lack of CRD permissions.
   if (page.state === "cannotTell") {
+    const question =
+      page.source === "connection"
+        ? t("settings", "couldNotReadSavedConnection")
+        : t("empty", "integrationCannotTell", { name: page.name });
     return (
       <Section className="max-w-[64ch] py-8">
-        <Unknown
-          question={
-            <>
-              <span className="block font-medium">
-                {t("empty", "integrationCannotTell", { name: page.name })}
-              </span>
-              <span className="block text-fg-mut">
-                {t("empty", "couldNotLookWhy")}
-              </span>
-            </>
-          }
-          error={page.error}
-          onRetry={page.retry}
-        />
+        {page.error != null ? (
+          <Unknown
+            question={question}
+            error={page.error}
+            onRetry={page.retry}
+          />
+        ) : (
+          <div
+            role="status"
+            className="flex flex-col items-start gap-2 text-xs"
+          >
+            <h2 className="font-medium">{question}</h2>
+            <p className="text-fg-mut">{t("empty", "couldNotLookWhy")}</p>
+            <ReadAgain
+              key={page.readAt}
+              error={page.error}
+              onRetry={page.retry}
+            />
+          </div>
+        )}
       </Section>
     );
   }

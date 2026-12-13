@@ -140,9 +140,9 @@ function clusterSections(
           cells: [
             { text: rack.name },
             {
-              text: `${rack.ready ?? "?"}/${rack.members}`,
+              text: `${rack.ready ?? "?"}/${rack.members ?? "?"}`,
               role:
-                rack.ready === null
+                rack.ready === null || rack.members === null
                   ? "neutral"
                   : rack.ready === rack.members
                     ? "ok"

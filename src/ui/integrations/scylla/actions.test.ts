@@ -1,8 +1,16 @@
-import { describe, expect, it } from "vite-plus/test";
+import { describe, expect, it, vi } from "vite-plus/test";
 
 import type { CustomResourceInfo } from "@/generated/types";
-import { actionsFor, opsFor, patchFor } from "./actions";
+import { actionsFor, opsFor, patchFor, perform } from "./actions";
 import { readScyllaCluster } from "./model";
+
+const patch = vi.fn();
+vi.mock("@/lib/commands", () => ({
+  commands: {
+    patchCustomResource: (...args: unknown[]) => patch(...args),
+    patchCustomResourceJson: (...args: unknown[]) => patch(...args),
+  },
+}));
 
 const resource: CustomResourceInfo = {
   name: "events",
@@ -53,7 +61,9 @@ describe("Scylla actions", () => {
     );
     expect(scale).toBeDefined();
     expect(opsFor(scale!, cluster, "5")).toEqual([
+      { op: "test", path: "/metadata/uid", value: "uid" },
       { op: "test", path: "/spec/datacenter/racks/1/name", value: "eu-1b" },
+      { op: "test", path: "/spec/datacenter/racks/1/members", value: 3 },
       { op: "replace", path: "/spec/datacenter/racks/1/members", value: 5 },
     ]);
     expect(() => opsFor(scale!, cluster, "many")).toThrow(/whole number/);
@@ -102,5 +112,54 @@ describe("Scylla actions", () => {
     expect(actionsFor(cluster, null).every((a) => a.reason === null)).toBe(
       true
     );
+  });
+});
+
+/** Losing the original UID must not convert a checked write to a name-only one. */
+it.each(["scale", "restart", "upgrade"] as const)(
+  "prevents %s on a replacement",
+  async (id) => {
+    patch.mockClear();
+    const cluster = readScyllaCluster(resource);
+    const action = actionsFor(cluster, true).find((a) => a.id === id)!;
+    const value = id === "scale" ? "7" : "2025.3.1";
+    await expect(
+      perform(action, { ...cluster, uid: " " }, value)
+    ).rejects.toThrow();
+    expect(patch).not.toHaveBeenCalled();
+    await perform(action, cluster, value);
+    expect(patch).toHaveBeenCalledWith(
+      "scyllaclusters.scylla.scylladb.com",
+      "events",
+      "events",
+      id === "scale"
+        ? expect.arrayContaining([
+            { op: "test", path: "/metadata/uid", value: "uid" },
+          ])
+        : expect.objectContaining({ metadata: { uid: "uid" } })
+    );
+  }
+);
+
+/** A missing count cannot supply the old-value precondition, while a real zero can. */
+it("only scales racks whose existing size was read", () => {
+  const cluster = readScyllaCluster({
+    ...resource,
+    spec: {
+      datacenter: {
+        racks: [{ name: "unknown" }, { name: "empty", members: 0 }],
+      },
+    },
+  });
+  const [unknown, empty] = actionsFor(cluster, true).filter(
+    (a) => a.id === "scale"
+  );
+  expect(unknown.reason).toBe("rackSizeUnknown");
+  expect(() => opsFor(unknown, cluster, "2")).toThrow();
+  expect(empty.reason).toBeNull();
+  expect(opsFor(empty, cluster, "2")).toContainEqual({
+    op: "test",
+    path: "/spec/datacenter/racks/1/members",
+    value: 0,
   });
 });

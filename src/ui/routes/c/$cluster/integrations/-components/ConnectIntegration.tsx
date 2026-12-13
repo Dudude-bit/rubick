@@ -70,6 +70,7 @@ export function ConnectIntegration({
   onOpenChange: (open: boolean) => void;
 }) {
   const editor = useConnectionEditor(vendorId);
+  const context = useClusterStore((state) => state.currentContext);
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent className="max-w-lg">
@@ -79,7 +80,7 @@ export function ConnectIntegration({
          *  fields rather than being written over the reader's cursor. */}
         {open && (
           <ConnectForm
-            key={`${editor.saved?.url ?? ""}|${editor.saved?.authType ?? ""}`}
+            key={JSON.stringify([vendorId, context, editor.saved])}
             editor={editor}
             vendorId={vendorId}
             vendorName={vendorName}
@@ -157,6 +158,7 @@ function ConnectForm({
     title: string,
     run: () => Promise<void>
   ) => {
+    if (!editor.canWrite) return;
     setActing(kind);
     setFailure(null);
     try {
@@ -344,7 +346,7 @@ function ConnectForm({
               size="sm"
               onClick={() => void forget()}
               pending={acting === "forget"}
-              disabled={acting !== null}
+              disabled={!editor.canWrite || acting !== null}
               className="text-err hover:text-err"
             >
               {acting === "forget"
@@ -367,7 +369,12 @@ function ConnectForm({
             size="sm"
             onClick={() => void save()}
             pending={acting === "save"}
-            disabled={acting !== null || testing || url.trim() === ""}
+            disabled={
+              !editor.canWrite ||
+              acting !== null ||
+              testing ||
+              url.trim() === ""
+            }
           >
             {acting === "save" ? t("action", "saving") : t("action", "save")}
           </Button>

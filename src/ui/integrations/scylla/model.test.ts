@@ -291,3 +291,23 @@ describe("readNodeConfig", () => {
     ]);
   });
 });
+
+/** A missing declaration must not be counted as an explicitly empty rack. */
+it("keeps an unread size distinct from zero for the storage count", () => {
+  const read = readScyllaCluster(
+    cluster(
+      "events",
+      {},
+      {
+        datacenter: {
+          racks: [
+            { name: "a", storage: { capacity: "1Gi" } },
+            { name: "b", members: 0, storage: { capacity: "1Gi" } },
+          ],
+        },
+      }
+    )
+  );
+  expect(read.racks.map((rack) => rack.members)).toEqual([null, 0]);
+  expect(storageWords(read.racks, t)).not.toContain("0 ×");
+});

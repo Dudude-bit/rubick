@@ -1784,7 +1784,6 @@ export const en = {
       "A forward saved here can be started again without retyping the pod and ports.",
     startForwardFailed: "Failed to start port forward",
     stopForwardFailed: "Failed to stop port forward",
-    deleteForwardFailed: "Failed to delete port forward",
     startedForwards: "Started port forwards",
     startedForwardsDetail:
       "{started} started, {skipped} already running, {failed} failed.",
@@ -3524,6 +3523,11 @@ export const en = {
       "the cluster did not create the Backup, and said nothing about why",
     fencedAllOne:
       "the whole cluster is fenced with `*`, which names every instance including ones CNPG has not listed, so one cannot be taken out of it without unfencing the rest",
+    fencingVersionUnknown:
+      "Refresh the Cluster to read its resourceVersion before changing the fenced instances.",
+    rackSizeUnknown: "The declared rack size is unknown.",
+    refreshBeforeRetry:
+      "Refresh the cluster and review its current state before trying again.",
     fencingUnknown:
       "the cnpg.io/fencedInstances annotation is set to something this version cannot read, so which instances are fenced is unknown. Fencing is written back as a whole list, so acting would overwrite it",
     fencedUnknownWord: "fencing unreadable",
@@ -8077,6 +8081,8 @@ export const en = {
       "Could not read what this Service publishes:",
     publishedUnread: "Could not read what this Service publishes.",
     revisionsUnread: "Could not read this Deployment's ReplicaSets.",
+    helmReleaseChanged:
+      "This release changed or could not be read. Check its current revision before upgrading.",
     helmHistoryUnread: "Could not read this release's history.",
     noAnswer: "no answer",
     registeredByHand: "registered by hand",

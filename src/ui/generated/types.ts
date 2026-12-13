@@ -2648,6 +2648,7 @@ export interface CustomResourceInfo {
   name: string;
   namespace: string | null;
   uid: string;
+  resourceVersion?: string;
   apiVersion: string;
   kind: string;
   spec: unknown;

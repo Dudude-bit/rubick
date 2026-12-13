@@ -9,6 +9,7 @@ const editor = {
   forget: vi.fn(),
   test: vi.fn(),
   isSaving: false,
+  canWrite: true,
   readError: null as Error | null,
   reread: vi.fn(),
 };
@@ -37,6 +38,7 @@ const open = () =>
 beforeEach(() => {
   vi.clearAllMocks();
   editor.readError = null;
+  editor.canWrite = true;
 });
 
 describe("the integration dialog when a write does not go through", () => {
@@ -104,3 +106,16 @@ describe("the integration dialog when a write does not go through", () => {
     ).toBeVisible();
   });
 });
+
+/** The dialog can be open while a connection is still loading or an earlier response is stale. */
+it.each(["reading", "unread"])(
+  "blocks both writes while settings are %s",
+  (state) => {
+    editor.canWrite = false;
+    editor.readError =
+      state === "unread" ? new Error("settings refused") : null;
+    open();
+    expect(screen.getByRole("button", { name: "Save" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Disconnect" })).toBeDisabled();
+  }
+);
