@@ -485,6 +485,7 @@ impl AppState {
     fn let_go_of_client(&self, context: &str) {
         self.overview_cache.forget(context);
         self.ownership.forget(context);
+        self.search_manager.forget(context);
         self.feeds
             .client_replaced(context, self.client_of(context).ok().map(|c| (*c).clone()));
         self.metrics_unserved.forget_refusals(context);

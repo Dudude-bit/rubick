@@ -25,7 +25,7 @@ pub use types::{
 
 use crate::client::K8sClientManager;
 use crate::error::{Error, Result};
-use crate::ownership::{ClusterIndex, KindKey, ObjectName, Reading};
+use crate::ownership::{ClusterIndex, KindKey, Reading, SearchName};
 use crate::state::perf::{chunks_within, IPC_TARGET_BYTES};
 use crate::state::streams::Streams;
 use crate::state::AppEvent;
@@ -118,7 +118,7 @@ impl Wanted {
 
 #[derive(Debug)]
 struct Listed {
-    names: Vec<ObjectName>,
+    names: Vec<SearchName>,
     /// The cluster had more of this kind than one page holds.
     truncated: bool,
 }
@@ -200,6 +200,25 @@ impl SearchManager {
                 Some(lists)
             }
         }
+    }
+
+    pub(crate) fn forget(&self, context: &str) {
+        let mut session = self.session.lock();
+        let Some((_, lists)) = session.as_mut() else {
+            return;
+        };
+        // A search still running on the old client can populate its own cache
+        // after this call. The next keystroke must use a different one.
+        let kept = lists
+            .lists
+            .lock()
+            .iter()
+            .filter(|((name, ..), _)| name != context)
+            .map(|(key, read)| (key.clone(), read.clone()))
+            .collect();
+        *lists = Arc::new(SessionLists {
+            lists: Mutex::new(kept),
+        });
     }
 
     #[must_use]
@@ -858,7 +877,7 @@ async fn list_kind(
         names: list
             .items
             .iter()
-            .map(|item| ObjectName {
+            .map(|item| SearchName {
                 name: item.name_any(),
                 namespace: item.namespace(),
                 uid: item.uid().unwrap_or_default(),
@@ -1533,6 +1552,28 @@ mod tests {
 
         statuses(&state, "marco", kinds(), session("open-2")).await;
         assert_eq!(lists(), 2);
+    }
+
+    /// An open cross-cluster palette can outlive the client that listed one context.
+    #[tokio::test]
+    async fn a_replaced_client_cannot_supply_a_previous_sessions_search_hits() {
+        use crate::client::served::{test_server::connected, ServedIndex};
+
+        let (state, asked) = connected(ServedIndex::default(), pods_and_accounts).await;
+        for expected in 1..=3 {
+            let sources = Sources {
+                lists: state.search_manager.lists_for(Some("same-opening")),
+                ..Sources::default()
+            };
+            let (hits, _) = statuses(&state, "marco", vec![gateway_kind("Pod")], sources).await;
+            assert_eq!(hits.len(), 1);
+            assert_eq!(asked.lock().unwrap()["/api/v1/pods"], expected);
+            match expected {
+                1 => state.client_renewed("fake"),
+                2 => state.client_replaced("fake"),
+                _ => {}
+            }
+        }
     }
 
     /// The ownership index already holds every name of the kinds it reads;

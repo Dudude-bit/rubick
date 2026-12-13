@@ -571,7 +571,7 @@ impl ClusterIndex {
 mod tests {
     use super::*;
     use crate::client::served::test_server::{answering, failure};
-    use crate::ownership::{KindKey, ObjectName};
+    use crate::ownership::{KindKey, SearchName};
 
     /// A list that answers and a watch that fails at once is not a
     /// recovery. Fails if a list starts the wait over, which listed every
@@ -763,10 +763,10 @@ mod tests {
     }
 
     /// The names the index holds of a kind, each in `shop`.
-    fn shop(names: &[&str]) -> Vec<ObjectName> {
+    fn shop(names: &[&str]) -> Vec<SearchName> {
         names
             .iter()
-            .map(|name| ObjectName {
+            .map(|name| SearchName {
                 name: (*name).to_string(),
                 namespace: Some("shop".to_string()),
                 uid: (*name).to_string(),

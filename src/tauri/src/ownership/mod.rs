@@ -587,7 +587,7 @@ impl ClusterIndex {
         &self,
         kind: &KindKey,
         namespace: Option<&str>,
-    ) -> std::result::Result<Vec<ObjectName>, Reading> {
+    ) -> std::result::Result<Vec<SearchName>, Reading> {
         let slots = self.slots_now();
         let whole = SlotKey {
             kind: kind.clone(),
@@ -613,7 +613,7 @@ impl ClusterIndex {
             .filter_map(|uid| {
                 let node = graph.node(&uid)?;
                 (namespace.is_none() || node.namespace.as_deref() == namespace).then(|| {
-                    ObjectName {
+                    SearchName {
                         uid,
                         name: node.name.clone(),
                         namespace: node.namespace.clone(),
@@ -893,7 +893,7 @@ impl Held {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ObjectName {
+pub(crate) struct SearchName {
     pub uid: String,
     pub name: String,
     pub namespace: Option<String>,
@@ -1823,7 +1823,7 @@ mod tests {
         }
         assert_eq!(
             index.names(&widgets, None),
-            Ok(vec![ObjectName {
+            Ok(vec![SearchName {
                 name: "one".to_string(),
                 namespace: None,
                 uid: "w1".to_string()
@@ -1891,7 +1891,7 @@ mod tests {
         }
         assert_eq!(
             index.names(&widgets, None),
-            Ok(vec![ObjectName {
+            Ok(vec![SearchName {
                 name: "one".to_string(),
                 namespace: None,
                 uid: "w1".to_string()
@@ -2049,7 +2049,7 @@ mod tests {
         }
         assert_eq!(
             index.names(&gauges, None),
-            Ok(vec![ObjectName {
+            Ok(vec![SearchName {
                 name: "one".to_string(),
                 namespace: None,
                 uid: "g1".to_string()
