@@ -717,6 +717,8 @@ export const en = {
     compactView: "Compact view",
     comfortableView: "Comfortable view",
     searchEllipsis: "Search...",
+    writeNeedsUid: "The object's UID is missing. Reopen the object before trying again.",
+    writeReplaced: "This object was replaced. Select it again to review the new object.",
     verbAnyway: "{verb} anyway",
     portsOutOfRange: "Ports must be between 1 and 65535.",
     portForwardStartFailed: "Failed to start port-forward",

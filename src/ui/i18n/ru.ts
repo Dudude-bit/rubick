@@ -687,6 +687,8 @@ export const ru: Catalogue = {
     compactView: "Компактный вид",
     comfortableView: "Свободный вид",
     searchEllipsis: "Поиск…",
+    writeNeedsUid: "Не удалось прочитать UID объекта. Откройте объект заново и повторите действие.",
+    writeReplaced: "Объект заменён. Выберите его заново, чтобы проверить новый объект.",
     verbAnyway: "{verb} всё равно",
     portsOutOfRange: "Порты должны быть от 1 до 65535.",
     portForwardStartFailed: "Не удалось запустить проброс порта",
