@@ -23,7 +23,6 @@ import { Unknown } from "@/components/ui/unknown";
 export interface HelmChartsTabProps {
   searchKeyword: string;
   onSearchKeywordChange: (next: string) => void;
-  /** The last search and what came of it; `null` before any, and while one is running. */
   search: {
     keyword: string;
     results: HelmChartSearchResult[] | null;
@@ -44,6 +43,7 @@ export function HelmChartsTab({
 }: HelmChartsTabProps) {
   const t = useT();
   const results = search?.results ?? null;
+  const sameSearch = isSearching && searchKeyword.trim() === search?.keyword;
   return (
     <div className="flex flex-col gap-3">
       <div className="flex items-center gap-2">
@@ -56,15 +56,23 @@ export function HelmChartsTab({
             placeholder={t("action", "searchChartsPlaceholder")}
             value={searchKeyword}
             onChange={(e) => onSearchKeywordChange(e.target.value)}
-            onKeyDown={(e) => e.key === "Enter" && onSearch(searchKeyword)}
+            onKeyDown={(event) => {
+              if (
+                event.key === "Enter" &&
+                !event.repeat &&
+                !event.nativeEvent.isComposing &&
+                !sameSearch
+              )
+                onSearch(searchKeyword);
+            }}
             className="pl-8"
           />
         </div>
         <Button
           onClick={() => onSearch(searchKeyword)}
-          disabled={isSearching || !searchKeyword.trim()}
+          disabled={sameSearch || !searchKeyword.trim()}
         >
-          {isSearching && <Spinner size="xs" aria-hidden="true" />}
+          {sameSearch && <Spinner size="xs" aria-hidden="true" />}
           {t("action", "search")}
         </Button>
       </div>

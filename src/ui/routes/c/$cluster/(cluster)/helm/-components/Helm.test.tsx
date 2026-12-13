@@ -1,5 +1,11 @@
 import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
-import { act, screen, waitFor, within } from "@testing-library/react";
+import {
+  act,
+  fireEvent,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 
 vi.mock("@/lib/commands", () => ({
@@ -350,6 +356,59 @@ describe("installing a chart found by search", () => {
     );
     expect(await screen.findByText("No chart matches “nginx”.")).toBeVisible();
     expect(search).toHaveBeenLastCalledWith("nginx");
+  });
+
+  /** Enter may arrive twice before React draws the busy button. */
+  it("shares a pending chart search even when returning to the same term", async () => {
+    const search = vi.mocked(commands.helmSearchCharts).mockClear();
+    let finish!: () => void;
+    const first = new Promise<[]>((resolve) => {
+      finish = () => resolve([]);
+    });
+    search.mockReturnValueOnce(first).mockResolvedValue([]);
+    const user = userEvent.setup();
+    await withHelm();
+    await user.click(await screen.findByRole("tab", { name: "Charts" }));
+    const field = screen.getByPlaceholderText(/^Search charts/);
+    await user.type(field, "nginx");
+    await act(async () => {
+      fireEvent.keyDown(field, { key: "Enter" });
+      fireEvent.keyDown(field, { key: "Enter" });
+    });
+    expect(search).toHaveBeenCalledTimes(1);
+    const button = screen.getByRole("button", { name: "Search" });
+    await waitFor(() => expect(button).toBeDisabled());
+    await user.clear(field);
+    await user.type(field, "redis");
+    expect(button).toBeEnabled();
+    await user.click(button);
+    await screen.findByText("No chart matches “redis”.");
+    await user.clear(field);
+    await user.type(field, "nginx{Enter}");
+    expect(search.mock.calls).toEqual([["nginx"], ["redis"]]);
+    await act(async () => finish());
+    await screen.findByText("No chart matches “nginx”.");
+    await user.click(button);
+    await waitFor(() => expect(search).toHaveBeenCalledTimes(3));
+  });
+
+  /** A held Enter must not keep starting Helm after its previous answer. */
+  it("ignores key repeat and composition in chart search", async () => {
+    const search = vi
+      .mocked(commands.helmSearchCharts)
+      .mockClear()
+      .mockResolvedValue([]);
+    const user = userEvent.setup();
+    await withHelm();
+    await user.click(await screen.findByRole("tab", { name: "Charts" }));
+    const field = screen.getByPlaceholderText(/^Search charts/);
+    await user.type(field, "nginx{Enter}");
+    await screen.findByText("No chart matches “nginx”.");
+    await act(async () => {
+      fireEvent.keyDown(field, { key: "Enter", repeat: true });
+      fireEvent.keyDown(field, { key: "Enter", isComposing: true });
+    });
+    expect(search).toHaveBeenCalledTimes(1);
   });
 
   /** A slow first answer must never replace the answer to a newer Enter. */

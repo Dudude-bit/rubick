@@ -389,6 +389,7 @@ export const queryKeys = {
   // Helm: everything about a release sits under one prefix, so a rollback or
   // an upgrade reaches the list, the release and its history at once.
   helm: {
+    charts: (keyword: string): string[] => ["helm", "charts", keyword],
     everyRelease: (): string[] => ["helm", "releases"],
     releases: (namespace?: string | null): string[] => [
       "helm",

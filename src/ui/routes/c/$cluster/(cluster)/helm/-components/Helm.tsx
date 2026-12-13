@@ -74,7 +74,14 @@ export function Helm() {
 
   const [searchKeyword, setSearchKeyword] = useState("");
   const chartSearch = useMutation({
-    mutationFn: (keyword: string) => commands.helmSearchCharts(keyword),
+    mutationFn: (keyword: string) =>
+      queryClient.fetchQuery({
+        queryKey: queryKeys.helm.charts(keyword),
+        queryFn: () => commands.helmSearchCharts(keyword),
+        retry: false,
+        staleTime: 0,
+        gcTime: 0,
+      }),
   });
 
   const [installChart, setInstallChart] =
@@ -441,7 +448,7 @@ export function Helm() {
             }
             isSearching={chartSearch.isPending}
             onSearch={(keyword) => {
-              if (keyword.trim()) chartSearch.mutate(keyword);
+              if (keyword.trim()) chartSearch.mutate(keyword.trim());
             }}
             onInstall={(chart) => {
               setInstallChart(chart);
