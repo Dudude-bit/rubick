@@ -17,7 +17,7 @@
 
 import { failedWithNothing } from "../kit";
 import { Reading } from "@/components/ui/states";
-import { keepPreviousData, useQuery } from "@tanstack/react-query";
+import { useQuery } from "@tanstack/react-query";
 import { Database } from "lucide-react";
 
 import { Section, SectionHeader } from "@/components/ui/section";
@@ -65,7 +65,6 @@ export default function LokiPage() {
     queryKey: [context, "loki", "coverage", asked.join(",")],
     queryFn: () => coverage(asked),
     enabled: asked.length > 0,
-    placeholderData: keepPreviousData,
     staleTime: ROUTING_STALE,
   });
 
@@ -139,7 +138,6 @@ export default function LokiPage() {
       />
       <StaleRead read={found} label="Loki" />
 
-      {found.isPlaceholderData && <Reading>{t("empty", "lokiAsking")}</Reading>}
       {asked.length === 0 && (isLoading || namespaceList === "pending") ? (
         <Reading>{t("empty", "lokiReadingNamespaces")}</Reading>
       ) : asked.length === 0 && namespaceList !== "listed" ? (

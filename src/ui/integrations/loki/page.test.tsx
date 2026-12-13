@@ -1,5 +1,14 @@
 import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
-import { screen } from "@testing-library/react";
+import { act, screen } from "@testing-library/react";
+import {
+  ScreenShareProvider,
+  useScreenSections,
+} from "@/components/share/screen-share";
+import { coverage, type Coverage } from "./coverage";
+vi.mock("./coverage", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./coverage")>()),
+  coverage: vi.fn(),
+}));
 
 import { renderWithRouter } from "@/test/render";
 
@@ -27,6 +36,55 @@ beforeEach(() => {
 
 describe("the Loki coverage page before it knows which namespaces to ask about", () => {
   const NONE_SENTENCE = /namespaces could not be read/;
+
+  /** The old sample is not evidence about a newly selected namespace, on screen or in Share. */
+  it("waits for the new sample before showing or sharing its verdict", async () => {
+    const rows = (name: string): Coverage => ({
+      windowMs: 60000,
+      namespaces: [{ namespace: name, holds: true, problem: null }],
+    });
+    let finish!: (response: Coverage) => void;
+    vi.mocked(coverage)
+      .mockResolvedValueOnce(rows("shop"))
+      .mockReturnValueOnce(
+        new Promise((resolve) => {
+          finish = resolve;
+        })
+      );
+    let collect: ReturnType<typeof useScreenSections> = null;
+    function Probe() {
+      collect = useScreenSections();
+      return null;
+    }
+    const samples = () =>
+      collect!().filter((section) => section.id === "loki-coverage");
+    summary.mockReturnValue({
+      namespaces: [],
+      namespaceList: "listed",
+      isLoading: false,
+    });
+    useClusterStore.setState({ namespaceScope: ["shop"] });
+    await renderWithRouter(
+      <ScreenShareProvider>
+        <LokiPage />
+        <Probe />
+      </ScreenShareProvider>,
+      {
+        at: "/c/test/integrations/loki",
+        route: "/c/$cluster/integrations/$vendor",
+      }
+    );
+    expect(await screen.findByText("holding this cluster")).toBeVisible();
+    expect(JSON.stringify(samples())).toContain("shop");
+    act(() => useClusterStore.setState({ namespaceScope: ["tools"] }));
+    expect(await screen.findByText(/Asking it for a line/)).toBeVisible();
+    expect(samples()).toEqual([]);
+    expect(screen.queryByText("holding this cluster")).toBeNull();
+    expect(screen.queryByText("shop")).toBeNull();
+    await act(async () => finish(rows("tools")));
+    expect(await screen.findByText("tools")).toBeVisible();
+    expect(JSON.stringify(samples())).toContain("tools");
+  });
 
   /**
    * While the namespace list was loading, the page said the cluster has no
