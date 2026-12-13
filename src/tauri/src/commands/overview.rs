@@ -3026,7 +3026,7 @@ pub async fn cluster_overview(
     let refused = state.overview_cache.refused_counts(&context);
     let memo = state.overview_cache.holders(&context);
     let (metrics, counts, watched) = tokio::join!(
-        crate::metrics::get_node_metrics(state),
+        crate::metrics::node_metrics_here(state, &here),
         side_counts(&client, scope.as_deref(), &refused),
         async {
             let snapshot = state

@@ -4,12 +4,12 @@
 
 use crate::commands::helpers::ResourceContext;
 use crate::error::{page_status, server_words, session_over, Result};
-use crate::state::AppState;
 use crate::utils::quantities::{parse_cpu, parse_memory};
 use kube::api::ListParams;
 use kube::core::{DynamicObject, GroupVersionKind};
 use kube::discovery::ApiResource;
 use kube::Api;
+use kube::Client;
 
 use super::types::{
     ContainerUsage, MetricsStatus, MetricsStatusKind, NodeMetrics, NodeMetricsItem, PodMetrics,
@@ -81,19 +81,16 @@ pub(super) fn metrics_status_from_error(err: &kube::Error) -> MetricsStatus {
 /// going down, and taken for "not installed" that told an on-call, mid
 /// incident, that installing metrics-server was someone else's job. Where the
 /// registrations cannot be read, nothing says the API is missing either.
-pub(super) async fn registered(state: &AppState, status: MetricsStatus) -> MetricsStatus {
+pub(super) async fn registered(client: &Client, status: MetricsStatus) -> MetricsStatus {
     if !matches!(status.status, MetricsStatusKind::NotInstalled) {
         return status;
     }
-    let absent = match ResourceContext::for_list_from_app_state(state, None) {
-        Ok(ctx) => ctx.client.list_api_groups().await.is_ok_and(|list| {
-            !list
-                .groups
-                .iter()
-                .any(|group| group.name == "metrics.k8s.io")
-        }),
-        Err(_) => false,
-    };
+    let absent = client.list_api_groups().await.is_ok_and(|list| {
+        !list
+            .groups
+            .iter()
+            .any(|group| group.name == "metrics.k8s.io")
+    });
     if absent {
         status
     } else {
@@ -179,15 +176,15 @@ fn parse_usage_memory(usage: &ContainerUsage) -> Option<u64> {
 /// so the frontend can render a "Metrics API not installed / forbidden"
 /// banner without seeing the call as a hard failure.
 pub(super) async fn fetch_metrics<T>(
-    state: &AppState,
+    client: &Client,
     namespace: Option<&str>,
     kind: &str,
     parse: impl Fn(&DynamicObject) -> Option<T>,
 ) -> Result<(MetricsStatus, Vec<T>)> {
-    Ok(match list_metrics(state, namespace, kind, parse).await? {
+    Ok(match list_metrics(client, namespace, kind, parse).await? {
         Ok(metrics) => (metrics_status_available(), metrics),
         Err(err) => (
-            registered(state, metrics_status_from_error(&err)).await,
+            registered(client, metrics_status_from_error(&err)).await,
             vec![],
         ),
     })
@@ -198,12 +195,12 @@ pub(super) async fn fetch_metrics<T>(
 /// error every other read gives, so nothing files it as an answer about
 /// metrics. One the metrics API gives alone is its refusal.
 pub(super) async fn list_metrics<T>(
-    state: &AppState,
+    client: &Client,
     namespace: Option<&str>,
     kind: &str,
     parse: impl Fn(&DynamicObject) -> Option<T>,
 ) -> Result<std::result::Result<Vec<T>, kube::Error>> {
-    let ctx = ResourceContext::for_list_from_app_state(state, namespace.map(str::to_string))?;
+    let ctx = ResourceContext::held(client, namespace.map(str::to_string), false)?;
     let api = metrics_api(&ctx, kind);
     match api.list(&ListParams::default()).await {
         Err(err) if session_over(&err).is_some() && !session_stands(&ctx.client).await => {

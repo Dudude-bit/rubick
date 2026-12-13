@@ -22,7 +22,7 @@ use parking_lot::Mutex;
 
 use crate::commands::helpers::UnreadNamespace;
 use crate::error::{Error, Result};
-use crate::state::AppState;
+use crate::state::{AppState, Here};
 
 use parse::{
     fetch_metrics, list_metrics, metrics_status_available, metrics_status_from_error,
@@ -35,8 +35,9 @@ pub async fn get_pod_metrics(
     state: &AppState,
 ) -> Result<PodMetricsResponse> {
     let read = format!("pods/{}", namespace.unwrap_or("*"));
-    let (status, data) = remembered(state, &read, async {
-        fetch_metrics(state, namespace, "PodMetrics", parse_pod_metric).await
+    let here = state.here()?;
+    let (status, data) = remembered(state, &here, &read, async {
+        fetch_metrics(&here.client, namespace, "PodMetrics", parse_pod_metric).await
     })
     .await?;
     Ok(PodMetricsResponse {
@@ -60,16 +61,16 @@ pub async fn get_pod_metrics_in(
     };
     let read = format!("pods/{}", names.join(","));
     let mut unread = Vec::new();
-    let (status, data) = remembered(state, &read, async {
-        let answers = futures::future::join_all(
-            names
-                .iter()
-                .map(|name| list_metrics(state, Some(name), "PodMetrics", parse_pod_metric)),
-        )
-        .await;
+    let here = state.here()?;
+    let (status, data) = remembered(state, &here, &read, async {
+        let answers =
+            futures::future::join_all(names.iter().map(|name| {
+                list_metrics(&here.client, Some(name), "PodMetrics", parse_pod_metric)
+            }))
+            .await;
         let answer = combined(names, answers.into_iter().collect::<Result<Vec<_>>>()?);
         unread = answer.unread;
-        Ok((registered(state, answer.status).await, answer.data))
+        Ok((registered(&here.client, answer.status).await, answer.data))
     })
     .await?;
     Ok(PodMetricsResponse {
@@ -120,8 +121,15 @@ fn combined(
 
 /// Get node metrics from Metrics API
 pub async fn get_node_metrics(state: &AppState) -> Result<NodeMetricsResponse> {
-    let (status, data) = remembered(state, "nodes", async {
-        fetch_metrics(state, None, "NodeMetrics", parse_node_metric).await
+    node_metrics_here(state, &state.here()?).await
+}
+
+pub(crate) async fn node_metrics_here(
+    state: &AppState,
+    here: &Here<'_>,
+) -> Result<NodeMetricsResponse> {
+    let (status, data) = remembered(state, here, "nodes", async {
+        fetch_metrics(&here.client, None, "NodeMetrics", parse_node_metric).await
     })
     .await?;
     Ok(NodeMetricsResponse { status, data })
@@ -198,23 +206,21 @@ impl Unserved {
 /// the same 404.
 async fn remembered<T>(
     state: &AppState,
+    here: &Here<'_>,
     read: &str,
     fetch: impl std::future::Future<Output = Result<(MetricsStatus, Vec<T>)>>,
 ) -> Result<(MetricsStatus, Vec<T>)> {
-    let context = state.get_current_context();
-    let standing = context.as_deref().and_then(|context| {
-        state
-            .metrics_unserved
-            .standing(context, read, Instant::now())
-    });
-    if let Some(status) = standing {
+    if let Some(status) = state
+        .metrics_unserved
+        .standing(&here.context, read, Instant::now())
+    {
         return Ok((status, Vec::new()));
     }
     let (status, data) = fetch.await?;
-    if let Some(context) = context {
+    if state.still_holds(&here.context, &here.client) {
         state
             .metrics_unserved
-            .record(&context, read, &status, Instant::now());
+            .record(&here.context, read, &status, Instant::now());
     }
     Ok((status, data))
 }
@@ -344,6 +350,35 @@ mod tests {
         state.metrics_unserved.forget("fake");
         get_node_metrics(&state).await.expect("checked again");
         assert_eq!(asked(), 2, "Check again asks the API");
+    }
+
+    /// A 404 on one cluster must not ask the next tab whether its API is installed.
+    #[tokio::test]
+    async fn metrics_discovery_stays_on_the_cluster_that_answered_404() {
+        use crate::client::served::{test_server::connected, ServedIndex};
+        use std::sync::{Arc, OnceLock};
+        crate::tls::provider();
+        let window = Arc::new(OnceLock::new());
+        let moved = window.clone();
+        let (state, hits) = connected(ServedIndex::default(), move |path, _| {
+            if path == "/apis" {
+                return (200, API_GROUPS_WITHOUT_METRICS.to_string());
+            }
+            if path.starts_with("/apis/metrics.k8s.io/") {
+                let current: &Arc<parking_lot::RwLock<Option<String>>> = moved.get().unwrap();
+                *current.write() = Some("elsewhere".into());
+            }
+            (404, "404 page not found".into())
+        })
+        .await;
+        window.set(state.current_context.clone()).unwrap();
+        let nodes = get_node_metrics(&state).await.unwrap();
+        assert!(
+            matches!(nodes.status.status, MetricsStatusKind::NotInstalled),
+            "{:?}",
+            nodes.status
+        );
+        assert_eq!(hits.lock().unwrap().get("/apis"), Some(&1));
     }
 
     const API_GROUPS_WITHOUT_METRICS: &str =
