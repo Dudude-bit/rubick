@@ -1,3 +1,4 @@
+import { withoutCredentials } from "@/lib/redact";
 import { Eye, History } from "lucide-react";
 
 import type { Keeping, Show } from "@/generated/types";
@@ -115,7 +116,11 @@ export function changesScreenSection(
     }
     if (item.kind === "event") {
       const { event } = item;
-      const said = [event.type, event.reason, event.message]
+      const said = [
+        event.type,
+        event.reason,
+        event.message && withoutCredentials(event.message),
+      ]
         .filter(Boolean)
         .join(" · ");
       const count = event.count ?? 0;

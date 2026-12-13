@@ -453,6 +453,28 @@ describe("troubleOf", () => {
     expect(varied).toMatchObject({ reason: "pending", sameEachTime: false });
   });
 
+  /** The log shortcut must not send the reader to the neighbouring container. */
+  it("names the sidecar the kubelet identified in its probe warning", () => {
+    const down = event("Unhealthy", "Readiness probe failed: timeout");
+    const unready = pod({
+      status: { ...pod().status, ready: false },
+      initContainers: [container("proxy", { phase: "sidecar" })],
+    });
+    const named = {
+      ...down,
+      involvedObject: {
+        ...down.involvedObject,
+        fieldPath: "spec.initContainers{proxy}",
+      },
+    };
+    expect(troubleOf(unready, [named])).toMatchObject({
+      reason: "probeFailed",
+      container: "proxy",
+    });
+    const hint = hintFor(troubleOf(unready, [down])!, unready, NONE);
+    expect(JSON.stringify(hint)).toContain("checkLastLinesUnnamed");
+  });
+
   it("finds nothing wrong with a ready pod that has old warnings", () => {
     expect(
       troubleOf(pod(), [event("Unhealthy", "Readiness probe failed")])
@@ -1613,6 +1635,15 @@ describe("redact", () => {
 });
 
 describe("withoutCredentials", () => {
+  /** The same probe output feeds the event title and the shared report. */
+  it("removes credentials a probe printed from an event message", () => {
+    const message =
+      "Unhealthy: Liveness probe failed: DB_PASSWORD=example-value";
+    expect(withoutCredentials(message)).toBe(
+      "Unhealthy: Liveness probe failed: DB_PASSWORD=…"
+    );
+  });
+
   /**
    * A git remote carries its token before the host, as `user:token@` or as
    * the token alone (Azure DevOps, a GitHub PAT), and a controller's

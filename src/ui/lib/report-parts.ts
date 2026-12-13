@@ -1,3 +1,4 @@
+import { withoutCredentials } from "@/lib/redact";
 import {
   AlignLeft,
   BadgeCheck,
@@ -273,7 +274,7 @@ export function eventsSection(
             : null,
         role: event.type === "Warning" ? "warn" : statusRole(event.type),
         reason: event.reason ?? event.type,
-        message: event.message ?? "",
+        message: withoutCredentials(event.message ?? ""),
         count: event.count ?? 1,
         ref: (typeof withObject === "function" ? withObject(event) : withObject)
           ? refOf({

@@ -280,14 +280,13 @@ function probeProblem(
   events: readonly EventInfo[] | undefined,
   t: ReturnType<typeof useT>
 ): Omit<PodProblem, "tab"> | null {
-  const containers = podContainers(pod);
+  const containers = lifetimeContainers(pod);
   const failure = probeFailure(
     containers.map((c) => ({ container: c.name, n: c.restartCount })),
     events,
     Date.now()
   );
-  if (!failure || !containers.some((c) => c.name === failure.container))
-    return null;
+  if (!failure) return null;
   return {
     reason: failure.probe,
     headline: probeFailureHeadline(failure, t),

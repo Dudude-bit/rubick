@@ -97,7 +97,7 @@ export function ProbeFailureDetail({
         message={closedSentence(failure.said)}
         subject={{ kind: "Pod", name: pod.name, namespace: pod.namespace }}
       />
-      {failure.probe === "liveness" && (
+      {failure.container !== null && failure.probe === "liveness" && (
         <> {t("empty", "probeLikelyRestartCause")}</>
       )}
     </>

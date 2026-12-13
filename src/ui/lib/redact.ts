@@ -68,5 +68,7 @@ export function redact(line: string): string {
  * so the host and path stay and what unlocks them never shows.
  */
 export function withoutCredentials(text: string): string {
-  return without(CREDENTIAL_SHAPES, text);
+  return /\b(?:liveness|readiness|startup) probe failed/i.test(text)
+    ? redact(text)
+    : without(CREDENTIAL_SHAPES, text);
 }

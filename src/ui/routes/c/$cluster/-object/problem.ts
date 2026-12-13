@@ -1,3 +1,4 @@
+import { withoutCredentials } from "@/lib/redact";
 import { useMemo } from "react";
 
 import { useAttention } from "@/hooks/useAttention";
@@ -92,7 +93,7 @@ export function problemOfItems(own: readonly AttentionItem[]): Problem | null {
     worst.detail?.says === "said"
       ? worst.detail.text
       : worst.detail?.says === "probe"
-        ? worst.detail.failure.said
+        ? withoutCredentials(worst.detail.failure.said)
         : null;
   return {
     tone: worst.tone,

@@ -9,6 +9,8 @@
  * test on the catalogue holds it to that.
  */
 
+import { lifetimeContainers } from "@/lib/container-sequence";
+import { probeContainer } from "@/lib/probe-failure";
 import { loopingContainer, loopingNow } from "@/lib/crash-loop";
 import { lastTermination } from "@/lib/pod-status";
 import { insideWait } from "@/lib/share/pod-status";
@@ -348,7 +350,11 @@ export function troubleOf(
   if (unhealthy && !pod.status.ready) {
     return {
       reason: "probeFailed",
-      container: null,
+      container:
+        probeContainer(
+          unhealthy,
+          lifetimeContainers(pod).map((c) => c.name)
+        ) ?? null,
       probe: probeOf(unhealthy.message),
       // An exec probe's answer is the container's own output.
       message: unhealthy.message && redact(unhealthy.message),
@@ -972,12 +978,7 @@ export function hintFor(trouble: Trouble, pod: PodInfo, chain: Chain): Hint {
         says: { key: "checkProbe" },
         to: { kind: "tab", tab: "containers" },
       });
-      // An Unhealthy event carries no container, and `EventInfo` has no
-      // fieldPath to read one from. A pod with one container answers it;
-      // anything else is a name the app does not have, and the literal
-      // "app" was a container many pods do not even run.
-      const only = pod.containers.length === 1 ? pod.containers[0].name : null;
-      const named = trouble.container ?? only;
+      const named = trouble.container;
       checks.push({
         says: named
           ? { key: "checkLastLines", values: { container: named } }

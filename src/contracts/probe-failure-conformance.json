@@ -5,7 +5,12 @@
     {
       "name": "a container that restarted beside a liveness probe failing ten minutes ago",
       "now": "2026-11-13T10:00:00Z",
-      "containers": [{ "container": "app", "n": 3 }],
+      "containers": [
+        {
+          "container": "app",
+          "n": 3
+        }
+      ],
       "events": [
         {
           "type": "Warning",
@@ -26,7 +31,12 @@
     {
       "name": "the newest of two probes that failed",
       "now": "2026-11-13T10:00:00Z",
-      "containers": [{ "container": "app", "n": 1 }],
+      "containers": [
+        {
+          "container": "app",
+          "n": 1
+        }
+      ],
       "events": [
         {
           "type": "Warning",
@@ -52,12 +62,21 @@
       }
     },
     {
-      "name": "the container that restarted most, the first of two that restarted alike",
+      "name": "a probe on a pod with several containers and no field path has no known owner",
       "now": "2026-11-13T10:00:00Z",
       "containers": [
-        { "container": "proxy", "n": 2 },
-        { "container": "app", "n": 4 },
-        { "container": "worker", "n": 4 }
+        {
+          "container": "proxy",
+          "n": 2
+        },
+        {
+          "container": "app",
+          "n": 4
+        },
+        {
+          "container": "worker",
+          "n": 4
+        }
       ],
       "events": [
         {
@@ -69,9 +88,9 @@
         }
       ],
       "is": {
-        "container": "app",
+        "container": null,
         "probe": "startup",
-        "restarts": 4,
+        "restarts": 10,
         "said": "startup probe failed: timeout",
         "since": "2026-11-13T09:59:00Z"
       }
@@ -79,7 +98,12 @@
     {
       "name": "an undated probe failure is not one known to be over",
       "now": "2026-11-13T10:00:00Z",
-      "containers": [{ "container": "app", "n": 2 }],
+      "containers": [
+        {
+          "container": "app",
+          "n": 2
+        }
+      ],
       "events": [
         {
           "type": "Warning",
@@ -100,7 +124,12 @@
     {
       "name": "a probe failing in a pod none of whose containers restarted",
       "now": "2026-11-13T10:00:00Z",
-      "containers": [{ "container": "app", "n": 0 }],
+      "containers": [
+        {
+          "container": "app",
+          "n": 0
+        }
+      ],
       "events": [
         {
           "type": "Warning",
@@ -115,7 +144,12 @@
     {
       "name": "a probe failure last seen past the window",
       "now": "2026-11-13T10:00:00Z",
-      "containers": [{ "container": "app", "n": 5 }],
+      "containers": [
+        {
+          "container": "app",
+          "n": 5
+        }
+      ],
       "events": [
         {
           "type": "Warning",
@@ -130,7 +164,12 @@
     {
       "name": "warnings that are not a probe failing, and an Unhealthy sentence about something else",
       "now": "2026-11-13T10:00:00Z",
-      "containers": [{ "container": "app", "n": 5 }],
+      "containers": [
+        {
+          "container": "app",
+          "n": 5
+        }
+      ],
       "events": [
         {
           "type": "Warning",
@@ -159,8 +198,159 @@
     {
       "name": "no events read",
       "now": "2026-11-13T10:00:00Z",
-      "containers": [{ "container": "app", "n": 5 }],
+      "containers": [
+        {
+          "container": "app",
+          "n": 5
+        }
+      ],
       "events": [],
+      "is": null
+    },
+    {
+      "name": "the kubelet names the container even when another restarted more",
+      "now": "2026-11-13T10:00:00Z",
+      "containers": [
+        {
+          "container": "proxy",
+          "n": 2
+        },
+        {
+          "container": "app",
+          "n": 4
+        },
+        {
+          "container": "worker",
+          "n": 4
+        }
+      ],
+      "events": [
+        {
+          "type": "Warning",
+          "reason": "Unhealthy",
+          "message": "startup probe failed: timeout",
+          "firstTimestamp": null,
+          "lastTimestamp": "2026-11-13T09:59:00Z",
+          "involvedObject": {
+            "fieldPath": "spec.containers{proxy}"
+          }
+        }
+      ],
+      "is": {
+        "container": "proxy",
+        "probe": "startup",
+        "restarts": 2,
+        "said": "startup probe failed: timeout",
+        "since": "2026-11-13T09:59:00Z"
+      }
+    },
+    {
+      "name": "a sidecar probe names its init container",
+      "now": "2026-11-13T10:00:00Z",
+      "containers": [
+        {
+          "container": "proxy",
+          "n": 2
+        },
+        {
+          "container": "app",
+          "n": 4
+        },
+        {
+          "container": "worker",
+          "n": 4
+        }
+      ],
+      "events": [
+        {
+          "type": "Warning",
+          "reason": "Unhealthy",
+          "message": "startup probe failed: timeout",
+          "firstTimestamp": null,
+          "lastTimestamp": "2026-11-13T09:59:00Z",
+          "involvedObject": {
+            "fieldPath": "spec.initContainers{worker}"
+          }
+        }
+      ],
+      "is": {
+        "container": "worker",
+        "probe": "startup",
+        "restarts": 4,
+        "said": "startup probe failed: timeout",
+        "since": "2026-11-13T09:59:00Z"
+      }
+    },
+    {
+      "name": "an unknown field path is not a guess about a container",
+      "now": "2026-11-13T10:00:00Z",
+      "containers": [
+        {
+          "container": "proxy",
+          "n": 2
+        },
+        {
+          "container": "app",
+          "n": 4
+        },
+        {
+          "container": "worker",
+          "n": 4
+        }
+      ],
+      "events": [
+        {
+          "type": "Warning",
+          "reason": "Unhealthy",
+          "message": "startup probe failed: timeout",
+          "firstTimestamp": null,
+          "lastTimestamp": "2026-11-13T09:59:00Z",
+          "involvedObject": {
+            "fieldPath": "spec.unknown{worker}"
+          }
+        }
+      ],
+      "is": {
+        "container": null,
+        "probe": "startup",
+        "restarts": 10,
+        "said": "startup probe failed: timeout",
+        "since": "2026-11-13T09:59:00Z"
+      }
+    },
+    {
+      "name": "a probe named for a container that did not restart is not blamed on its neighbour",
+      "now": "2026-11-13T10:00:00Z",
+      "containers": [
+        {
+          "container": "proxy",
+          "n": 2
+        },
+        {
+          "container": "app",
+          "n": 4
+        },
+        {
+          "container": "worker",
+          "n": 4
+        },
+        {
+          "container": "still",
+          "n": 0
+        }
+      ],
+      "events": [
+        {
+          "type": "Warning",
+          "reason": "Unhealthy",
+          "message": "startup probe failed: timeout",
+          "firstTimestamp": null,
+          "lastTimestamp": "2026-11-13T09:59:00Z",
+          "involvedObject": {
+            "fieldPath": "spec.containers{still}"
+          }
+        }
+      ],
       "is": null
     }
   ]

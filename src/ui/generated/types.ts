@@ -725,7 +725,7 @@ export interface ClusterProblem {
 }
 
 export interface ProbeFailure {
-  container: string;
+  container: string | null;
   probe: ProbeKind;
   restarts: number;
   said: string;
@@ -2279,6 +2279,7 @@ export interface EventInfo {
 
 export interface InvolvedObjectInfo {
   apiVersion?: string;
+  fieldPath?: string;
   kind: string;
   name: string;
   namespace: string | null;

@@ -19,13 +19,13 @@ pub enum ProbeKind {
     Startup,
 }
 
-/// The newest probe failure inside the window, told against the container that restarts most.
+/// The newest probe failure, naming the container only when the event or pod identifies it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProbeFailure {
-    pub container: String,
+    pub container: Option<String>,
     pub probe: ProbeKind,
-    pub restarts: i32,
+    pub restarts: i64,
     /// The kubelet's sentence, as written.
     pub said: String,
     /// When the kubelet first reported it.
@@ -61,17 +61,40 @@ pub fn probe_failure<'a>(
     events: impl IntoIterator<Item = &'a EventInfo>,
     now: DateTime<Utc>,
 ) -> Option<ProbeFailure> {
-    let restarted =
-        containers
-            .iter()
-            .filter(|c| c.n > 0)
-            .reduce(|most, next| if next.n > most.n { next } else { most })?;
+    if !containers.iter().any(|c| c.n > 0) {
+        return None;
+    }
     let cutoff = now - Duration::minutes(PROBE_WINDOW_MINUTES);
-    let (event, probe) = events
+    let (event, probe, owner) = events
         .into_iter()
         .filter(|e| e.type_ == "Warning" && e.reason.as_deref() == Some("Unhealthy"))
         .filter(|e| seen(e).is_none_or(|at| at >= cutoff))
-        .filter_map(|e| Some((e, probe_of(e.message.as_deref()?)?)))
+        .filter_map(|e| {
+            let probe = probe_of(e.message.as_deref()?)?;
+            let path = e
+                .involved_object
+                .field_path
+                .as_deref()
+                .filter(|s| !s.is_empty());
+            let owner = match path {
+                None if containers.len() == 1 => containers.first(),
+                Some(path) => {
+                    let name = path
+                        .strip_prefix("spec.containers{")
+                        .or_else(|| path.strip_prefix("spec.initContainers{"))
+                        .and_then(|s| s.strip_suffix('}'));
+                    match name {
+                        Some(name) => Some(containers.iter().find(|c| c.container == name)?),
+                        None => None,
+                    }
+                }
+                None => None,
+            };
+            if owner.is_some_and(|c| c.n <= 0) {
+                return None;
+            }
+            Some((e, probe, owner))
+        })
         .reduce(|newest, next| {
             if seen(next.0) > seen(newest.0) {
                 next
@@ -80,9 +103,12 @@ pub fn probe_failure<'a>(
             }
         })?;
     Some(ProbeFailure {
-        container: restarted.container.clone(),
+        container: owner.map(|c| c.container.clone()),
         probe,
-        restarts: restarted.n,
+        restarts: owner.map_or_else(
+            || containers.iter().map(|c| i64::from(c.n)).sum(),
+            |c| i64::from(c.n),
+        ),
         said: event.message.clone().unwrap_or_default(),
         since: event.first_timestamp.or(event.last_timestamp),
     })
@@ -112,6 +138,9 @@ mod tests {
             source: Some("kubelet".into()),
             involved_object: InvolvedObjectInfo {
                 api_version: None,
+                field_path: value["involvedObject"]["fieldPath"]
+                    .as_str()
+                    .map(str::to_string),
                 kind: "Pod".into(),
                 name: "p".into(),
                 namespace: Some("ns".into()),

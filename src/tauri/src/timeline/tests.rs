@@ -444,6 +444,7 @@ fn event(uid: &str, type_: &str, count: i32, last: i64) -> EventInfo {
         message: Some("Back-off restarting failed container".into()),
         source: Some("kubelet".into()),
         involved_object: crate::resources::InvolvedObjectInfo {
+            field_path: None,
             api_version: Some("v1".into()),
             kind: "Pod".into(),
             name: "api-7c9".into(),
@@ -2433,7 +2434,7 @@ mod following {
             "metadata": {"name": format!("api.{uid}"), "namespace": "shop", "uid": uid},
             "type": "Warning", "reason": "BackOff", "message": "Back-off restarting",
             "involvedObject": {"kind": "Pod", "name": "api-1", "namespace": "shop"},
-            "count": count, "lastTimestamp": "2026-11-14T10:00:00Z",
+            "count": count, "lastTimestamp": chrono::Utc::now().to_rfc3339(),
         }))
     }
 

@@ -128,10 +128,29 @@ pub struct InvolvedObjectInfo {
     /// What tells a kind from a custom one of the same name; absent where the event names none.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub api_version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub field_path: Option<String>,
     pub kind: String,
     pub name: String,
     pub namespace: Option<String>,
     pub uid: Option<String>,
+}
+
+impl EventInfo {
+    pub(crate) fn last_seen(event: &Event) -> Option<DateTime<Utc>> {
+        event
+            .last_timestamp
+            .as_ref()
+            .map(Moment::moment)
+            .or_else(|| {
+                event
+                    .series
+                    .as_ref()
+                    .and_then(|s| s.last_observed_time.as_ref())
+                    .map(Moment::moment)
+            })
+            .or_else(|| event.event_time.as_ref().map(Moment::moment))
+    }
 }
 
 impl From<&Event> for EventInfo {
@@ -142,10 +161,11 @@ impl From<&Event> for EventInfo {
             uid: event.uid().unwrap_or_default(),
             type_: event.type_.clone().unwrap_or_default(),
             reason: event.reason.clone(),
-            message: event.message.clone(),
+            message: event.message.as_deref().map(crate::resources::shown_text),
             source: event.source.as_ref().and_then(|s| s.component.clone()),
             involved_object: InvolvedObjectInfo {
                 api_version: event.involved_object.api_version.clone(),
+                field_path: event.involved_object.field_path.clone(),
                 kind: event.involved_object.kind.clone().unwrap_or_default(),
                 name: event.involved_object.name.clone().unwrap_or_default(),
                 namespace: event.involved_object.namespace.clone(),
@@ -169,18 +189,7 @@ impl From<&Event> for EventInfo {
                 .as_ref()
                 .map(Moment::moment)
                 .or_else(|| event.event_time.as_ref().map(Moment::moment)),
-            last_timestamp: event
-                .last_timestamp
-                .as_ref()
-                .map(Moment::moment)
-                .or_else(|| {
-                    event
-                        .series
-                        .as_ref()
-                        .and_then(|s| s.last_observed_time.as_ref())
-                        .map(Moment::moment)
-                })
-                .or_else(|| event.event_time.as_ref().map(Moment::moment)),
+            last_timestamp: Self::last_seen(event),
         }
     }
 }

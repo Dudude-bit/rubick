@@ -1,3 +1,4 @@
+import { withoutCredentials } from "@/lib/redact";
 import { memo, useEffect, useRef, useState } from "react";
 import { Link } from "@tanstack/react-router";
 import { useVirtualizer } from "@tanstack/react-virtual";
@@ -543,7 +544,7 @@ function EventLine({
       </div>
       {event.message ? (
         <p className="text-caption wrap-break-word text-fg-mut">
-          {event.message}
+          {withoutCredentials(event.message)}
         </p>
       ) : null}
       {unplaced ? <UnplacedLine /> : null}
