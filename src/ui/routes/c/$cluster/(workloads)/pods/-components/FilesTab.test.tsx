@@ -1185,6 +1185,38 @@ describe("FilesTab", () => {
     await waitFor(() => expect(button).toBeEnabled());
   });
 
+  /** Saving A blocks a second save but must not mark B as the active download. */
+  it("shows the download in progress only on the file being saved", async () => {
+    listing.mockReturnValue(done([file("a.log"), file("b.log")]));
+    readContainerFile.mockResolvedValue(textPreview);
+    const { save } = await import("@tauri-apps/plugin-dialog");
+    vi.mocked(save).mockReset().mockResolvedValue("/tmp/a.log");
+    let finish!: (value: unknown) => void;
+    downloadContainerFile.mockReset().mockReturnValueOnce(
+      new Promise((resolve) => {
+        finish = resolve;
+      })
+    );
+    await wrap(tab(pod()));
+    const button = () => screen.findByRole("button", { name: "Download" });
+    await userEvent.click(screen.getByText("a.log"));
+    await userEvent.click(await button());
+    await waitFor(() => expect(downloadContainerFile).toHaveBeenCalledOnce());
+    expect(await button()).toHaveAttribute("aria-busy", "true");
+    await userEvent.click(screen.getByText("b.log"));
+    const other = await button();
+    expect(other).toBeDisabled();
+    expect(other).not.toHaveAttribute("aria-busy");
+    expect(other).toHaveAttribute(
+      "title",
+      "Wait for the current download to finish."
+    );
+    fireEvent.keyDown(screen.getByRole("grid"), { key: "s", ctrlKey: true });
+    expect(save).toHaveBeenCalledOnce();
+    await act(async () => finish({ state: "written", bytes: 5 }));
+    expect(other).toBeEnabled();
+  });
+
   /**
    * A refused preview was a bare red word with no way to ask again. Fails if
    * the preview's failure loses the sentence about what could not be read, or

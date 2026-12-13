@@ -284,7 +284,7 @@ export function FilesTab({
       activeDownload.current = null;
     };
   }, [downloadKey]);
-  const [downloading, setDownloading] = useState(false);
+  const [downloading, setDownloading] = useState<string | null>(null);
   const downloadingRef = useRef(false);
   const download = useCallback(
     async (confirmed = false) => {
@@ -308,7 +308,7 @@ export function FilesTab({
         return;
       }
       downloadingRef.current = true;
-      setDownloading(true);
+      setDownloading(downloadKey);
       const connection = currentConnection();
       try {
         const destination = await pickSavePath({
@@ -353,7 +353,7 @@ export function FilesTab({
         );
       } finally {
         downloadingRef.current = false;
-        setDownloading(false);
+        setDownloading(null);
       }
     },
     [
@@ -681,7 +681,13 @@ export function FilesTab({
               life={life}
               via={via}
               onDownload={() => void download()}
-              downloading={downloading}
+              downloadState={
+                downloading === null
+                  ? "idle"
+                  : downloading === downloadKey
+                    ? "saving"
+                    : "other"
+              }
             />
           )}
         </div>
@@ -1295,7 +1301,7 @@ function Preview({
   life,
   via,
   onDownload,
-  downloading,
+  downloadState,
 }: {
   pod: PodInfo;
   container: string;
@@ -1305,7 +1311,7 @@ function Preview({
   life: string;
   via: Via | null;
   onDownload: () => void;
-  downloading: boolean;
+  downloadState: "idle" | "saving" | "other";
 }) {
   const t = useT();
   const copy = useCopyToClipboard();
@@ -1384,18 +1390,20 @@ function Preview({
           <button
             type="button"
             onClick={onDownload}
-            disabled={tooBig || downloading}
-            aria-busy={downloading || undefined}
+            disabled={tooBig || downloadState !== "idle"}
+            aria-busy={downloadState === "saving" || undefined}
             className="flex items-center gap-1 text-info hover:underline disabled:cursor-not-allowed disabled:opacity-50"
             title={
               tooBig
                 ? t("files", "tooBigToDownload", {
                     cap: formatBytes(DOWNLOAD_MAX_BYTES, { decimals: 0 }),
                   })
-                : undefined
+                : downloadState === "other"
+                  ? t("files", "otherDownload")
+                  : undefined
             }
           >
-            {downloading ? (
+            {downloadState === "saving" ? (
               <Spinner size="xs" aria-hidden="true" />
             ) : (
               <Download className="h-3 w-3" />
