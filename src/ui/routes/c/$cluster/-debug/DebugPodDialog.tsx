@@ -1,4 +1,3 @@
-import { requiredUid } from "@/hooks/useReadUid";
 import { useState, useMemo, useCallback } from "react";
 import {
   Dialog,
@@ -27,13 +26,13 @@ import type {
   DebugResult,
   MadePod,
 } from "@/generated/types";
-import { commands } from "@/lib/commands";
+import { errorToShow } from "@/lib/error-utils";
 import { useToast } from "@/components/ui/use-toast";
 import { cn, isK8sVersionAtLeast } from "@/lib/utils";
 import { DEBUG_IMAGES } from "./constants";
 import { DebugNotReady, DebugPolling } from "./DebugWaiting";
 import { useDebugOperation } from "@/hooks";
-import { debugFailureWords } from "@/hooks/useDebugOperation";
+import { debugFailureWords, debugLocation } from "@/hooks/useDebugOperation";
 import { useT } from "@/i18n/useT";
 import { toastError, toastWriteError } from "@/lib/toast-error";
 import { ReasonTip } from "@/components/object/detail-blocks";
@@ -155,8 +154,19 @@ export function DebugPodDialog({
   );
 
   const handleError = useCallback(
-    (error: string, pod?: MadePod | null) => {
-      toastError(t("action", "debugFailed"), debugFailureWords(error, pod, t));
+    (error: unknown, pod?: MadePod | null, op?: DebugOperation) => {
+      if (!op) {
+        toastWriteError(
+          t("action", "debugFailed"),
+          error,
+          t("action", "startDebug")
+        );
+        return;
+      }
+      toastError(
+        t("action", "debugFailed"),
+        debugFailureWords(errorToShow(error), pod, t, op)
+      );
     },
     [t]
   );
@@ -174,6 +184,7 @@ export function DebugPodDialog({
     startEphemeral,
     startCopyPod,
     cancel,
+    leave,
     continueWaiting,
   } = useDebugOperation({
     onReady: handleReady,
@@ -237,21 +248,13 @@ export function DebugPodDialog({
   const handleDeletePod = async () => {
     if (timeoutOperation) {
       setDeleting(true);
-      try {
-        await commands.deleteDebugPod(
-          timeoutOperation.podName,
-          timeoutOperation.namespace,
-          requiredUid(timeoutOperation.podUid, t)
-        );
+      if (await cancel(timeoutOperation)) {
         toast({
           title: t("action", "debugPodDeletionRequested"),
           description: timeoutOperation.podName,
         });
-      } catch (err) {
-        toastWriteError(t("action", "failedToDeletePod"), err);
-      } finally {
-        setDeleting(false);
       }
+      setDeleting(false);
     }
     setShowTimeoutDialog(false);
     setTimeoutOperation(null);
@@ -259,24 +262,31 @@ export function DebugPodDialog({
   };
 
   const handleLeave = () => {
+    if (timeoutOperation) void leave(timeoutOperation);
     setShowTimeoutDialog(false);
     setTimeoutOperation(null);
     close();
   };
 
   if (showTimeoutDialog && timeoutOperation) {
+    const unread = state === "unread";
     return (
       <DebugNotReady
         open={open}
-        title={t("action", "containerNotReady")}
+        title={t("action", unread ? "debugStatusUnread" : "containerNotReady")}
+        retry={unread}
         description={
-          <>
-            {t("action", "debugContainerInPod")}{" "}
-            <span className="font-mono text-fg">
-              {timeoutOperation.podName}
-            </span>{" "}
-            {t("action", "didNotBecomeReady")}
-          </>
+          unread ? (
+            debugLocation(timeoutOperation, t)
+          ) : (
+            <>
+              {t("action", "debugContainerInPod")}{" "}
+              <span className="font-mono text-fg">
+                {timeoutOperation.podName}
+              </span>{" "}
+              {t("action", "didNotBecomeReady")}
+            </>
+          )
         }
         statusReason={statusReason}
         deleting={deleting}

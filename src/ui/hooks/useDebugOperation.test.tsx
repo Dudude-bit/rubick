@@ -1,3 +1,7 @@
+import { commands } from "@/lib/commands";
+import type { DebugOperation, DebugStatus } from "@/generated/types";
+import { errorCode, errorToShow } from "@/lib/error-utils";
+import { useClusterStore } from "@/stores/clusterStore";
 import { act, renderHook } from "@testing-library/react";
 import {
   afterEach,
@@ -8,28 +12,38 @@ import {
   vi,
 } from "vite-plus/test";
 
+const shown = vi.hoisted(() => vi.fn());
+vi.mock("@/components/ui/use-toast", () => ({
+  toast: shown,
+  useToast: () => ({ toast: shown }),
+}));
 vi.mock("@/lib/commands", () => ({
   commands: {
     debugPodEphemeral: vi.fn().mockResolvedValue({
       id: "op-1",
+      context: "development",
       podUid: "source-uid",
       podName: "web",
       namespace: "shop",
       containerName: "debugger-1",
-      operationType: "Ephemeral",
+      operationType: "ephemeral",
       createdAt: 0,
       timeoutSeconds: 120,
     }),
+    debugNode: vi.fn(),
     debugPodCopy: vi.fn().mockResolvedValue({
       id: "op-copy",
+      context: "development",
       podUid: "copy-uid",
       podName: "web-debug-1",
       namespace: "shop",
       containerName: "debugger-1",
-      operationType: "CopyPod",
+      operationType: "copyPod",
       createdAt: 0,
       timeoutSeconds: 120,
     }),
+    releaseDebugOperation: vi.fn().mockResolvedValue(null),
+    extendDebugTimeout: vi.fn().mockResolvedValue(null),
     cancelDebugOperation: vi.fn().mockResolvedValue(null),
     getDebugStatus: vi
       .fn()
@@ -169,7 +183,9 @@ describe("a debug container the cluster refused", () => {
       );
     });
 
-    expect(onError).toHaveBeenCalledWith('pods "web" is forbidden');
+    expect(errorToShow(onError.mock.calls[0][0])).toBe(
+      'pods "web" is forbidden'
+    );
   });
 });
 
@@ -204,7 +220,10 @@ describe("a debug pod nobody is waiting for any more", () => {
 
     unmount();
 
-    expect(commands.cancelDebugOperation).toHaveBeenCalledWith("op-copy");
+    expect(commands.cancelDebugOperation).toHaveBeenCalledWith(
+      "op-copy",
+      "copy-uid"
+    );
   });
 
   /** A session that became ready is the reader's to keep: leaving its page must not delete the pod under their shell. */
@@ -255,10 +274,17 @@ describe("a debug pod nobody is waiting for any more", () => {
       );
     });
     unmount();
-    arrive({ id: "op-late" } as never);
+    arrive({
+      id: "op-late",
+      podUid: "late-uid",
+      context: "development",
+    } as never);
     await started;
 
-    expect(commands.cancelDebugOperation).toHaveBeenCalledWith("op-late");
+    expect(commands.cancelDebugOperation).toHaveBeenCalledWith(
+      "op-late",
+      "late-uid"
+    );
     expect(commands.getDebugStatus).not.toHaveBeenCalledWith("op-late");
   });
 });
@@ -307,7 +333,395 @@ describe("what a failed debug session says of the pod it made", () => {
 
     expect(onError).toHaveBeenCalledWith(
       "Container terminated: Completed",
-      pod
+      pod,
+      expect.objectContaining({ id: "op-copy", context: "development" })
     );
+  });
+});
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (reason: unknown) => void;
+  const promise = new Promise<T>((accept, decline) => {
+    resolve = accept;
+    reject = decline;
+  });
+  return { promise, resolve, reject };
+}
+
+describe("the decision about a debug Pod belongs to its own attempt", () => {
+  const copy = (id: string): DebugOperation => ({
+    id,
+    context: "development",
+    podUid: `uid-${id}`,
+    podName: `web-${id}`,
+    namespace: "shop",
+    containerName: "debugger",
+    operationType: "copyPod",
+    createdAt: 0,
+    timeoutSeconds: 120,
+  });
+  const ready = {
+    type: "ready",
+    result: {
+      podName: "web-a",
+      namespace: "shop",
+      containerName: "debugger",
+      isNewPod: true,
+      seesRootOf: null,
+    },
+  } as const;
+  function session() {
+    const events = { onReady: vi.fn(), onError: vi.fn(), onTimeout: vi.fn() };
+    const { result, unmount } = renderHook(() => useDebugOperation(events));
+    const start = () =>
+      result.current.startCopyPod("web", "shop", {} as never, "source-uid");
+    return { result, unmount, start, ...events };
+  }
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.mocked(commands.getDebugStatus).mockResolvedValue({
+      type: "pending",
+      reason: "starting",
+    });
+    vi.mocked(commands.debugPodCopy).mockResolvedValue(copy("a"));
+  });
+
+  /** The next Cancel used the old state until a second POST returned. */
+  it("leaves A, cancels B before it arrives, and can only delete B", async () => {
+    const { result, start, unmount } = session();
+    vi.mocked(commands.getDebugStatus).mockResolvedValueOnce({
+      type: "timeout",
+    });
+    await act(start);
+    expect(result.current.state).toBe("timeout");
+    await act(async () => {
+      await result.current.leave();
+    });
+    expect(commands.releaseDebugOperation).toHaveBeenCalledWith("a", "uid-a");
+    expect(result.current.operation).toBeNull();
+    const later = deferred<DebugOperation>();
+    vi.mocked(commands.debugPodCopy).mockReturnValueOnce(later.promise);
+    let pending!: Promise<void>;
+    act(() => {
+      pending = start();
+    });
+    await act(async () => {
+      await result.current.cancel();
+    });
+    expect(commands.cancelDebugOperation).not.toHaveBeenCalled();
+    later.resolve(copy("b"));
+    await act(async () => {
+      await pending;
+    });
+    expect(commands.cancelDebugOperation).toHaveBeenCalledExactlyOnceWith(
+      "b",
+      "uid-b"
+    );
+    unmount();
+    expect(commands.cancelDebugOperation).toHaveBeenCalledTimes(1);
+  });
+
+  /** Cancelling a create is permanent even if another attempt begins immediately. */
+  it("cancels a late POST by its own identity while the current attempt keeps waiting", async () => {
+    const { result, start } = session();
+    const first = deferred<DebugOperation>();
+    vi.mocked(commands.debugPodCopy)
+      .mockReturnValueOnce(first.promise)
+      .mockResolvedValueOnce(copy("b"));
+    let pending!: Promise<void>;
+    act(() => {
+      pending = start();
+    });
+    await act(async () => {
+      await result.current.cancel();
+    });
+    await act(start);
+    first.resolve(copy("a"));
+    await act(async () => {
+      await pending;
+    });
+    expect(result.current.operation?.id).toBe("b");
+    expect(commands.cancelDebugOperation).toHaveBeenCalledExactlyOnceWith(
+      "a",
+      "uid-a"
+    );
+    expect(commands.getDebugStatus).not.toHaveBeenCalledWith("a");
+  });
+
+  /** Timers must not make two terminal decisions about one pod. */
+  it("allows only one poll at a time and ignores its obsolete ready reply", async () => {
+    const { result, start, onReady } = session();
+    const first = deferred<DebugStatus>();
+    vi.mocked(commands.getDebugStatus).mockReturnValueOnce(first.promise);
+    await act(start);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(8100);
+    });
+    expect(commands.getDebugStatus).toHaveBeenCalledTimes(1);
+    await act(async () => {
+      await result.current.cancel();
+    });
+    vi.mocked(commands.debugPodCopy).mockResolvedValueOnce(copy("b"));
+    await act(start);
+    await act(async () => {
+      first.resolve(ready);
+    });
+    expect(onReady).not.toHaveBeenCalled();
+    expect(result.current.operation?.id).toBe("b");
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2100);
+    });
+    expect(commands.getDebugStatus).toHaveBeenLastCalledWith("b");
+  });
+
+  /** An error from a stale attempt must not replace the new dialog. */
+  it("ignores a late refused POST after cancellation", async () => {
+    const { start, result, onError } = session();
+    const first = deferred<DebugOperation>();
+    vi.mocked(commands.debugPodCopy)
+      .mockReturnValueOnce(first.promise)
+      .mockResolvedValueOnce(copy("b"));
+    let pending!: Promise<void>;
+    act(() => {
+      pending = start();
+    });
+    await act(async () => {
+      await result.current.cancel();
+    });
+    await act(start);
+    first.reject(new Error("refused"));
+    await act(async () => {
+      await pending;
+    });
+    expect(onError).not.toHaveBeenCalled();
+    expect(result.current.state).toBe("polling");
+  });
+
+  /** A rejected status read cannot look like an unending wait, and retry must not recreate the pod. */
+  it("offers a retry after a denied status read", async () => {
+    const { start, result, onTimeout, onReady } = session();
+    vi.mocked(commands.getDebugStatus)
+      .mockRejectedValueOnce(new Error("cannot read this pod"))
+      .mockResolvedValueOnce(ready);
+    await act(start);
+    expect(result.current.state).toBe("unread");
+    expect(result.current.statusReason).toEqual("cannot read this pod");
+    expect(onTimeout).toHaveBeenCalledWith(copy("a"));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5000);
+    });
+    expect(commands.getDebugStatus).toHaveBeenCalledTimes(1);
+    await act(async () => {
+      await result.current.continueWaiting();
+    });
+    expect(commands.extendDebugTimeout).not.toHaveBeenCalled();
+    expect(commands.debugPodCopy).toHaveBeenCalledTimes(1);
+    expect(onReady).toHaveBeenCalledOnce();
+    expect(commands.releaseDebugOperation).toHaveBeenCalledWith("a", "uid-a");
+  });
+
+  /** A 5xx on creation can mean the server started the pod anyway. */
+  it("keeps the unknown outcome of creation intact", async () => {
+    const { start, onError } = session();
+    const error = new Error("connection closed", {
+      cause: { code: "NO_ANSWER", said: "connection closed" },
+    });
+    vi.mocked(commands.debugPodCopy).mockRejectedValueOnce(error);
+    await act(start);
+    expect(errorCode(onError.mock.calls[0][0])).toBe("NO_ANSWER");
+    expect(errorToShow(onError.mock.calls[0][0])).toContain(
+      "connection closed"
+    );
+  });
+
+  /** A lost creation reply gives no generated name. Say where to check before retrying. */
+  it.each(["startCopyPod", "startEphemeral", "startNodeDebug"] as const)(
+    "names the original cluster and where to check after %s loses its response",
+    async (method) => {
+      const previous = useClusterStore.getState().currentContext;
+      const { result, onError } = session();
+      const request = deferred<DebugOperation>();
+      const make =
+        method === "startCopyPod"
+          ? commands.debugPodCopy
+          : method === "startEphemeral"
+            ? commands.debugPodEphemeral
+            : commands.debugNode;
+      vi.mocked(make).mockReturnValueOnce(request.promise);
+      try {
+        useClusterStore.setState({ currentContext: "development" });
+        let started!: Promise<void>;
+        act(() => {
+          started = result.current[method](
+            "web",
+            "shop",
+            {} as never,
+            "source-uid"
+          );
+        });
+        useClusterStore.setState({ currentContext: "production" });
+        request.reject(
+          new Error("response lost", {
+            cause: { code: "READ_DEADLINE", said: "response lost" },
+          })
+        );
+        await act(async () => {
+          await started;
+        });
+        const error = onError.mock.calls[0][0];
+        expect(errorCode(error)).toBe("READ_DEADLINE");
+        const said = errorToShow(error);
+        expect(said).toContain("development");
+        expect(said).not.toContain("production");
+        expect(said).toContain("shop");
+        expect(said).toContain("web");
+        expect(said).toContain(
+          method === "startEphemeral" ? "ephemeral containers" : "Pods"
+        );
+        expect(said).toContain("response lost");
+      } finally {
+        useClusterStore.setState({ currentContext: previous });
+      }
+    }
+  );
+
+  /** A cancellation failure can surface after unmount, when only the toast can name the copy. */
+  it.each(["PERMISSION_DENIED", "NO_ANSWER", "NOT_CONNECTED"])(
+    "names the original cluster and pod when cleanup returns %s",
+    async (code) => {
+      const { start, unmount } = session();
+      vi.mocked(commands.cancelDebugOperation).mockRejectedValueOnce(
+        new Error("denied", { cause: { code, said: "cleanup unavailable" } })
+      );
+      await act(start);
+      unmount();
+      await act(async () => {});
+      const word = shown.mock.calls.at(-1)?.[0];
+      expect(word).toBeDefined();
+      expect(`${word.title} ${word.description}`).toContain("development");
+      expect(`${word.title} ${word.description}`).toContain("shop/web-a");
+      expect(word.description).toContain("cleanup unavailable");
+      if (code === "NO_ANSWER") expect(word.variant).not.toBe("destructive");
+    }
+  );
+
+  /** Leave must disarm cleanup synchronously, before the IPC acknowledgment. */
+  it("cannot remove a kept pod on unmount while its release is pending", async () => {
+    const { result, start, unmount } = session();
+    vi.mocked(commands.getDebugStatus).mockResolvedValueOnce({
+      type: "timeout",
+    });
+    const released = deferred<void>();
+    vi.mocked(commands.releaseDebugOperation).mockReturnValueOnce(
+      released.promise
+    );
+    await act(start);
+    let leaving!: Promise<void>;
+    act(() => {
+      leaving = result.current.leave(copy("a"));
+    });
+    unmount();
+    released.resolve();
+    await leaving;
+    expect(commands.releaseDebugOperation).toHaveBeenCalledExactlyOnceWith(
+      "a",
+      "uid-a"
+    );
+    expect(commands.cancelDebugOperation).not.toHaveBeenCalled();
+  });
+
+  /** The close following Delete must not issue a second write even when the first was denied. */
+  it("sends timeout Delete once and ignores controls retained from a previous operation", async () => {
+    const { result, start, unmount } = session();
+    vi.mocked(commands.getDebugStatus).mockResolvedValueOnce({
+      type: "timeout",
+    });
+    await act(start);
+    await act(async () => {
+      await result.current.cancel(copy("previous"));
+    });
+    expect(commands.cancelDebugOperation).not.toHaveBeenCalled();
+    expect(result.current.state).toBe("timeout");
+    await act(async () => {
+      await result.current.cancel(copy("a"));
+    });
+    unmount();
+    expect(commands.cancelDebugOperation).toHaveBeenCalledExactlyOnceWith(
+      "a",
+      "uid-a"
+    );
+  });
+
+  /** A failed extension is recoverable and does not justify cloning the workload again. */
+  it("retries a failed extension on the same operation and returns to polling", async () => {
+    const { start, result, onReady } = session();
+    vi.mocked(commands.getDebugStatus)
+      .mockResolvedValueOnce({ type: "timeout" })
+      .mockResolvedValueOnce(ready);
+    vi.mocked(commands.extendDebugTimeout).mockRejectedValueOnce(
+      new Error("cannot extend the wait")
+    );
+    await act(start);
+    await act(async () => {
+      await result.current.continueWaiting();
+    });
+    expect(result.current.state).toBe("unread");
+    expect(result.current.statusReason).toBe("cannot extend the wait");
+    expect(commands.getDebugStatus).toHaveBeenCalledTimes(1);
+    await act(async () => {
+      await result.current.continueWaiting();
+    });
+    expect(commands.extendDebugTimeout).toHaveBeenCalledTimes(2);
+    expect(commands.extendDebugTimeout).toHaveBeenLastCalledWith("a", null);
+    expect(commands.debugPodCopy).toHaveBeenCalledOnce();
+    expect(onReady).toHaveBeenCalledOnce();
+    expect(commands.releaseDebugOperation).toHaveBeenCalledWith("a", "uid-a");
+  });
+
+  /** A dismissed ephemeral debugger has no copy to clean up. */
+  it("stops watching an ephemeral debugger without a destructive call", async () => {
+    const { result, unmount } = session();
+    await act(async () => {
+      await result.current.startEphemeral(
+        "web",
+        "shop",
+        {} as never,
+        "source-uid"
+      );
+    });
+    unmount();
+    expect(commands.releaseDebugOperation).toHaveBeenCalledExactlyOnceWith(
+      "op-1",
+      "source-uid"
+    );
+    expect(commands.cancelDebugOperation).not.toHaveBeenCalled();
+  });
+
+  /** An extension response may reach a different attempt, just as a GET can. */
+  it("does not resume an old timer when a delayed extension resolves", async () => {
+    const { start, result } = session();
+    vi.mocked(commands.getDebugStatus).mockResolvedValueOnce({
+      type: "timeout",
+    });
+    await act(start);
+    const extension = deferred<void>();
+    vi.mocked(commands.extendDebugTimeout).mockReturnValueOnce(
+      extension.promise
+    );
+    let pending!: Promise<void>;
+    act(() => {
+      pending = result.current.continueWaiting();
+    });
+    await act(async () => {
+      await result.current.cancel();
+    });
+    vi.mocked(commands.debugPodCopy).mockResolvedValueOnce(copy("b"));
+    await act(start);
+    extension.resolve();
+    await act(async () => {
+      await pending;
+    });
+    expect(commands.getDebugStatus).toHaveBeenLastCalledWith("b");
   });
 });

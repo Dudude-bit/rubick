@@ -46,7 +46,9 @@ export function DebugPolling({
             <Spinner size="sm" className="text-fg-fnt" aria-hidden="true" />
             {title}
           </DialogTitle>
-          <DialogDescription>{description}</DialogDescription>
+          <DialogDescription className="wrap-anywhere">
+            {description}
+          </DialogDescription>
         </DialogHeader>
         <div className="flex flex-col gap-2 border-t border-hair pt-2 text-xs">
           <div className="flex items-center justify-between">
@@ -57,7 +59,7 @@ export function DebugPolling({
           </div>
           <div className="flex items-center justify-between">
             <span className="text-fg-mut">{t("action", "elapsed")}</span>
-            <span className="font-mono text-fg">
+            <span className="font-mono tabular-nums text-fg">
               {formatTimeUnit(elapsedSeconds, "second")}{" "}
               <span className="text-fg-fnt">/</span>{" "}
               {formatTimeUnit(timeoutSeconds, "second")}
@@ -86,6 +88,7 @@ export function DebugNotReady({
   description,
   statusReason,
   deleting,
+  retry = false,
   onLeave,
   onDelete,
   onKeepWaiting,
@@ -95,6 +98,7 @@ export function DebugNotReady({
   description: ReactNode;
   statusReason: string | null | undefined;
   deleting: boolean;
+  retry?: boolean;
   onLeave: () => void;
   onDelete: (() => void) | null;
   onKeepWaiting: () => void;
@@ -108,7 +112,9 @@ export function DebugNotReady({
             <AlertTriangle className="h-4 w-4 text-warn" aria-hidden="true" />
             {title}
           </DialogTitle>
-          <DialogDescription>{description}</DialogDescription>
+          <DialogDescription className="wrap-anywhere">
+            {description}
+          </DialogDescription>
         </DialogHeader>
         {statusReason && (
           <div className="flex items-center gap-2 border-t border-hair pt-2 text-xs">
@@ -117,7 +123,9 @@ export function DebugNotReady({
               aria-hidden="true"
             />
             <span className="text-fg-mut">{t("action", "lastStatus")}</span>
-            <span className="ml-auto font-mono text-fg">{statusReason}</span>
+            <span className="ml-auto min-w-0 wrap-anywhere font-mono text-fg">
+              {statusReason}
+            </span>
           </div>
         )}
         <DialogFooter className="flex-col gap-2 sm:flex-row">
@@ -130,7 +138,7 @@ export function DebugNotReady({
             </Button>
           )}
           <Button onClick={onKeepWaiting} disabled={deleting}>
-            {t("action", "keepWaiting")}
+            {t("action", retry ? "retry" : "keepWaiting")}
           </Button>
         </DialogFooter>
       </DialogContent>
