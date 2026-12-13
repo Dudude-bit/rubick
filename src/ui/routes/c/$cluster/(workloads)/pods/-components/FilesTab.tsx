@@ -32,6 +32,7 @@ import { useToast } from "@/components/ui/use-toast";
 import { useCopyToClipboard } from "@/hooks/useCopyToClipboard";
 import { useNow, useNowTenths } from "@/hooks/useNow";
 import { commands } from "@/lib/commands";
+import { currentConnection } from "@/lib/refusals";
 import { queryKeys } from "@/lib/query-keys";
 import {
   DOWNLOAD_CONFIRM_BYTES,
@@ -239,10 +240,9 @@ export function FilesTab({
   // Holding ArrowDown down a directory opened one session per keypress, all
   // but the last of them for a row nobody looked at.
   const previewed = useDebounced(selected, 200);
+  const selectedEntry = rows.find((r) => r.name === selected) ?? null;
   const previewEntry =
-    previewed === null
-      ? null
-      : (rows.find((r) => r.name === previewed) ?? null);
+    previewed === selected && !restartedSinceRead ? selectedEntry : null;
 
   const open = useCallback(
     (entry: FileEntry) => {
@@ -265,13 +265,30 @@ export function FilesTab({
   }, [path, setPath]);
 
   const { toast } = useToast();
-  const selectedEntry = rows.find((r) => r.name === selected) ?? null;
-  const [bigDownload, setBigDownload] = useState(false);
+  const downloadKey =
+    selectedEntry && selectedEntry.kind !== "dir" && !restartedSinceRead
+      ? JSON.stringify([
+          life,
+          via,
+          path,
+          selectedEntry.name,
+          selectedEntry.size,
+        ])
+      : null;
+  const [bigDownload, setBigDownload] = useState<string | null>(null);
+  if (bigDownload !== null && bigDownload !== downloadKey) setBigDownload(null);
+  const activeDownload = useRef<string | null>(null);
+  useEffect(() => {
+    activeDownload.current = downloadKey;
+    return () => {
+      activeDownload.current = null;
+    };
+  }, [downloadKey]);
   const [downloading, setDownloading] = useState(false);
   const downloadingRef = useRef(false);
   const download = useCallback(
     async (confirmed = false) => {
-      if (!selectedEntry || !container || path === null) return;
+      if (!selectedEntry || !container || path === null || !downloadKey) return;
       if (downloadingRef.current) return;
       // The button is disabled past the cap; ⌘S reached the same command with
       // nothing in its way, and the reader got a refusal from the backend
@@ -287,16 +304,22 @@ export function FilesTab({
         return;
       }
       if (selectedEntry.size > DOWNLOAD_CONFIRM_BYTES && !confirmed) {
-        setBigDownload(true);
+        setBigDownload(downloadKey);
         return;
       }
-      const destination = await pickSavePath({
-        defaultPath: selectedEntry.name,
-      });
-      if (!destination) return;
       downloadingRef.current = true;
       setDownloading(true);
+      const connection = currentConnection();
       try {
+        const destination = await pickSavePath({
+          defaultPath: selectedEntry.name,
+        });
+        if (
+          !destination ||
+          activeDownload.current !== downloadKey ||
+          connection !== currentConnection()
+        )
+          return;
         const result = await commands.downloadContainerFile(
           pod.name,
           pod.namespace,
@@ -333,7 +356,17 @@ export function FilesTab({
         setDownloading(false);
       }
     },
-    [selectedEntry, container, pod.name, pod.namespace, path, via, toast, t]
+    [
+      selectedEntry,
+      downloadKey,
+      container,
+      pod.name,
+      pod.namespace,
+      path,
+      via,
+      toast,
+      t,
+    ]
   );
 
   const onKey = (event: KeyboardEvent<HTMLDivElement>) => {
@@ -368,8 +401,10 @@ export function FilesTab({
   return (
     <div className="flex h-full min-h-0 flex-col">
       <ConfirmDialog
-        open={bigDownload}
-        onOpenChange={setBigDownload}
+        open={bigDownload !== null && bigDownload === downloadKey}
+        onOpenChange={(open) => {
+          if (!open) setBigDownload(null);
+        }}
         title={t("files", "bigDownloadTitle", {
           name: selectedEntry?.name ?? "",
           size: formatBytes(selectedEntry?.size ?? 0),
@@ -1076,11 +1111,7 @@ function Failure({
       </div>
     );
   }
-  const wsForbidden =
-    state.reason === "failed" &&
-    state.exitCode === null &&
-    /\b403\b|forbidden/i.test(state.message);
-  if (state.reason === "refused" || wsForbidden) {
+  if (state.reason === "refused") {
     return (
       <div className="px-3 py-6">
         <Unknown

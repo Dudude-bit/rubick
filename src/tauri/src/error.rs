@@ -233,11 +233,7 @@ impl Error {
     #[must_use]
     pub fn code(&self) -> &'static str {
         match self {
-            Error::KubeApi(kube::Error::Api(response))
-                if response.code == 403 || response.reason == "Forbidden" =>
-            {
-                "PERMISSION_DENIED"
-            }
+            Error::KubeApi(_) if self.is_refusal() => "PERMISSION_DENIED",
             Error::KubeApi(kube::Error::Api(response))
                 if response.code == 404 || response.reason == "NotFound" =>
             {
@@ -352,10 +348,21 @@ fn ran_out_of_time(err: &(dyn std::error::Error + 'static)) -> bool {
 /// the reason travels as the error's code. Every other kube error is left
 /// exactly as it displays.
 pub(crate) trait KubeErrorExt {
+    fn refused(&self) -> bool;
     fn display_clean(&self) -> String;
 }
 
 impl KubeErrorExt for kube::Error {
+    fn refused(&self) -> bool {
+        match self {
+            Self::Api(status) => status.code == 403 || status.reason == "Forbidden",
+            Self::UpgradeConnection(kube::client::UpgradeConnectionError::ProtocolSwitch(code)) => {
+                *code == http::StatusCode::FORBIDDEN
+            }
+            _ => false,
+        }
+    }
+
     fn display_clean(&self) -> String {
         match self {
             kube::Error::Api(status) if !status.message.is_empty() => server_words(status),
@@ -505,9 +512,7 @@ impl Error {
     pub fn is_refusal(&self) -> bool {
         match self {
             Error::PermissionDenied(_) => true,
-            Error::KubeApi(kube::Error::Api(response)) => {
-                response.code == 403 || response.reason == "Forbidden"
-            }
+            Error::KubeApi(error) => error.refused(),
             _ => false,
         }
     }
@@ -522,7 +527,8 @@ impl Error {
             Error::KubeApi(kube::Error::Api(response)) => {
                 !(400..500).contains(&response.code) && !self.is_refusal()
             }
-            Error::ReadDeadline { .. } | Error::KubeApi(_) => true,
+            Error::KubeApi(error) => !error.refused(),
+            Error::ReadDeadline { .. } => true,
             _ => false,
         }
     }

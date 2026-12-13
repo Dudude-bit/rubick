@@ -95,7 +95,7 @@ impl LogStreamer {
         let mut body = Vec::new();
         api.log_stream(&config.pod, &params)
             .await
-            .map_err(|e| log_error(&e, &container, "Failed to get logs"))?
+            .map_err(|e| log_error(e, &container, "Failed to get logs"))?
             .read_to_end(&mut body)
             .await
             .map_err(|e| Error::LogStream(format!("Log read failed: {e}")))?;
@@ -157,8 +157,9 @@ impl LogStreamer {
         let stream = match api.log_stream(&config.pod, &params).await {
             Ok(stream) => stream,
             Err(e) => {
-                let error = log_error(&e, &container, "Failed to start log stream");
-                match start_failure_level(&e) {
+                let level = start_failure_level(&e);
+                let error = log_error(e, &container, "Failed to start log stream");
+                match level {
                     Level::INFO => tracing::info!("Log stream {stream_id} not started: {error}"),
                     Level::WARN => tracing::warn!("Log stream {stream_id} not started: {error}"),
                     _ => tracing::error!("Log stream {stream_id} not started: {error}"),
@@ -173,11 +174,9 @@ impl LogStreamer {
                         StreamFailureKind::Gone => {
                             format!("Pod {target} is not there any more: {cause}.")
                         }
-                        // `classify` never answers the second: only a body
-                        // that closed is read for it.
-                        StreamFailureKind::Broken
-                        | StreamFailureKind::FollowStopped
-                        | StreamFailureKind::Refused => {
+                        StreamFailureKind::Refused => cause,
+                        // FollowStopped is only reported after a body closed.
+                        StreamFailureKind::Broken | StreamFailureKind::FollowStopped => {
                             format!("Could not attach to the logs of {target}: {cause}.")
                         }
                         StreamFailureKind::NoPreviousRun => format!(
@@ -617,15 +616,16 @@ fn take_line(
 /// warning, and only a stream that could not be asked is an error.
 fn start_failure_level(error: &kube::Error) -> Level {
     match error {
-        kube::Error::Api(status) if status.code == 403 || status.reason == "Forbidden" => {
-            Level::WARN
-        }
+        error if error.refused() => Level::WARN,
         kube::Error::Api(status) if (400..500).contains(&status.code) => Level::INFO,
         _ => Level::ERROR,
     }
 }
 
-fn log_error(error: &kube::Error, container: &str, context: &str) -> Error {
+fn log_error(error: kube::Error, container: &str, context: &str) -> Error {
+    if error.refused() || crate::error::session_over(&error).is_some() {
+        return Error::from(error);
+    }
     let cause = error.display_clean();
     if is_missing_previous_run(&cause) {
         return Error::NoPreviousRun {
@@ -706,6 +706,43 @@ impl LineBatch {
 mod log_error_tests {
     use super::*;
 
+    /// A refusal on pods/log is neither a gone pod nor a missing previous run.
+    #[test]
+    fn a_refused_log_request_stays_refused_for_history_and_streams() {
+        for (code, reason) in [(403, "Forbidden"), (0, "Forbidden"), (403, "Other")] {
+            let status = kube::core::Status::failure("pods/log is forbidden: not found", reason)
+                .with_code(code);
+            let error = log_error(
+                kube::Error::Api(Box::new(status)),
+                "app",
+                "Failed to get logs",
+            );
+            assert_eq!(error.code(), "PERMISSION_DENIED");
+            assert_eq!(
+                StreamFailureKind::classify(&error),
+                StreamFailureKind::Refused
+            );
+            assert_eq!(readable_cause(&error), "pods/log is forbidden: not found");
+        }
+    }
+
+    /// A server that did not answer must not be displayed as refusing the user.
+    #[test]
+    fn a_temporary_log_error_is_not_a_refusal() {
+        let status = kube::core::Status::failure("upstream unavailable", "ServiceUnavailable")
+            .with_code(503);
+        let error = log_error(
+            kube::Error::Api(Box::new(status)),
+            "app",
+            "Failed to start log stream",
+        );
+        assert_eq!(
+            StreamFailureKind::classify(&error),
+            StreamFailureKind::Broken
+        );
+        assert!(!error.is_refusal());
+    }
+
     /// Marco's log took an ERROR for the worker's logs while the container
     /// sat in `CreateContainerConfigError`, which the panel says calmly. Fails
     /// if the server's answer about the container is logged as an error.
@@ -744,7 +781,7 @@ mod log_error_tests {
     fn a_refused_log_read_says_the_server_message_and_no_status_dump() {
         let status: kube::core::Status = serde_json::from_str(IMAGE_PULL_BACKOFF).unwrap();
         let shown = log_error(
-            &kube::Error::Api(Box::new(status)),
+            kube::Error::Api(Box::new(status)),
             "app",
             "Failed to get logs",
         )

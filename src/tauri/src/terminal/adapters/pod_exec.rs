@@ -612,15 +612,8 @@ impl TerminalAdapter for PodExecAdapter {
 /// A 403 on the upgrade is the cluster's no to pods/exec, and stays a refusal:
 /// a rejected handshake has no `Status` body, only the code.
 fn exec_error(error: &kube::Error) -> crate::error::Error {
-    let refused = match error {
-        kube::Error::Api(response) => response.code == 403,
-        kube::Error::UpgradeConnection(kube::client::UpgradeConnectionError::ProtocolSwitch(
-            code,
-        )) => *code == http::StatusCode::FORBIDDEN,
-        _ => false,
-    };
     let said = format!("Failed to exec: {}", error.display_clean());
-    if refused {
+    if error.refused() {
         crate::error::Error::PermissionDenied(said)
     } else {
         crate::error::Error::Terminal(said)
