@@ -37,6 +37,7 @@ export function ReadAgain({
   }, [asking]);
   return (
     <Button
+      type="button"
       variant="outline"
       size="sm"
       disabled={asking}

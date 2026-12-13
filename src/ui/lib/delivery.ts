@@ -453,6 +453,7 @@ export function matchesDeliveryFilter(
 }
 
 export interface DeliveryIntercept {
+  check?: { error: Error | null; retry: () => Promise<unknown> };
   title: string;
   /**
    * Who is doing it, in two words — "Argo CD".

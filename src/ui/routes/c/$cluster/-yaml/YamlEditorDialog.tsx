@@ -39,8 +39,7 @@ import { Spinner } from "@/components/ui/spinner";
 import { ActionWarnings } from "../-object/action-warnings";
 import { DeliveryMarks } from "../-delivery/delivery";
 import { useConnections } from "@/hooks/useConnections";
-import { useDelivery } from "../-delivery/useDelivery";
-import { deliveryApplyIntercept } from "@/lib/delivery";
+import { checkedIntercept, useDelivery } from "../-delivery/useDelivery";
 import { applyWarnings } from "@/lib/governance";
 import {
   changesReplicaCount,
@@ -188,8 +187,8 @@ export function YamlEditorDialog() {
     () => deliveryOfManifest(originalContent),
     [originalContent]
   );
-  const { deliveries } = useDelivery(delivery);
-  const intercept = deliveryApplyIntercept(deliveries, t);
+  const deliveryRead = useDelivery(delivery);
+  const intercept = checkedIntercept(deliveryRead, "Apply", t);
 
   // What the server would store against what it holds now. Asked only once
   // the confirmation is open, of the buffer as it is at that moment; the
@@ -453,7 +452,7 @@ export function YamlEditorDialog() {
                   editor is a modal that covers that header: "where does this
                   come from" is asked while editing, and answering it here is
                   what lets the confirmation say only what happens next. */}
-              <DeliveryMarks deliveries={deliveries} />
+              <DeliveryMarks deliveries={deliveryRead.deliveries} />
             </DialogDescription>
           </DialogHeader>
 

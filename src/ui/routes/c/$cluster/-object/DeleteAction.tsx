@@ -8,6 +8,7 @@ import {
   podRestartAction,
   warned,
 } from "../-peek/peek-actions";
+import { DeliveryRetry } from "./action-warnings";
 import { CascadePreview } from "./CascadePreview";
 import type { ServedResource } from "./served";
 import { ReasonedAction } from "@/components/object/detail-blocks";
@@ -61,12 +62,15 @@ export function DeletionDialog({
       description={warned(copy.description, intercept)}
       details={
         open ? (
-          <CascadePreview
-            kind={kind}
-            name={name}
-            namespace={namespace}
-            served={served}
-          />
+          <>
+            <DeliveryRetry check={intercept?.check} />
+            <CascadePreview
+              kind={kind}
+              name={name}
+              namespace={namespace}
+              served={served}
+            />
+          </>
         ) : null
       }
       confirmationText={name}

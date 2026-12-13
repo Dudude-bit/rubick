@@ -5061,6 +5061,13 @@ export const en = {
     delOutOfSyncAge: "out of sync · {ago}",
     delOutOfSync: "out of sync",
     delScaleAnyway: "Scale anyway",
+    delCheckingOthers: "Checking other delivery controllers…",
+    delOtherChecksFailed: "Could not check the other delivery controllers.",
+    delCheckingWrite:
+      "Checking whether a delivery controller will undo this change…",
+    delCouldNotCheckWrite:
+      "A delivery controller may undo this change. The check failed.",
+    delMayUndo: "A delivery controller may undo this change",
     delVendorWillUndo: "{verb}: {vendor} will undo this",
     delVendorWillUndoDetail: "{vendor} will undo this.",
     delApplyLabelNotHonoured:

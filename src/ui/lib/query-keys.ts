@@ -65,6 +65,13 @@ export const askedKind = (asked: ListQuestion): string =>
   segmentOf({ group: asked.group, plural: asked.resource });
 
 export const queryKeys = {
+  delivery: (
+    provider: string,
+    connection: number,
+    count: number,
+    digest: string
+  ) => ["delivery", provider, connection, count, digest] as const,
+
   // Resource lists
   resources: (type: ResourceKind, namespace?: string | null): string[] => [
     toPlural(type),

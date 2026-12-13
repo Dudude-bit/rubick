@@ -228,7 +228,7 @@ function ScaleForm({
       className="grid grid-cols-[minmax(0,1fr)] gap-3"
       onSubmit={(event) => {
         event.preventDefault();
-        if (counted && !busy) {
+        if (counted && !busy && !blocked) {
           setAsked(true);
           onSubmit(replicas);
         }

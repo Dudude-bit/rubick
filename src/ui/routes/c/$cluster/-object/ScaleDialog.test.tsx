@@ -6,7 +6,7 @@ import {
   it,
   vi,
 } from "vite-plus/test";
-import { render, screen } from "@testing-library/react";
+import { fireEvent, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 
 import { ScaleDialog } from "./ScaleDialog";
@@ -123,6 +123,7 @@ describe("submitting from the keyboard", () => {
     const onSubmit = vi.fn();
     render(scale({ onSubmit }));
     await userEvent.type(screen.getByLabelText(/replicas/i), "{Enter}");
+    fireEvent.submit(screen.getByLabelText(/replicas/i).closest("form")!);
     expect(onSubmit).not.toHaveBeenCalled();
   });
 });
@@ -209,6 +210,7 @@ describe("scaling when the write failed", () => {
     const onSubmit = vi.fn();
     render(scale({ busy: true, onSubmit }));
     await userEvent.type(screen.getByLabelText(/replicas/i), "{Enter}");
+    fireEvent.submit(screen.getByLabelText(/replicas/i).closest("form")!);
     expect(onSubmit).not.toHaveBeenCalled();
   });
 

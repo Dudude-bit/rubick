@@ -6,8 +6,10 @@ import {
   fireEvent,
   screen,
   waitFor,
+  within,
 } from "@testing-library/react";
-import { useQuery } from "@tanstack/react-query";
+import { useMutation, useQuery } from "@tanstack/react-query";
+import { DeleteAction } from "./DeleteAction";
 import userEvent from "@testing-library/user-event";
 import { useLocation } from "@tanstack/react-router";
 import { Info } from "lucide-react";
@@ -64,6 +66,55 @@ const base = {
   onBack: () => {},
   onTabChange: () => {},
 };
+
+describe("the actions beside an object’s tabs", () => {
+  /** A name typed for the previous volume must not authorise deletion of its replacement. */
+  it("closes an open Delete when a new UID replaces the resource on its detail page", async () => {
+    const remove = vi.fn(async () => {});
+    function Page({ uid }: { uid: string }) {
+      const mutation = useMutation({ mutationFn: remove });
+      const resource = { name: base.title, uid };
+      return (
+        <ResourceDetailLayout
+          {...base}
+          resource={resource}
+          activeTab="overview"
+          tabs={[
+            {
+              id: "overview",
+              label: "Overview",
+              glyph: viewGlyph(Info),
+              content: null,
+            },
+          ]}
+          actions={
+            <DeleteAction
+              kind={base.resourceKind}
+              name={base.title}
+              detail={resource}
+              intercept={null}
+              mutation={mutation}
+            />
+          }
+        />
+      );
+    }
+    const { rerender } = await wrapRerenderable(<Page uid="old" />);
+    fireEvent.click(screen.getByRole("button", { name: "Delete" }));
+    const dialog = await screen.findByRole("alertdialog");
+    fireEvent.change(screen.getByRole("textbox"), {
+      target: { value: base.title },
+    });
+    const confirm = within(dialog).getByRole("button", { name: "Delete" });
+    await rerender(<Page uid="old" />);
+    expect(screen.getByRole("textbox")).toHaveValue(base.title);
+    await rerender(<Page uid="new" />);
+    fireEvent.click(confirm);
+    await act(async () => {});
+    expect(remove).not.toHaveBeenCalled();
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+  });
+});
 
 /**
  * Nothing of the page's own grows above the tab strip.

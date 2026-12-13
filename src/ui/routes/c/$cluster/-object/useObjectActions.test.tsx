@@ -50,6 +50,39 @@ beforeEach(() => {
   });
 });
 
+describe("a confirmation when the object in the peek changes", () => {
+  /** The peek can keep its last read after the object disappears, or fetch the replacement's detail. */
+  it.each(["gone", "replaced"])(
+    "dismisses Restart when the previous object is %s",
+    async (state) => {
+      restartDeployment.mockClear();
+      const view = (uid: string, gone = false) => (
+        <PeekActions
+          target={{
+            kind: "Deployment",
+            name: CART.name,
+            namespace: CART.namespace,
+          }}
+          detail={{ ...CART, uid }}
+          gone={gone}
+          onClose={vi.fn()}
+        />
+      );
+      const { rerender } = await renderWithRouter(view("old"));
+      fireEvent.click(screen.getByRole("button", { name: "Restart" }));
+      const confirm = within(await screen.findByRole("dialog")).getByRole(
+        "button",
+        { name: "Restart" }
+      );
+      await rerender(state === "gone" ? view("old", true) : view("new"));
+      fireEvent.click(confirm);
+      await act(async () => {});
+      expect(restartDeployment).not.toHaveBeenCalled();
+      expect(screen.queryByRole("dialog")).toBeNull();
+    }
+  );
+});
+
 describe("what a Deployment's actions leave watching", () => {
   /**
    * Dana scaled cart 2 to 3 from its peek and was told "cart rolled out, 3

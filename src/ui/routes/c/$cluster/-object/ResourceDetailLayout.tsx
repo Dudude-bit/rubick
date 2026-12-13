@@ -16,7 +16,8 @@
 
 import { segmentOf } from "@/lib/access-kinds";
 import { builtInKindOf, type AppLink } from "@/lib/links";
-import { useEffect, useMemo, type ReactNode } from "react";
+import { uidIn } from "@/hooks/useReadUid";
+import { Fragment, useEffect, useMemo, type ReactNode } from "react";
 import { ObjectUnreadContext } from "./object-unread";
 import { ArrowLeft, Network, RefreshCw } from "lucide-react";
 import { useParams } from "@tanstack/react-router";
@@ -553,7 +554,7 @@ export function ResourceDetailLayout({
                   resource={resource}
                   contribute={share}
                 />
-                {actions}
+                <Fragment key={uidIn(resource)}>{actions}</Fragment>
               </>
             }
           />

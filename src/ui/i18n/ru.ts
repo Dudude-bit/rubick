@@ -5646,6 +5646,14 @@ export const ru: Catalogue = {
     delOutOfSyncAge: "рассинхронизирован · {ago}",
     delOutOfSync: "рассинхронизирован",
     delScaleAnyway: "Всё равно масштабировать",
+    delCheckingOthers: "Проверяем остальные контроллеры доставки…",
+    delOtherChecksFailed:
+      "Не удалось проверить остальные контроллеры доставки.",
+    delCheckingWrite:
+      "Проверяем, не отменит ли контроллер доставки это изменение…",
+    delCouldNotCheckWrite:
+      "Контроллер доставки может отменить изменение. Проверка не удалась.",
+    delMayUndo: "Контроллер доставки может отменить изменение",
     delVendorWillUndo: "{verb}: {vendor} это отменит",
     delVendorWillUndoDetail: "{vendor} это отменит.",
     delApplyLabelNotHonoured:

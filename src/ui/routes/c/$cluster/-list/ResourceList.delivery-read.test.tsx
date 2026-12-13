@@ -14,10 +14,16 @@ import { renderWithRouter } from "@/test/render";
 import { ResourceList } from "./ResourceList";
 
 const providers = vi.hoisted(() => [vi.fn(), vi.fn()]);
+const active = vi.hoisted(() => ({ from: 0 }));
 vi.mock("@/integrations", async (original) => ({
   ...(await original<typeof import("@/integrations")>()),
-  useCapabilities: (key: string) =>
-    key === "delivery.source" ? providers : [],
+  useCapabilityProviders: (key: string) =>
+    key === "delivery.source"
+      ? providers.slice(active.from).map((capability) => ({
+          id: "provider-" + providers.indexOf(capability),
+          capability,
+        }))
+      : [],
 }));
 vi.mock("@/components/share/ShareAction", async (original) =>
   (await import("@/test/shared-scope")).withSharedScope(original as never)
@@ -31,7 +37,11 @@ const claim = {
   ownerKind: "Owner",
   owner: null,
 };
-const rows = [
+const rows: {
+  name: string;
+  namespace: string;
+  annotations?: Record<string, string>;
+}[] = [
   { name: "web", namespace: "shop" },
   { name: "api", namespace: "shop" },
 ];
@@ -56,6 +66,7 @@ const draw = () =>
 const row = (name: string) => within(screen.getByText(name).closest("tr")!);
 
 beforeEach(() => {
+  active.from = 0;
   useClusterStore.setState({
     isConnected: true,
     currentContext: "prod",
@@ -177,5 +188,93 @@ describe("delivery answers arriving after the rows", () => {
     expect(screen.queryByText(/owner list forbidden/)).toBeNull();
     expect(providers[0]).toHaveBeenCalledTimes(1);
     expect(providers[1]).toHaveBeenCalledTimes(2);
+  });
+
+  /** The remaining provider must not inherit the departing one's still-fresh cached claim. */
+  it("keeps claims with their provider when discovery loses the first controller", async () => {
+    providers[0].mockResolvedValue([claim, null]);
+    providers[1].mockResolvedValue([null, claim]);
+    const { rerender } = await draw();
+    expect(await row("web").findByText("labelled, not listed")).toBeVisible();
+    expect(await row("api").findByText("labelled, not listed")).toBeVisible();
+    active.from = 1;
+    await rerender(page());
+    expect(await row("web").findByText("not delivered")).toBeVisible();
+    expect(row("api").getByText("labelled, not listed")).toBeVisible();
+    expect(providers[1]).toHaveBeenCalledTimes(1);
+  });
+
+  /** A successful refresh can transfer the only claim without changing either row or the column's visibility. */
+  it("signals a changed claim under the pointer but ignores an equal answer", async () => {
+    providers[0].mockResolvedValue([claim, null]);
+    const { client } = await draw();
+    expect(await row("web").findByText("labelled, not listed")).toBeVisible();
+    fireEvent.pointerMove(screen.getByText("web"));
+    const refresh = () =>
+      act(async () => {
+        await client.invalidateQueries({ queryKey: ["delivery"] });
+      });
+    providers[0].mockResolvedValue([{ ...claim }, null]);
+    await refresh();
+    expect(screen.queryByTestId("list-held")).toBeNull();
+    providers[0].mockResolvedValue([null, claim]);
+    await refresh();
+    expect(await screen.findByTestId("list-held")).toBeVisible();
+    expect(row("web").getByText("labelled, not listed")).toBeVisible();
+    fireEvent.pointerMove(document.body);
+    expect(row("web").getByText("not delivered")).toBeVisible();
+    expect(row("api").getByText("labelled, not listed")).toBeVisible();
+  });
+
+  /** Sorting a large annotation map on an untouched row made a single watch update pay for the whole list again. */
+  it("does not rescan unchanged delivery metadata for one changed row", async () => {
+    const read = vi.fn(() => "value");
+    const annotations = Object.defineProperty({}, "long-label", {
+      get: read,
+      enumerable: true,
+    });
+    const web = { ...rows[0], annotations };
+    const view = (tag: string) => (
+      <ResourceList
+        title="Deployments"
+        kind="Deployment"
+        emptyStateLabel="Deployments"
+        data={[web, { ...rows[1], annotations: { tag } }]}
+        columns={columns}
+        delivery={{ group: "apps", kind: "Deployment" }}
+      />
+    );
+    const { rerender } = await renderWithRouter(view("a"), {
+      at: "/c/prod/deployments",
+      route: "/c/$cluster/$",
+    });
+    await waitFor(() => expect(screen.queryByText("Delivery")).toBeNull());
+    expect(read).toHaveBeenCalledTimes(1);
+    await rerender(view("b"));
+    await waitFor(() => expect(providers[0]).toHaveBeenCalledTimes(2));
+    expect(read).toHaveBeenCalledTimes(1);
+  });
+
+  /** Even on a cluster with no controller, every watch update sorted all labels and annotations. */
+  it("leaves delivery metadata untouched when no provider is installed", async () => {
+    active.from = providers.length;
+    const read = vi.fn(() => "value");
+    const labels = Object.defineProperty({}, "long-label", {
+      get: read,
+      enumerable: true,
+    });
+    await renderWithRouter(
+      <ResourceList
+        title="Deployments"
+        kind="Deployment"
+        emptyStateLabel="Deployments"
+        data={rows.map((item) => ({ ...item, labels }))}
+        columns={columns}
+        delivery={{ group: "apps", kind: "Deployment" }}
+      />,
+      { at: "/c/prod/deployments", route: "/c/$cluster/$" }
+    );
+    expect(screen.getByText("web")).toBeVisible();
+    expect(read).not.toHaveBeenCalled();
   });
 });

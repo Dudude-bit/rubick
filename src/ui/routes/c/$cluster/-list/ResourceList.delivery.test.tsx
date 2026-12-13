@@ -10,6 +10,7 @@ vi.mock("../-delivery/useDelivery", async (original) => ({
   ...(await original<typeof import("../-delivery/useDelivery")>()),
   useDeliveries: () => ({
     available: true,
+    hasClaims: answer.claimed,
     of: () =>
       answer.claimed
         ? [

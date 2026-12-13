@@ -453,6 +453,7 @@ export function PeekContent({
         <PeekActions
           target={target}
           detail={data}
+          detailRead={read}
           gone={gone}
           onOpenFullPage={routable ? openFullPage : undefined}
           onClose={close}

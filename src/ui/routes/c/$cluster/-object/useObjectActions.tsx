@@ -32,6 +32,8 @@ import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import { DeletionDialog } from "./DeleteAction";
 import { useClusterInfo } from "@/hooks";
 import { useConnections } from "@/hooks/useConnections";
+import { currentConnection } from "@/lib/refusals";
+import { uidIn } from "@/hooks/useReadUid";
 import { useCritical } from "@/hooks/useCritical";
 import { useDeliveryIntercept } from "../-delivery/useDelivery";
 import { lifetimeContainers } from "@/lib/container-sequence";
@@ -52,6 +54,7 @@ import type {
   StatefulSetDetailInfo,
 } from "@/generated/types";
 
+import { DeliveryRetry } from "./action-warnings";
 import { ScaleDialog } from "./ScaleDialog";
 import { useOpening } from "./use-opening";
 import { RestartDialog } from "./RestartDialog";
@@ -108,6 +111,7 @@ export interface ObjectActionsOptions {
   namespace: string | null;
   /** The object itself, where the surface has it. Undefined narrows nothing. */
   detail: unknown;
+  detailRead?: Parameters<typeof useDeliveryIntercept>[1];
   /** Called once a delete lands: the peek closes on it, a table row does not. */
   onGone?: () => void;
 }
@@ -117,6 +121,7 @@ export function useObjectActions({
   name,
   namespace,
   detail,
+  detailRead,
   onGone,
 }: ObjectActionsOptions): ObjectActions {
   const t = useT();
@@ -147,7 +152,8 @@ export function useObjectActions({
             annotations?: Record<string, string>;
           }
         | undefined
-    )
+    ),
+    detailRead
   );
 
   const [dialog, setDialog] = useState<
@@ -159,11 +165,29 @@ export function useObjectActions({
   // Every command here goes to the window's cluster, so a dialog opened on
   // one cluster is closed, not carried, when the window moves to another.
   const cluster = useClusterStore((state) => state.currentContext);
-  const [openedOn, setOpenedOn] = useState(cluster);
-  if (openedOn !== cluster) {
-    setOpenedOn(cluster);
+  const subject = JSON.stringify([
+    cluster,
+    currentConnection(),
+    kind,
+    namespace,
+    name,
+  ]);
+  const uid = uidIn(detail);
+  const [openedOn, setOpenedOn] = useState<{
+    subject: string;
+    uid?: string;
+  } | null>(null);
+  if (!dialog && !confirming) {
+    if (openedOn) setOpenedOn(null);
+  } else if (
+    !name ||
+    (openedOn &&
+      (openedOn.subject !== subject || (openedOn.uid && openedOn.uid !== uid)))
+  ) {
     setDialog(null);
     setConfirming(null);
+  } else if (!openedOn || (!openedOn.uid && uid)) {
+    setOpenedOn({ subject, uid });
   }
 
   // Asked for only once the dialog is open — a neighbourhood read on every row
@@ -536,7 +560,9 @@ export function useObjectActions({
         confirmVariant="destructive"
         confirmDisabled={restart.isPending}
         onConfirm={() => restart.mutate()}
-      />
+      >
+        <DeliveryRetry check={intercept("Restart")?.check} />
+      </ConfirmDialog>
     </>
   );
 

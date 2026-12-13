@@ -2,6 +2,7 @@ import { cn } from "@/lib/utils";
 import {
   type ComponentProps,
   ReactNode,
+  useCallback,
   useId,
   useLayoutEffect,
   useMemo,
@@ -20,6 +21,7 @@ import { useCountedAt, useKnownCount } from "./known-count";
 import { useOverviewUnreadOf } from "./overview-unread";
 import { Unknown } from "@/components/ui/unknown";
 import { useResource } from "@/hooks/useResource";
+import { uidIn } from "@/hooks/useReadUid";
 import { useDeliveries } from "../-delivery/useDelivery";
 import { useNamespaceScope } from "@/hooks/useNamespaceScope";
 import { useScopeMissing } from "@/hooks/useScopeMissing";
@@ -32,7 +34,7 @@ import {
   type DeliveryFilter,
 } from "@/lib/delivery";
 import { STALE_TIMES, type RefreshRate } from "@/lib/refresh";
-import { errorCode, errorToShow, isRefusal, verbatim } from "@/lib/error-utils";
+import { errorCode, errorToShow, isRefusal } from "@/lib/error-utils";
 import {
   askedAgainFirst,
   currentConnection,
@@ -120,6 +122,28 @@ import type { PeekTarget } from "@/hooks/usePeek";
 
 const NOTHING_UNREAD: UnreadNamespace[] = [];
 const NO_ROWS: never[] = [];
+
+// A watch normally replaces a row in place. Trust a remembered position only
+// after checking the object again, and rescan when an insert moved it.
+const positions = new WeakMap<object, number>();
+
+function containsRow<Row extends { name: string; namespace?: string | null }>(
+  rows: Row[],
+  row: Row
+) {
+  const uid = uidIn(row);
+  const same = (item: Row) =>
+    item === row ||
+    (uid
+      ? uidIn(item) === uid
+      : rowName(item) === rowName(row) && shareStructure(row, item) === row);
+  const slot = positions.get(row);
+  if (slot !== undefined && slot < rows.length && same(rows[slot])) return true;
+  const found = rows.findIndex(same);
+  if (found < 0) return false;
+  positions.set(row, found);
+  return true;
+}
 
 /** What a skeleton draws for a list whose length nothing has told us: the fewest rows that still read as a table. */
 const UNKNOWN_COUNT_ROWS = 3;
@@ -370,15 +394,6 @@ export function ResourceList<
   const { toast } = useToast();
   const queryClient = useQueryClient();
   const [matched, setMatched] = useState<number | null>(null);
-  const [deleteTarget, setDeleteTarget] = useState<Row | null>(null);
-  const rowMenu = useRowMenu<Row>({ kind: listKind, getRowHref, getRowPeek });
-  // Where the row menu can delete this kind, a row's Delete button asks
-  // through it: one dialog, with what replaces the object and what goes too.
-  const requestDelete =
-    listKind && deleteCommandFor(listKind)
-      ? rowMenu.askDelete
-      : setDeleteTarget;
-
   const shouldUseQuery = data === undefined && !!queryKey && !!queryFn;
   // A visit asks a refused list once more, so the age it shows is this
   // visit's; the polls after it are answered by the kept refusal.
@@ -495,25 +510,65 @@ export function ResourceList<
     scopeCacheKey(namespaceScope),
     queryKey,
   ]);
+  const rowIsCurrent = (row: Row) =>
+    isConnected && !placeholder && containsRow(resources, row);
+  const rowMenu = useRowMenu<Row>({
+    kind: listKind,
+    getRowHref,
+    getRowPeek,
+    rowIsCurrent,
+    question,
+  });
+  const [deletion, setDeletion] = useState<{
+    row: Row;
+    question: string;
+  } | null>(null);
+  const deleteTarget =
+    deletion?.question === question && rowIsCurrent(deletion.row)
+      ? deletion.row
+      : null;
+  if (deletion && !deleteTarget) setDeletion(null);
+  const askDelete = useCallback(
+    (row: Row) => setDeletion({ row, question }),
+    [question, setDeletion]
+  );
+  const requestDelete =
+    listKind && deleteCommandFor(listKind) ? rowMenu.askDelete : askDelete;
   const [deliveryFilter, setDeliveryFilter] = useState<DeliveryFilter>("all");
   const group = delivery?.group;
   const kind = delivery?.kind;
-  const queries = useMemo(
-    () =>
+  const queries = useMemo(() => {
+    const cache = new WeakMap<
+      Row,
+      NonNullable<ReturnType<typeof deliveryOf>>
+    >();
+    return (rows: Row[]) =>
       group !== undefined && kind
-        ? resources.map((row) => deliveryOf(group, kind, row)!)
-        : [],
-    [group, kind, resources]
+        ? rows.map((row) => {
+            let query = cache.get(row);
+            if (!query) {
+              query = deliveryOf(group, kind, row)!;
+              cache.set(row, query);
+            }
+            return query;
+          })
+        : [];
+  }, [group, kind]);
+  const source = useCallback(() => queries(resources), [queries, resources]);
+  const identity = useCallback(
+    (row: Row) => ({
+      group: group ?? "",
+      kind: kind ?? "",
+      namespace: row.namespace ?? null,
+      name: row.name,
+    }),
+    [group, kind]
   );
-  const identity = (row: Row) => ({
-    group: group ?? "",
-    kind: kind ?? "",
-    namespace: row.namespace ?? null,
-    name: row.name,
-  });
-  const deliveries = useDeliveries(queries, (position) =>
-    identity(resources[position])
+  const listedAt = useCallback(
+    (position: number) => identity(resources[position]),
+    [identity, resources]
   );
+  const deliveries = useDeliveries(source, listedAt);
   const deliveryState: DeliveryReading["state"] = deliveries.error
     ? "failed"
     : deliveries.isPending
@@ -525,7 +580,7 @@ export function ResourceList<
   const canFilter =
     hasDelivery &&
     deliveryState === "known" &&
-    (deliveryFilter !== "all" || resources.some((row) => of(row).length > 0));
+    (deliveryFilter !== "all" || deliveries.hasClaims);
   const deliveryVisible =
     hasDelivery && (deliveryState !== "known" || canFilter);
   const named = useNamedRows();
@@ -561,6 +616,7 @@ export function ResourceList<
       canFilter,
       showDelivery: deliveryVisible,
       reading: { of, state: deliveryState },
+      answers: deliveries.answers,
     },
     pointed && isConnected && !loading && !placeholder,
     holdKey
@@ -579,7 +635,8 @@ export function ResourceList<
   const deliveryWaiting =
     shown.canFilter !== canFilter ||
     (hasDelivery && shown.reading.state !== deliveryState) ||
-    shown.showDelivery !== deliveryVisible;
+    shown.showDelivery !== deliveryVisible ||
+    (deliveryVisible && shown.answers !== deliveries.answers);
   const filteredByDelivery = shown.canFilter && deliveryFilter !== "all";
   // Counted before the Delivery filter: a named row it hides is in the list.
   const namedFound = useMemo(
@@ -614,7 +671,7 @@ export function ResourceList<
           }),
         });
       }
-      setDeleteTarget(null);
+      setDeletion(null);
     },
     onError: (error, item) =>
       toastWriteError(
@@ -754,7 +811,7 @@ export function ResourceList<
       ? readWords.readDeadline
       : `${
           isRefusal(failed) ? refusalWords : readWords.couldNotRead
-        } (${verbatim(failed.message)})`
+        } (${errorToShow(failed)})`
     : null;
   const listUnread =
     failedWords && resources.length === 0
@@ -823,9 +880,9 @@ export function ResourceList<
     watchHolds,
     warm && freshList.unread,
     hasDelivery && deliveries.error
-      ? [errorCode(deliveries.error), deliveries.error.message]
+      ? [errorCode(deliveries.error), errorToShow(deliveries.error)]
       : null,
-    unreadError && [errorCode(unreadError), unreadError.message],
+    unreadError && [errorCode(unreadError), errorToShow(unreadError)],
     unread,
     more && resources.length,
     metricsNotice?.status?.status === "available"
@@ -1070,19 +1127,7 @@ export function ResourceList<
           columns={resolvedColumns}
           data={rows}
           pointerId={pointerId}
-          rowIsCurrent={
-            rowsWaiting
-              ? (row) =>
-                  liveRows.some(
-                    (item) =>
-                      item === row ||
-                      ("uid" in row && row.uid
-                        ? "uid" in item && item.uid === row.uid
-                        : rowName(item) === rowName(row) &&
-                          shareStructure(row, item) === row)
-                  )
-              : undefined
-          }
+          rowIsCurrent={rowsWaiting ? rowIsCurrent : undefined}
           // Embedded, the surrounding flow owns the scroll and there is no
           // height to take; on its own page the table is the page.
           fill={!embedded}
@@ -1172,7 +1217,7 @@ export function ResourceList<
           open={deleteTarget !== null}
           onOpenChange={(open) => {
             if (!open) {
-              setDeleteTarget(null);
+              setDeletion(null);
             }
           }}
           title={t("action", "deleteKindQuestion", {

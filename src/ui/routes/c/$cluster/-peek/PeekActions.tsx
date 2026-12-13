@@ -15,7 +15,10 @@ import {
   ReasonedAction,
 } from "@/components/object/detail-blocks";
 import type { PeekAction, PeekActionId } from "./peek-actions";
-import { useObjectActions } from "../-object/useObjectActions";
+import {
+  useObjectActions,
+  type ObjectActionsOptions,
+} from "../-object/useObjectActions";
 import { useT } from "@/i18n/useT";
 
 /**
@@ -34,6 +37,7 @@ export interface PeekActionsProps {
   target: PeekTarget;
   /** The object the panel's own query fetched; undefined until it lands. */
   detail: unknown;
+  detailRead?: ObjectActionsOptions["detailRead"];
   /** The object is no longer there, so there is nothing to act on. */
   gone?: boolean;
   /** Absent for a kind with no page of its own. */
@@ -45,6 +49,7 @@ export interface PeekActionsProps {
 export function PeekActions({
   target,
   detail,
+  detailRead,
   gone = false,
   onOpenFullPage,
   onClose,
@@ -52,9 +57,10 @@ export function PeekActions({
   const t = useT();
   const { plan, busy, run, dialogs } = useObjectActions({
     kind: builtInKindOf(target),
-    name: target.name,
+    name: gone ? "" : target.name,
     namespace: target.namespace ?? null,
-    detail,
+    detail: gone ? undefined : detail,
+    detailRead,
     onGone: onClose,
   });
 

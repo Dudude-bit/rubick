@@ -53,6 +53,7 @@ let connections: () => {
 vi.mock("@/lib/commands", () => ({
   commands: {
     detectInClusterExtensions: () => detectInClusterExtensions(),
+    forgetDiscovery: async () => undefined,
     listCustomResources: (...args: unknown[]) => listCustomResources(...args),
     applyManifest: (...args: unknown[]) => applyManifest(...args),
     dryRunManifest: (...args: unknown[]) => dryRunManifest(...args),
@@ -222,6 +223,25 @@ describe("applying an edited manifest", () => {
     // It tells; it does not block.
     await user.click(await confirming(/Apply anyway/));
     await waitFor(() => expect(applyManifest).toHaveBeenCalledTimes(1));
+  });
+
+  /** The cluster can refuse the owner's inventory while still allowing the manifest to be written. */
+  it("retries an unread delivery owner from the Apply dialog without submitting", async () => {
+    listCustomResources.mockRejectedValueOnce(
+      new Error("owner inventory unavailable")
+    );
+    const user = await openWith(LABELLED);
+    await user.click(screen.getByRole("button", { name: /^Apply$/ }));
+    expect(
+      await screen.findByText(/owner inventory unavailable/)
+    ).toBeVisible();
+    await user.click(
+      screen.getByRole("button", { name: "Try the read again" })
+    );
+    expect(await screen.findAllByText(/Argo CD will undo this/)).toHaveLength(
+      2
+    );
+    expect(applyManifest).not.toHaveBeenCalled();
   });
 
   it("calls a stale label stale instead of promising a revert", async () => {

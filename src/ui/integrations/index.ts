@@ -546,13 +546,22 @@ function answeredAt(vendor: Vendor, key: CapabilityKey): AppLink | null {
 export function useCapabilities<K extends CapabilityKey>(
   key: K
 ): Array<Capabilities[K]> {
+  return useCapabilityProviders(key).map(({ capability }) => capability);
+}
+
+/** The registry id stays with a cached answer when other providers come and go. */
+export function useCapabilityProviders<K extends CapabilityKey>(
+  key: K
+): Array<{ id: string; capability: Capabilities[K] }> {
   const { data } = useDetected();
   const installed = new Set(
     (data ?? []).filter((entry) => entry.installed).map((entry) => entry.id)
   );
   return VENDORS.flatMap((vendor) => {
     const found = installed.has(vendor.id) ? vendor.provides?.[key] : undefined;
-    return found ? [found as Capabilities[K]] : [];
+    return found
+      ? [{ id: vendor.id, capability: found as Capabilities[K] }]
+      : [];
   });
 }
 

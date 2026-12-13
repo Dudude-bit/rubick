@@ -534,6 +534,7 @@ export function drainBlockers(read: GovernanceRead, t: T): DrainRefusals {
  * as one long complaint.
  */
 export interface ActionWarning {
+  check?: DeliveryIntercept["check"];
   key: string;
   subject: string;
   /** The clause that has to be read, in six words. */
@@ -691,6 +692,7 @@ export function deliveryWarning(
   return [
     {
       key: "delivery",
+      check: intercept.check,
       subject: intercept.subject,
       lead: intercept.lead,
       description: intercept.description,

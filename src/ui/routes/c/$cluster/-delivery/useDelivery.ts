@@ -22,17 +22,27 @@
  * never see.
  */
 
-import { useT } from "@/i18n/useT";
+import { useT, type T } from "@/i18n/useT";
 import { useMemo } from "react";
-import { useQueries } from "@tanstack/react-query";
+import {
+  hashKey,
+  useQueries,
+  type UseQueryResult,
+} from "@tanstack/react-query";
 
 import {
   deliveryKey,
-  useCapabilities,
+  useCapabilityProviders,
   type Delivery,
   type DeliveryQuery,
 } from "@/integrations";
-import { deliveryIntercept, type DeliveryIntercept } from "@/lib/delivery";
+import {
+  deliveryIntercept,
+  deliveryApplyIntercept,
+  type DeliveryIntercept,
+} from "@/lib/delivery";
+import { queryKeys } from "@/lib/query-keys";
+import { currentConnection } from "@/lib/refusals";
 
 const STALE = 30_000;
 
@@ -45,6 +55,8 @@ export interface Deliveries {
    * mark, and no gap where one would go.
    */
   available: boolean;
+  answers: Array<Array<Delivery | null> | null>;
+  hasClaims: boolean;
   /** Every answer about one object, and an empty list where nothing claims it. */
   of: (object: {
     group: string;
@@ -64,11 +76,39 @@ export interface Deliveries {
 
 const NONE: Delivery[] = [];
 
+const NO_OBJECTS: DeliveryQuery[] = [];
+
+function combine(results: UseQueryResult<Array<Delivery | null>>[]) {
+  return {
+    answers: results.map((result) =>
+      result.error ? null : (result.data ?? null)
+    ),
+    isPending: results.some((result) => result.isPending),
+    error: results.find((result) => result.error)?.error ?? null,
+    retry: () =>
+      Promise.all(
+        results
+          .filter((result) => result.error)
+          .map((result) => result.refetch())
+      ),
+  };
+}
+
 export function useDeliveries(
-  objects: DeliveryQuery[],
+  source: DeliveryQuery[] | (() => DeliveryQuery[]),
   listedAt?: (position: number) => Parameters<Deliveries["of"]>[0]
 ): Deliveries {
-  const providers = useCapabilities("delivery.source");
+  const providers = useCapabilityProviders("delivery.source");
+  const available = providers.length > 0;
+  const objects = useMemo(
+    () =>
+      !available
+        ? NO_OBJECTS
+        : typeof source === "function"
+          ? source()
+          : source,
+    [source, available]
+  );
 
   // The array identity churns on every render of every caller that builds it
   // inline, and a query key that churned with it would refetch for ever.
@@ -82,47 +122,50 @@ export function useDeliveries(
   // "nothing delivers this" and a peek's Scale dialog goes quiet about the
   // Argo CD that will undo the number — while the detail page, one route away,
   // says it. That silence is the exact belief this feature exists to prevent.
-  const { keys, digest } = useMemo(
-    () => ({
-      keys: objects.map((object) => deliveryKey(object)),
-      digest: deliveryDigest(objects),
-    }),
+  const digest = useMemo(
+    () => (objects.length ? deliveryDigest(objects) : ""),
     [objects]
   );
-
-  const results = useQueries({
-    queries: providers.map((ask, index) => ({
-      queryKey: ["delivery", index, keys.length, digest],
-      queryFn: () => ask(objects),
-      enabled: keys.length > 0,
-      staleTime: STALE,
-    })),
+  const { answers, isPending, error, retry } = useQueries({
+    queries: objects.length
+      ? providers.map(({ id, capability }) => ({
+          queryKey: queryKeys.delivery(
+            id,
+            currentConnection(),
+            objects.length,
+            digest
+          ),
+          queryFn: () => capability(objects),
+          staleTime: STALE,
+        }))
+      : [],
+    combine,
   });
-
-  const byKey = new Map<string, Delivery[]>();
-  for (const result of results) {
-    if (!result.data || result.error) continue;
-    result.data.forEach((delivery, position) => {
-      if (!delivery) return;
-      // Two children can ask about one owner with different labels.
-      const key = listedAt ? deliveryKey(listedAt(position)) : keys[position];
-      const list = byKey.get(key);
-      if (list) list.push(delivery);
-      else byKey.set(key, [delivery]);
-    });
-  }
+  const byKey = useMemo(() => {
+    const index = new Map<string, Delivery[]>();
+    for (const answer of answers) {
+      answer?.forEach((delivery, position) => {
+        if (!delivery) return;
+        // Two children can ask about one owner with different labels.
+        const key = deliveryKey(
+          listedAt ? listedAt(position) : objects[position]
+        );
+        const list = index.get(key);
+        if (list) list.push(delivery);
+        else index.set(key, [delivery]);
+      });
+    }
+    return index;
+  }, [answers, listedAt, objects]);
 
   return {
-    available: providers.length > 0,
+    available,
+    answers,
+    hasClaims: byKey.size > 0,
     of: (object) => byKey.get(deliveryKey(object)) ?? NONE,
-    isPending: keys.length > 0 && results.some((result) => result.isPending),
-    error: results.find((result) => result.error)?.error ?? null,
-    retry: () =>
-      Promise.all(
-        results
-          .filter((result) => result.error)
-          .map((result) => result.refetch())
-      ),
+    isPending,
+    error,
+    retry,
   };
 }
 
@@ -132,9 +175,10 @@ export function useDelivery(object: DeliveryQuery | null): {
   deliveries: Delivery[];
   isPending: boolean;
   error: Error | null;
+  retry: Deliveries["retry"];
 } {
   const objects = useMemo(() => (object ? [object] : []), [object]);
-  const { available, of, isPending, error } = useDeliveries(objects);
+  const { available, of, isPending, error, retry } = useDeliveries(objects);
   const through = object?.through;
   return {
     available,
@@ -145,44 +189,76 @@ export function useDelivery(object: DeliveryQuery | null): {
         : of(object),
     isPending,
     error,
+    retry,
   };
 }
 
-/** What two reads of the same objects have to agree on to share an answer. */
+// Watch updates preserve unchanged objects. Sort and hash their metadata once.
+const claims = new WeakMap<DeliveryQuery, number>();
+
 export function deliveryDigest(objects: DeliveryQuery[]): string {
-  return digestOf([
-    ...objects.map((object) => deliveryKey(object)),
-    ...objects.map(claimOf),
-  ]);
-}
-
-/**
- * The metadata a delivery answer is actually computed from.
- *
- * Every vendor's claim is a label or an annotation, so the whole of both is
- * what changes the answer. Sorted, because a record's key order is the order
- * the API server happened to serialise it in and two orderings of the same
- * labels are the same object.
- */
-function claimOf(object: DeliveryQuery): string {
-  const pairs = (record: Record<string, string> | undefined) =>
-    Object.entries(record ?? {})
-      .map(([key, value]) => `${key}=${value}`)
-      .sort()
-      .join(",");
-  return `${pairs(object.labels)};${pairs(object.annotations)}`;
-}
-
-/** FNV-1a, because the alternative is a twenty-kilobyte query key. */
-function digestOf(parts: string[]): string {
   let hash = 2166136261;
-  for (const part of parts) {
-    for (let index = 0; index < part.length; index += 1) {
-      hash ^= part.charCodeAt(index);
-      hash = Math.imul(hash, 16777619);
+  for (const object of objects) {
+    let claim = claims.get(object);
+    if (claim === undefined) {
+      const text = hashKey([
+        deliveryKey(object),
+        object.labels,
+        object.annotations,
+      ]);
+      claim = 2166136261;
+      for (let i = 0; i < text.length; i++) {
+        claim = Math.imul(claim ^ text.charCodeAt(i), 16777619);
+      }
+      claims.set(object, claim);
     }
+    hash = Math.imul(hash ^ claim, 16777619);
   }
   return (hash >>> 0).toString(36);
+}
+
+const verbs = {
+  Restart: "restart",
+  Scale: "scale",
+  Delete: "delete",
+  Run: "run",
+  Apply: "apply",
+} as const;
+
+export function checkedIntercept(
+  read: ReturnType<typeof useDelivery>,
+  verb: string,
+  t: T
+): DeliveryIntercept | null {
+  const label = Object.hasOwn(verbs, verb)
+    ? t("action", verbs[verb as keyof typeof verbs])
+    : verb;
+  const incomplete = !!read.error || read.isPending;
+  const confirmed =
+    verb === "Apply" && !incomplete
+      ? deliveryApplyIntercept(read.deliveries, t)
+      : deliveryIntercept(read.deliveries, label, t);
+  if (!incomplete) return confirmed;
+
+  const check = { error: read.error, retry: read.retry };
+  const message = confirmed
+    ? t("readings", read.error ? "delOtherChecksFailed" : "delCheckingOthers")
+    : t("readings", read.error ? "delCouldNotCheckWrite" : "delCheckingWrite");
+  return confirmed
+    ? {
+        ...confirmed,
+        description: [confirmed.description, message].join(" "),
+        check,
+      }
+    : {
+        title: t("readings", "delMayUndo"),
+        subject: t("columns", "delivery"),
+        lead: message,
+        description: "",
+        confirmLabel: t("action", "verbAnyway", { verb: label }),
+        where: null,
+        check,
+      };
 }
 
 /**
@@ -193,9 +269,25 @@ function digestOf(parts: string[]): string {
  * object, not about the verb, and the verb only changes the words.
  */
 export function useDeliveryIntercept(
-  object: DeliveryQuery | null
+  object: DeliveryQuery | null,
+  detail?: Pick<UseQueryResult, "isPending" | "error" | "refetch">
 ): (verb: string) => DeliveryIntercept | null {
   const t = useT();
-  const { deliveries } = useDelivery(object);
-  return (verb: string) => deliveryIntercept(deliveries, verb, t);
+  const unread = detail && (detail.isPending || detail.error);
+  const read = useDelivery(unread ? null : object);
+  if (read.available && detail && unread) {
+    return (verb: string) =>
+      checkedIntercept(
+        {
+          available: true,
+          deliveries: NONE,
+          isPending: detail.isPending,
+          error: detail.error,
+          retry: detail.refetch,
+        },
+        verb,
+        t
+      );
+  }
+  return (verb: string) => checkedIntercept(read, verb, t);
 }
