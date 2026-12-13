@@ -404,6 +404,31 @@ describe("the command palette's hits", () => {
     expect(pinned()).not.toHaveTextContent("k3d-dev");
   });
 
+  /** Moving the old summary above a hovered hit made a click open its neighbour. */
+  it("keeps every cluster summary out of the hit list as the pointer crosses groups", async () => {
+    useClusterStore.setState({ contexts: contexts("k3d-dev", "prod") });
+    search.hits = [
+      hit({ name: "marco-1" }),
+      hit({ context: "prod", name: "marco-2" }),
+    ];
+    await open("!*{Enter}marco");
+    const first = screen.getByRole("option", { name: /marco-1/ });
+    const second = screen.getByRole("option", { name: /marco-2/ });
+    fireEvent.pointerMove(first, { clientX: 48, clientY: 26 });
+    fireEvent.pointerMove(second, { clientX: 49, clientY: 80 });
+    expect(second).toHaveAttribute("aria-selected", "true");
+    expect(document.querySelector("[data-pinned]")).toHaveTextContent("prod");
+    const summaries = screen.getAllByText(/^Names searched in/);
+    expect(summaries).toHaveLength(2);
+    for (const summary of summaries) {
+      expect(screen.getByRole("listbox")).not.toContainElement(summary);
+    }
+    fireEvent.click(second, { metaKey: true });
+    expect(useScopeTabStore.getState().tabs.at(-1)?.href).toBe(
+      "/c/prod/pods/k8s-gui-test/marco-2"
+    );
+  });
+
   const recent = (name: string): RecentItem => ({
     name,
     kind: "Pod",
@@ -1113,6 +1138,70 @@ describe("the command palette's hits", () => {
     expect(
       screen.getByRole("combobox").getAttribute("aria-activedescendant")
     ).toContain("marco-b");
+  });
+
+  /** Cancelling a kept Enter used to pull the next hit under the pointer. */
+  it("shows the pending Enter outside the list and cancels it on a deliberate hover", async () => {
+    await queueSearch();
+    search.hits = [hit({ name: "marco-a" }), hit({ name: "marco-b" })];
+    refreshResults(false);
+    const message = screen.getByText(/Enter is kept/);
+    expect(screen.getByRole("listbox")).not.toContainElement(message);
+    const [first, second] = screen.getAllByRole("option");
+    fireEvent.pointerMove(first, { clientX: 54, clientY: 41 });
+    fireEvent.pointerMove(second, { clientX: 54, clientY: 68 });
+    expect(message).not.toBeInTheDocument();
+    refreshResults();
+    expect(useScopeTabStore.getState().tabs).toHaveLength(1);
+    expect(second).toHaveAttribute("aria-selected", "true");
+  });
+
+  /** A final exact match can arrive between pointing at a prefix and pressing the mouse. */
+  it("holds hits in place until the pointer leaves and still opens the pointed prefix", async () => {
+    search.searching = true;
+    search.status = "searching";
+    search.hits = [hit({ name: "marco-a" }), hit({ name: "marco-b" })];
+    await open("marco");
+    const [first, second] = screen.getAllByRole("option");
+    fireEvent.pointerMove(first, { clientX: 54, clientY: 41 });
+    fireEvent.pointerMove(second, { clientX: 54, clientY: 68 });
+    search.hits = [hit({ name: "marco" }), ...search.hits];
+    refreshResults();
+    expect(screen.getAllByRole("option")[1]).toBe(second);
+    fireEvent.keyDown(screen.getByRole("combobox"), {
+      key: "Meta",
+      metaKey: true,
+    });
+    expect(screen.getByText(/shown when the pointer leaves/)).toBeVisible();
+    expect(screen.getAllByRole("option")[1]).toBe(second);
+    fireEvent.click(second, { metaKey: true });
+    expect(useScopeTabStore.getState().tabs.at(-1)?.href).toMatch(/marco-b$/);
+    fireEvent.pointerMove(screen.getByRole("combobox"));
+    expect(screen.getAllByRole("option")[0].id).toMatch(/\/marco$/);
+    expect(screen.queryByText(/shown when the pointer leaves/)).toBeNull();
+  });
+
+  /** A name in a held answer may already belong to a different object. */
+  it("does not offer a held hit after its UID changes", async () => {
+    search.hits = [hit({ name: "marco", uid: "first" })];
+    await open("marco");
+    const match = () => screen.getByRole("option", { name: /marco/ });
+    fireEvent.pointerMove(match(), { clientX: 54, clientY: 41 });
+    search.hits = [hit({ name: "marco", uid: "next" })];
+    refreshResults();
+    fireEvent.keyDown(screen.getByRole("combobox"), {
+      key: "Control",
+      ctrlKey: true,
+    });
+    const row = match();
+    expect(row).toHaveAttribute("aria-disabled", "true");
+    expect(row.querySelector("a")).toBeNull();
+    fireEvent.click(row, { metaKey: true });
+    expect(useScopeTabStore.getState().tabs).toHaveLength(1);
+    fireEvent.pointerMove(screen.getByRole("combobox"));
+    expect(match()).not.toHaveAttribute("aria-disabled");
+    fireEvent.click(match(), { metaKey: true });
+    expect(useScopeTabStore.getState().tabs.at(-1)?.href).toMatch(/\/marco$/);
   });
 
   /** A zero at a page cap says nothing about the next page. */

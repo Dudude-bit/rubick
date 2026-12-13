@@ -73,6 +73,8 @@ import { hrefOf, type AppLink } from "@/lib/links";
 import { cn } from "@/lib/utils";
 import { useClusterIdentityStore } from "@/stores/clusterIdentityStore";
 import { useNamespaceScope } from "@/hooks/useNamespaceScope";
+import { releasePointerHold, usePointerOnTable } from "@/lib/pointer-hold";
+import { useHeldAnswer } from "../-list/held-rows";
 import { isComposing, navigationKey } from "@/lib/keyboard";
 import { useClusterStore } from "@/stores/clusterStore";
 import { useScopeTabStore } from "@/stores/scopeTabStore";
@@ -294,7 +296,7 @@ function PaletteSession() {
     );
   }, [clusters, scopeContexts]);
 
-  const hitsByContext = useMemo(() => {
+  const liveHits = useMemo(() => {
     const grouped = new Map<string, Map<string, SearchHit>>();
     // The unscoped search asks the cluster for one namespace or for all of
     // them, so a window narrowed to several has to keep what it wants here —
@@ -308,6 +310,35 @@ function PaletteSession() {
     return grouped;
   }, [hits, wholeCluster, namespaceScope]);
 
+  const pointed = usePointerOnTable(listId);
+  const { shown: hitsByContext } = useHeldAnswer(
+    liveHits,
+    pointed &&
+      !!searchKey &&
+      !actionsOf &&
+      !queuedEnter &&
+      !interruption &&
+      !error &&
+      text === deferredText &&
+      liveHits.size > 0,
+    searchKey
+  );
+  // A late exact match must not move the click to another hit. A held name
+  // that the live answer dropped or replaced cannot open its successor.
+  const { waiting, withdrawn } = useMemo(() => {
+    const withdrawn = new Set<SearchHit>();
+    let changed = hitsByContext.size !== liveHits.size;
+    if (hitsByContext !== liveHits) {
+      for (const [context, shown] of hitsByContext) {
+        const current = liveHits.get(context);
+        if (current?.size !== shown.size) changed = true;
+        for (const [key, hit] of shown) {
+          if (current?.get(key)?.uid !== hit.uid) withdrawn.add(hit);
+        }
+      }
+    }
+    return { waiting: changed || withdrawn.size > 0, withdrawn };
+  }, [hitsByContext, liveHits]);
   const answered = shownClusters.filter(hasAnswered).length;
   const unreadGroups = knownCatalog?.unread.length;
 
@@ -385,7 +416,15 @@ function PaletteSession() {
   );
   const entries = actionEntries ?? searchEntries;
 
-  const selectable = useMemo(() => entries.filter(isSelectable), [entries]);
+  const selectable = useMemo(
+    () =>
+      entries.filter(
+        (entry) =>
+          isSelectable(entry) &&
+          (entry.kind !== "hit" || !withdrawn.has(entry.hit))
+      ),
+    [entries, withdrawn]
+  );
   // Selection follows the row, not its position: groups arrive as each
   // cluster answers, and an index would slide the highlight onto whatever
   // the slowest cluster pushed into that slot.
@@ -699,6 +738,7 @@ function PaletteSession() {
 
   const move = useCallback(
     (delta: number) => {
+      releasePointerHold(listId);
       setQueuedEnter(null);
       if (selectable.length === 0) return;
       const at = selectable.findIndex((entry) => entry.id === activeId);
@@ -708,7 +748,7 @@ function PaletteSession() {
       );
       setSelectedId(selectable[next].id);
     },
-    [activeId, selectable]
+    [activeId, listId, selectable]
   );
 
   const handleKeyDown = useCallback(
@@ -937,11 +977,11 @@ function PaletteSession() {
   // the focus, so the browser will not do it. Optional call because jsdom
   // does not implement it.
   useEffect(() => {
-    if (activeId === null) return;
+    if (activeId === null || pointed) return;
     document
       .getElementById(`${listId}-${activeId}`)
       ?.scrollIntoView?.({ block: "nearest" });
-  }, [activeId, listId]);
+  }, [activeId, listId, pointed]);
 
   // ----- the surface -----
 
@@ -962,12 +1002,19 @@ function PaletteSession() {
         : activeEntry?.kind === "more"
           ? activeEntry.context
           : undefined;
-  const pinnedCoverage = entries.find(
+  // Swapping an inline summary for a pinned one moves the next cluster's
+  // hits under the pointer. Give all summaries their own scroll port.
+  const coverage = entries.filter((entry) => entry.kind === "coverage");
+  const pinnedId = coverage.find(
     (entry) =>
-      entry.kind === "coverage" &&
-      (selectedContext === undefined ||
-        entry.cluster.context === selectedContext)
-  );
+      selectedContext === undefined || entry.cluster.context === selectedContext
+  )?.id;
+  useEffect(() => {
+    if (pinnedId === undefined) return;
+    document
+      .getElementById(`${listId}-${pinnedId}`)
+      ?.scrollIntoView?.({ block: "nearest" });
+  }, [listId, pinnedId]);
 
   return (
     <>
@@ -1036,6 +1083,7 @@ function PaletteSession() {
               }
               value={actionsOf ? actionText : text}
               onChange={(event) => {
+                releasePointerHold(listId);
                 setEnterTried(false);
                 setQueuedEnter(null);
                 setSelectedId(null);
@@ -1080,30 +1128,27 @@ function PaletteSession() {
               />
             </div>
           ) : (
-            <div className="flex min-h-0 max-h-[380px] flex-col">
+            <div className="flex min-h-0 flex-col">
               <div
                 id={listId}
+                data-pointer-hold={listId}
                 role="listbox"
                 aria-label={t("action", "results")}
-                className="min-h-0 overflow-y-auto p-1 scrollbar-lane"
+                className="max-h-[min(380px,44vh)] flex-none overflow-y-auto p-1 scrollbar-lane"
               >
-                {enterQueued &&
-                  isSearching &&
-                  entries.some((entry) => entry.kind === "hit") && (
-                    <p
-                      role="status"
-                      className="px-2 py-1.5 text-xs text-fg-mut"
-                    >
-                      {t(
-                        "empty",
-                        queuedEnter?.fallbackId
-                          ? "opensWhenReady"
-                          : "opensWhenRead"
-                      )}
-                    </p>
-                  )}
                 {entries.map((entry) =>
-                  entry === pinnedCoverage ? null : (
+                  entry.kind === "coverage" ? null : entry.kind === "hit" &&
+                    withdrawn.has(entry.hit) ? (
+                    <div
+                      key={entry.id}
+                      role="option"
+                      aria-disabled
+                      aria-selected={false}
+                      className="truncate px-2 py-[5px] font-mono text-xs text-fg-fnt line-through"
+                    >
+                      {entry.hit.name}
+                    </div>
+                  ) : (
                     <EntryRow
                       key={entry.id}
                       domId={`${listId}-${entry.id}`}
@@ -1140,12 +1185,44 @@ function PaletteSession() {
                   )
                 )}
               </div>
-              {pinnedCoverage?.kind === "coverage" && (
-                <div
-                  data-pinned
-                  className="sticky bottom-0 max-h-[24vh] flex-none overflow-y-auto border-t border-hair bg-raise p-1 scrollbar-lane"
+              {enterQueued &&
+              isSearching &&
+              entries.some((entry) => entry.kind === "hit") ? (
+                <p
+                  role="status"
+                  className="flex-none px-3 py-1.5 text-xs text-fg-mut"
                 >
-                  <Coverage entry={pinnedCoverage} />
+                  {t(
+                    "empty",
+                    queuedEnter?.fallbackId ? "opensWhenReady" : "opensWhenRead"
+                  )}
+                </p>
+              ) : (
+                waiting && (
+                  <p
+                    role="status"
+                    className="flex-none px-3 py-1.5 text-caption text-fg-mut"
+                  >
+                    {t("cluster", "attentionWaiting")}
+                  </p>
+                )
+              )}
+              {coverage.length > 0 && (
+                <div className="min-h-0 max-h-[24vh] overflow-y-auto border-t border-hair bg-raise p-1 scrollbar-lane">
+                  {coverage.map((entry) => (
+                    <div
+                      key={entry.id}
+                      id={`${listId}-${entry.id}`}
+                      data-pinned={entry.id === pinnedId || undefined}
+                      className={cn(
+                        coverage.length === 1
+                          ? "sticky bottom-0"
+                          : entry.id === pinnedId && "rounded-[5px] bg-sel"
+                      )}
+                    >
+                      <Coverage entry={entry} />
+                    </div>
+                  ))}
                 </div>
               )}
             </div>
@@ -1299,7 +1376,7 @@ function EntryRow({
   onPick,
 }: {
   domId: string;
-  entry: Entry;
+  entry: Exclude<Entry, { kind: "coverage" }>;
   selected: boolean;
   /** Tab opens this row's actions. */
   actionable: boolean;
@@ -1343,8 +1420,6 @@ function EntryRow({
       </p>
     );
   }
-
-  if (entry.kind === "coverage") return <Coverage entry={entry} />;
 
   if (entry.kind === "target") {
     return (
@@ -1487,7 +1562,7 @@ function EntryRow({
             </span>
           )}
           <span className="ml-auto flex flex-none items-center gap-1.5 text-caption text-fg-fnt">
-            {actionable && <Kbd shortcut="tab" />}
+            {actionable && <Kbd shortcut="tab" className="leading-none" />}
             {entry.hit.kind}
           </span>
         </Row>
