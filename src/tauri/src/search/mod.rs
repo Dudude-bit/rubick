@@ -1259,7 +1259,7 @@ mod tests {
         })
         .await;
         let file = tempfile::NamedTempFile::new().unwrap();
-        std::fs::write(file.path(), serde_yaml::to_string(&config).unwrap()).unwrap();
+        serde_yaml::to_writer(file.as_file(), &config).unwrap();
         state
             .client_manager
             .load_kubeconfig_from_path(file.path().into())
