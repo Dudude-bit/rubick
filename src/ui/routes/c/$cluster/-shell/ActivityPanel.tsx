@@ -51,7 +51,10 @@ export function ActivityPanel() {
   const tab = useActivityPanelStore((state) => state.tab);
   const setOpen = useActivityPanelStore((state) => state.setOpen);
   const setTab = useActivityPanelStore((state) => state.openOn);
-  const unseen = useActivityPanelStore((state) => state.unseen);
+  const currentContext = useClusterStore((state) => state.currentContext);
+  const unseen = useActivityPanelStore((state) =>
+    state.unseenContext === currentContext ? state.unseen : null
+  );
 
   // IMPORTANT: every Zustand selector here returns a *raw* slice
   // (`state.sessions`, `state.jobs`) so its result is reference-stable
@@ -63,7 +66,6 @@ export function ActivityPanel() {
   // loop with React error #185 ("Maximum update depth exceeded").
   const portForwardSessions = usePortForwardStore((state) => state.sessions);
   const terminalSessions = useTerminalSessionStore(heardSessions);
-  const currentContext = useClusterStore((state) => state.currentContext);
   const watches = useWatchesFor(currentContext);
   const writeRecords = useWriteLog((state) => state.records);
 

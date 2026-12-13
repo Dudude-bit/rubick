@@ -2,6 +2,7 @@
  * Utility functions for handling errors with structured normalization
  */
 
+import { withoutCredentials } from "@/lib/redact";
 import { logError } from "@/lib/logger";
 
 /**
@@ -314,5 +315,7 @@ function saidOf(error: unknown): string | null {
  * ("Kubernetes API error: …", "Log streaming error: Failed to get logs: …").
  */
 export function errorToShow(error: unknown): string {
-  return saidOf(error) ?? verbatim(normalizeTauriError(error));
+  return withoutCredentials(
+    saidOf(error) ?? verbatim(normalizeTauriError(error))
+  );
 }

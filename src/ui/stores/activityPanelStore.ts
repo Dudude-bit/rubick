@@ -22,7 +22,8 @@ interface ActivityPanelState {
   tab: ActivityTab;
   /** The tab with the newest entry nobody has opened yet. */
   unseen: ActivityTab | null;
-  markUnseen: (tab: ActivityTab) => void;
+  unseenContext: string | null;
+  markUnseen: (tab: ActivityTab, context: string | null) => void;
   setOpen: (open: boolean) => void;
   /** Open the panel with a tab already chosen. */
   openOn: (tab: ActivityTab) => void;
@@ -32,8 +33,11 @@ export const useActivityPanelStore = create<ActivityPanelState>((set) => ({
   open: false,
   tab: "ports",
   unseen: null,
-  markUnseen: (unseen) =>
-    set((state) => (state.open && state.tab === unseen ? state : { unseen })),
+  unseenContext: null,
+  markUnseen: (unseen, unseenContext) =>
+    set((state) =>
+      state.open && state.tab === unseen ? state : { unseen, unseenContext }
+    ),
   setOpen: (open) => set({ open }),
   openOn: (tab) =>
     set((state) => ({

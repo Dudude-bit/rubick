@@ -2,6 +2,9 @@ import { create } from "zustand";
 
 import { errorToShow, isRefusal, isUnanswered } from "@/lib/error-utils";
 import { shownPath } from "@/lib/hide-paths";
+import { withoutCredentials } from "@/lib/redact";
+import { failureOrigin } from "@/lib/command-origin";
+import { keptByName } from "@/lib/kept-by-name";
 import { useActivityPanelStore } from "@/stores/activityPanelStore";
 import { useClusterStore } from "@/stores/clusterStore";
 
@@ -34,6 +37,12 @@ export const useWriteLog = create<WriteLogState>((set) => ({
     })),
 }));
 
+keptByName(() => {
+  useWriteLog.setState({ records: [] });
+  if (useActivityPanelStore.getState().unseen === "writes")
+    useActivityPanelStore.setState({ unseen: null, unseenContext: null });
+});
+
 /**
  * A write that did not go through, kept after its toast is gone. The same
  * error reaches the toast and the dialog that asked for the write, and is
@@ -44,11 +53,13 @@ export function recordWriteFailure(title: string, error: unknown) {
     if (recorded.has(error)) return;
     recorded.add(error);
   }
+  const origin = failureOrigin(error);
+  if (!origin) return;
   const record: WriteRecord = {
     id: next++,
     at: Date.now(),
-    context: useClusterStore.getState().currentContext,
-    title: title.replace(/\s*[?\uFF1F]\s*$/, ""),
+    context: origin.context,
+    title: shownPath(withoutCredentials(title)).replace(/\s*[?\uFF1F]\s*$/, ""),
     said: shownPath(errorToShow(error)),
     outcome: isUnanswered(error)
       ? "unanswered"
@@ -59,5 +70,6 @@ export function recordWriteFailure(title: string, error: unknown) {
   useWriteLog.setState((state) => ({
     records: [record, ...state.records].slice(0, KEPT),
   }));
-  useActivityPanelStore.getState().markUnseen("writes");
+  if (record.context === useClusterStore.getState().currentContext)
+    useActivityPanelStore.getState().markUnseen("writes", record.context);
 }

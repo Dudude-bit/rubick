@@ -1,6 +1,7 @@
 import { CircleX, Hourglass, History, Lock } from "lucide-react";
 
 import { useNow } from "@/hooks/useNow";
+import { useShownPath } from "@/lib/hide-paths";
 import { useT } from "@/i18n/useT";
 import { cn, formatSince } from "@/lib/utils";
 import { useClusterStore } from "@/stores/clusterStore";
@@ -52,11 +53,13 @@ export function WritesTab() {
 
 function Row({ record, now }: { record: WriteRecord; now: number }) {
   const t = useT();
+  const show = useShownPath();
+  const said = show(record.said);
   const { icon: Icon, tone } = OUTCOME[record.outcome];
   const words =
     record.outcome === "unanswered"
-      ? t("action", "writeUnansweredDetail", { said: record.said })
-      : `${t("action", record.outcome === "refused" ? "writeRefusedLead" : "writeFailedLead")} ${record.said}`;
+      ? t("action", "writeUnansweredDetail", { said })
+      : `${t("action", record.outcome === "refused" ? "writeRefusedLead" : "writeFailedLead")} ${said}`;
   return (
     <div
       className={cn(ACTIVITY_ROW, "items-start")}
@@ -67,7 +70,7 @@ function Row({ record, now }: { record: WriteRecord; now: number }) {
         className={cn("mt-0.5 h-3.5 w-3.5 flex-none", tone)}
       />
       <span className="min-w-0 flex-1">
-        <span className="block break-words">{record.title}</span>
+        <span className="block break-words">{show(record.title)}</span>
         <span className="block select-text break-words font-mono text-caption text-fg-mut">
           {words}
         </span>

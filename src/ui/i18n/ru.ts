@@ -1427,6 +1427,7 @@ export const ru: Catalogue = {
     writeRefusedLead: "Кластер отказал:",
     writeFailedLead: "Не получилось:",
     writeUnanswered: "Кластер не ответил",
+    previousClusterWrite: "Прежний кластер · {title}",
     writeUnansweredDetail:
       "Ответ не пришёл ({said}). Возможно, кластер всё равно это выполнил: проверьте, прежде чем повторять.",
     custom: "Указать вручную",

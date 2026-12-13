@@ -21,7 +21,11 @@ import type { ContextInfo } from "@/generated/types";
 import { errorToShow } from "@/lib/error-utils";
 import { commands } from "@/lib/commands";
 import { credentialsRestored } from "@/lib/credentials";
-import { namesRebound } from "@/lib/kept-by-name";
+import { keptByName, namesRebound } from "@/lib/kept-by-name";
+import {
+  followCommandContext,
+  forgetCommandOrigins,
+} from "@/lib/command-origin";
 import {
   entriesOf,
   entryOf,
@@ -658,6 +662,8 @@ export const useClusterStore = create<ClusterState>((set, get) => ({
 }));
 
 followConnections(() => useClusterStore.getState().connectionAttemptId);
+followCommandContext(() => useClusterStore.getState().currentContext);
+keptByName(forgetCommandOrigins);
 
 // Quitting is the last moment the cluster on screen was in use.
 if (typeof window !== "undefined")

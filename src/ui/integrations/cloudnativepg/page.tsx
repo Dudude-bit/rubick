@@ -439,7 +439,12 @@ function ClusterRow({
         action: t("operators", action.label),
         cluster: cluster.name,
       });
-      if (!toastedUnanswered(error, title)) {
+      if (
+        !toastedUnanswered(
+          error,
+          `${t("operators", action.label)} · ${cluster.name}`
+        )
+      ) {
         recordWriteFailure(title, error);
         toast({
           title,

@@ -14,6 +14,18 @@ afterEach(() => {
 });
 
 describe("the Activity trigger", () => {
+  /** A refusal on another cluster is not an invitation to open an empty Writes tab. */
+  it("opens the current cluster's panel without another cluster's unseen marker", async () => {
+    useClusterStore.setState({ currentContext: "dev" });
+    recordWriteFailure("Restart pod x?", new Error("boom"));
+    useClusterStore.setState({ currentContext: "prod" });
+    await renderWithProviders(<ActivityPanel />);
+    await userEvent.click(screen.getByRole("button", { name: /activity/i }));
+    expect(
+      await screen.findByRole("tab", { name: /Port/, selected: true })
+    ).toBeInTheDocument();
+  });
+
   /**
    * The panel opened on Ports right after a failed write, one tab away from
    * the entry the reader came for. Fails if the trigger opens on any tab but

@@ -1,5 +1,6 @@
 import * as generatedCommands from "@/generated/commands";
 import { isRefusal, normalizeTauriError } from "@/lib/error-utils";
+import { commandOrigin, fromCommand } from "@/lib/command-origin";
 import { logInfo } from "@/lib/logger";
 import { measured, perf } from "@/lib/perf";
 import {
@@ -75,6 +76,7 @@ export function wrapCommand<T extends AsyncFn>(fn: T, commandName?: string): T {
 function wrapErrors<T extends AsyncFn>(fn: T, commandName?: string): T {
   return (async (...args: Parameters<T>) => {
     const connection = currentConnection();
+    const sent = commandOrigin();
     try {
       return await fn(...args);
     } catch (error) {
@@ -89,9 +91,12 @@ function wrapErrors<T extends AsyncFn>(fn: T, commandName?: string): T {
         credentialsExpired(expiryReason(message), connection);
       }
       // `cause` carries the backend's `{ code, message }`; `errorCode` reads it.
-      throw new Error(`Tauri command '${name}' failed: ${message}`, {
-        cause: error,
-      });
+      throw fromCommand(
+        new Error(`Tauri command '${name}' failed: ${message}`, {
+          cause: error,
+        }),
+        sent
+      );
     }
   }) as T;
 }

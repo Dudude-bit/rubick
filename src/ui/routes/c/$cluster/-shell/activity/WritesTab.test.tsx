@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 import { renderWithProviders } from "@/test/render";
 import { toastWriteError } from "@/lib/toast-error";
 import { useClusterStore } from "@/stores/clusterStore";
+import { usePrivacyStore } from "@/stores/privacyStore";
 import { useWriteLog } from "@/stores/writeLogStore";
 import { WritesTab } from "./WritesTab";
 
@@ -15,6 +16,33 @@ const failure = (code: string, message: string) =>
 afterEach(() => useWriteLog.setState({ records: [] }));
 
 describe("the Writes tab", () => {
+  /** A presentation screen must stop showing paths as soon as redaction is enabled. */
+  it("redraws both the action and the server reply when paths are hidden", async () => {
+    const before = usePrivacyStore.getState();
+    try {
+      useClusterStore.setState({ currentContext: "gke" });
+      usePrivacyStore.setState({
+        hidePaths: false,
+        identity: {
+          user: "demo",
+          roots: [{ root: "/Users/demo", standIn: "~" }],
+        },
+      });
+      toastWriteError(
+        "Apply /Users/demo/app.yml",
+        failure("KUBE_API_ERROR", "at /Users/demo/cluster")
+      );
+      const { container } = await renderWithProviders(<WritesTab />);
+      expect(container).toHaveTextContent("/Users/demo/app.yml");
+      act(() => usePrivacyStore.setState({ hidePaths: true }));
+      expect(container).toHaveTextContent("~/app.yml");
+      expect(container).toHaveTextContent("~/cluster");
+      expect(container).not.toHaveTextContent("/Users/demo");
+    } finally {
+      act(() => usePrivacyStore.setState(before));
+    }
+  });
+
   /**
    * A refused restart left a toast and nothing else, so a reader who looked
    * away found no trace of it. Fails if a failed write is not kept with the
@@ -47,9 +75,24 @@ describe("the Writes tab", () => {
     );
     const { container } = await renderWithProviders(<WritesTab />);
 
+    expect(screen.queryByText(/Could not scale/)).toBeNull();
+    expect(screen.getByText("The cluster did not answer")).toBeVisible();
     expect(screen.queryByText(/It did not go through/)).toBeNull();
     expect(container.querySelector("[data-outcome=unanswered]")).not.toBeNull();
     expect(container.querySelector(".lucide-hourglass")).not.toBeNull();
+  });
+
+  /** A neutral action title tells the reader what to check without claiming failure. */
+  it("names the action that might have landed", async () => {
+    useClusterStore.setState({ currentContext: "dev" });
+    toastWriteError(
+      "Could not scale api",
+      failure("NO_ANSWER", "timeout"),
+      "Scale · Deployment · shop/api"
+    );
+    await renderWithProviders(<WritesTab />);
+    expect(screen.getByText("Scale · Deployment · shop/api")).toBeVisible();
+    expect(screen.queryByText(/Could not scale/)).toBeNull();
   });
 
   /** Fails if the same error reaching the toast and the dialog is listed twice. */

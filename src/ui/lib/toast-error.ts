@@ -1,3 +1,5 @@
+import { commandOrigin, failureOrigin } from "@/lib/command-origin";
+import { withoutCredentials } from "@/lib/redact";
 import { toast } from "@/components/ui/use-toast";
 import { translate } from "@/i18n";
 import { errorToShow, isUnanswered } from "@/lib/error-utils";
@@ -5,6 +7,18 @@ import { shownPath } from "@/lib/hide-paths";
 import { writeToastsHeld } from "@/lib/write-hold";
 import { currentLocale } from "@/stores/localeStore";
 import { recordWriteFailure } from "@/stores/writeLogStore";
+
+function writeTitle(title: string, error: unknown) {
+  const origin = failureOrigin(error);
+  const label = shownPath(withoutCredentials(title));
+  if (!origin)
+    return translate(currentLocale(), "action", "previousClusterWrite", {
+      title: label,
+    });
+  return origin.context && origin.context !== commandOrigin().context
+    ? `${shownPath(origin.context)} · ${label}`
+    : label;
+}
 
 /** A failure on screen: our title, then the server's words without our framing. */
 export function toastError(title: string, error: unknown) {
@@ -20,16 +34,16 @@ export function toastError(title: string, error: unknown) {
  * answered. Not a failure, so not drawn as one, and `true` so the caller
  * does not go on to call it one.
  */
-export function toastedUnanswered(error: unknown, title?: string): boolean {
+export function toastedUnanswered(error: unknown, action?: string): boolean {
   if (!isUnanswered(error)) return false;
   const locale = currentLocale();
   recordWriteFailure(
-    title ?? translate(locale, "action", "writeUnanswered"),
+    action ?? translate(locale, "action", "writeUnanswered"),
     error
   );
   if (writeToastsHeld()) return true;
   toast({
-    title: translate(locale, "action", "writeUnanswered"),
+    title: writeTitle(translate(locale, "action", "writeUnanswered"), error),
     description: translate(locale, "action", "writeUnansweredDetail", {
       said: shownPath(errorToShow(error)),
     }),
@@ -38,8 +52,12 @@ export function toastedUnanswered(error: unknown, title?: string): boolean {
 }
 
 /** A write's failure on screen, or that nobody answered it. */
-export function toastWriteError(title: string, error: unknown) {
-  if (toastedUnanswered(error, title)) return;
+export function toastWriteError(
+  title: string,
+  error: unknown,
+  action?: string
+) {
+  if (toastedUnanswered(error, action)) return;
   recordWriteFailure(title, error);
-  toastError(title, error);
+  toastError(writeTitle(title, error), error);
 }
