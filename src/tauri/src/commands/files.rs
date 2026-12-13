@@ -205,6 +205,7 @@ async fn run_listing(
 
 /// False if the listing already ended, possibly before the window could hear it.
 #[tauri::command]
+#[must_use]
 pub fn files_subscribed(stream_id: String, state: State<'_, AppState>) -> bool {
     state.file_listings.subscribed(&stream_id)
 }
