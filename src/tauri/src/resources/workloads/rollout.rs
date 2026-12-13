@@ -1448,7 +1448,7 @@ mod tests {
         assert_eq!(deployment_rollout(&app), Rollout::Idle);
     }
 
-    /// The last unready pod still exists while the StatefulSet scales to zero.
+    /// The last unready pod still exists while the `StatefulSet` scales to zero.
     #[test]
     fn a_statefulset_scaling_to_zero_waits_for_its_unready_pods() {
         let mut set = statefulset(0, sts_status(0, 0, "db-1", "db-1"), None);

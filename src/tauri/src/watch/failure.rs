@@ -31,7 +31,7 @@ pub(crate) fn answered<K>(event: &Event<K>) -> bool {
     !matches!(event, Event::Init)
 }
 
-/// The reflector does not replace its old collection until InitDone.
+/// The reflector does not replace its old collection until `InitDone`.
 pub(crate) fn complete<K>(event: &Event<K>) -> bool {
     matches!(event, Event::InitDone | Event::Apply(_) | Event::Delete(_))
 }

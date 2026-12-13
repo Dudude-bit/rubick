@@ -719,7 +719,7 @@ impl Timelines {
             inner: Mutex::new(Inner {
                 store,
                 spans,
-                down: Default::default(),
+                down: std::collections::BTreeMap::new(),
                 pending: disk::Pending::default(),
                 keeping,
                 unreadable: loaded.unreadable,
