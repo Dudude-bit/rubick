@@ -203,6 +203,32 @@ describe("UsageBlock when metrics-server is missing", () => {
 });
 
 describe("UsageBlock on a pod that has ended", () => {
+  /** The pod itself says it finished. Losing metrics-server must not turn this into a missing reading. */
+  it("keeps the idle reason and the absence of a live line without metrics-server", async () => {
+    await wrap(
+      <UsageBlock
+        kind="Pod"
+        uid="uid-ended-no-metrics"
+        cpu={null}
+        memory={null}
+        cpuLimit={200}
+        memoryLimit={null}
+        sampledAt={null}
+        live={false}
+        scope="nothing running"
+        idleNote="This pod has finished."
+        status={{ status: "notInstalled", message: null }}
+      />
+    );
+    expect(screen.getByText("This pod has finished.")).toBeVisible();
+    expect(screen.getByTestId("section-count")).toHaveTextContent(
+      "nothing running"
+    );
+    expect(
+      screen.queryByText(/this is the window|no current sample|not reporting/i)
+    ).toBeNull();
+  });
+
   /**
    * An ended pod with no Prometheus read "Reading what  kept from while it
    * was running." with the vendor missing, at a different indent from the
@@ -623,6 +649,50 @@ describe("UsageBlock and a history supplier", () => {
     expect(
       screen.getByText(/30s buckets, max over a 15s resolution/)
     ).toBeInTheDocument();
+  });
+
+  /** Clearing a range disabled the next query with the previous range still held, dimming the live chart forever. */
+  it("dims the old range only while switching, never after returning to live", async () => {
+    getPrometheusConnection.mockResolvedValue(CONNECTED);
+    await wrap(<UsageBlock {...live} uid="uid-range-clear" />);
+    const hour = await screen.findByRole("button", { name: "1h" });
+    await waitFor(() => expect(hour).toBeEnabled());
+    await userEvent.click(hour);
+    await screen.findByText(/from prometheus\.monitoring:9090/);
+    prometheusQueryRange.mockReturnValue(new Promise(() => {}));
+    const six = screen.getByRole("button", { name: "6h" });
+    await userEvent.click(six);
+    expect(screen.getByText("CPU").closest(".opacity-60")).not.toBeNull();
+    await userEvent.click(six);
+    expect(six).toHaveAttribute("aria-pressed", "false");
+    expect(screen.queryByText(/from prometheus\.monitoring:9090/)).toBeNull();
+    expect(screen.getByText("CPU").closest(".opacity-60")).toBeNull();
+  });
+
+  /** With no live sampler, the fallback window the message once promised does not exist. */
+  it("names a failed history supplier without claiming local history when metrics are unavailable", async () => {
+    getPrometheusConnection.mockResolvedValue(CONNECTED);
+    probePrometheus.mockResolvedValue({
+      ok: false,
+      at: 1_700_000_000_000,
+      latencyMs: 12,
+      noAddress: false,
+      reason: "no route to host",
+    });
+    await wrap(
+      <UsageBlock
+        {...live}
+        uid="uid-both-unavailable"
+        cpu={null}
+        memory={null}
+        sampledAt={null}
+        status={{ status: "forbidden", message: null }}
+      />
+    );
+    const notice = await screen.findByText(/no route to host/);
+    expect(notice).toHaveTextContent("Could not read history from Prometheus");
+    expect(notice).not.toHaveTextContent(/window the app watched/);
+    expect(screen.getByRole("button", { name: "Ask again" })).toBeEnabled();
   });
 
   /**

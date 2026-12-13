@@ -6,7 +6,6 @@ import {
   parseCPU,
   parseMemory,
   formatCPU,
-  formatCores,
   formatBytes,
 } from "./k8s-quantity";
 
@@ -126,14 +125,12 @@ describe("formatCPU", () => {
     expect(formatCPU(1000)).toBe("1000m");
     expect(formatCPU(2500)).toBe("2500m");
   });
-});
 
-describe("formatCores", () => {
-  /** A row that mixes 465m with 1,2 reads in cores; fails if the millicore is lost or a zero trails. */
-  it("keeps the millicore and drops trailing zeros, in the reader's decimal mark", () => {
-    expect(formatCores(465, "en")).toBe("0.465");
-    expect(formatCores(1200, "ru")).toBe("1,2");
-    expect(formatCores(1000, "ru")).toBe("1");
+  /** A mixed row must keep the exact millicore and never lose the unit to a bare decimal. */
+  it("keeps whole and fractional cores in the same unit", () => {
+    expect(formatCPU(465)).toBe("465m");
+    expect(formatCPU(1200)).toBe("1200m");
+    expect(formatCPU(1000)).toBe("1000m");
   });
 });
 

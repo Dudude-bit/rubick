@@ -103,6 +103,19 @@ export function NodeUtilisation({
   const fromPods =
     query.data?.basis === "pods" && Object.keys(query.data.nodes).length > 0;
 
+  const historyError =
+    power.state === "unreachable"
+      ? t("empty", "vendorHistoryNotRead", {
+          vendor: power.vendor,
+          reason: power.reason,
+        })
+      : ready && query.error
+        ? t("empty", "vendorHistoryNotRead", {
+            vendor: power.vendor,
+            reason: errorToShow(query.error),
+          })
+        : null;
+
   useShareSection("utilisation", () =>
     nodeUtilisationSections(
       {
@@ -117,19 +130,10 @@ export function NodeUtilisation({
           ? nodesReason
             ? t("empty", "nodesDidNotList", { reason: nodesReason })
             : t("action", "reading")
-          : power.state === "unreachable"
-            ? t("empty", "vendorDidNotAnswer", {
-                vendor: power.vendor,
-                reason: power.reason,
-              })
-            : query.error
-              ? t("empty", "vendorDidNotAnswer", {
-                  vendor: power.state === "ready" ? power.vendor : "",
-                  reason: errorToShow(query.error),
-                })
-              : (ready && query.isPending) || power.state === "reading"
-                ? t("share", "stillReading")
-                : null,
+          : (historyError ??
+            ((ready && query.isPending) || power.state === "reading"
+              ? t("share", "stillReading")
+              : null)),
         range,
       },
       t
@@ -155,9 +159,7 @@ export function NodeUtilisation({
   }
 
   if (power.state === "reading") {
-    return (
-      <Reading className="px-1 py-6">{t("action", "reading")}</Reading>
-    );
+    return <Reading className="px-1 py-6">{t("action", "reading")}</Reading>;
   }
 
   if (power.state === "absent") {
@@ -205,21 +207,15 @@ export function NodeUtilisation({
           />
         </span>
       </div>
-      {power.state === "unreachable" && (
+      {historyError && (
         <Alert variant="warn" role="status" className="mb-2">
-          {t("empty", "vendorDidNotAnswer", {
-            vendor: power.vendor,
-            reason: power.reason,
-          })}{" "}
-          <AskAgain power={power} />
-        </Alert>
-      )}
-      {query.error && (
-        <Alert variant="warn" role="status" className="mb-2">
-          {t("empty", "vendorDidNotAnswer", {
-            vendor: power.state === "ready" ? power.vendor : "",
-            reason: errorToShow(query.error),
-          })}
+          {historyError}
+          {power.state === "unreachable" && (
+            <>
+              {" "}
+              <AskAgain power={power} />
+            </>
+          )}
         </Alert>
       )}
       {power.state === "ready" && fromPods && (

@@ -228,41 +228,42 @@ export function UsageBlock({
   // With no metrics-server there is no live line to draw, but a window
   // Prometheus kept is a chart on its own: the block used to refuse to
   // draw anything at all, and the history it could have shown went unseen.
-  const drawable = available || past.window !== null;
+  const drawable = !live || available || past.window !== null;
   const liveLine = live && available;
   const declared = past.window?.declared;
   // Absent flag means answered: a supplier that never had the question
   // cannot be the one that failed to answer it.
   const declaredKnown = past.window?.declaredKnown !== false;
 
-  const caption = !available
-    ? // The block cannot promise a comparison the workload does not
-      // declare — that pairing is what made an empty track read as 0%.
-      t("readings", DECLARED[limitNoun][neither ? "none" : "against"])
-    : past.window !== null
-      ? [
-          scope,
-          t("count", "fromEndpoint", { endpoint: past.endpoint }),
-          sayWords(past.window.resolution, t),
-        ]
-          .filter(Boolean)
-          .join(" · ")
-      : [
-          scope,
-          // Nothing is running, so no window is being watched and there is
-          // no honest span to print: the caption is just the scope, and the
-          // range picker beside it is the whole offer.
-          !live
-            ? null
-            : watched === null
-              ? t("count", "watchingFromNow")
-              : t("count", "watchedSincePageOpen", {
-                  span: watched,
-                  time: formatWhen(samples[0].t, "clock"),
-                }),
-        ]
-          .filter(Boolean)
-          .join(" · ");
+  const caption =
+    live && !available
+      ? // The block cannot promise a comparison the workload does not
+        // declare — that pairing is what made an empty track read as 0%.
+        t("readings", DECLARED[limitNoun][neither ? "none" : "against"])
+      : past.window !== null
+        ? [
+            scope,
+            t("count", "fromEndpoint", { endpoint: past.endpoint }),
+            sayWords(past.window.resolution, t),
+          ]
+            .filter(Boolean)
+            .join(" · ")
+        : [
+            scope,
+            // Nothing is running, so no window is being watched and there is
+            // no honest span to print: the caption is just the scope, and the
+            // range picker beside it is the whole offer.
+            !live
+              ? null
+              : watched === null
+                ? t("count", "watchingFromNow")
+                : t("count", "watchedSincePageOpen", {
+                    span: watched,
+                    time: formatWhen(samples[0].t, "clock"),
+                  }),
+          ]
+            .filter(Boolean)
+            .join(" · ");
 
   const block = (
     <Section>
@@ -343,7 +344,7 @@ export function UsageBlock({
                       }
               }
             />
-            {absence !== null && (
+            {live && absence !== null && (
               <UsageNote>
                 {t("empty", "historyWithoutMetricsServer", {
                   vendor: past.vendor,
@@ -421,7 +422,10 @@ export function UsageBlock({
          *  Prometheus read that failed there is nothing to draw, and this
          *  note is the only place that failure is spoken. Inside, it was
          *  the silent fallback its own doc comment warns about. */}
-        <HistoryNote state={past} available={available} />
+        <HistoryNote
+          state={past}
+          available={liveLine && samples.length > 0 && past.window === null}
+        />
         {past.trafficError != null && (
           <UsageNote tone="warn">
             {t("empty", "trafficNotRead", {
@@ -462,7 +466,7 @@ function HistoryNote({
   if (state.status === "unreachable") {
     return (
       <UsageNote tone="warn">
-        {t("empty", "vendorDidNotAnswer", {
+        {t("empty", available ? "vendorDidNotAnswer" : "vendorHistoryNotRead", {
           vendor: state.vendor,
           reason: state.reason,
         })}
@@ -624,6 +628,7 @@ function useRangedHistory(
       }),
     enabled: enabled && range !== null,
     placeholderData: (previous, previousQuery) =>
+      range !== null &&
       JSON.stringify(previousQuery?.queryKey[1]) === JSON.stringify(scope)
         ? keepPreviousData(previous)
         : undefined,

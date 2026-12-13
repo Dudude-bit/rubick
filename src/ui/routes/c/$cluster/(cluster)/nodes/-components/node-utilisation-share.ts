@@ -62,7 +62,7 @@ export function nodeUtilisationSections(
 ): PlacedSection[] {
   const { trends, notes, fromPods, silent, vendor, capable, unread, range } =
     input;
-  if (!capable)
+  if (!capable && unread === null)
     return [
       {
         id: "utilisation",

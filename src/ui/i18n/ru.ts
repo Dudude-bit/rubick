@@ -44,8 +44,6 @@ export const ru: Catalogue = {
     projectedInto: "проецируется в {path}",
     envReadsKey: "{env} читает ключ {key}",
     keyNotInSubject: "ключа {key} нет в этом {kind}",
-    keysSummaryOptional:
-      "Ссылок на ключи: {n}, отсутствуют: {absent}, все необязательные",
     keyNotInSubjectOptional:
       "ключа {key} нет в этом {kind}; он необязательный, поэтому под запустится и без него",
     noListAccess: "У вас нет прав смотреть этот список",
@@ -8219,6 +8217,7 @@ export const ru: Catalogue = {
     shellEndedBody:
       "Сейчас в {container} ничего не выполняется. Чтобы открыть новую оболочку, щёлкните вкладку «{tab}», кнопку ниже или контейнер выше.",
     pvUnbound: "не привязан: этот том никто не запрашивает",
+    vendorHistoryNotRead: "Не удалось прочитать историю из {vendor}: {reason}",
     vendorDidNotAnswer:
       "{vendor} не ответил: {reason}. Это окно приложение наблюдало само; более длинные интервалы недоступны, пока он не вернётся.",
     longerNeedsPrometheus:

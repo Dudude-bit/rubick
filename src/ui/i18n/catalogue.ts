@@ -64,7 +64,6 @@ export const en = {
     projectedInto: "projected into {path}",
     envReadsKey: "{env} reads {key}",
     keyNotInSubject: "key {key} is not in this {kind}",
-    keysSummaryOptional: "Keys referenced: {n}, absent: {absent}, all optional",
     keyNotInSubjectOptional:
       "key {key} is not in this {kind}; it is optional, so the pod still starts",
     // Said on a nav row the authorizer refused, and on the page behind it.
@@ -7424,6 +7423,7 @@ export const en = {
     shellEndedBody:
       "Nothing is running in {container} now. A click on the {tab} tab, on the button below or on a container above opens a new shell.",
     pvUnbound: "unbound: no claim is using this volume",
+    vendorHistoryNotRead: "Could not read history from {vendor}: {reason}",
     vendorDidNotAnswer:
       "{vendor} did not answer: {reason}. This is the window the app watched itself; the longer ranges are gone until it is back.",
     longerNeedsPrometheus: "Longer than this needs a Prometheus: {link}.",

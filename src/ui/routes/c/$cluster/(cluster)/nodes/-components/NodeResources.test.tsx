@@ -43,21 +43,18 @@ function cpuRow() {
 afterEach(() => useLocaleStore.setState({ choice: "en" }));
 
 describe("the node's CPU row", () => {
-  /**
-   * Lena read "1,0 · 1,0 · 465m · 1,2" in one row. Fails if a row that has
-   * a whole core in it prints any other cell in millicores.
-   */
-  it("reads every cell in cores once one of them is a whole core", () => {
+  /** A row mixing a whole core with 465m must name the unit on every cell and keep the locale for percentages. */
+  it("reads every CPU cell in millicores even when one reaches a whole core", () => {
     useLocaleStore.setState({ choice: "ru" });
     const cells = within(cpuRow())
       .getAllByRole("cell")
       .map((cell) => cell.textContent);
     expect(cells).toEqual([
       "cpu",
-      "1",
-      "1",
-      "0,465" + "46,5%",
-      "1,2" + "120%",
+      "1000m",
+      "1000m",
+      "465m" + "46,5%",
+      "1200m" + "120%",
       expect.stringMatching(/./),
     ]);
   });

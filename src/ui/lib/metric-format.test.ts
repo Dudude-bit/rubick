@@ -78,6 +78,14 @@ describe("usageRole", () => {
   });
 });
 
+/** Cost can bound a peak from above. Rounding 0.2m or 1200.2m down would put that bound below the reading. */
+it("rounds CPU bounds outwards in millicores", () => {
+  expect(formatQuantity(0.2, "cpu", undefined, "up")).toBe("1m");
+  expect(formatQuantity(1200.2, "cpu", undefined, "up")).toBe("1201m");
+  expect(formatQuantity(0.8, "cpu", undefined, "down")).toBe("0m");
+  expect(formatQuantity(0.8, "cpu")).toBe("1m");
+});
+
 describe("throughput", () => {
   /**
    * Would break if a rate came back as a raw float. `formatMemory` returns

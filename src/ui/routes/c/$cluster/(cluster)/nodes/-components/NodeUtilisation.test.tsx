@@ -239,6 +239,29 @@ describe("NodeUtilisation", () => {
     expect(screen.queryByText("no series")).toBeNull();
   });
 
+  /** A failed probe offers a retry, without promising a local chart the Nodes view has never recorded. */
+  it("shows the failed probe and a way to ask again in Russian", async () => {
+    useLocaleStore.setState({ choice: "ru" });
+    const askAgain = vi.fn();
+    capability.mockReturnValue({
+      state: "unreachable",
+      endpoint: "localhost:20000",
+      vendor: "Prometheus",
+      reason: "no route to host",
+      askAgain,
+      asking: false,
+      settings: vendorLink("prometheus", { tab: "connection" }),
+    });
+    await wrap(
+      <NodeUtilisation nodes={[node("calm")]} range="6h" onRange={() => {}} />
+    );
+    expect(screen.getByText(/no route to host/)).toHaveTextContent(
+      "Не удалось прочитать историю из Prometheus"
+    );
+    screen.getByRole("button", { name: "Спросить снова" }).click();
+    expect(askAgain).toHaveBeenCalledTimes(1);
+  });
+
   /** A sum of pods is lower than the node's real usage, and the view has to say so. */
   it("says the figures are a sum of pods when that is what they are", async () => {
     capability.mockReturnValue({
@@ -390,9 +413,15 @@ describe("what the view offers Share", () => {
     expect(section.unread).toBe("Still being read when the report was made.");
   });
 
-  /** A node list this token could not read must not leave the utilisation
-   *  table looking like a cluster with no nodes. */
-  it("marks the section unread when the node list did not answer", async () => {
+  /** Node trends have no observed local window to fall back to, either on screen or in Share. */
+  it("names a refused history read in both places without inventing a fallback", async () => {
+    capability.mockReturnValue({
+      state: "ready",
+      endpoint: "localhost:20000",
+      vendor: "Prometheus",
+      page: null,
+      use: vi.fn().mockRejectedValue(new Error("403 Forbidden")),
+    });
     let collect: ReturnType<typeof useScreenSections> = null;
     function Probe() {
       collect = useScreenSections();
@@ -400,18 +429,42 @@ describe("what the view offers Share", () => {
     }
     await wrap(
       <ScreenShareProvider>
-        <NodeUtilisation
-          nodes={[]}
-          nodesKnown={false}
-          nodesReason="Forbidden"
-          range="6h"
-          onRange={() => {}}
-        />
+        <NodeUtilisation nodes={[node("hot")]} range="6h" onRange={() => {}} />
         <Probe />
       </ScreenShareProvider>
     );
-
-    const section = collect!().find((s) => s.id === "utilisation");
-    expect(section?.unread).toContain("Forbidden");
+    const notice = await screen.findByText(/403 Forbidden/);
+    const section = collect!().find((s) => s.id === "utilisation")!;
+    expect(section.unread).toMatch(/403 Forbidden/);
+    expect(notice).not.toHaveTextContent(/window the app watched/);
+    expect(section.unread).not.toMatch(/window the app watched/);
   });
+
+  /** An absent supplier must not conceal the refused node list in Share. */
+  it.each(["ready", "absent"])(
+    "marks the section unread when the node list did not answer and the supplier is %s",
+    async (state) => {
+      if (state === "absent") capability.mockReturnValue({ state });
+      let collect: ReturnType<typeof useScreenSections> = null;
+      function Probe() {
+        collect = useScreenSections();
+        return null;
+      }
+      await wrap(
+        <ScreenShareProvider>
+          <NodeUtilisation
+            nodes={[]}
+            nodesKnown={false}
+            nodesReason="Forbidden"
+            range="6h"
+            onRange={() => {}}
+          />
+          <Probe />
+        </ScreenShareProvider>
+      );
+
+      const section = collect!().find((s) => s.id === "utilisation");
+      expect(section?.unread).toContain("Forbidden");
+    }
+  );
 });

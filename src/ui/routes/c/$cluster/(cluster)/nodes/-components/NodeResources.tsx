@@ -8,7 +8,7 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table";
-import { allocatedPercent, inCores, nodeAmount } from "@/lib/node-amount";
+import { allocatedPercent, nodeAmount } from "@/lib/node-amount";
 import { cn } from "@/lib/utils";
 import type { NodeBudget, ResourceBudget } from "@/generated/types";
 import { useT } from "@/i18n/useT";
@@ -125,13 +125,6 @@ export function NodeResources({
         <TableBody>
           {rows.map((row) => {
             const used = usedOf(row, usage);
-            const cores = inCores(row.unit, [
-              row.capacity,
-              row.allocatable,
-              row.requested,
-              row.limited,
-              used,
-            ]);
             return (
               <TableRow key={row.name} data-quiet>
                 <TableCell className="font-mono text-xs">
@@ -142,28 +135,16 @@ export function NodeResources({
                     </span>
                   )}
                 </TableCell>
+                <Figure unit={row.unit} value={row.capacity} of={null} />
+                <Figure unit={row.unit} value={row.allocatable} of={null} />
                 <Figure
                   unit={row.unit}
-                  cores={cores}
-                  value={row.capacity}
-                  of={null}
-                />
-                <Figure
-                  unit={row.unit}
-                  cores={cores}
-                  value={row.allocatable}
-                  of={null}
-                />
-                <Figure
-                  unit={row.unit}
-                  cores={cores}
                   value={row.requested}
                   of={row.allocatable}
                   unknown={!budget?.known}
                 />
                 <Figure
                   unit={row.unit}
-                  cores={cores}
                   value={row.limited}
                   of={row.allocatable}
                   unknown={!budget?.known && row.name !== "pods"}
@@ -171,7 +152,6 @@ export function NodeResources({
                 />
                 <Figure
                   unit={row.unit}
-                  cores={cores}
                   value={used}
                   of={row.allocatable}
                   unknown={!budget?.known && row.name === "pods"}
@@ -212,7 +192,6 @@ function usedOf(row: ResourceBudget, usage: NodeUsage | null): number | null {
 
 function Figure({
   unit,
-  cores,
   value,
   of,
   unknown = false,
@@ -221,7 +200,6 @@ function Figure({
   metered = false,
 }: {
   unit: ResourceBudget["unit"];
-  cores: boolean;
   value: number | null;
   of: number | null;
   unknown?: boolean;
@@ -263,7 +241,7 @@ function Figure({
   const pct = share(value, of);
   return (
     <TableCell className="text-right font-mono tabular-nums">
-      {nodeAmount(unit, value, cores)}
+      {nodeAmount(unit, value)}
       {pct && (
         <span
           className={cn(
