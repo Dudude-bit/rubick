@@ -279,6 +279,7 @@ fn main() {
             commands::debug::delete_debug_pod,
             commands::debug::get_debug_status,
             commands::debug::cancel_debug_operation,
+            commands::debug::release_debug_operation,
             commands::debug::extend_debug_timeout,
             // Deployment commands
             commands::deployments::list_deployments,

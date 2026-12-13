@@ -12,7 +12,7 @@ use crate::error::{Error, Result};
 use crate::state::AppState;
 
 use super::status::{check_container_status, check_ephemeral_container_status};
-use super::types::{DebugOperationType, DebugStatus, MadePod};
+use super::types::{DebugOperation, DebugOperationType, DebugStatus, MadePod};
 
 /// Delete a debug pod
 #[tauri::command]
@@ -59,9 +59,22 @@ pub async fn get_debug_status(
     crate::client::clock::timed(
         &state.perf,
         "getDebugStatus",
-        debug_status(&state, operation_id),
+        Box::pin(debug_status(&state, operation_id)),
     )
     .await
+}
+
+fn pods_of(state: &AppState, operation: &DebugOperation) -> Result<Api<Pod>> {
+    let _lifecycle = state.cluster_lifecycle.lock();
+    let session_id = state
+        .sessions
+        .get(&operation.context)
+        .map(|session| session.id.clone());
+    if session_id != operation.session_id {
+        return Err(Error::NotConnected(operation.context.clone()));
+    }
+    let client = state.client_of(&operation.context)?;
+    Ok(Api::namespaced((*client).clone(), &operation.namespace))
 }
 
 async fn debug_status(state: &AppState, operation_id: String) -> Result<DebugStatus> {
@@ -83,14 +96,12 @@ async fn debug_status(state: &AppState, operation_id: String) -> Result<DebugSta
         return Ok(DebugStatus::Timeout);
     }
 
-    // Get Kubernetes client using ResourceContext
-    let ctx = ResourceContext::for_command(state, Some(operation.namespace.clone()))?;
-    let api: Api<Pod> = Api::namespaced(ctx.client.clone(), &operation.namespace);
+    let api = pods_of(state, &operation)?;
 
     let pod = match api.get(&operation.pod_name).await {
         Ok(p) => p,
         Err(kube::Error::Api(e)) if e.code == 404 => {
-            state.debug_operations.remove(&operation_id);
+            take_operation(state, &operation_id, &operation.pod_uid)?;
             return Ok(DebugStatus::failed("Pod not found"));
         }
         Err(e) => return Err(Error::from(e)),
@@ -99,7 +110,7 @@ async fn debug_status(state: &AppState, operation_id: String) -> Result<DebugSta
     match check_uid("Pod", &pod.metadata, &operation.pod_uid) {
         Ok(()) => {}
         Err(Error::NotFound { .. }) => {
-            state.debug_operations.remove(&operation_id);
+            take_operation(state, &operation_id, &operation.pod_uid)?;
             return Ok(DebugStatus::failed("Pod not found"));
         }
         Err(error) => return Err(error),
@@ -115,14 +126,10 @@ async fn debug_status(state: &AppState, operation_id: String) -> Result<DebugSta
         }
     };
 
-    // If ready or failed, remove from storage
     match status {
-        DebugStatus::Ready { .. } => {
-            state.debug_operations.remove(&operation_id);
-            Ok(status)
-        }
         DebugStatus::Failed { error, .. } => {
-            state.debug_operations.remove(&operation_id);
+            // A concurrent Leave or Cancel may already own the decision.
+            take_operation(state, &operation_id, &operation.pod_uid)?;
             // A pod made for a debugger that will not run has nothing to
             // enter, and a copy goes on running the workload a second
             // time: it is removed here, or handed back by name.
@@ -180,24 +187,45 @@ pub async fn extend_debug_timeout(
     }
 }
 
-/// Cancel a debug operation and cleanup resources
+/// Stop tracking the pod without deleting it, on Leave or when the shell takes over.
+#[tauri::command]
+pub fn release_debug_operation(
+    operation_id: String,
+    expected_uid: String,
+    state: State<'_, AppState>,
+) -> Result<()> {
+    take_operation(&state, &operation_id, &expected_uid).map(drop)
+}
+
 #[tauri::command]
 pub async fn cancel_debug_operation(
     operation_id: String,
+    expected_uid: String,
     state: State<'_, AppState>,
 ) -> Result<()> {
-    // Get and remove operation from storage
-    let operation = state
-        .debug_operations
-        .remove(&operation_id)
-        .map(|(_, op)| op)
-        .ok_or_else(|| Error::InvalidInput(format!("Operation {operation_id} not found")))?;
+    cancel_operation(&state, &operation_id, &expected_uid).await
+}
 
+fn take_operation(
+    state: &AppState,
+    operation_id: &str,
+    expected_uid: &str,
+) -> Result<DebugOperation> {
+    state
+        .debug_operations
+        .remove_if(operation_id, |_, op| {
+            !expected_uid.trim().is_empty() && op.pod_uid == expected_uid
+        })
+        .map(|(_, op)| op)
+        .ok_or_else(|| Error::InvalidInput(format!("Operation {operation_id} not found")))
+}
+
+async fn cancel_operation(state: &AppState, operation_id: &str, expected_uid: &str) -> Result<()> {
+    let operation = take_operation(state, operation_id, expected_uid)?;
     // For CopyPod and NodeDebug, delete the created pod
     match operation.operation_type {
         DebugOperationType::CopyPod | DebugOperationType::NodeDebug => {
-            let ctx = ResourceContext::for_command(&state, Some(operation.namespace.clone()))?;
-            let api: Api<Pod> = ctx.namespaced_api();
+            let api = pods_of(state, &operation)?;
 
             // Delete the pod, ignore if not found
             let params = deletion_for(operation.pod_uid, None)?;
@@ -219,16 +247,17 @@ pub async fn cancel_debug_operation(
 mod tests {
     use super::*;
     use crate::client::served::{
-        test_server::{connected, failure},
+        test_server::{answering, connected, failure, Hits},
         ServedIndex,
     };
-    use crate::commands::debug::DebugOperation;
 
     const MADE: &str = "/api/v1/namespaces/shop/pods/orders-debug-1";
 
     fn waited_on(operation_type: DebugOperationType) -> DebugOperation {
         DebugOperation {
             id: "op".into(),
+            context: "fake".into(),
+            session_id: None,
             operation_type,
             pod_name: "orders-debug-1".into(),
             pod_uid: "made-1".into(),
@@ -261,6 +290,156 @@ mod tests {
             },
         })
         .to_string()
+    }
+
+    async fn switched() -> (AppState, Hits, Hits) {
+        let (state, dev) = connected(ServedIndex::default(), |path, nth| match path {
+            MADE if nth == 1 => (200, debugger_exited()),
+            MADE => failure(404, "NotFound"),
+            _ => failure(403, "Forbidden"),
+        })
+        .await;
+        let (prod, other) = answering(|_, _| failure(404, "NotFound")).await;
+        state
+            .client_manager
+            .install("prod", std::sync::Arc::new(prod), None);
+        state
+            .debug_operations
+            .insert("op".into(), waited_on(DebugOperationType::CopyPod));
+        state.set_current_context(Some("prod".into()));
+        (state, dev, other)
+    }
+
+    /// The same name can start describing a different cluster while a modal is open.
+    #[tokio::test]
+    async fn a_reused_context_is_not_the_session_that_started_the_debugger() {
+        let (state, dev, prod) = switched().await;
+        state.set_current_context(Some("fake".into()));
+        state.create_session(&crate::client::ClusterInfo {
+            context: "fake".into(),
+            server_version: "1.31".into(),
+            platform: "linux/amd64".into(),
+            git_version: "v1.31.0".into(),
+            credentials_expire_at: None,
+            connected_through: crate::client::ConnectionPath::Direct,
+        });
+        let status = debug_status(&state, "op".into()).await;
+        assert!(matches!(status, Err(Error::NotConnected(_))), "{status:?}");
+        let cancelled = cancel_operation(&state, "op", "made-1").await;
+        assert!(
+            matches!(cancelled, Err(Error::NotConnected(_))),
+            "{cancelled:?}"
+        );
+        assert!(dev.lock().unwrap().is_empty());
+        assert!(prod.lock().unwrap().is_empty());
+    }
+
+    /// Token renewal keeps the session but replaces the client to use on the next call.
+    #[tokio::test]
+    async fn a_debug_cancel_uses_the_renewed_client_of_its_original_session() {
+        let (state, dev, prod) = switched().await;
+        let (renewed, hits) = answering(|_, _| failure(404, "NotFound")).await;
+        state
+            .client_manager
+            .install("fake", std::sync::Arc::new(renewed), None);
+        state.client_renewed("fake");
+        cancel_operation(&state, "op", "made-1").await.unwrap();
+        assert_eq!(hits.lock().unwrap().get(MADE), Some(&1));
+        assert!(dev.lock().unwrap().is_empty());
+        assert!(prod.lock().unwrap().is_empty());
+    }
+
+    /// A 404 on the tab visible now says nothing about the pod we made.
+    #[tokio::test]
+    async fn a_debug_poll_asks_the_cluster_that_created_the_pod() {
+        let (state, dev, prod) = switched().await;
+        let status = debug_status(&state, "op".into()).await.unwrap();
+        assert!(
+            matches!(status, DebugStatus::Failed { pod: Some(_), .. }),
+            "{status:?}"
+        );
+        assert_eq!(dev.lock().unwrap().get(MADE), Some(&2));
+        assert!(prod.lock().unwrap().is_empty());
+    }
+
+    /// Switching to another cluster must not send cancellation to that cluster.
+    #[tokio::test]
+    async fn a_debug_cancel_asks_the_cluster_that_created_the_pod() {
+        let (state, dev, prod) = switched().await;
+        cancel_operation(&state, "op", "made-1").await.unwrap();
+        assert_eq!(dev.lock().unwrap().get(MADE), Some(&1));
+        assert!(prod.lock().unwrap().is_empty());
+        assert!(state.debug_operations.is_empty());
+    }
+
+    /// Losing a client is not evidence that its running pod was cleaned up.
+    #[tokio::test]
+    async fn a_disconnected_debug_operation_does_not_claim_cleanup() {
+        let (state, dev, prod) = switched().await;
+        state.client_manager.disconnect("fake");
+        let result = cancel_operation(&state, "op", "made-1").await;
+        assert!(
+            matches!(result, Err(Error::NotConnected(ref name)) if name == "fake"),
+            "{result:?}"
+        );
+        assert!(dev.lock().unwrap().is_empty());
+        assert!(prod.lock().unwrap().is_empty());
+        assert!(state.debug_operations.is_empty());
+    }
+
+    /// A stale timeout must neither delete nor forget a different operation.
+    #[tokio::test]
+    async fn a_debug_cancel_requires_the_pod_uid_that_came_back_with_the_operation() {
+        let (state, dev, prod) = switched().await;
+        let result = cancel_operation(&state, "op", "another").await;
+        assert!(result.is_err());
+        assert!(state.debug_operations.contains_key("op"));
+        assert!(dev.lock().unwrap().is_empty());
+        assert!(prod.lock().unwrap().is_empty());
+    }
+
+    /// Leave may win while a failing GET is already on the wire.
+    #[tokio::test]
+    async fn a_late_debug_status_cannot_delete_a_pod_the_reader_kept() {
+        let (state, hits) =
+            connected(ServedIndex::default(), |_, _| (200, debugger_exited())).await;
+        state
+            .debug_operations
+            .insert("op".into(), waited_on(DebugOperationType::CopyPod));
+        let leave = async {
+            tokio::time::timeout(std::time::Duration::from_secs(3), async {
+                while !hits.lock().unwrap().contains_key(MADE) {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            take_operation(&state, "op", "made-1").unwrap();
+        };
+        let (result, ()) = tokio::join!(debug_status(&state, "op".into()), leave);
+        assert!(result.is_err(), "{result:?}");
+        assert_eq!(hits.lock().unwrap().get(MADE), Some(&1));
+        assert!(state.debug_operations.is_empty());
+    }
+
+    /// A ready response still in transit can be overtaken by the reader's Cancel.
+    #[tokio::test]
+    async fn a_ready_debug_copy_is_held_until_the_reader_takes_or_cancels_it() {
+        let (state, hits) = connected(ServedIndex::default(), |_, _| {
+            let mut pod: serde_json::Value = serde_json::from_str(&debugger_exited()).unwrap();
+            pod["status"]["containerStatuses"][0]["state"] = serde_json::json!({"running":{}});
+            pod["status"]["containerStatuses"][0]["ready"] = true.into();
+            (200, pod.to_string())
+        })
+        .await;
+        state
+            .debug_operations
+            .insert("op".into(), waited_on(DebugOperationType::CopyPod));
+        let result = debug_status(&state, "op".into()).await.unwrap();
+        assert!(matches!(result, DebugStatus::Ready { .. }), "{result:?}");
+        take_operation(&state, "op", "made-1").expect("release without deleting");
+        assert_eq!(hits.lock().unwrap().get(MADE), Some(&1));
+        assert!(state.debug_operations.is_empty());
     }
 
     async fn status_of(

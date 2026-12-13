@@ -70,6 +70,22 @@ fn debugger_container(name: &str, config: &DebugConfig) -> Container {
     }
 }
 
+// The context and session must belong to the client that sends the POST,
+// even if another tab becomes active before the response arrives.
+fn debug_context(
+    state: &AppState,
+    namespace: Option<String>,
+) -> Result<(ResourceContext, String, Option<String>)> {
+    let _lifecycle = state.cluster_lifecycle.lock();
+    let here = state.here()?;
+    let session_id = state
+        .sessions
+        .get(&here.context)
+        .map(|session| session.id.clone());
+    let ctx = ResourceContext::held(&here.client, namespace, true)?;
+    Ok((ctx, here.context, session_id))
+}
+
 async fn create_made(api: &Api<Pod>, pod: Pod) -> Result<String> {
     let (guard, uid) = TemporaryPod::create(api, pod, DeleteParams::default()).await?;
     guard.keep();
@@ -121,7 +137,7 @@ pub async fn debug_pod_ephemeral(
 ) -> Result<DebugOperation> {
     crate::validation::validate_name::<Pod>(&pod_name)?;
 
-    let ctx = ResourceContext::for_command(&state, namespace)?;
+    let (ctx, context, session_id) = debug_context(&state, namespace)?;
     let api: Api<Pod> = ctx.namespaced_api();
     let ns = require_namespace(ctx.namespace.clone(), "default".to_string())?;
 
@@ -142,6 +158,8 @@ pub async fn debug_pod_ephemeral(
 
     let operation = DebugOperation {
         id: operation_id.clone(),
+        context,
+        session_id,
         operation_type: DebugOperationType::Ephemeral,
         pod_name,
         pod_uid,
@@ -169,7 +187,7 @@ pub async fn debug_pod_copy(
 ) -> Result<DebugOperation> {
     crate::validation::validate_name::<Pod>(&pod_name)?;
 
-    let ctx = ResourceContext::for_command(&state, namespace)?;
+    let (ctx, context, session_id) = debug_context(&state, namespace)?;
     let api: Api<Pod> = ctx.namespaced_api();
     let ns = require_namespace(ctx.namespace.clone(), "default".to_string())?;
 
@@ -237,6 +255,8 @@ pub async fn debug_pod_copy(
 
     let operation = DebugOperation {
         id: operation_id.clone(),
+        context,
+        session_id,
         operation_type: DebugOperationType::CopyPod,
         pod_name: debug_pod_name,
         pod_uid,
@@ -263,7 +283,7 @@ pub async fn debug_node(
 ) -> Result<DebugOperation> {
     crate::validation::validate_name::<k8s_openapi::api::core::v1::Node>(&node_name)?;
 
-    let ctx = ResourceContext::for_command(&state, namespace)?;
+    let (ctx, context, session_id) = debug_context(&state, namespace)?;
     let api: Api<Pod> = ctx.namespaced_api();
     let ns = require_namespace(ctx.namespace.clone(), "default".to_string())?;
 
@@ -349,6 +369,8 @@ pub async fn debug_node(
 
     let operation = DebugOperation {
         id: operation_id.clone(),
+        context,
+        session_id,
         operation_type: DebugOperationType::NodeDebug,
         pod_name: debug_pod_name,
         pod_uid,
