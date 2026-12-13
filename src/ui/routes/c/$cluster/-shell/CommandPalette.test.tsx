@@ -1,4 +1,9 @@
-import type { SearchFailureKind, SearchHit } from "@/generated/types";
+import type {
+  ContextInfo,
+  RecentItem,
+  SearchFailureKind,
+  SearchHit,
+} from "@/generated/types";
 import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import { act, fireEvent, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
@@ -39,7 +44,10 @@ const search = vi.hoisted(() => ({
   searching: false,
   truncated: false,
   status: "done",
-  options: {} as { everything?: boolean },
+  options: {} as UseResourceSearchOptions,
+  cold: [] as string[],
+  failed: [] as string[],
+  interruption: null as "retrying" | "failed" | null,
   searched: [] as { kind: string; group: string; plural: string }[],
   loading: [] as { kind: string; group: string; plural: string }[],
   unreadable: [] as {
@@ -55,18 +63,29 @@ const search = vi.hoisted(() => ({
 
 vi.mock("./useResourceSearch", async (importOriginal) => ({
   ...(await importOriginal<typeof import("./useResourceSearch")>()),
-  useResourceSearch: (options: { everything?: boolean }) => {
+  useResourceSearch: (options: UseResourceSearchOptions) => {
     search.options = options;
     return {
       key: JSON.stringify(options),
+      interruption: search.interruption,
       hits: search.hits,
       clusters: [
-        ...new Set(["k3d-dev", ...search.hits.map((h) => h.context)]),
+        ...new Set([
+          "k3d-dev",
+          ...search.hits.map((h) => h.context),
+          ...search.cold,
+          ...search.failed,
+        ]),
       ].map((context) => ({
         context,
-        status: search.status,
-        reason: null,
-        message: null,
+        status: search.cold.includes(context)
+          ? "skipped"
+          : search.failed.includes(context)
+            ? "failed"
+            : search.status,
+        reason: search.cold.includes(context) ? "not-connected" : null,
+        message:
+          search.status === "failed" ? search.unreadable[0]?.message : null,
         matched: search.hits.filter((h) => h.context === context).length,
         truncated: search.truncated,
         searched: search.searched,
@@ -120,6 +139,8 @@ vi.mock("../-peek/peek-sources", () => ({
   resolveSource: () => ({ fetch: fetchObject }),
 }));
 
+import { catalogQuery } from "../-object/served";
+import type { UseResourceSearchOptions } from "./useResourceSearch";
 import { CommandPalette } from "./CommandPalette";
 import { useScopeTabs } from "./useScopeTabs";
 import { commands } from "@/lib/commands";
@@ -159,6 +180,9 @@ async function open(query: string) {
 describe("the command palette's hits", () => {
   beforeEach(() => {
     search.hits = [];
+    search.cold = [];
+    search.failed = [];
+    search.interruption = null;
     search.unreadable = [];
     search.searched = [{ kind: "Pod", group: "", plural: "pods" }];
     search.loading = [];
@@ -166,6 +190,7 @@ describe("the command palette's hits", () => {
     search.truncated = false;
     search.status = "done";
     useClusterStore.setState({
+      contexts: [],
       currentContext: "k3d-dev",
       currentNamespace: "",
       namespaceScope: [],
@@ -185,6 +210,270 @@ describe("the command palette's hits", () => {
       pendingHref: null,
     });
   });
+
+  const contexts = (...names: string[]) =>
+    names.map((name) => ({ name }) as ContextInfo);
+
+  /** A retry may repeat a request but never grant permission to log in to another cluster. */
+  it("remembers only explicit connection choices during one all-clusters search", async () => {
+    search.cold = ["stage", "qa"];
+    search.failed = ["prod"];
+    useClusterStore.setState({
+      contexts: contexts("k3d-dev", "stage", "qa", "prod"),
+    });
+    await open("!*{Enter}marco");
+    expect(search.options.connectContexts).toEqual([]);
+    await userEvent.click(
+      screen.getByRole("option", { name: /stage.*to search it/ })
+    );
+    expect(search.options.connectContexts).toEqual(["stage"]);
+    expect(search.options.contexts).toEqual(["k3d-dev", "stage", "qa", "prod"]);
+    await userEvent.click(screen.getByRole("option", { name: /prod.*retry/ }));
+    expect(search.options.connectContexts).toEqual(["stage"]);
+    await userEvent.click(
+      screen.getByRole("option", { name: /qa.*to search it/ })
+    );
+    expect(search.options.connectContexts).toEqual(["stage", "qa"]);
+    await userEvent.keyboard("x");
+    expect(search.options.connectContexts).toEqual(["stage", "qa"]);
+    await userEvent.keyboard("{Escape}");
+    window.dispatchEvent(new Event("command-palette-open"));
+    await userEvent.type(await screen.findByRole("combobox"), "!*{Enter}marco");
+    expect(search.options.connectContexts).toEqual([]);
+  });
+
+  /** A replacement stream cannot inherit a promise to open a hit from an interrupted stream. */
+  it("cancels a kept Enter on interruption and offers a manual retry after a second loss", async () => {
+    await queueSearch();
+    search.interruption = "retrying";
+    refreshResults(false);
+    expect(screen.queryByText(/Enter is kept/)).toBeNull();
+    expect(screen.getByText(/Reading the results again/)).toBeInTheDocument();
+    search.interruption = "failed";
+    refreshResults();
+    expect(
+      screen.getByText(/Search results were interrupted/)
+    ).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("option", { name: /Retry/ }));
+    expect(search.options.attempt).toBe(1);
+    search.interruption = null;
+    search.hits = [hit({ name: "marco" })];
+    refreshResults();
+    expect(useScopeTabStore.getState().tabs).toHaveLength(1);
+  });
+
+  /** A local API link is ready immediately, before a Service with the same name. */
+  it.each([true, false])(
+    "waits on automatic navigation and restores it without an exact object (exact %s)",
+    async (exact) => {
+      search.status = "searching";
+      search.searching = true;
+      await open("api");
+      const id = screen
+        .getByRole("combobox")
+        .getAttribute("aria-activedescendant")!;
+      expect(id).toContain("nav:");
+      await userEvent.keyboard("{Control>}{Enter}{/Control}");
+      expect(useScopeTabStore.getState().tabs).toHaveLength(1);
+      search.hits = [
+        hit({
+          kind: "Service",
+          plural: "services",
+          name: exact ? "api" : "api-7",
+          namespace: "shop",
+        }),
+      ];
+      refreshResults();
+      await waitFor(() =>
+        expect(useScopeTabStore.getState().tabs).toHaveLength(2)
+      );
+      expect(useScopeTabStore.getState().tabs[1].href).toMatch(
+        exact ? /services.*shop.*api$/ : /audit$/
+      );
+    }
+  );
+
+  /** Arrows have named the destination, so continuing to wait would ignore the reader. */
+  it("keeps explicit navigation available while the cluster searches", async () => {
+    search.status = "searching";
+    search.searching = true;
+    await open("api");
+    await userEvent.keyboard("{ArrowDown}{Control>}{Enter}{/Control}");
+    expect(useScopeTabStore.getState().tabs).toHaveLength(2);
+  });
+
+  /** A whole kind is an immediate destination even when the catalogue also offers shortcuts. */
+  it("opens a whole kind without waiting for the name search", async () => {
+    search.status = "searching";
+    search.searching = true;
+    await open("pods");
+    await userEvent.keyboard("{Control>}{Enter}{/Control}");
+    expect(useScopeTabStore.getState().tabs[1].href).toMatch(/pods$/);
+  });
+
+  /** Whichever namespace answered first, neither cause may be hidden by the cluster summary. */
+  it.each([false, true])(
+    "shows both failures when no namespace could be read (reverse %s)",
+    async (reverse) => {
+      search.status = "failed";
+      search.searched = [];
+      search.unreadable = [
+        {
+          kind: "Pod",
+          group: "",
+          plural: "pods",
+          reason: "forbidden",
+          message: "403",
+          namespaces: ["lab"],
+        },
+        {
+          kind: "Pod",
+          group: "",
+          plural: "pods",
+          reason: "other",
+          message: "503",
+          namespaces: ["prod"],
+        },
+      ];
+      if (reverse) search.unreadable.reverse();
+      await open("marco");
+      const retry = screen.getByRole("option", { name: /retry/ });
+      expect(retry).toHaveAttribute(
+        "title",
+        "Refused in lab: Pod\nPod in prod: 503"
+      );
+      await userEvent.click(retry);
+      expect(search.options.attempt).toBe(1);
+    }
+  );
+
+  /** A pinned summary outside the list cannot cover the last visible option or label another cluster. */
+  it("pins coverage for the selected cluster outside the results scroller", async () => {
+    useClusterStore.setState({ contexts: contexts("k3d-dev", "prod") });
+    search.hits = [
+      hit({ name: "marco" }),
+      hit({ context: "prod", name: "marco-2" }),
+    ];
+    await open("!*{Enter}marco");
+    const pinned = () => document.querySelector("[data-pinned]");
+    expect(pinned()).not.toBeNull();
+    expect(screen.getByRole("listbox")).not.toContainElement(
+      pinned() as HTMLElement
+    );
+    expect(pinned()).toHaveTextContent("k3d-dev");
+    await userEvent.keyboard("{ArrowDown}");
+    expect(pinned()).toHaveTextContent("prod");
+    expect(pinned()).not.toHaveTextContent("k3d-dev");
+  });
+
+  const recent = (name: string): RecentItem => ({
+    name,
+    kind: "Pod",
+    context: "k3d-dev",
+    namespace: "shop",
+    timestamp: 1,
+  });
+
+  /** The slow read from a previous opening must not replace the new history. */
+  it("keeps only the current opening's recent objects", async () => {
+    let finish!: (items: RecentItem[]) => void;
+    vi.mocked(commands.getRecentItems)
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            finish = resolve;
+          })
+      )
+      .mockResolvedValueOnce([recent("newer")]);
+    await renderWithRouter(<CommandPalette />, {
+      at: "/c/k3d-dev",
+      route: "/c/$cluster/$",
+    });
+    window.dispatchEvent(new Event("command-palette-open"));
+    await screen.findByRole("combobox");
+    await userEvent.keyboard("{Escape}");
+    window.dispatchEvent(new Event("command-palette-open"));
+    await screen.findByRole("link", { name: "Pod newer" });
+    await act(async () => finish([recent("older")]));
+    expect(screen.queryByRole("link", { name: "Pod older" })).toBeNull();
+    expect(screen.getByRole("link", { name: "Pod newer" })).toBeInTheDocument();
+  });
+
+  /** A failed history read is distinct from empty history and cannot leave stale links active. */
+  it("hides old recent objects while reloading and reports a history failure", async () => {
+    let fail!: (error: Error) => void;
+    vi.mocked(commands.getRecentItems)
+      .mockResolvedValueOnce([recent("old")])
+      .mockImplementationOnce(
+        () =>
+          new Promise((_, reject) => {
+            fail = reject;
+          })
+      );
+    await renderWithRouter(<CommandPalette />, {
+      at: "/c/k3d-dev",
+      route: "/c/$cluster/$",
+    });
+    window.dispatchEvent(new Event("command-palette-open"));
+    await screen.findByRole("link", { name: "Pod old" });
+    await userEvent.keyboard("{Escape}");
+    window.dispatchEvent(new Event("command-palette-open"));
+    await screen.findByRole("combobox");
+    expect(screen.queryByRole("link", { name: "Pod old" })).toBeNull();
+    await act(async () => fail(new Error("history unavailable")));
+    expect(
+      await screen.findByText(/Could not read recent objects/)
+    ).toBeInTheDocument();
+  });
+
+  /** Both initial and background catalogue failures must be visible and retire old kind links. */
+  it.each([false, true])(
+    "distinguishes unavailable resource discovery from a successful empty catalogue (cached %s)",
+    async (cached) => {
+      if (!cached)
+        vi.mocked(commands.listApiCatalog).mockRejectedValueOnce(
+          new Error("discovery refused")
+        );
+      const { client } = await renderWithRouter(<CommandPalette />, {
+        at: "/c/k3d-dev",
+        route: "/c/$cluster/$",
+      });
+      window.dispatchEvent(new Event("command-palette-open"));
+      await userEvent.type(
+        await screen.findByRole("combobox"),
+        "priorityclass"
+      );
+      if (cached) {
+        await screen.findByText("PriorityClass");
+        vi.mocked(commands.listApiCatalog).mockRejectedValueOnce(
+          new Error("discovery refused")
+        );
+        await act(async () => {
+          await client.invalidateQueries({ queryKey: catalogQuery().queryKey });
+        });
+      }
+      expect(
+        await screen.findByText(
+          cached
+            ? /Could not refresh resource kinds/
+            : /Could not read resource kinds/
+        )
+      ).toBeInTheDocument();
+      expect(screen.queryByText("PriorityClass")).toBeNull();
+      vi.mocked(commands.listApiCatalog).mockResolvedValueOnce({
+        entries: [],
+        unread: [],
+      });
+      await act(async () => {
+        await client.invalidateQueries({ queryKey: catalogQuery().queryKey });
+      });
+      await waitFor(() =>
+        expect(
+          screen.queryByText(/Could not (read|refresh) resource kinds/)
+        ).toBeNull()
+      );
+    }
+  );
 
   it("points the window at a namespace instead of opening a page for it", async () => {
     search.hits = [
@@ -1004,6 +1293,9 @@ describe("the command palette's hits", () => {
 describe("the command palette's object actions", () => {
   beforeEach(() => {
     search.hits = [];
+    search.cold = [];
+    search.failed = [];
+    search.interruption = null;
     search.unreadable = [];
     search.searched = [{ kind: "Pod", group: "", plural: "pods" }];
     search.loading = [];

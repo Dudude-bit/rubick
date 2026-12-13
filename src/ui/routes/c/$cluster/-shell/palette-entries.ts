@@ -315,6 +315,7 @@ export type Entry =
     }
   /** Reads every other kind the current cluster serves too. */
   | { id: string; kind: "search-more"; count: number }
+  | { id: string; kind: "retry-search" }
   /** Reads every namespace, where the window is narrowed to some. */
   | { id: string; kind: "search-all-namespaces" }
   /** Opens the actions of the object the page on screen is about. */
@@ -681,6 +682,9 @@ export interface PaletteState {
   live?: readonly string[];
   marks: Record<string, ClusterMark>;
   recentItems: RecentItem[];
+  recentUnread?: boolean;
+  catalogIssue?: "unread" | "stale";
+  interruption?: "retrying" | "failed" | null;
   isConnected: boolean;
   /** The search is on its way, whether or not any cluster has been named yet. */
   searching?: boolean;
@@ -770,6 +774,9 @@ export function buildPaletteEntries({
   live = [],
   marks,
   recentItems,
+  recentUnread,
+  catalogIssue,
+  interruption,
   isConnected,
   searching = false,
   error,
@@ -880,6 +887,23 @@ export function buildPaletteEntries({
   }
 
   if (!scoped) {
+    if (!hasQuery && recentUnread)
+      out.push({
+        id: "hint:recent",
+        kind: "hint",
+        tone: "unread",
+        text: t("empty", "recentItemsUnread"),
+      });
+    if (catalogIssue)
+      out.push({
+        id: "hint:catalog",
+        kind: "hint",
+        tone: "unread",
+        text: t(
+          "empty",
+          catalogIssue === "stale" ? "catalogRefreshFailed" : "catalogUnread"
+        ),
+      });
     // A recent saved before it named its cluster could open anywhere, so it
     // is not offered at all.
     const recent = recentItems.flatMap((item) => {
@@ -1054,6 +1078,18 @@ export function buildPaletteEntries({
       kind: "hint",
       text: t("count", "typeAtLeastChars", { n: MIN_SEARCH_LENGTH }),
     });
+    return out;
+  }
+
+  if (interruption) {
+    const failed = interruption === "failed";
+    out.push({
+      id: "hint:interruption",
+      kind: "hint",
+      tone: failed ? "unread" : "loading",
+      text: t("empty", failed ? "searchInterrupted" : "searchRetrying"),
+    });
+    if (failed) out.push({ id: "retry-search", kind: "retry-search" });
     return out;
   }
 

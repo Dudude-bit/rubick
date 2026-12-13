@@ -1110,7 +1110,7 @@ export interface SearchRequest {
   kinds?: string[];
   session?: string;
   everything: boolean;
-  connect: boolean;
+  connectContexts: string[];
   limitPerContext?: number;
 }
 

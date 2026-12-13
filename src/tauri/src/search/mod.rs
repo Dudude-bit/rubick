@@ -27,7 +27,7 @@ use crate::client::K8sClientManager;
 use crate::error::{Error, Result};
 use crate::ownership::{ClusterIndex, KindKey, Reading, SearchName};
 use crate::state::perf::{chunks_within, IPC_TARGET_BYTES};
-use crate::state::streams::Streams;
+use crate::state::streams::{Opened, Streams};
 use crate::state::AppEvent;
 use crate::utils::generate_id;
 use futures::future::{BoxFuture, Shared};
@@ -164,13 +164,14 @@ struct Sources {
     everything: bool,
     /// How long to wait for the index's kinds still listing.
     index_wait: Duration,
+    may_connect: bool,
 }
 
 /// Owns every in-flight search.
 pub struct SearchManager {
     event_tx: broadcast::Sender<AppEvent>,
     client_manager: Arc<K8sClientManager>,
-    streams: Streams,
+    streams: Mutex<Streams>,
     session: Mutex<Option<(String, Arc<SessionLists>)>>,
 }
 
@@ -183,7 +184,7 @@ impl SearchManager {
         Self {
             event_tx,
             client_manager,
-            streams: Streams::default(),
+            streams: Mutex::default(),
             session: Mutex::new(None),
         }
     }
@@ -223,14 +224,15 @@ impl SearchManager {
 
     #[must_use]
     pub fn active_searches(&self) -> usize {
-        self.streams.len()
+        self.streams.lock().len()
     }
 
     /// Release the gate once the frontend's listener is installed.
     /// Erroring on unknown ids keeps a caller from poking at searches
     /// it does not own. Idempotent.
     pub fn mark_subscribed(&self, search_id: &str) -> Result<()> {
-        if self.streams.subscribed(search_id) || self.streams.contains(search_id) {
+        let streams = self.streams.lock();
+        if streams.subscribed(search_id) || streams.contains(search_id) {
             Ok(())
         } else {
             Err(Error::Internal(format!("Search {search_id} not found")))
@@ -239,12 +241,19 @@ impl SearchManager {
 
     /// Stop a search. Idempotent, and safe to race with completion.
     pub fn cancel(&self, search_id: &str) {
-        let _ = self.streams.stop(search_id);
+        let _ = self.streams.lock().stop(search_id);
     }
 
     /// Stop every in-flight search.
     pub fn cancel_all(&self) {
-        self.streams.stop_all();
+        self.streams.lock().stop_all();
+    }
+
+    // Reserve the listener before discovery can yield to a newer query.
+    fn begin(&self) -> Opened {
+        let streams = self.streams.lock();
+        streams.stop_all();
+        streams.open(generate_id("search"))
     }
 
     /// Plan a search from a frontend request and start it.
@@ -258,6 +267,9 @@ impl SearchManager {
     ) -> Result<SearchHandle> {
         let query = plan::normalize_query(&request.query)?;
         let kinds = plan::resolve_kinds(request.kinds.as_deref())?;
+        let opened = state.search_manager.begin();
+        let current = state.get_current_context();
+        let lists = state.search_manager.lists_for(request.session.as_deref());
 
         let known: BTreeSet<String> = state
             .client_manager
@@ -266,7 +278,6 @@ impl SearchManager {
             .into_iter()
             .map(|c| c.name)
             .collect();
-        let current = state.get_current_context();
         let names = plan::resolve_context_names(&request, &known, current.as_deref())?;
         let live: BTreeSet<String> = state
             .client_manager
@@ -274,16 +285,22 @@ impl SearchManager {
             .into_iter()
             .collect();
 
-        let targets = plan::plan_targets(&names, &known, &live, request.connect);
+        let targets = plan::plan_targets(&names, &known, &live, &request.connect_contexts);
         let limit = plan::clamp_limit(request.limit_per_context);
         let scope = crate::commands::helpers::scope_of(request.scope.clone())?;
 
         let index = match current.as_deref() {
             Some(context) if request.everything && names.iter().any(|name| name == context) => {
-                Some((
-                    context.to_string(),
-                    state.ownership.ensure(state, scope.clone()).await?,
-                ))
+                let here = state.here()?;
+                if here.context != context {
+                    return Err(Error::NotConnected(context.to_string()));
+                }
+                let index = tokio::select! {
+                    biased;
+                    () = opened.cancel.cancelled() => return Err(Error::Internal("Search superseded".into())),
+                    index = state.ownership.ensure_on(&here, scope.clone()) => index?,
+                };
+                Some((context.to_string(), index))
             }
             Some(context) => state
                 .ownership
@@ -292,14 +309,15 @@ impl SearchManager {
             None => None,
         };
         let sources = Sources {
-            lists: state.search_manager.lists_for(request.session.as_deref()),
+            lists,
+            may_connect: false,
             index,
             everything: request.everything,
             index_wait: INDEX_WAIT,
         };
         let search_id = state
             .search_manager
-            .start(&targets, query, scope, kinds, limit, sources);
+            .start(opened, &targets, query, scope, kinds, limit, sources);
 
         Ok(SearchHandle { search_id, targets })
     }
@@ -307,14 +325,10 @@ impl SearchManager {
     /// Spawn the fan-out. Returns the id immediately; every result
     /// arrives as an event.
     ///
-    /// Starting a search cancels any other in-flight search: the
-    /// palette is the only consumer and it only ever shows one query's
-    /// results, so an older fan-out is pure cost against the reader's
-    /// laptop and the API servers. This is what makes "superseded"
-    /// mean stopped rather than ignored, even if the frontend forgets
-    /// to cancel.
+    #[allow(clippy::too_many_arguments)]
     fn start(
         &self,
+        mut opened: Opened,
         targets: &[SearchTarget],
         query: String,
         scope: Option<Vec<String>>,
@@ -322,15 +336,16 @@ impl SearchManager {
         limit_per_context: u32,
         sources: Sources,
     ) -> String {
-        self.cancel_all();
-
-        let search_id = generate_id("search");
-        let mut opened = self.streams.open(search_id.clone());
-
-        let active: Vec<String> = targets
+        let search_id = opened.id.clone();
+        let active: Vec<_> = targets
             .iter()
             .filter(|t| t.is_active())
-            .map(|t| t.context.clone())
+            .map(|t| {
+                (
+                    t.context.clone(),
+                    t.status == SearchContextStatus::Connecting,
+                )
+            })
             .collect();
         let event_tx = self.event_tx.clone();
         let client_manager = self.client_manager.clone();
@@ -350,7 +365,7 @@ impl SearchManager {
             let permits = Arc::new(tokio::sync::Semaphore::new(plan::MAX_CONTEXT_CONCURRENCY));
             let mut tasks = tokio::task::JoinSet::new();
 
-            for context in active {
+            for (context, may_connect) in active {
                 let event_tx = event_tx.clone();
                 let client_manager = client_manager.clone();
                 let id = id.clone();
@@ -358,7 +373,10 @@ impl SearchManager {
                 let scope = scope.clone();
                 let kinds = kinds.clone();
                 let permits = permits.clone();
-                let sources = sources.clone();
+                let sources = Sources {
+                    may_connect,
+                    ..sources.clone()
+                };
 
                 tasks.spawn(async move {
                     let Ok(_permit) = permits.acquire().await else {
@@ -584,7 +602,15 @@ async fn search_context(
     let context = context.as_str();
     let wait_until = tokio::time::Instant::now() + sources.index_wait;
 
-    let Some(client) = resolve_client(event_tx, &client_manager, search_id, context).await else {
+    let Some(client) = resolve_client(
+        event_tx,
+        &client_manager,
+        search_id,
+        context,
+        sources.may_connect,
+    )
+    .await
+    else {
         return;
     };
     let index = sources
@@ -773,12 +799,25 @@ async fn resolve_client(
     client_manager: &K8sClientManager,
     search_id: &str,
     context: &str,
+    may_connect: bool,
 ) -> Option<Client> {
     if let Some(client) = client_manager.get_client(context) {
         return Some((*client).clone());
     }
 
-    match tokio::time::timeout(CONNECT_TIMEOUT, client_manager.connect(context)).await {
+    if !may_connect {
+        emit_status(
+            event_tx,
+            search_id,
+            context,
+            SearchContextStatus::Skipped,
+            Some(SearchFailureKind::NotConnected),
+            None,
+            Answer::default(),
+        );
+        return None;
+    }
+    match tokio::time::timeout(CONNECT_TIMEOUT, client_manager.temporary_client(context)).await {
         Ok(Ok(client)) => {
             emit_status(
                 event_tx,
@@ -789,7 +828,7 @@ async fn resolve_client(
                 None,
                 Answer::default(),
             );
-            Some((*client).clone())
+            Some(client)
         }
         Ok(Err(error)) => {
             let (reason, message) = describe_failure(&error);
@@ -1207,12 +1246,126 @@ mod tests {
         assert_eq!(asked(), Some(2), "the list's 404 sent discovery back");
     }
 
+    async fn search_window() -> crate::state::AppState {
+        use crate::client::served::{test_server::reconnectable, ServedIndex};
+
+        let (mut state, _, config) = reconnectable(ServedIndex::default(), |path, n| match path {
+            "/apis" => (200, r#"{"kind":"APIGroupList","groups":[]}"#.into()),
+            "/api/v1" => (
+                200,
+                r#"{"kind":"APIResourceList","groupVersion":"v1","resources":[]}"#.into(),
+            ),
+            _ => pods_and_accounts(path, n),
+        })
+        .await;
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), serde_yaml::to_string(&config).unwrap()).unwrap();
+        state
+            .client_manager
+            .load_kubeconfig_from_path(file.path().into())
+            .await
+            .unwrap();
+        state.search_manager = Arc::new(SearchManager::new(
+            state.event_tx.clone(),
+            state.client_manager.clone(),
+        ));
+        state
+    }
+
+    fn search_request(everything: bool) -> SearchRequest {
+        serde_json::from_value(serde_json::json!({
+            "query": "marco", "kinds": ["Pod"], "everything": everything
+        }))
+        .unwrap()
+    }
+
+    /// Discovery for the first query can finish after a later query already has its handle.
+    #[tokio::test]
+    async fn an_old_search_finishing_discovery_cannot_cancel_the_new_listener() {
+        let state = search_window().await;
+        let slow = SearchManager::start_from_request(&state, search_request(true));
+        tokio::pin!(slow);
+        assert!(futures::poll!(&mut slow).is_pending());
+        let current = SearchManager::start_from_request(&state, search_request(false))
+            .await
+            .unwrap();
+        let _ = slow.await;
+        assert!(state
+            .search_manager
+            .mark_subscribed(&current.search_id)
+            .is_ok());
+        state.search_manager.cancel_all();
+        state.ownership.forget_all();
+    }
+
+    /// The cluster went away between planning and subscription. Typing cannot open it again.
+    #[tokio::test]
+    async fn a_disconnected_target_stays_cold_without_an_explicit_request() {
+        let state = search_window().await;
+        let handle = SearchManager::start_from_request(&state, search_request(false))
+            .await
+            .unwrap();
+        assert_eq!(handle.targets[0].status, SearchContextStatus::Searching);
+        state.client_manager.disconnect("fake");
+        let mut events = state.event_tx.subscribe();
+        state
+            .search_manager
+            .mark_subscribed(&handle.search_id)
+            .unwrap();
+        let status = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if let AppEvent::SearchStatus { status, .. } = events.recv().await.unwrap() {
+                    return status;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(status, SearchContextStatus::Skipped);
+        assert!(state.client_manager.get_client("fake").is_none());
+    }
+
+    /// A deliberate one-off search is not a session and must not make future fan-outs connect.
+    #[tokio::test]
+    async fn asking_to_search_a_cold_cluster_does_not_leave_an_unmanaged_connection() {
+        let state = search_window().await;
+        state.client_manager.disconnect("fake");
+        let mut request = search_request(false);
+        request.connect_contexts = vec!["fake".into()];
+        let handle = SearchManager::start_from_request(&state, request)
+            .await
+            .unwrap();
+        assert_eq!(handle.targets[0].status, SearchContextStatus::Connecting);
+        let mut events = state.event_tx.subscribe();
+        state
+            .search_manager
+            .mark_subscribed(&handle.search_id)
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if let AppEvent::SearchStatus {
+                    status: SearchContextStatus::Done,
+                    matched,
+                    ..
+                } = events.recv().await.unwrap()
+                {
+                    assert_eq!(matched, 1);
+                    return;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert!(state.client_manager.get_client("fake").is_none());
+    }
+
     #[tokio::test]
     async fn starting_a_search_cancels_the_previous_one() {
         let (manager, _rx) = manager();
         let kinds = plan::resolve_kinds(None).unwrap();
 
         let first = manager.start(
+            manager.begin(),
             &[target("a")],
             "api".to_string(),
             None,
@@ -1223,6 +1376,7 @@ mod tests {
         assert_eq!(manager.active_searches(), 1);
 
         let second = manager.start(
+            manager.begin(),
             &[target("a")],
             "api".to_string(),
             None,
@@ -1245,6 +1399,7 @@ mod tests {
         let (manager, _rx) = manager();
         let kinds = plan::resolve_kinds(None).unwrap();
         let id = manager.start(
+            manager.begin(),
             &[target("a")],
             "api".to_string(),
             None,
@@ -1276,6 +1431,7 @@ mod tests {
             SearchTarget::skipped("prod".to_string(), SearchFailureKind::NotConnected, "cold");
 
         let id = manager.start(
+            manager.begin(),
             &[skipped],
             "api".to_string(),
             None,

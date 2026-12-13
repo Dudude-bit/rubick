@@ -1,4 +1,4 @@
-import type { RefObject } from "react";
+import type { RefObject, PointerEvent as ReactPointerEvent } from "react";
 import {
   Fragment,
   useEffect,
@@ -1184,6 +1184,10 @@ function NamespacePopover({
   });
   const [filter, setFilter] = useState("");
   const [cursor, setCursor] = useState<string | null>(null);
+  const pointer = useRef<string | null>(null);
+  useEffect(() => {
+    if (!open) pointer.current = null;
+  }, [open]);
   /** The namespace the ceiling has just turned down, until anything else
    *  happens. A refusal nobody is told about is a control that broke. */
   const [refused, setRefused] = useState<string | null>(null);
@@ -1479,7 +1483,12 @@ function NamespacePopover({
                   row={row}
                   active={index === at}
                   noteId={noteId}
-                  onHover={() => setCursor(row.key)}
+                  onHover={(event) => {
+                    const at = `${event.clientX},${event.clientY}`;
+                    if (pointer.current !== null && pointer.current !== at)
+                      setCursor(row.key);
+                    pointer.current = at;
+                  }}
                   onReplace={() => replace(row)}
                   onToggle={() => toggle(row)}
                 />
@@ -1566,7 +1575,7 @@ function NamespaceRow({
   active: boolean;
   /** The ceiling sentence, pointed at only by the rows it applies to. */
   noteId: string;
-  onHover: () => void;
+  onHover: (event: ReactPointerEvent) => void;
   /** Replace the selection with this one. */
   onReplace: () => void;
   /** Add it to the selection, or take it out. */
@@ -1597,7 +1606,7 @@ function NamespaceRow({
       aria-describedby={row.closed ? noteId : undefined}
       // Hover and the arrows move the same cursor, so there is never a second
       // highlight competing with the one Enter will act on.
-      onMouseEnter={onHover}
+      onPointerMove={onHover}
       onClick={(event) =>
         // The box is a target and the modifier is a gesture; both mean "add".
         event.metaKey ||

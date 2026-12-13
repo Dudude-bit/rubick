@@ -2,6 +2,9 @@ import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import { screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 
+import type { SearchHit } from "@/generated/types";
+import { commands } from "@/lib/commands";
+
 const restartDeployment = vi.hoisted(() => vi.fn(async () => undefined));
 
 vi.mock("@/lib/commands", async (original) => {
@@ -14,6 +17,7 @@ vi.mock("@/lib/commands", async (original) => {
       addRecentItem: vi.fn(async () => undefined),
       saveClusterPreferences: vi.fn(async () => undefined),
       getDeployment: vi.fn(async () => ({
+        uid: "deployment-checkout",
         name: "checkout",
         namespace: "shop",
         generation: 1,
@@ -34,6 +38,7 @@ vi.mock("@/lib/commands", async (original) => {
       scaleDeployment: vi.fn(async () => undefined),
       getResourceConnections: vi.fn(() => new Promise(() => {})),
       getConfigmap: vi.fn(async () => ({
+        uid: "config-root",
         name: "kube-root-ca.crt",
         namespace: "shop",
         dataKeys: ["ca.crt"],
@@ -44,7 +49,8 @@ vi.mock("@/lib/commands", async (original) => {
   };
 });
 
-const configMapHit = {
+const configMapHit: SearchHit = {
+  uid: "config-root",
   context: "k3d-dev",
   kind: "ConfigMap",
   group: "",
@@ -53,7 +59,8 @@ const configMapHit = {
   namespace: "shop",
 };
 
-const deploymentHit = {
+const deploymentHit: SearchHit = {
+  uid: "deployment-checkout",
   context: "k3d-dev",
   kind: "Deployment",
   group: "apps",
@@ -197,6 +204,12 @@ describe("a dialog the palette opens", () => {
     await user.type(count, "3{Enter}");
 
     expect(await screen.findByText("Deployment scaled")).toBeInTheDocument();
+    expect(commands.scaleDeployment).toHaveBeenCalledWith(
+      "checkout",
+      3,
+      "shop",
+      "deployment-checkout"
+    );
     expect(
       screen.getByText("Deployment checkout scaled to 3 replicas.")
     ).toBeInTheDocument();

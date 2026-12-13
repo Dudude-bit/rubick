@@ -828,7 +828,11 @@ describe("watching several namespaces at once", () => {
       recent();
       await openPicker(user);
       if (gesture === "arrow") await user.keyboard("{ArrowDown}");
-      else fireEvent.mouseEnter(rowFor("shop"));
+      else {
+        fireEvent.mouseEnter(rowFor("shop"));
+        fireEvent.pointerMove(rowFor("shop"), { clientX: 12, clientY: 43 });
+        fireEvent.pointerMove(rowFor("shop"), { clientX: 12, clientY: 44 });
+      }
       expect(activeRow()).toBe(rowFor("shop"));
 
       listNamespaces("default", "shop");
@@ -841,6 +845,31 @@ describe("watching several namespaces at once", () => {
       expect(scope()).toEqual(["shop"]);
     }
   );
+
+  /** A row that moves under the stationary pointer is not an explicit pick. */
+  it("keeps the arrow selection under a stationary pointer when rows arrive", async () => {
+    const user = userEvent.setup();
+    await draw([]);
+    summary.namespaceList = "pending";
+    listNamespaces();
+    const recents = () =>
+      useNamespaceRecencyStore.setState({
+        recent: named({ "k3d-dev": ["shop"] }),
+      });
+    recents();
+    await openPicker(user);
+    await user.keyboard("{ArrowDown}");
+    expect(activeRow()).toBe(rowFor("shop"));
+    fireEvent.pointerMove(rowFor("shop"), { clientX: 24, clientY: 80 });
+    listNamespaces("default", "shop");
+    summary.namespaceList = "listed";
+    act(recents);
+    fireEvent.mouseEnter(rowFor("default"), { clientX: 24, clientY: 80 });
+    fireEvent.pointerMove(rowFor("default"), { clientX: 24, clientY: 80 });
+    expect(activeRow()).toBe(rowFor("shop"));
+    fireEvent.pointerMove(rowFor("default"), { clientX: 24, clientY: 81 });
+    expect(activeRow()).toBe(rowFor("default"));
+  });
 
   /** Candidate navigation and acceptance belong to the IME, including WebKit's final keyCode 229. */
   it.each([

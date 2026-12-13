@@ -8317,6 +8317,14 @@ export const en = {
       "No matches yet: {answered} of {total} clusters have answered.",
     stillSearchingFor: "Still reading names for “{query}”…",
     nothingToOpenYet: "Nothing to open yet: the names are still being read.",
+    recentItemsUnread: "Could not read recent objects.",
+    catalogUnread: "Could not read resource kinds. Some lists may be missing.",
+    catalogRefreshFailed:
+      "Could not refresh resource kinds. The previous list is hidden.",
+    searchInterrupted: "Search results were interrupted. Try again.",
+    searchRetrying: "Some results did not arrive. Reading the results again…",
+    opensWhenReady:
+      "Enter is kept. An exact match will open if found. Otherwise the selected destination will open.",
     opensWhenRead:
       "Enter is kept. The first matching object will open when the search finishes.",
     incompleteInline: "incomplete search",

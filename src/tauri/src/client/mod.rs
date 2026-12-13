@@ -741,14 +741,16 @@ impl K8sClientManager {
             return Ok(client.clone());
         }
 
-        let config = self.create_config(context).await?;
-        let client = build_client(config)?;
-
-        let client = Arc::new(client);
+        let client = Arc::new(self.temporary_client(context).await?);
         self.clients.insert(context.to_string(), client.clone());
 
         tracing::info!("Connected to cluster: {}", context);
         Ok(client)
+    }
+
+    /// A one-off search is not an open tab or a session the window can release.
+    pub(crate) async fn temporary_client(&self, context: &str) -> Result<Client> {
+        build_client(self.create_config(context).await?)
     }
 
     /// Connect to a cluster using a provided kubeconfig

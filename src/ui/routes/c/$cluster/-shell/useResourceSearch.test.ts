@@ -49,6 +49,7 @@ vi.mock("@/lib/commands", () => ({
 
 import { useClusterStore } from "@/stores/clusterStore";
 import { commands } from "@/lib/commands";
+import { listenBridgeLag, LAG_WAIT_MS } from "@/lib/events";
 import { credentialsRenewed } from "@/lib/credentials";
 import { useResourceSearch } from "./useResourceSearch";
 
@@ -94,6 +95,116 @@ describe("useResourceSearch", () => {
 
   afterEach(() => {
     vi.useRealTimers();
+  });
+
+  async function advance(ms: number) {
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(ms);
+    });
+  }
+
+  function done(id: string) {
+    emit("search-status", {
+      search_id: id,
+      context: "dev",
+      status: "done",
+      matched: 1,
+      reason: null,
+      message: null,
+      truncated: false,
+      searched: [],
+      loading: [],
+      unreadable: [],
+    });
+  }
+
+  /** A cold context must be explicitly chosen even when a different one was already chosen. */
+  it("passes only the connection approvals named by this search", async () => {
+    const { rerender } = renderHook(
+      ({ allowed }: { allowed: string[] }) =>
+        useResourceSearch({
+          query: "api",
+          contexts: ["dev", "prod", "stage"],
+          connectContexts: allowed,
+        }),
+      { initialProps: { allowed: ["prod"] } }
+    );
+    await advance(300);
+    expect(startedRequests[0].connectContexts).toEqual(["prod"]);
+    rerender({ allowed: ["prod", "stage"] });
+    await advance(300);
+    expect(startedRequests[1].connectContexts).toEqual(["prod", "stage"]);
+    expect(startedRequests[1]).not.toHaveProperty("connect");
+  });
+
+  /** Done after a lost replacement cannot turn the provisional prefix into the winning hit. */
+  it.each(["replacement", "terminal status"])(
+    "invalidates a lost %s and replays the search after the bridge wait",
+    async (lost) => {
+      const off = await listenBridgeLag(() => {});
+      emit("event-bridge-lagged", { missed: 2 });
+      off();
+      const { result } = renderHook(() =>
+        useResourceSearch({
+          query: "api",
+          contexts: ["dev"],
+          connectContexts: ["dev"],
+        })
+      );
+      await advance(300);
+      const first = result.current.key;
+      emit("search-hits", {
+        search_id: "search-1",
+        context: "dev",
+        hits: [hit("dev", "api-9")],
+      });
+      expect(result.current.hits).toHaveLength(1);
+      emit("event-bridge-lagged", { missed: 1 });
+      if (lost === "replacement") done("search-1");
+      expect(result.current.hits).toEqual([]);
+      expect(result.current.key).not.toBe(first);
+      expect(result.current.isSearching).toBe(true);
+      expect(commands.cancelResourceSearch).toHaveBeenCalledWith("search-1");
+      await advance(LAG_WAIT_MS - 1);
+      expect(startedRequests).toHaveLength(1);
+      await advance(1);
+      expect(startedRequests).toHaveLength(2);
+      expect(startedRequests[1].connectContexts).toEqual([]);
+      emit("search-hits", {
+        search_id: "search-2",
+        context: "dev",
+        hits: [hit("dev", "api")],
+      });
+      done("search-2");
+      expect(result.current.hits).toEqual([hit("dev", "api")]);
+      expect(result.current.isSearching).toBe(false);
+      expect(result.current.key).not.toBe(first);
+      emit("event-bridge-lagged", { missed: 1 });
+      await advance(30_000);
+      expect(startedRequests).toHaveLength(2);
+      expect(result.current.hits).toEqual([hit("dev", "api")]);
+    }
+  );
+
+  /** A saturated bridge must not create an endless loop of lists and more lag. */
+  it("stops after one automatic retry and allows a fresh explicit attempt", async () => {
+    const { result, rerender } = renderHook(
+      ({ attempt }) => useResourceSearch({ query: "api", attempt }),
+      { initialProps: { attempt: 0 } }
+    );
+    await advance(300);
+    emit("event-bridge-lagged", { missed: 1 });
+    await advance(0);
+    expect(startedRequests).toHaveLength(2);
+    emit("event-bridge-lagged", { missed: 1 });
+    await advance(60_000);
+    expect(startedRequests).toHaveLength(2);
+    expect(result.current.isSearching).toBe(false);
+    expect(result.current.interruption).toBe("failed");
+    rerender({ attempt: 1 });
+    await advance(300);
+    expect(startedRequests).toHaveLength(3);
+    expect(result.current.isSearching).toBe(true);
   });
 
   /** A late exact hit can displace a streamed prefix without disturbing other clusters. */
@@ -286,7 +397,7 @@ describe("useResourceSearch", () => {
     expect(prod?.status).toBe("skipped");
     expect(prod?.reason).toBe("not-connected");
     // Typing must not open connections: the request says so.
-    expect(startedRequests[0].connect).toBe(false);
+    expect(startedRequests[0].connectContexts).toEqual([]);
   });
 
   it("cancels the superseded search on the backend, not just its results", async () => {
@@ -329,13 +440,17 @@ describe("useResourceSearch", () => {
     expect(startedRequests[0].query).toBe("apis");
   });
 
-  it("releases the backend gate only after both listeners are installed", async () => {
+  it("releases the backend gate only after the stream and lag listeners are installed", async () => {
     renderHook(() => useResourceSearch({ query: "api" }));
     await act(async () => {
       await vi.advanceTimersByTimeAsync(300);
     });
 
     expect(order).toContain("subscribed:search-1");
+    expect(order).toContain("listen:event-bridge-lagged");
+    expect(order.indexOf("listen:event-bridge-lagged")).toBeLessThan(
+      order.indexOf("subscribed:search-1")
+    );
     expect(order.indexOf("listen:search-hits")).toBeLessThan(
       order.indexOf("subscribed:search-1")
     );

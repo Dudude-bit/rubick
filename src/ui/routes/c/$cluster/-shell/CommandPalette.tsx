@@ -87,7 +87,9 @@ import {
   hasAnswered,
   crdOfHit,
   hitKey,
-  isCold,
+  hitTier,
+  kindTier,
+  wordsOf,
   isSelectable,
   kindLabels,
   unreadParts,
@@ -119,22 +121,8 @@ interface ActionsOf {
   selected: string | null;
 }
 
-/**
- * The clusters the reader has explicitly agreed to open a connection to,
- * and the request that carries that agreement.
- *
- * `connect` is one flag for the whole fan-out, so waking exactly the cluster
- * that was asked for means leaving the other cold ones out of the request —
- * their rows are kept here and rendered from the snapshot instead. Otherwise
- * one Enter would run the credential plugin of every cluster in the
- * kubeconfig.
- */
 interface Wake {
-  /** Contexts the request asks about, connecting where it must. */
-  searched: string[];
-  /** Cold clusters deliberately left out, still shown and still offered. */
-  cold: ClusterSearchState[];
-  /** Bumped by a retry, which is otherwise the identical request. */
+  connectContexts: string[];
   attempt: number;
 }
 
@@ -157,8 +145,9 @@ function PaletteSession() {
   const [queuedEnter, setQueuedEnter] = useState<{
     key: string;
     newTab: boolean;
+    fallbackId: string | null;
   } | null>(null);
-  const [recentItems, setRecentItems] = useState<RecentItem[]>([]);
+  const [history, setHistory] = useState<RecentItem[] | "error" | null>(null);
   const [opening, setOpening] = useState("");
   const [everything, setEverything] = useState(false);
   const [allNamespaces, setAllNamespaces] = useState(false);
@@ -191,6 +180,13 @@ function PaletteSession() {
     ...catalogQuery(),
     enabled: open && isConnected,
   });
+  const knownCatalog = catalog.isError ? undefined : catalog.data;
+  const catalogIssue =
+    isConnected && catalog.isError
+      ? catalog.data
+        ? "stale"
+        : "unread"
+      : undefined;
   const switchNamespace = useClusterStore((s) => s.switchNamespace);
   const openActivityOn = useActivityPanelStore((s) => s.openOn);
   const openSettings = useSettingsStore((s) => s.openSettings);
@@ -206,10 +202,10 @@ function PaletteSession() {
               params: onScreen.params as Record<string, string | undefined>,
             },
             currentContext,
-            catalog.data?.entries
+            knownCatalog?.entries
           )
         : null,
-    [onScreen, currentContext, isConnected, catalog.data?.entries]
+    [onScreen, currentContext, isConnected, knownCatalog?.entries]
   );
   const wanted = pinned ?? (open ? (actionsOf?.target ?? pageObject) : null);
   // Every action runs on the window's cluster, so a target picked on another
@@ -232,21 +228,20 @@ function PaletteSession() {
     return [];
   }, [scope, contexts]);
 
-  const requestContexts = wake ? wake.searched : scopeContexts;
-
   const {
     key: searchKey,
+    interruption,
     hits,
     clusters,
     isSearching,
     error,
   } = useResourceSearch({
     query,
-    contexts: requestContexts,
+    contexts: scopeContexts,
     // Another cluster's namespaces are not this one's, so a scoped search
     // is a whole-cluster search; the unscoped one keeps today's filter.
     scope: wholeCluster ? null : namespaceScope.wire,
-    connect: wake !== null,
+    connectContexts: wake?.connectContexts ?? [],
     attempt: wake?.attempt ?? 0,
     // A retry is a question asked again, so it lists again too.
     session: `${opening}:${wake?.attempt ?? 0}`,
@@ -277,9 +272,6 @@ function PaletteSession() {
   /** Cluster rows in the order they were asked, cold ones included. */
   const shownClusters = useMemo(() => {
     const byContext = new Map(clusters.map((c) => [c.context, c]));
-    for (const cold of wake?.cold ?? []) {
-      if (!byContext.has(cold.context)) byContext.set(cold.context, cold);
-    }
     const order = scopeContexts.length
       ? scopeContexts
       : clusters.map((c) => c.context);
@@ -300,7 +292,7 @@ function PaletteSession() {
           loading: [],
         }
     );
-  }, [clusters, wake, scopeContexts]);
+  }, [clusters, scopeContexts]);
 
   const hitsByContext = useMemo(() => {
     const grouped = new Map<string, Map<string, SearchHit>>();
@@ -317,7 +309,7 @@ function PaletteSession() {
   }, [hits, wholeCluster, namespaceScope]);
 
   const answered = shownClusters.filter(hasAnswered).length;
-  const unreadGroups = catalog.data?.unread.length;
+  const unreadGroups = knownCatalog?.unread.length;
 
   // ----- what the list is made of -----
 
@@ -330,13 +322,16 @@ function PaletteSession() {
         currentContext,
         live,
         marks,
-        recentItems,
+        recentItems: Array.isArray(history) ? history : [],
+        recentUnread: history === "error",
+        catalogIssue,
+        interruption,
         isConnected,
         searching: isSearching,
         error,
         shownClusters,
         hitsByContext,
-        kinds: catalog.data?.entries,
+        kinds: knownCatalog?.entries,
         unreadGroups,
         everything,
         scopeLabel: allNamespaces
@@ -356,13 +351,15 @@ function PaletteSession() {
       currentContext,
       live,
       marks,
-      recentItems,
+      history,
+      catalogIssue,
+      interruption,
       isConnected,
       isSearching,
       error,
       shownClusters,
       hitsByContext,
-      catalog.data?.entries,
+      knownCatalog?.entries,
       unreadGroups,
       everything,
       allNamespaces,
@@ -387,9 +384,6 @@ function PaletteSession() {
     [actionsOf, hostReport, actionText, t]
   );
   const entries = actionEntries ?? searchEntries;
-  const lastCoverageId = entries
-    .filter((entry) => entry.kind === "coverage")
-    .at(-1)?.id;
 
   const selectable = useMemo(() => entries.filter(isSelectable), [entries]);
   // Selection follows the row, not its position: groups arrive as each
@@ -501,26 +495,16 @@ function PaletteSession() {
     [bang]
   );
 
-  /**
-   * Agree to open a connection to one cold cluster, or ask a failed one
-   * again. Everything already answering stays in the request; every other
-   * cold cluster stays out of it, and out of its credential plugin.
-   */
-  const wakeCluster = useCallback(
-    (context: string) => {
-      setWake((previous) => {
-        const searched = shownClusters
-          .filter((c) => c.context === context || !isCold(c))
-          .map((c) => c.context);
-        return {
-          searched,
-          cold: shownClusters.filter((c) => c.context !== context && isCold(c)),
-          attempt: (previous?.attempt ?? 0) + 1,
-        };
-      });
-    },
-    [shownClusters]
-  );
+  const retrySearch = useCallback((allow?: string) => {
+    setWake((previous) => {
+      const approved = previous?.connectContexts ?? [];
+      return {
+        connectContexts:
+          allow && !approved.includes(allow) ? [...approved, allow] : approved,
+        attempt: (previous?.attempt ?? 0) + 1,
+      };
+    });
+  }, []);
 
   /**
    * One action on one object. The registry's run on the mounted host, which
@@ -583,8 +567,14 @@ function PaletteSession() {
         case "cluster":
           pickScope({ kind: "context", context: entry.context });
           return;
+        case "retry-search":
+          retrySearch();
+          return;
         case "group":
-          if (entry.action !== "none") wakeCluster(entry.cluster.context);
+          if (entry.action !== "none")
+            retrySearch(
+              entry.action === "search-it" ? entry.cluster.context : undefined
+            );
           return;
         case "more":
           // The rest of one cluster's hits is that cluster on its own,
@@ -695,7 +685,7 @@ function PaletteSession() {
       runAction,
       showActions,
       switchNamespace,
-      wakeCluster,
+      retrySearch,
     ]
   );
 
@@ -770,17 +760,38 @@ function PaletteSession() {
       if (key === "Enter") {
         event.preventDefault();
         const newTab = event.metaKey || event.ctrlKey;
-        const provisional =
-          entry?.kind === "hit" && selectedId !== entry.id && isSearching;
+        const automatic = isSearching && entry && selectedId !== entry.id;
+        const navigation =
+          automatic &&
+          !settling &&
+          (entry.kind === "link" ||
+            entry.kind === "kind" ||
+            entry.kind === "panel" ||
+            entry.kind === "settings") &&
+          !selectable.some(
+            (row) =>
+              row.kind === "kind" &&
+              kindTier(
+                row.entry,
+                query.toLowerCase(),
+                wordsOf(row.entry.kind, t)
+              ) === 0
+          );
+        const provisional = navigation || (automatic && entry.kind === "hit");
         if (entry && !settling && !provisional) {
           activate(entry, newTab);
         } else if (
           !actionsOf &&
           !bang &&
           searchKey &&
+          !interruption &&
           (settling || isSearching)
         ) {
-          setQueuedEnter({ key: searchKey, newTab });
+          setQueuedEnter({
+            key: searchKey,
+            newTab,
+            fallbackId: navigation ? entry.id : null,
+          });
         } else {
           setEnterTried(true);
         }
@@ -803,6 +814,9 @@ function PaletteSession() {
       backToSearch,
       bang,
       isSearching,
+      interruption,
+      query,
+      t,
       move,
       scoped,
       searchKey,
@@ -817,6 +831,8 @@ function PaletteSession() {
   const enterQueued =
     !!queuedEnter &&
     queuedEnter.key === searchKey &&
+    !interruption &&
+    !error &&
     open &&
     !alert &&
     !actionsOf &&
@@ -826,9 +842,23 @@ function PaletteSession() {
     if (!queuedEnter || (enterQueued && (settling || isSearching))) return;
     setQueuedEnter(null);
     if (!enterQueued) return;
-    const hit = selectable.find((entry) => entry.kind === "hit");
-    if (hit) activate(hit, queuedEnter.newTab);
-  }, [queuedEnter, enterQueued, settling, isSearching, selectable, activate]);
+    const { fallbackId } = queuedEnter;
+    const result = selectable.find(
+      (entry) =>
+        entry.id === fallbackId ||
+        (entry.kind === "hit" &&
+          (!fallbackId || hitTier(entry.hit, query) === 0))
+    );
+    if (result) activate(result, queuedEnter.newTab);
+  }, [
+    queuedEnter,
+    enterQueued,
+    settling,
+    isSearching,
+    selectable,
+    activate,
+    query,
+  ]);
   /* oxlint-enable react-hooks/set-state-in-effect */
 
   // ----- lifecycle -----
@@ -862,11 +892,20 @@ function PaletteSession() {
       setOpening(
         `${Date.now().toString(36)}.${Math.random().toString(36).slice(2)}`
       );
-      commands
-        .getRecentItems()
-        .then(setRecentItems)
-        .catch(() => setRecentItems([]));
+      let current = true;
+      commands.getRecentItems().then(
+        (items) => {
+          if (current) setHistory(items);
+        },
+        () => {
+          if (current) setHistory("error");
+        }
+      );
+      return () => {
+        current = false;
+      };
     } else {
+      setHistory(null);
       pointer.current = null;
       setEnterTried(false);
       setQueuedEnter(null);
@@ -907,12 +946,26 @@ function PaletteSession() {
 
   const activeEntry = selectable.find((entry) => entry.id === activeId);
   const actionable = !actionsOf && actionTargetOf(activeEntry) !== null;
+  const selectedContext =
+    activeEntry?.kind === "hit"
+      ? activeEntry.hit.context
+      : activeEntry?.kind === "group"
+        ? activeEntry.cluster.context
+        : activeEntry?.kind === "more"
+          ? activeEntry.context
+          : undefined;
+  const pinnedCoverage = entries.find(
+    (entry) =>
+      entry.kind === "coverage" &&
+      (selectedContext === undefined ||
+        entry.cluster.context === selectedContext)
+  );
 
   return (
     <>
       <Dialog open={open} onOpenChange={setOpen}>
         <DialogContent
-          className="top-[14vh] z-60 max-h-[calc(100vh-14vh-1rem)] max-w-[620px] translate-y-0 gap-0 overflow-hidden p-0"
+          className="top-[14vh] z-60 flex flex-col max-h-[calc(100vh-14vh-1rem)] max-w-[620px] translate-y-0 gap-0 overflow-hidden p-0"
           onEscapeKeyDown={(event) => {
             if (isComposing(event)) {
               event.preventDefault();
@@ -931,7 +984,7 @@ function PaletteSession() {
           {/* One field on the raised surface. A bordered input inside an
             overlay is a second surface on top of the only surface the
             design allows — the hairline below is the whole chrome. */}
-          <div className="flex items-center gap-2 border-b border-hair px-3 py-2.5 text-fg-fnt">
+          <div className="flex flex-none items-center gap-2 border-b border-hair px-3 py-2.5 text-fg-fnt">
             <Search className="h-3.5 w-3.5 flex-none" />
             {actionsOf && (
               <span className="inline-flex min-w-0 shrink-0 items-center gap-1 rounded bg-hover px-1.5 text-caption leading-[18px] text-fg-mut">
@@ -1019,53 +1072,78 @@ function PaletteSession() {
               />
             </div>
           ) : (
-            <div
-              id={listId}
-              role="listbox"
-              aria-label={t("action", "results")}
-              className="max-h-[380px] overflow-y-auto p-1 scrollbar-lane"
-            >
-              {enterQueued &&
-                isSearching &&
-                entries.some((entry) => entry.kind === "hit") && (
-                  <p role="status" className="px-2 py-1.5 text-xs text-fg-mut">
-                    {t("empty", "opensWhenRead")}
-                  </p>
+            <div className="flex min-h-0 max-h-[380px] flex-col">
+              <div
+                id={listId}
+                role="listbox"
+                aria-label={t("action", "results")}
+                className="min-h-0 overflow-y-auto p-1 scrollbar-lane"
+              >
+                {enterQueued &&
+                  isSearching &&
+                  entries.some((entry) => entry.kind === "hit") && (
+                    <p
+                      role="status"
+                      className="px-2 py-1.5 text-xs text-fg-mut"
+                    >
+                      {t(
+                        "empty",
+                        queuedEnter?.fallbackId
+                          ? "opensWhenReady"
+                          : "opensWhenRead"
+                      )}
+                    </p>
+                  )}
+                {entries.map((entry) =>
+                  entry === pinnedCoverage ? null : (
+                    <EntryRow
+                      key={entry.id}
+                      domId={`${listId}-${entry.id}`}
+                      entry={entry}
+                      selected={entry.id === activeId}
+                      actionable={actionable && entry.id === activeId}
+                      enterTried={enterTried}
+                      enterQueued={
+                        enterQueued
+                          ? queuedEnter?.fallbackId
+                            ? "opensWhenReady"
+                            : "opensWhenRead"
+                          : null
+                      }
+                      onHover={(event) => {
+                        // A row that slid under a resting pointer, as results
+                        // arrive, is not one the reader pointed at.
+                        const at = `${event.clientX},${event.clientY}`;
+                        const moved =
+                          pointer.current !== null && pointer.current !== at;
+                        pointer.current = at;
+                        if (moved && isSelectable(entry)) {
+                          setQueuedEnter(null);
+                          setSelectedId(entry.id);
+                        }
+                      }}
+                      onPick={(event) =>
+                        activate(
+                          entry,
+                          event.metaKey || event.ctrlKey || event.button === 1
+                        )
+                      }
+                    />
+                  )
                 )}
-              {entries.map((entry) => (
-                <EntryRow
-                  key={entry.id}
-                  pinned={entry.id === lastCoverageId}
-                  domId={`${listId}-${entry.id}`}
-                  entry={entry}
-                  selected={entry.id === activeId}
-                  actionable={actionable && entry.id === activeId}
-                  enterTried={enterTried}
-                  enterQueued={enterQueued}
-                  onHover={(event) => {
-                    // A row that slid under a resting pointer, as results
-                    // arrive, is not one the reader pointed at.
-                    const at = `${event.clientX},${event.clientY}`;
-                    const moved =
-                      pointer.current !== null && pointer.current !== at;
-                    pointer.current = at;
-                    if (moved && isSelectable(entry)) {
-                      setQueuedEnter(null);
-                      setSelectedId(entry.id);
-                    }
-                  }}
-                  onPick={(event) =>
-                    activate(
-                      entry,
-                      event.metaKey || event.ctrlKey || event.button === 1
-                    )
-                  }
-                />
-              ))}
+              </div>
+              {pinnedCoverage?.kind === "coverage" && (
+                <div
+                  data-pinned
+                  className="sticky bottom-0 max-h-[24vh] flex-none overflow-y-auto border-t border-hair bg-raise p-1 scrollbar-lane"
+                >
+                  <Coverage entry={pinnedCoverage} />
+                </div>
+              )}
             </div>
           )}
 
-          <div className="flex items-center gap-3.5 border-t border-hair px-3 py-1.5 text-caption text-fg-fnt">
+          <div className="flex flex-none items-center gap-3.5 border-t border-hair px-3 py-1.5 text-caption text-fg-fnt">
             {alert !== null ? (
               <>
                 <FootKey shortcut="↑↓">{t("action", "hintMove")}</FootKey>
@@ -1211,19 +1289,16 @@ function EntryRow({
   enterQueued,
   onHover,
   onPick,
-  pinned = false,
 }: {
   domId: string;
   entry: Entry;
-  /** The coverage line closing the results stays whole at the bottom edge. */
-  pinned?: boolean;
   selected: boolean;
   /** Tab opens this row's actions. */
   actionable: boolean;
   /** Enter was pressed with nothing yet to open. */
   enterTried: boolean;
   /** Enter was pressed while names were still being read and waits for the first. */
-  enterQueued: boolean;
+  enterQueued: "opensWhenReady" | "opensWhenRead" | null;
   onHover: (event: ReactPointerEvent) => void;
   onPick: (event: ReactMouseEvent) => void;
 }) {
@@ -1252,7 +1327,7 @@ function EntryRow({
         )}
         <span>
           {entry.tone === "loading" && enterQueued
-            ? t("empty", "opensWhenRead")
+            ? t("empty", enterQueued)
             : enterTried && entry.tone === "loading"
               ? t("empty", "nothingToOpenYet")
               : entry.text}
@@ -1261,18 +1336,7 @@ function EntryRow({
     );
   }
 
-  if (entry.kind === "coverage") {
-    return (
-      <div
-        className={cn(
-          pinned && "sticky -bottom-1 -mx-1 -mb-1 border-t border-hair bg-raise"
-        )}
-        data-pinned={pinned || undefined}
-      >
-        <Coverage entry={entry} />
-      </div>
-    );
-  }
+  if (entry.kind === "coverage") return <Coverage entry={entry} />;
 
   if (entry.kind === "target") {
     return (
@@ -1523,6 +1587,13 @@ function EntryRow({
           </span>
         </Row>
       );
+    case "retry-search":
+      return (
+        <Row {...shared}>
+          <span>{t("action", "retry")}</span>
+          <Kbd shortcut="↵" className="ml-auto flex-none" />
+        </Row>
+      );
     case "search-more":
       return (
         <Row {...shared}>
@@ -1602,6 +1673,9 @@ function Coverage({ entry }: { entry: Extract<Entry, { kind: "coverage" }> }) {
       role="presentation"
       className="flex flex-wrap items-center gap-x-3 gap-y-0.5 px-2 pb-1 pt-0.5 text-caption text-fg-mut"
     >
+      <span className="max-w-full truncate font-mono" title={cluster.context}>
+        {cluster.context}
+      </span>
       <span
         className="flex items-center gap-1"
         title={kindNames(cluster.searched)}
@@ -1738,7 +1812,12 @@ function ClusterGroup({
   } else if (cluster.status === "failed") {
     state = (
       <>
-        {cluster.message ?? t("cluster", "failedInline")} (
+        <span className="min-w-0 truncate">
+          {cluster.unreadable.length > 1
+            ? `${t("cluster", "failedInline")} · ${entry.unreadLabels}`
+            : (cluster.message ?? t("cluster", "failedInline"))}
+        </span>{" "}
+        (
         <Kbd shortcut="↵" /> {t("cluster", "retryInline")})
       </>
     );
@@ -1808,6 +1887,11 @@ function ClusterGroup({
             onPointerMove: onHover,
           })}
       id={domId}
+      title={
+        cluster.status === "failed"
+          ? entry.unreadHover || cluster.message || undefined
+          : undefined
+      }
       className={cn(
         "mt-1 flex items-center gap-2 rounded-[5px] px-2 py-1 text-caption first:mt-0",
         action !== "none" && "cursor-pointer",
@@ -1830,7 +1914,9 @@ function ClusterGroup({
         className={cn(
           "ml-auto flex items-center gap-1",
           // Takes what the cluster's name leaves, and cuts there.
-          partial ? "min-w-0 flex-1 justify-end" : "flex-none",
+          partial || cluster.status === "failed"
+            ? "min-w-0 flex-1 justify-end"
+            : "flex-none",
           tone
         )}
       >

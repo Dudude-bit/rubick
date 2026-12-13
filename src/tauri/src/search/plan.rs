@@ -146,14 +146,14 @@ pub fn resolve_context_names(
 ///
 /// The connect-on-demand policy lives here: a context with no live
 /// client is only promoted to `Connecting` when the caller explicitly
-/// asked for it (`connect`). Otherwise it comes back `Skipped` with
+/// asked for that context. Otherwise it comes back `Skipped` with
 /// `NotConnected` — visible and offerable, never silently dropped.
 #[must_use]
 pub fn plan_targets(
     names: &[String],
     known: &BTreeSet<String>,
     live: &BTreeSet<String>,
-    connect: bool,
+    connect_contexts: &[String],
 ) -> Vec<SearchTarget> {
     names
         .iter()
@@ -168,7 +168,7 @@ pub fn plan_targets(
             if live.contains(name) {
                 return SearchTarget::searching(name.clone());
             }
-            if connect {
+            if connect_contexts.contains(name) {
                 SearchTarget::connecting(name.clone())
             } else {
                 SearchTarget::skipped(
@@ -207,7 +207,7 @@ mod tests {
             kinds: None,
             session: None,
             everything: false,
-            connect: false,
+            connect_contexts: vec![],
             limit_per_context: None,
         }
     }
@@ -297,7 +297,7 @@ mod tests {
         let known = set(&["prod"]);
         let live = BTreeSet::new();
 
-        let skipped = plan_targets(&names, &known, &live, false);
+        let skipped = plan_targets(&names, &known, &live, &[]);
         assert_eq!(skipped[0].status, SearchContextStatus::Skipped);
         assert_eq!(skipped[0].reason, Some(SearchFailureKind::NotConnected));
         assert!(
@@ -310,20 +310,39 @@ mod tests {
         );
         assert!(!skipped[0].is_active());
 
-        let connecting = plan_targets(&names, &known, &live, true);
+        let connecting = plan_targets(&names, &known, &live, &names);
         assert_eq!(connecting[0].status, SearchContextStatus::Connecting);
         assert!(connecting[0].is_active());
     }
 
+    /// A cluster that lost its tab while another was woken is no longer live.
     #[test]
-    fn a_live_context_searches_immediately_even_without_the_connect_flag() {
-        let targets = plan_targets(&["dev".to_string()], &set(&["dev"]), &set(&["dev"]), false);
+    fn only_the_cluster_the_reader_chose_can_open_a_connection() {
+        let targets = plan_targets(
+            &["dev".into(), "prod".into()],
+            &set(&["dev", "prod"]),
+            &set(&[]),
+            &["dev".into()],
+        );
+        assert_eq!(targets[0].status, SearchContextStatus::Connecting);
+        assert_eq!(targets[1].status, SearchContextStatus::Skipped);
+        assert_eq!(targets[1].reason, Some(SearchFailureKind::NotConnected));
+    }
+
+    #[test]
+    fn a_live_context_searches_immediately_without_connecting() {
+        let targets = plan_targets(&["dev".to_string()], &set(&["dev"]), &set(&["dev"]), &[]);
         assert_eq!(targets[0].status, SearchContextStatus::Searching);
     }
 
     #[test]
     fn a_context_missing_from_the_kubeconfig_says_so() {
-        let targets = plan_targets(&["typo".to_string()], &set(&["dev"]), &set(&["dev"]), true);
+        let targets = plan_targets(
+            &["typo".to_string()],
+            &set(&["dev"]),
+            &set(&["dev"]),
+            &["typo".into()],
+        );
         assert_eq!(targets[0].status, SearchContextStatus::Skipped);
         assert_eq!(targets[0].reason, Some(SearchFailureKind::UnknownContext));
     }

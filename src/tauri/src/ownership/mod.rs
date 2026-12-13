@@ -336,6 +336,7 @@ impl OwnershipIndexes {
         scope: Option<Vec<String>>,
     ) -> Result<Arc<ClusterIndex>> {
         let context = here.context.clone();
+        here.check_client()?;
         if let Some(index) = self.clusters.get(&context).map(|held| held.clone()) {
             *index.last_used.lock() = Instant::now();
             index.rescope(scope);
@@ -352,33 +353,37 @@ impl OwnershipIndexes {
                 }
             }
             self.regroup(here, &index).await;
+            here.check_client()?;
             self.make_room(&context, &index);
             return Ok(index);
         }
         let client = (*here.client).clone();
         let catalog = crate::commands::catalog::catalog_on(here).await?;
-        let index = Arc::new(ClusterIndex {
-            graph: RwLock::new(Graph::default()),
-            slots: Mutex::new(BTreeMap::new()),
-            stops: Mutex::new(BTreeMap::new()),
-            watched: Mutex::new(BTreeMap::new()),
-            unwatched: Mutex::new(BTreeMap::new()),
-            unserved: Mutex::new(BTreeMap::new()),
-            unread_groups: Mutex::new(catalog.unread),
-            scope: Mutex::new(scope),
-            last_used: Mutex::new(Instant::now()),
-            client,
-            stop: CancellationToken::new(),
-            refusals: self.refusals.entry(context.clone()).or_default().clone(),
-            watches: self.watches.clone(),
-            turns: self.turns.clone(),
-            regrouped: Mutex::new(Instant::now()),
-            news: Mutex::new(None),
-        });
-        let index = self
-            .clusters
-            .entry(context.clone())
-            .or_insert(index)
+        // Share the map lock with forget: a client replaced during discovery
+        // must not install its old index after the replacement removed it.
+        let slot = self.clusters.entry(context.clone());
+        here.check_client()?;
+        let index = slot
+            .or_insert_with(|| {
+                Arc::new(ClusterIndex {
+                    graph: RwLock::new(Graph::default()),
+                    slots: Mutex::new(BTreeMap::new()),
+                    stops: Mutex::new(BTreeMap::new()),
+                    watched: Mutex::new(BTreeMap::new()),
+                    unwatched: Mutex::new(BTreeMap::new()),
+                    unserved: Mutex::new(BTreeMap::new()),
+                    unread_groups: Mutex::new(catalog.unread),
+                    scope: Mutex::new(scope),
+                    last_used: Mutex::new(Instant::now()),
+                    client,
+                    stop: CancellationToken::new(),
+                    refusals: self.refusals.entry(context.clone()).or_default().clone(),
+                    watches: self.watches.clone(),
+                    turns: self.turns.clone(),
+                    regrouped: Mutex::new(Instant::now()),
+                    news: Mutex::new(None),
+                })
+            })
             .clone();
         if !index.watched.lock().is_empty() || !index.unwatched.lock().is_empty() {
             return Ok(index);
@@ -449,10 +454,10 @@ impl OwnershipIndexes {
     }
 
     pub fn forget(&self, context: &str) {
-        self.refusals.remove(context);
         if let Some((_, index)) = self.clusters.remove(context) {
             index.stop.cancel();
         }
+        self.refusals.remove(context);
     }
 
     pub fn forget_all(&self) {
@@ -2057,6 +2062,24 @@ mod tests {
         );
         assert!(!unread(&index));
         state.ownership.forget_all();
+    }
+
+    /// The old client can still be discovering kinds when the replacement forgets its index.
+    #[tokio::test]
+    async fn a_late_catalogue_cannot_install_the_previous_clients_ownership_index() {
+        use crate::client::served::{test_server::connected, ServedIndex};
+
+        let (state, _) = connected(ServedIndex::default(), |path, _| {
+            crds_and_widgets(path, true)
+        })
+        .await;
+        let listing = state.ownership.ensure(&state, None);
+        tokio::pin!(listing);
+        assert!(futures::poll!(&mut listing).is_pending());
+        state.client_manager.disconnect("fake");
+        state.client_replaced("fake");
+        assert!(listing.await.is_err());
+        assert!(state.ownership.running("fake").is_none());
     }
 
     /// The groups are a wait, and the window was on another cluster when they

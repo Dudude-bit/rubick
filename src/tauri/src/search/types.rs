@@ -280,13 +280,10 @@ pub struct SearchRequest {
     /// ownership index, which is started for it.
     #[serde(default)]
     pub everything: bool,
-    /// Allow connecting contexts that have no live client yet. False
-    /// on keystroke-driven searches: connecting can run an exec
-    /// credential plugin, and typing must never trigger an auth prompt.
+    /// Only these explicitly chosen contexts may start a credential plugin.
     #[serde(default)]
-    pub connect: bool,
-    /// Hits to collect per cluster before the search stops early and
-    /// reports `truncated`.
+    pub connect_contexts: Vec<String>,
+    /// Maximum matches kept per cluster.
     #[serde(default)]
     pub limit_per_context: Option<u32>,
 }

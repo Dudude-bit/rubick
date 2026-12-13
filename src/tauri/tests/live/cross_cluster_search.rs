@@ -55,13 +55,13 @@ async fn fan_out_reports_every_cluster() {
         &state,
         SearchRequest {
             query: query.clone(),
+            connect_contexts: if connect { contexts.clone() } else { vec![] },
             contexts,
             all_contexts: false,
             scope: None,
             kinds: None,
             session: None,
             everything: false,
-            connect,
             limit_per_context: Some(20),
         },
     )
