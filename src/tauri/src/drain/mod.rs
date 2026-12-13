@@ -712,9 +712,37 @@ async fn cordon(client: &Client, node: &str) -> Result<()> {
 
 /// Ask one pod to leave.
 async fn evict(client: &Client, target: &Target) -> Evicted {
+    use k8s_openapi::api::policy::v1::Eviction;
+    use k8s_openapi::apimachinery::pkg::apis::meta::v1::{
+        DeleteOptions, ObjectMeta, Preconditions,
+    };
+
+    if target.uid.trim().is_empty() {
+        return Evicted::No(DrainRefusal::Other, None, None);
+    }
+    // kube 4.2's evict serialises `delete_options`, which Kubernetes ignores.
+    let eviction = Eviction {
+        metadata: ObjectMeta {
+            name: Some(target.name.clone()),
+            namespace: Some(target.namespace.clone()),
+            ..Default::default()
+        },
+        delete_options: Some(DeleteOptions {
+            preconditions: Some(Preconditions {
+                uid: Some(target.uid.clone()),
+                resource_version: None,
+            }),
+            ..Default::default()
+        }),
+    };
     let api: Api<Pod> = Api::namespaced(client.clone(), &target.namespace);
     match api
-        .evict(&target.name, &kube::api::EvictParams::default())
+        .create_subresource::<_, kube::core::Status>(
+            "eviction",
+            &target.name,
+            &kube::api::PostParams::default(),
+            &eviction,
+        )
         .await
     {
         Ok(_) => Evicted::Yes,
@@ -1175,6 +1203,57 @@ mod tests {
             manager.active_drains(),
             0,
             "the session row goes with the task, on every exit path"
+        );
+    }
+
+    /// A replacement can arrive after the last list but before the eviction.
+    /// The UID must reach the wire where the apiserver reads it.
+    #[tokio::test]
+    async fn an_eviction_is_conditional_on_the_surveyed_uid() {
+        use http::{Method, Request, Response};
+        use kube::client::Body;
+        let service = tower::service_fn(|request: Request<Body>| async move {
+            assert_eq!(request.method(), Method::POST);
+            assert_eq!(
+                request.uri().path(),
+                "/api/v1/namespaces/shop/pods/web-0/eviction"
+            );
+            let bytes = request.into_body().collect_bytes().await.unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(
+                body["deleteOptions"]["preconditions"]["uid"], "original",
+                "{body}"
+            );
+            assert_eq!(body["metadata"]["name"], "web-0");
+            Ok::<_, std::convert::Infallible>(Response::new(Body::from(
+                br#"{"kind":"Status","apiVersion":"v1","status":"Success","code":201}"#.to_vec(),
+            )))
+        });
+        let client = Client::new(service, "shop");
+        let target = Target {
+            namespace: "shop".into(),
+            name: "web-0".into(),
+            uid: "original".into(),
+        };
+        assert_eq!(evict(&client, &target).await, Evicted::Yes);
+    }
+
+    /// An empty precondition would put every namesake at risk.
+    #[tokio::test]
+    async fn a_drain_cannot_evict_a_pod_it_cannot_identify() {
+        use http::{Request, Response};
+        use kube::client::Body;
+        let service = tower::service_fn(|_: Request<Body>| async move {
+            Err::<Response<Body>, _>(std::io::Error::other("unexpected request"))
+        });
+        let target = Target {
+            namespace: "shop".into(),
+            name: "web-0".into(),
+            uid: String::new(),
+        };
+        assert_eq!(
+            evict(&Client::new(service, "shop"), &target).await,
+            Evicted::No(DrainRefusal::Other, None, None)
         );
     }
 

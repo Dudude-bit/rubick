@@ -7,7 +7,7 @@ use k8s_openapi::api::core::v1::Pod;
 use kube::api::Api;
 use tauri::State;
 
-use crate::commands::helpers::ResourceContext;
+use crate::commands::helpers::{check_uid, confirmed_gone, deletion_for, ResourceContext};
 use crate::error::{Error, Result};
 use crate::state::AppState;
 
@@ -19,6 +19,7 @@ use super::types::{DebugOperationType, DebugStatus, MadePod};
 pub async fn delete_debug_pod(
     pod_name: String,
     namespace: Option<String>,
+    expected_uid: String,
     state: State<'_, AppState>,
 ) -> Result<()> {
     crate::validation::validate_name::<Pod>(&pod_name)?;
@@ -26,8 +27,9 @@ pub async fn delete_debug_pod(
     let ctx = ResourceContext::for_command(&state, namespace)?;
     let api: Api<Pod> = ctx.namespaced_api();
 
-    // Verify it's a debug pod before deleting
     let pod = api.get(&pod_name).await?;
+    check_uid("Pod", &pod.metadata, &expected_uid)?;
+    let params = deletion_for(expected_uid, None)?;
     let labels = pod.metadata.labels.unwrap_or_default();
 
     // Either label: this app makes throwaway pods two ways now — the debug
@@ -43,8 +45,7 @@ pub async fn delete_debug_pod(
         )));
     }
 
-    api.delete(&pod_name, &kube::api::DeleteParams::default())
-        .await?;
+    api.delete(&pod_name, &params).await?;
 
     Ok(())
 }
@@ -95,6 +96,15 @@ async fn debug_status(state: &AppState, operation_id: String) -> Result<DebugSta
         Err(e) => return Err(Error::from(e)),
     };
 
+    match check_uid("Pod", &pod.metadata, &operation.pod_uid) {
+        Ok(()) => {}
+        Err(Error::NotFound { .. }) => {
+            state.debug_operations.remove(&operation_id);
+            return Ok(DebugStatus::failed("Pod not found"));
+        }
+        Err(error) => return Err(error),
+    }
+
     // Check container status based on operation type
     let status = match operation.operation_type {
         DebugOperationType::Ephemeral => {
@@ -119,7 +129,7 @@ async fn debug_status(state: &AppState, operation_id: String) -> Result<DebugSta
             let pod = match operation.operation_type {
                 DebugOperationType::Ephemeral => None,
                 DebugOperationType::CopyPod | DebugOperationType::NodeDebug => Some(MadePod {
-                    deleted: removed(&api, &operation.pod_name).await,
+                    deleted: removed(&api, &operation.pod_name, &operation.pod_uid).await,
                     name: operation.pod_name,
                 }),
             };
@@ -130,9 +140,12 @@ async fn debug_status(state: &AppState, operation_id: String) -> Result<DebugSta
 }
 
 /// Whether `name` is confirmed gone: deleted now, or not there to delete.
-async fn removed(api: &Api<Pod>, name: &str) -> bool {
-    match api.delete(name, &kube::api::DeleteParams::default()).await {
-        Ok(_) => true,
+async fn removed(api: &Api<Pod>, name: &str, uid: &str) -> bool {
+    let Ok(params) = deletion_for(uid.to_owned(), None) else {
+        return false;
+    };
+    match api.delete(name, &params).await {
+        Ok(_) => confirmed_gone(api, name, uid).await,
         Err(kube::Error::Api(e)) => e.code == 404,
         Err(_) => false,
     }
@@ -187,10 +200,8 @@ pub async fn cancel_debug_operation(
             let api: Api<Pod> = ctx.namespaced_api();
 
             // Delete the pod, ignore if not found
-            match api
-                .delete(&operation.pod_name, &kube::api::DeleteParams::default())
-                .await
-            {
+            let params = deletion_for(operation.pod_uid, None)?;
+            match api.delete(&operation.pod_name, &params).await {
                 Ok(_) => {}
                 Err(kube::Error::Api(e)) if e.code == 404 => {}
                 Err(e) => return Err(Error::from(e)),
@@ -220,6 +231,7 @@ mod tests {
             id: "op".into(),
             operation_type,
             pod_name: "orders-debug-1".into(),
+            pod_uid: "made-1".into(),
             container_name: "debugger-1".into(),
             namespace: "shop".into(),
             created_at: SystemTime::now()
@@ -240,7 +252,7 @@ mod tests {
         }]);
         serde_json::json!({
             "apiVersion": "v1", "kind": "Pod",
-            "metadata": { "name": "orders-debug-1", "namespace": "shop" },
+            "metadata": { "name": "orders-debug-1", "namespace": "shop", "uid": "made-1" },
             "spec": { "containers": [{ "name": "app" }, { "name": "debugger-1" }] },
             "status": {
                 "phase": "Running",
@@ -255,9 +267,18 @@ mod tests {
         operation_type: DebugOperationType,
         delete: (u16, String),
     ) -> (DebugStatus, usize, bool) {
+        status_after(operation_type, delete, failure(404, "NotFound")).await
+    }
+
+    async fn status_after(
+        operation_type: DebugOperationType,
+        delete: (u16, String),
+        after: (u16, String),
+    ) -> (DebugStatus, usize, bool) {
         let (state, hits) = connected(ServedIndex::default(), move |path, nth| match path {
             MADE if nth == 1 => (200, debugger_exited()),
-            MADE => delete.clone(),
+            MADE if nth == 2 => delete.clone(),
+            MADE => after.clone(),
             _ => (404, "{}".into()),
         })
         .await;
@@ -267,6 +288,54 @@ mod tests {
         let status = debug_status(&state, "op".into()).await.expect("a status");
         let asked = hits.lock().unwrap().get(MADE).copied().unwrap_or(0);
         (status, asked, state.debug_operations.is_empty())
+    }
+
+    /// Accepted is not gone. A follow-up read can find the same pod, a
+    /// namesake, no pod, or an answer that tells us nothing.
+    #[tokio::test]
+    async fn an_accepted_debug_cleanup_only_confirms_a_departed_uid() {
+        let accepted = (
+            202,
+            r#"{"kind":"Status","apiVersion":"v1","status":"Success","code":202}"#.to_string(),
+        );
+        for delete in [(200, debugger_exited()), accepted] {
+            for (after, gone) in [
+                ((200, debugger_exited()), false),
+                (failure(403, "Forbidden"), false),
+                (failure(503, "ServiceUnavailable"), false),
+                ((200, "{}".into()), false),
+                ((200, debugger_exited().replace("made-1", "next")), true),
+                (failure(404, "NotFound"), true),
+            ] {
+                let (status, requests, _) =
+                    status_after(DebugOperationType::CopyPod, delete.clone(), after).await;
+                let DebugStatus::Failed { pod: Some(pod), .. } = status else {
+                    panic!("{status:?}");
+                };
+                assert_eq!(pod.deleted, gone);
+                assert_eq!(requests, 3);
+            }
+        }
+    }
+
+    /// Cleaning up a failed debugger must never remove its replacement.
+    #[tokio::test]
+    async fn a_debug_operation_leaves_a_replacement_pod_alone() {
+        let (state, hits) = connected(ServedIndex::default(), |path, _| match path {
+            MADE => (200, debugger_exited().replace("made-1", "replacement")),
+            _ => (404, "{}".into()),
+        })
+        .await;
+        state
+            .debug_operations
+            .insert("op".into(), waited_on(DebugOperationType::CopyPod));
+        let status = debug_status(&state, "op".into()).await.expect("a status");
+        assert!(
+            matches!(status, DebugStatus::Failed { pod: None, .. }),
+            "{status:?}"
+        );
+        assert_eq!(hits.lock().unwrap().get(MADE).copied(), Some(1));
+        assert!(state.debug_operations.is_empty());
     }
 
     /// A copy whose debugger exited was forgotten where it stood: every
@@ -286,7 +355,7 @@ mod tests {
                     }),
                 }
             );
-            assert_eq!(asked, 2, "read once, then deleted");
+            assert_eq!(asked, 3, "read, deleted, then checked");
             assert!(forgotten);
         }
     }

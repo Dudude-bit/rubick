@@ -15,8 +15,8 @@ use tauri::State;
 
 use crate::commands::filters::ResourceFilters;
 use crate::commands::helpers::{
-    delete_resource, get_resource_info, list_in_scope, list_resource_infos, restart_resource,
-    scale_resource, ResourceContext,
+    check_uid, delete_resource, get_resource_info, list_in_scope, list_resource_infos,
+    restart_resource, scale_resource, ResourceContext,
 };
 
 /// A workload's verdict with its own pods asked, where its counts alone say
@@ -303,6 +303,7 @@ pub async fn trigger_cronjob(
     name: String,
     job_name: String,
     namespace: Option<String>,
+    expected_uid: String,
     state: State<'_, AppState>,
 ) -> Result<String> {
     use kube::api::PostParams;
@@ -314,7 +315,7 @@ pub async fn trigger_cronjob(
     let ctx = crate::commands::helpers::ResourceContext::for_command(&state, namespace)?;
     let cronjob = ctx.raw_api::<CronJob>().get(&name).await?;
 
-    let job = job_from_cronjob(&cronjob, &job_name)?;
+    let job = job_from_cronjob(&cronjob, &job_name, &expected_uid)?;
     let jobs = ctx.raw_api::<Job>();
     let created = jobs.create(&PostParams::default(), &job).await?;
     Ok(created.name_any())
@@ -329,9 +330,14 @@ pub async fn trigger_cronjob(
 /// The spec is the cluster's own JSON, never a typed copy: the bindings drop
 /// every field newer than they are, and the run would differ from the
 /// scheduled ones in exactly those.
-fn job_from_cronjob(cronjob: &DynamicObject, job_name: &str) -> Result<DynamicObject> {
+fn job_from_cronjob(
+    cronjob: &DynamicObject,
+    job_name: &str,
+    expected_uid: &str,
+) -> Result<DynamicObject> {
     use kube::ResourceExt;
 
+    check_uid("CronJob", &cronjob.metadata, expected_uid)?;
     let name = cronjob.name_any();
     let present = |value: &&serde_json::Value| !value.is_null();
     let template = cronjob
@@ -359,7 +365,7 @@ fn job_from_cronjob(cronjob: &DynamicObject, job_name: &str) -> Result<DynamicOb
             api_version: "batch/v1".to_string(),
             kind: "CronJob".to_string(),
             name,
-            uid: cronjob.uid().unwrap_or_default(),
+            uid: expected_uid.to_string(),
             // Left out, as `kubectl create job --from` leaves it: asking for
             // it takes `update` on `cronjobs/finalizers` where the cluster
             // checks owner references, and the run was refused there.
@@ -551,6 +557,16 @@ mod tests {
         serde_json::from_value(serde_json::to_value(typed).expect("serialises")).expect("an object")
     }
 
+    /// A confirmation for a deleted schedule must not launch a new schedule's template.
+    #[test]
+    fn a_manual_run_rejects_a_replacement_cronjob() {
+        let result = job_from_cronjob(&cronjob(None), "nightly-1", "previous");
+        assert!(
+            matches!(result, Err(crate::error::Error::NotFound { .. })),
+            "{result:?}"
+        );
+    }
+
     /// A `Job` created by hand that a team's selectors cannot see is a `Job`
     /// nobody will find, so the template's own labels come along — the
     /// scheduled runs carry them and a manual one that did not would sort
@@ -565,6 +581,7 @@ mod tests {
                 ..Default::default()
             })),
             "nightly-1756000000",
+            "cj-uid-1",
         )
         .expect("builds");
 
@@ -588,7 +605,7 @@ mod tests {
     /// not and a user without `cronjobs/finalizers` is refused for.
     #[test]
     fn the_run_is_owned_by_the_cronjob_that_made_it() {
-        let job = job_from_cronjob(&cronjob(None), "nightly-1").expect("builds");
+        let job = job_from_cronjob(&cronjob(None), "nightly-1", "cj-uid-1").expect("builds");
         let owner = job
             .metadata
             .owner_references
@@ -613,7 +630,7 @@ mod tests {
             .expect("a template")
             .remove("spec");
 
-        let err = job_from_cronjob(&empty, "nightly-1").expect_err("no spec");
+        let err = job_from_cronjob(&empty, "nightly-1", "cj-uid-1").expect_err("no spec");
         assert!(
             err.to_string().contains("jobTemplate"),
             "the message must name what is missing: {err}"
@@ -641,8 +658,10 @@ mod tests {
         let mut nightly = cronjob(None);
         nightly.data["spec"]["jobTemplate"]["spec"] = spec.clone();
 
-        let job = serde_json::to_value(job_from_cronjob(&nightly, "nightly-1").expect("builds"))
-            .expect("serialises");
+        let job = serde_json::to_value(
+            job_from_cronjob(&nightly, "nightly-1", "cj-uid-1").expect("builds"),
+        )
+        .expect("serialises");
         assert_eq!(job["spec"], spec);
         assert_eq!(job["apiVersion"], "batch/v1");
         assert_eq!(job["kind"], "Job");

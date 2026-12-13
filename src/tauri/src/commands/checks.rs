@@ -10,16 +10,15 @@
 //! Everything is argv, never a shell string: the name and the host a person
 //! typed reach the container as arguments and nothing else.
 
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use k8s_openapi::api::core::v1::{Container, Pod, PodSpec};
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::{ObjectMeta, OwnerReference};
-use kube::api::{Api, DeleteParams, PostParams};
+use kube::api::{Api, DeleteParams};
 use serde::{Deserialize, Serialize};
 use tauri::State;
 
+use crate::commands::helpers::{check_uid, TemporaryPod};
 use crate::error::{Error, Result};
 use crate::files::{exec_capture, Captured};
 use crate::state::AppState;
@@ -335,61 +334,6 @@ fn outcome(
     }
 }
 
-/// The copy, and what actually removes it.
-///
-/// `Drop` covers everything that unwinds inside this process: a cancelled
-/// future, an early `?`, a panic. Each spawns the delete rather than
-/// awaiting it, because a destructor cannot. The explicit `delete` at the
-/// end of the happy path is what lets the report say *deleted* rather than
-/// *asked to delete*.
-///
-/// It is not unconditional, and saying so would be the same overclaim this
-/// file exists to avoid. A destructor does not run when the process goes
-/// away — quit the app mid-check and nothing here deletes anything. Two
-/// things outside this process cover that: `activeDeadlineSeconds` stops
-/// the container after five minutes, and the owner reference to the pod it
-/// copies has Kubernetes collect the object when that pod goes. What is
-/// left in between is a Failed pod in the reader's
-/// namespace, which carries `k8s-gui/check-pod` so the app's own delete
-/// offers to remove it.
-struct CopyGuard {
-    api: Api<Pod>,
-    name: String,
-    done: Arc<AtomicBool>,
-}
-
-impl CopyGuard {
-    async fn delete(&self) -> bool {
-        let gone = self
-            .api
-            .delete(&self.name, &DeleteParams::default().grace_period(0))
-            .await
-            .is_ok();
-        // Only a delete that worked disarms the fallback. Storing `true`
-        // whatever happened skipped `Drop`'s retry in exactly the case it
-        // exists for — a copy left running because the explicit delete
-        // failed — and `activeDeadlineSeconds` would then be the only thing
-        // between the reader and a pod nobody asked to keep.
-        self.done.store(gone, Ordering::SeqCst);
-        gone
-    }
-}
-
-impl Drop for CopyGuard {
-    fn drop(&mut self) {
-        if self.done.load(Ordering::SeqCst) {
-            return;
-        }
-        let api = self.api.clone();
-        let name = self.name.clone();
-        tokio::spawn(async move {
-            let _ = api
-                .delete(&name, &DeleteParams::default().grace_period(0))
-                .await;
-        });
-    }
-}
-
 fn copy_name(pod: &str) -> String {
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -486,10 +430,11 @@ fn copy_of(original: &Pod, name: &str, image: &str) -> Pod {
     }
 }
 
-async fn wait_running(api: &Api<Pod>, name: &str) -> Result<()> {
+async fn wait_running(api: &Api<Pod>, name: &str, expected_uid: &str) -> Result<()> {
     let started = Instant::now();
     loop {
         let pod = api.get(name).await?;
+        check_uid("Pod", &pod.metadata, expected_uid)?;
         let status = pod.status.as_ref();
         if status.and_then(|s| s.phase.as_deref()) == Some("Running") {
             return Ok(());
@@ -565,24 +510,15 @@ pub async fn check_pod(
     let api: Api<Pod> = Api::namespaced(client.clone(), namespace);
     let original = api.get(pod).await?;
     let name = copy_name(pod);
-    // Armed before the create, not after it. The apiserver can accept the
-    // pod and the answer never come back — a reset connection, a proxy
-    // dropping the call, a client-side timeout — and the `?` below would
-    // then leave a pod running that nothing in this process knows about.
-    // Deleting a copy that was never created is a 404 and costs nothing.
-    let guard = CopyGuard {
-        api: api.clone(),
-        name: name.clone(),
-        done: Arc::new(AtomicBool::new(false)),
-    };
-    api.create(
-        &PostParams::default(),
-        &copy_of(&original, &name, &copy.image),
+    let (mut guard, uid) = TemporaryPod::create(
+        &api,
+        copy_of(&original, &name, &copy.image),
+        DeleteParams::default().grace_period(0),
     )
     .await?;
 
     let ran = async {
-        wait_running(&api, &name).await?;
+        wait_running(&api, &name, &uid).await?;
         climb(&client, namespace, &name, COPY_CONTAINER, &check).await
     }
     .await;
@@ -954,33 +890,69 @@ mod tests {
         }
     }
 
-    /// The guard exists for the paths nobody walks on purpose: a cancelled
-    /// future, an early `?`, a panic. Storing `done` whatever the delete
-    /// returned skipped the retry in exactly the case it is for — the
-    /// explicit delete having failed — leaving a pod running in the
-    /// reader's namespace with only `activeDeadlineSeconds` behind it.
+    /// A failed create may mean the name already belongs to someone else's pod.
     #[tokio::test]
-    async fn a_delete_that_failed_leaves_the_fallback_armed() {
-        crate::tls::provider();
-        // A cluster that is not there, so the delete cannot succeed.
-        let config = kube::Config::new("http://127.0.0.1:1".parse().expect("a uri"));
-        let client = kube::Client::try_from(config).expect("a client");
-        let guard = CopyGuard {
-            api: Api::namespaced(client, "shop"),
-            name: "k8s-gui-check-abc".to_string(),
-            done: Arc::new(AtomicBool::new(false)),
-        };
+    async fn a_check_copy_that_collides_with_a_pod_leaves_that_pod_alone() {
+        use http::{Method, Request, Response};
+        use kube::client::Body;
 
-        let gone = guard.delete().await;
+        let (sent, mut requests) = tokio::sync::mpsc::unbounded_channel();
+        let service = tower::service_fn(move |request: Request<Body>| {
+            sent.send(request.method().clone()).unwrap();
+            async move {
+                let (code, body) = if request.method() == Method::GET {
+                    (
+                        200,
+                        r#"{"metadata":{"name":"web","namespace":"shop","uid":"original"}}"#,
+                    )
+                } else {
+                    (
+                        409,
+                        r#"{"kind":"Status","apiVersion":"v1","status":"Failure","code":409,"reason":"AlreadyExists","message":"exists"}"#,
+                    )
+                };
+                Ok::<_, std::convert::Infallible>(
+                    Response::builder()
+                        .status(code)
+                        .body(Body::from(body.as_bytes().to_vec()))
+                        .unwrap(),
+                )
+            }
+        });
+        let error = check_pod(
+            kube::Client::new(service, "shop"),
+            "shop",
+            "web",
+            "web",
+            Check::Dns { name: "db".into() },
+            Some(CopyWith {
+                image: "busybox".into(),
+            }),
+        )
+        .await
+        .expect_err("the name was already in use");
+        assert!(matches!(error, Error::KubeApi(kube::Error::Api(status)) if status.code == 409));
+        assert_eq!(requests.recv().await, Some(Method::GET));
+        assert_eq!(requests.recv().await, Some(Method::POST));
+        let next = tokio::time::timeout(Duration::from_secs(2), requests.recv())
+            .await
+            .unwrap();
+        assert_eq!(next, None);
+    }
 
-        assert!(!gone, "a delete against nothing cannot have worked");
-        assert!(
-            !guard.done.load(Ordering::SeqCst),
-            "a failed delete must leave Drop something to do"
-        );
-        // Disarm it: the Drop below would otherwise spawn onto a runtime
-        // this test is about to drop.
-        guard.done.store(true, Ordering::SeqCst);
+    /// A healthy replacement is not the copy just created for a check.
+    #[tokio::test]
+    async fn a_check_will_not_run_in_a_replacement_pod() {
+        use crate::client::served::test_server::answering;
+        let (client, _) = answering(|_, _| {
+            (200, r#"{"metadata":{"name":"copy","namespace":"shop","uid":"other"},"status":{"phase":"Running"}}"#.into())
+        }).await;
+        let api = Api::namespaced(client, "shop");
+        assert!(matches!(
+            wait_running(&api, "copy", "selected").await,
+            Err(Error::NotFound { .. })
+        ));
+        assert!(wait_running(&api, "copy", "other").await.is_ok());
     }
 
     /// And the rung that does mean it: `nc -z` exits 0 only when the port

@@ -50,6 +50,7 @@ pub struct DebugOperation {
     pub operation_type: DebugOperationType,
     /// Pod name (target or being created)
     pub pod_name: String,
+    pub pod_uid: String,
     /// Container name
     pub container_name: String,
     /// Namespace

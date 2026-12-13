@@ -2,8 +2,8 @@
 
 use crate::commands::filters::ResourceFilters;
 use crate::commands::helpers::{
-    delete_resource, list_in_scope, list_resource_infos, restart_resource, scale_resource,
-    ResourceContext,
+    check_uid, delete_resource, list_in_scope, list_resource_infos, restart_resource,
+    scale_resource, ResourceContext,
 };
 use crate::error::Result;
 use crate::resources::{runs_for, DeploymentInfo, Owners, PodInfo};
@@ -107,41 +107,57 @@ pub async fn update_deployment_image(
     container_name: String,
     image: String,
     namespace: Option<String>,
+    expected_uid: String,
     state: State<'_, AppState>,
 ) -> Result<()> {
+    crate::validation::validate_name::<Deployment>(&name)?;
+    crate::validation::validate_dns_label(&container_name)?;
     let ctx = ResourceContext::for_command(&state, namespace)?;
-
     let api: kube::Api<Deployment> = ctx.namespaced_api();
+    update_image(&api, &name, &container_name, &image, &expected_uid).await
+}
 
-    let deployment = api.get(&name).await?;
-
-    // Find and update the container image
-    let mut spec = deployment
+async fn update_image(
+    api: &kube::Api<Deployment>,
+    name: &str,
+    container_name: &str,
+    image: &str,
+    expected_uid: &str,
+) -> Result<()> {
+    use crate::error::Error;
+    use serde_json::json;
+    let deployment = api.get(name).await?;
+    check_uid("Deployment", &deployment.metadata, expected_uid)?;
+    let (index, container) = deployment
         .spec
-        .ok_or_else(|| crate::error::Error::InvalidInput("Deployment has no spec".to_string()))?;
-    let mut template_spec = spec
-        .template
-        .spec
-        .ok_or_else(|| crate::error::Error::InvalidInput("Template has no spec".to_string()))?;
-
-    let container = template_spec
-        .containers
-        .iter_mut()
-        .find(|c| c.name == container_name)
-        .ok_or_else(|| {
-            crate::error::Error::InvalidInput(format!("Container '{container_name}' not found"))
-        })?;
-
-    container.image = Some(image.clone());
-    spec.template.spec = Some(template_spec);
-
-    let patch = serde_json::json!({
-        "spec": spec
-    });
-
-    api.patch(&name, &PatchParams::default(), &Patch::Merge(&patch))
+        .as_ref()
+        .and_then(|spec| spec.template.spec.as_ref())
+        .and_then(|pod| {
+            pod.containers
+                .iter()
+                .enumerate()
+                .find(|(_, c)| c.name == container_name)
+        })
+        .ok_or_else(|| Error::InvalidInput(format!("Container '{container_name}' not found")))?;
+    let path = format!("/spec/template/spec/containers/{index}");
+    let mut ops = vec![
+        json!({"op":"test", "path":"/metadata/uid", "value":expected_uid}),
+        json!({"op":"test", "path":format!("{path}/name"), "value":container_name}),
+    ];
+    // A concurrent edit of a sibling or a field unknown to these bindings survives.
+    if let Some(previous) = &container.image {
+        ops.push(json!({"op":"test", "path":format!("{path}/image"), "value":previous}));
+    } else {
+        let version = deployment
+            .metadata
+            .resource_version
+            .ok_or_else(|| Error::InvalidInput("metadata.resourceVersion".into()))?;
+        ops.push(json!({"op":"test", "path":"/metadata/resourceVersion", "value":version}));
+    }
+    ops.push(json!({"op":"add", "path":format!("{path}/image"), "value":image}));
+    let patch = serde_json::from_value(serde_json::Value::Array(ops))?;
+    api.patch(name, &PatchParams::default(), &Patch::Json::<()>(patch))
         .await?;
-
     Ok(())
 }
 
@@ -232,6 +248,76 @@ mod detail_tests {
         ServedIndex,
     };
     use crate::resources::Rollout;
+
+    async fn image_request(uid: &str) -> Result<serde_json::Value> {
+        use http::{Method, Request, Response};
+        use kube::client::Body;
+        let (sent, mut requests) = tokio::sync::mpsc::unbounded_channel();
+        let service = tower::service_fn(move |request: Request<Body>| {
+            let sent = sent.clone();
+            async move {
+                if request.method() == Method::PATCH {
+                    let bytes = request.into_body().collect_bytes().await.unwrap();
+                    sent.send(serde_json::from_slice(&bytes).unwrap()).unwrap();
+                }
+                let original = serde_json::json!({
+                    "metadata":{"name":"api","namespace":"shop","uid":"chosen"},
+                    "spec":{
+                        "selector":{"matchLabels":{"app":"api"}},
+                        "template":{"spec":{"containers":[
+                            {"name":"sidecar","image":"proxy:1"},
+                            {"name":"api","image":"app:1"}
+                        ]}}
+                    }
+                });
+                Ok::<_, std::convert::Infallible>(Response::new(Body::from(
+                    original.to_string().into_bytes(),
+                )))
+            }
+        });
+        let api = kube::Api::namespaced(kube::Client::new(service, "shop"), "shop");
+        update_image(&api, "api", "api", "app:2", uid).await?;
+        Ok(requests.try_recv().expect("the image patch"))
+    }
+
+    /// Updating a single image must not write back a stale copy of the workload.
+    #[tokio::test]
+    async fn an_image_edit_cannot_overwrite_another_container_or_a_replacement() {
+        let body = image_request("chosen").await.unwrap();
+        let patch: json_patch::Patch = serde_json::from_value(body).expect("a targeted JSON patch");
+        let current = serde_json::json!({
+            "metadata":{"uid":"chosen"},
+            "spec":{"replicas":9,"template":{"spec":{"containers":[
+                {"name":"sidecar","image":"proxy:2"},
+                {"name":"api","image":"app:1","futureField":true}
+            ]}}}
+        });
+        let mut after = current.clone();
+        json_patch::patch(&mut after, &patch).unwrap();
+        let mut expected = current.clone();
+        expected["spec"]["template"]["spec"]["containers"][1]["image"] = "app:2".into();
+        assert_eq!(after, expected);
+        for path in [
+            "/metadata/uid",
+            "/spec/template/spec/containers/1/name",
+            "/spec/template/spec/containers/1/image",
+        ] {
+            let mut changed = current.clone();
+            *changed.pointer_mut(path).unwrap() = "replacement".into();
+            let before = changed.clone();
+            assert!(json_patch::patch(&mut changed, &patch).is_err(), "{path}");
+            assert_eq!(changed, before);
+        }
+    }
+
+    /// A replacement found by the initial GET must never be patched.
+    #[tokio::test]
+    async fn an_image_edit_rejects_a_replacement_before_writing() {
+        assert!(matches!(
+            image_request("previous").await,
+            Err(crate::error::Error::NotFound { .. })
+        ));
+    }
 
     fn pod(name: &str, replica_set: &str, ready: bool, waiting: &str) -> serde_json::Value {
         let hash = replica_set.rsplit('-').next().unwrap_or_default();

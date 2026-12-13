@@ -1,6 +1,6 @@
 //! Request options shared by the typed and dynamic Kubernetes clients.
 
-use kube::api::{DeleteParams, ListParams};
+use kube::api::{DeleteParams, ListParams, ObjectMeta};
 use std::collections::BTreeMap;
 
 /// Build `ListParams` from optional selectors and limit
@@ -38,11 +38,23 @@ pub fn build_label_selector(labels: &BTreeMap<String, String>) -> String {
         .unwrap_or_default()
 }
 
-pub(crate) fn require_uid(uid: String) -> crate::error::Result<String> {
-    if uid.trim().is_empty() {
+pub(crate) fn require_uid<T: AsRef<str>>(uid: T) -> crate::error::Result<T> {
+    if uid.as_ref().trim().is_empty() {
         return Err(crate::error::Error::InvalidInput("metadata.uid".into()));
     }
     Ok(uid)
+}
+
+pub(crate) fn check_uid(kind: &str, meta: &ObjectMeta, expected: &str) -> crate::error::Result<()> {
+    let actual = require_uid(meta.uid.as_deref().unwrap_or_default())?;
+    if actual != require_uid(expected)? {
+        return Err(crate::error::Error::not_found(
+            kind,
+            meta.name.as_deref().unwrap_or_default(),
+            meta.namespace.as_deref().unwrap_or_default(),
+        ));
+    }
+    Ok(())
 }
 
 pub(crate) fn deletion_for(
