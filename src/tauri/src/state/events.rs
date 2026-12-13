@@ -210,11 +210,7 @@ pub fn readable_cause(error: &crate::error::Error) -> String {
     while let Some(stripped) = WRAPPERS.iter().find_map(|w| rest.strip_prefix(w)) {
         rest = stripped.trim();
     }
-    if rest.is_empty() {
-        text.trim().to_string()
-    } else {
-        rest.to_string()
-    }
+    crate::resources::shown_text(if rest.is_empty() { text.trim() } else { rest })
 }
 
 /// Why an interactive sign-in ended without a credential.

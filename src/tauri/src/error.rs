@@ -215,7 +215,13 @@ impl Serialize for Error {
         use serde::ser::SerializeStruct;
         let mut wire = serializer.serialize_struct("Error", 3)?;
         wire.serialize_field("code", self.code())?;
-        wire.serialize_field("message", &self.to_string())?;
+        let message = match self {
+            Self::CredentialsExpired(reason) => {
+                Self::CredentialsExpired(crate::resources::shown_text(reason)).to_string()
+            }
+            _ => crate::resources::shown_text(&self.to_string()),
+        };
+        wire.serialize_field("message", &message)?;
         wire.serialize_field("said", &self.said())?;
         wire.end()
     }
@@ -363,7 +369,7 @@ impl KubeErrorExt for kube::Error {
 /// The server's message, or the status line of an HTML page a proxy in front
 /// of it sent instead: nginx's whole 502 page was printed as the reason.
 pub(crate) fn server_words(status: &kube::core::Status) -> String {
-    page_status(status).unwrap_or_else(|| status.message.clone())
+    page_status(status).unwrap_or_else(|| crate::resources::shown_text(&status.message))
 }
 
 /// `502 Bad Gateway` for an HTML error page; `None` for anything else.
@@ -410,7 +416,7 @@ pub(crate) fn watch_failure(error: &kube::runtime::watcher::Error) -> String {
         Watch::WatchError(status) => {
             format!(
                 "error returned by apiserver during watch: {}",
-                status.message
+                server_words(status)
             )
         }
         other @ Watch::NoResourceVersion => other.to_string(),
@@ -544,6 +550,47 @@ mod tests {
         let wire = serde_json::to_value(&err).unwrap();
         assert_eq!(wire["code"], "NOT_FOUND");
         assert_eq!(wire["message"], err.to_string());
+    }
+
+    /// A webhook can quote a rejected manifest. Both the toast and its log receive the reply.
+    #[test]
+    fn a_quoted_private_key_never_leaves_in_a_command_error() {
+        let quoted =
+            "rejected: -----BEGIN PRIVATE KEY-----\nfixture-only\n-----END PRIVATE KEY-----";
+        for direct in [
+            Error::CredentialsExpired(quoted.into()),
+            Error::InvalidInput(quoted.into()),
+        ] {
+            let wire = serde_json::to_value(&direct).unwrap();
+            assert!(!wire.to_string().contains("fixture-only"));
+            if matches!(direct, Error::CredentialsExpired(_)) {
+                assert!(wire["message"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("CREDENTIALS_EXPIRED:"));
+            }
+        }
+        for code in [401, 403, 422] {
+            let mut status = api_error(code, "Rejected");
+            let kube::Error::Api(ref mut response) = status else {
+                unreachable!()
+            };
+            response.message = quoted.to_string();
+            let failure = Error::from(status);
+            let wire = serde_json::to_value(&failure).unwrap();
+            assert!(!wire.to_string().contains("fixture-only"));
+            assert!(wire["said"]
+                .as_str()
+                .unwrap()
+                .contains(crate::resources::WITHHELD_MARKER));
+            assert_eq!(wire["code"], failure.code());
+            if code == 401 {
+                assert!(wire["message"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("CREDENTIALS_EXPIRED:"));
+            }
+        }
     }
 
     /// Marco's Overview printed `refused in team-checkout: Kubernetes API
