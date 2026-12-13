@@ -1,3 +1,4 @@
+import { withoutCredentials } from "@/lib/redact";
 import { Eye, History } from "lucide-react";
 
 import type { Keeping, Show } from "@/generated/types";
@@ -12,6 +13,7 @@ import {
   unwatchedWords,
 } from "@/lib/changes";
 import { errorToShow } from "@/lib/error-utils";
+import { redact } from "@/lib/redact";
 import type { TimelineRead } from "@/hooks/useTimeline";
 import { iconSvg } from "@/lib/icon-svg";
 import type { ReportChange } from "@/lib/report";
@@ -114,7 +116,11 @@ export function changesScreenSection(
     }
     if (item.kind === "event") {
       const { event } = item;
-      const said = [event.type, event.reason, event.message]
+      const said = [
+        event.type,
+        event.reason,
+        event.message && withoutCredentials(event.message),
+      ]
         .filter(Boolean)
         .join(" · ");
       const count = event.count ?? 0;
@@ -220,6 +226,19 @@ export const journalKindsWords = (t: T, watch?: SpanCover): string =>
     t
   );
 
+export function watchDownWords(
+  down: NonNullable<TimelineRead["down"]>,
+  t: T,
+  time: (at: number) => string
+) {
+  return t("changes", "watchDown", {
+    since: time(down.at),
+    why: [down.kind, down.message && redact(down.message)]
+      .filter(Boolean)
+      .join(" · "),
+  });
+}
+
 export function watchedSection(
   watching: SpanLike | undefined,
   spans: readonly SpanLike[],
@@ -230,6 +249,7 @@ export function watchedSection(
   read?: Pick<
     TimelineRead,
     | "read"
+    | "down"
     | "keeping"
     | "identity"
     | "unreadable"
@@ -258,7 +278,8 @@ export function watchedSection(
       kinds: journalKindsWords(t, watching),
     });
   const keeping = read ? keepingWords(read, t) : [];
-  const base = [since, refused, earlier, nothing, ...keeping]
+  const down = !said && read?.down && watchDownWords(read.down, t, clock);
+  const base = [since, down, refused, earlier, nothing, ...keeping]
     .filter(Boolean)
     .join(" · ");
   const warn = !watching || gaps > 0 || Boolean(refused) || keeping.length > 0;

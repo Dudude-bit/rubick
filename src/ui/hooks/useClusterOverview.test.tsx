@@ -32,6 +32,7 @@ vi.mock("@/lib/commands", () => ({
 import { listen } from "@tauri-apps/api/event";
 
 import { forgetChannels } from "@/lib/events";
+import { queryKeys } from "@/lib/query-keys";
 import { useWindowActivity } from "@/lib/window-activity";
 import { useClusterStore } from "@/stores/clusterStore";
 import {
@@ -373,7 +374,7 @@ const ledgerReadReady = (unread = [refused("Pod", "team-blind")]) => ({
   servedFrom: "list",
   counts: { pods: null },
   deployments: {
-    read: [{ reason: "Ready", count: 1, podsUnread: false }],
+    read: [{ reason: "Ready", count: 1, podsUnread: false, troubled: 0 }],
     complete: true,
   },
   unread,
@@ -444,6 +445,35 @@ describe("an overview whose pods went unread", () => {
     await waitFor(() =>
       expect(getClusterOverview).toHaveBeenCalledTimes(reads + 1)
     );
+  });
+
+  /** A cluster-wide Pod refusal must still follow ledger after its short Ready window closes. */
+  it("rereads every namespace from a Deployment change when the whole Pod list was refused", async () => {
+    useClusterStore.setState({ namespaceScope: [] });
+    const before = ledgerReadReady([refused("Pod", null)]);
+    follow(before);
+    await waitFor(() =>
+      expect(subscribeDeploymentWatch).toHaveBeenCalledWith(null)
+    );
+    await waitFor(() => expect(resourceEvent).not.toBeNull());
+    deploymentChanged("synced");
+    const reads = getClusterOverview.mock.calls.length;
+    const after = {
+      ...before,
+      deployments: {
+        ...before.deployments,
+        read: [{ ...before.deployments.read[0], reason: "Unavailable" }],
+      },
+    };
+    getClusterOverview.mockResolvedValue(after);
+    deploymentChanged("applied");
+    await waitFor(() =>
+      expect(
+        client.getQueryData(queryKeys.clusterOverview("prod-eu", []))
+      ).toEqual(after)
+    );
+    expect(getClusterOverview).toHaveBeenCalledTimes(reads + 1);
+    expect(getClusterOverview).toHaveBeenLastCalledWith(null);
   });
 
   /** Fails if an overview that read its pods, and knows a crash loop when it sees one, opens a watch it does not need. */

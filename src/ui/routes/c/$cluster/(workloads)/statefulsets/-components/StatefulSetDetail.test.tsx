@@ -17,6 +17,9 @@ vi.mock("@/hooks", async (importOriginal) => ({
   useResourceDetail: vi.fn(),
 }));
 
+// The overview these tests seed holds only `podsWarned`, which the shell's count cannot be built from.
+vi.mock("@/hooks/useAttention", () => ({ useAttention: () => null }));
+
 vi.mock("@/lib/commands", () => ({
   commands: {
     getStatefulset: vi.fn(async () => buildSet()),
@@ -107,6 +110,7 @@ const governed: ResourceConnections = {
         existence: "present",
         facts: {
           kind: "autoscaler",
+          uid: "hpa-uid",
           minReplicas: 1,
           maxReplicas: 3,
           currentReplicas: 1,
@@ -416,7 +420,9 @@ describe("StatefulSetDetail", () => {
     await userEvent.click(screen.getByRole("button", { name: "Scale" }));
 
     expect(
-      await screen.findByText(/hpa-stateful will put this number back/)
+      await screen.findByText(
+        /The autoscaler hpa-stateful will put this number back/
+      )
     ).toBeInTheDocument();
     expect(screen.getByText(/keeps this between 1 and 3/)).toBeInTheDocument();
     expect(
@@ -494,7 +500,8 @@ describe("StatefulSetDetail", () => {
     await waitFor(() =>
       expect(commands.deleteStatefulset).toHaveBeenCalledWith(
         "stateful-demo",
-        "k8s-gui-test"
+        "k8s-gui-test",
+        "sts-uid"
       )
     );
   });

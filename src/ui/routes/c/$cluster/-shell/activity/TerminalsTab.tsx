@@ -1,13 +1,18 @@
+import { useState } from "react";
 import { useNavigate } from "@tanstack/react-router";
-import { SquareTerminal, AlertCircle, X } from "lucide-react";
+import { SquareTerminal, X } from "lucide-react";
 import { useTerminalSessionStore } from "@/stores/terminalSessionStore";
 import { useClusterStore } from "@/stores/clusterStore";
 import { useScopeTabStore } from "@/stores/scopeTabStore";
 import {
-  endShell,
+  closeShell,
   tabKeepsShell,
   useKeptShellStore,
 } from "@/stores/keptShellStore";
+import { Spinner } from "@/components/ui/spinner";
+import { Reading } from "@/components/ui/states";
+import { Unknown } from "@/components/ui/unknown";
+import { toastWriteError } from "@/lib/toast-error";
 import { cn } from "@/lib/utils";
 import { RealtimeAge } from "@/components/ui/realtime";
 import { hrefOf, objectLink } from "@/lib/links";
@@ -53,8 +58,27 @@ export function TerminalsTab({ onClose }: TerminalsTabProps) {
   const navigate = useNavigate();
   const currentContext = useClusterStore((state) => state.currentContext);
   const sessions = useTerminalSessionStore((state) => state.sessions);
-  const failed = useTerminalSessionStore((state) => state.failed);
+  const failed = useTerminalSessionStore(
+    (state) => state.subscriptionFailed ?? state.failed
+  );
+  const readAgain = useTerminalSessionStore((state) => state.retry);
   const kept = useKeptShellStore((state) => state.shells);
+  const [ending, setEnding] = useState<ReadonlySet<string>>(new Set());
+
+  const end = (id: string) => {
+    setEnding((prev) => new Set(prev).add(id));
+    void closeShell(id)
+      .catch((error: unknown) =>
+        toastWriteError(t("activity", "endShellFailed"), error)
+      )
+      .finally(() =>
+        setEnding((prev) => {
+          const next = new Set(prev);
+          next.delete(id);
+          return next;
+        })
+      );
+  };
 
   // Back to the page a shell is on, on its Shell tab: its own scope tab when
   // one keeps it, and never by taking a tab that keeps another shell away.
@@ -78,35 +102,44 @@ export function TerminalsTab({ onClose }: TerminalsTabProps) {
     else void navigate(link);
   };
 
-  if (sessions === null) {
-    return failed ? (
-      <ActivityEmpty
-        icon={AlertCircle}
-        title={t("activity", "terminalsUnread")}
-        hint={failed}
+  const warning = failed ? (
+    <div className="p-3">
+      <Unknown
+        question={t(
+          "activity",
+          sessions === null ? "terminalsUnread" : "terminalsStale"
+        )}
+        error={failed}
+        onRetry={readAgain}
       />
-    ) : (
-      <ActivityEmpty
-        icon={SquareTerminal}
-        title={t("activity", "readingTerminals")}
-      />
+    </div>
+  ) : null;
+  if (sessions === null)
+    return (
+      warning ?? (
+        <Reading className="justify-center py-10">
+          {t("activity", "readingTerminals")}
+        </Reading>
+      )
     );
-  }
 
   // Every shell, whichever tab or cluster holds it: each is a process in
   // somebody's container, and the count in the status bar is all of them.
   if (sessions.length === 0) {
     return (
-      <ActivityEmpty
-        icon={SquareTerminal}
-        title={t("empty", "noShellsOpen")}
-        hint={t("empty", "openFromPodPage")}
-      />
+      warning ?? (
+        <ActivityEmpty
+          icon={SquareTerminal}
+          title={t("empty", "noShellsOpen")}
+          hint={t("empty", "openFromPodPage")}
+        />
+      )
     );
   }
 
   return (
     <div className="pb-3">
+      {warning}
       <ActivityGroup title={t("activity", "sessions")} count={sessions.length}>
         {sessions.map((session) => (
           // One place to go from anywhere on the row, the pod name included:
@@ -151,7 +184,7 @@ export function TerminalsTab({ onClose }: TerminalsTabProps) {
                   </span>
                 </span>
               </span>
-              <span className="block truncate font-mono text-[11px] text-fg-fnt">
+              <span className="block truncate font-mono text-caption text-fg-fnt">
                 {session.context !== currentContext && `${session.context} · `}
                 {session.namespace} · {session.container} ·{" "}
                 {t("activity", SAYS[session.state])}
@@ -159,14 +192,18 @@ export function TerminalsTab({ onClose }: TerminalsTabProps) {
             </span>
             <RealtimeAge
               timestamp={session.openedAt}
-              className="flex-none text-[11px] text-fg-fnt"
+              className="flex-none text-caption text-fg-fnt"
             />
             <ActivityAction
               aria-label={t("activity", "endShell", { pod: session.pod })}
-              disabled={session.state === "closing"}
-              onClick={() => void endShell(session.id)}
+              disabled={session.state === "closing" || ending.has(session.id)}
+              onClick={() => end(session.id)}
             >
-              <X className="h-3.5 w-3.5" aria-hidden="true" />
+              {ending.has(session.id) ? (
+                <Spinner size="xs" aria-hidden="true" />
+              ) : (
+                <X className="h-3.5 w-3.5" aria-hidden="true" />
+              )}
             </ActivityAction>
           </div>
         ))}

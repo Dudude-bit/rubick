@@ -1,8 +1,12 @@
-import { describe, expect, it, vi } from "vite-plus/test";
+import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { QueryClient } from "@tanstack/react-query";
+import {
+  ScreenShareProvider,
+  useScreenSections,
+} from "@/components/share/screen-share";
 import { renderWithRouter } from "@/test/render";
-import type { NodeInfo } from "@/generated/types";
+import type { NodeInfo, NodeMetrics, Scoped } from "@/generated/types";
 import { queryKeys } from "@/lib/query-keys";
 import { ResourceType } from "@/lib/resource-registry";
 
@@ -27,11 +31,17 @@ vi.mock("@/lib/commands", () => ({
 vi.mock("@tauri-apps/api/event", () => ({
   listen: vi.fn(async () => () => {}),
 }));
+const readings = vi.hoisted(() => ({ rows: [] as NodeMetrics[] }));
 vi.mock("@/hooks/useMetrics", () => ({
-  useMetrics: () => ({ nodeMetrics: [], nodeStatus: null }),
+  useMetrics: () => ({ nodeMetrics: readings.rows, nodeStatus: null }),
 }));
 const nodeActions = vi.hoisted(() => ({
-  value: { dialogs: null, draining: () => false } as Record<string, unknown>,
+  value: {
+    dialogs: null,
+    draining: () => false,
+    pending: () => false,
+    denied: () => undefined,
+  } as Record<string, unknown>,
 }));
 vi.mock("./useNodeActions", () => ({
   useNodeActions: () => nodeActions.value,
@@ -106,8 +116,26 @@ describe("NodeList", () => {
       const view = await open(client, search);
       const heading = await screen.findByRole("heading", { name: "Nodes" });
       const row = heading.parentElement!;
-      expect(within(row).getByRole("tablist")).toBeInTheDocument();
-      expect(screen.getAllByRole("tablist")).toHaveLength(1);
+      expect(
+        within(row).getByRole("group", { name: "View" })
+      ).toBeInTheDocument();
+      expect(screen.getAllByRole("group", { name: "View" })).toHaveLength(1);
+      view.unmount();
+    }
+  });
+
+  /** The Utilisation tab dropped the page's description that the table view carries. Fails if either view lacks it. */
+  it("carries the kind's description under the title in both views", async () => {
+    for (const search of ["", "?view=utilisation"]) {
+      const client = new QueryClient({
+        defaultOptions: { queries: { retry: false, staleTime: Infinity } },
+      });
+      client.setQueryData(queryKeys.resources(ResourceType.Node, null), {
+        rows: [],
+        unread: [],
+      });
+      const view = await open(client, search);
+      expect(await screen.findByText(/^A Node is /)).toBeInTheDocument();
       view.unmount();
     }
   });
@@ -127,12 +155,12 @@ describe("NodeList", () => {
     });
     const { router } = await open(client);
 
-    fireEvent.click(await screen.findByRole("tab", { name: "Utilisation" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Utilisation" }));
     await waitFor(() =>
       expect(router.state.location.search).toEqual({ view: "utilisation" })
     );
 
-    fireEvent.click(screen.getByRole("tab", { name: "Table" }));
+    fireEvent.click(screen.getByRole("button", { name: "Table" }));
     await waitFor(() => expect(router.state.location.search).toEqual({}));
   });
 });
@@ -172,6 +200,84 @@ function oneNode() {
   return client;
 }
 
+describe("a metric sort while the node watch is quiet", () => {
+  afterEach(() => {
+    readings.rows = [];
+  });
+
+  /** A fresh sample changed the cells, but TanStack kept the old order until a node object changed too. */
+  it.each(["CPU", "Memory"])(
+    "reorders %s and its shared rows when only the readings change",
+    async (label) => {
+      const client = oneNode();
+      const key = queryKeys.resources(ResourceType.Node, null);
+      const first = client.getQueryData<Scoped<NodeInfo>>(key)!.rows[0];
+      client.setQueryData(key, {
+        rows: [first, { ...first, name: "node02", uid: "n2" }],
+        unread: [],
+      });
+      const sample = (name: string, amount: number) => ({
+        name,
+        cpuMillicores: amount,
+        memoryBytes: amount * 1024 * 1024,
+      });
+      readings.rows = [sample("node01", 10), sample("node02", 80)];
+      let collect: ReturnType<typeof useScreenSections> = null;
+      function Probe() {
+        collect = useScreenSections();
+        return null;
+      }
+      const page = () => (
+        <ScreenShareProvider>
+          <NodeList />
+          <Probe />
+        </ScreenShareProvider>
+      );
+      const { rerender } = await renderWithRouter(page(), {
+        client,
+        at: "/c/prod/nodes",
+        route: "/c/$cluster/nodes",
+      });
+      const names = () =>
+        screen
+          .getAllByRole("row")
+          .slice(1)
+          .map((row) => row.textContent?.match(/node0[12]/)?.[0]);
+      fireEvent.click(
+        await screen.findByRole("button", {
+          name: new RegExp("^" + label + ":"),
+        })
+      );
+      expect(names()).toEqual(["node02", "node01"]);
+      readings.rows = [sample("node01", 90), sample("node02", 70)];
+      await rerender(page());
+      expect(names()).toEqual(["node01", "node02"]);
+      const body = collect!().find(
+        (section) => section.body.type === "table"
+      )!.body;
+      if (body.type !== "table") throw new Error("missing Nodes table");
+      expect(body.rows.map((row) => row.cells[0].text)).toEqual([
+        "node01",
+        "node02",
+      ]);
+      expect(body.rows[0].cells[body.columns.indexOf(label)].text).toBe(
+        label === "CPU" ? "90m" : "90Mi"
+      );
+      fireEvent.click(
+        screen.getByRole("button", { name: new RegExp("^" + label + ":") })
+      );
+      expect(names()).toEqual(["node02", "node01"]);
+      fireEvent.change(screen.getByRole("textbox"), {
+        target: { value: "node01" },
+      });
+      await waitFor(() => expect(names()).toEqual(["node01"]));
+      expect(
+        client.getQueryData<Scoped<NodeInfo>>(key)!.rows[0]
+      ).not.toHaveProperty("cpuMillicores");
+    }
+  );
+});
+
 describe("NodeList for a node this window is draining", () => {
   /**
    * A drain goes on after its dialog is closed, and the row offered "Drain"
@@ -184,6 +290,7 @@ describe("NodeList for a node this window is draining", () => {
       dialogs: null,
       drain,
       draining: (name: string) => name === "node01",
+      pending: () => false,
       denied: () => undefined,
     };
     await open(oneNode());
@@ -193,7 +300,11 @@ describe("NodeList for a node this window is draining", () => {
     );
     expect(drain).toHaveBeenCalledWith("node01");
     expect(screen.queryByRole("button", { name: "Drain" })).toBeNull();
-    nodeActions.value = { dialogs: null, draining: () => false };
+    nodeActions.value = {
+      dialogs: null,
+      draining: () => false,
+      pending: () => false,
+    };
   });
 });
 
@@ -212,13 +323,14 @@ describe("NodeList for a reader who may not patch nodes", () => {
       uncordon,
       drain,
       draining: () => false,
+      pending: () => false,
       denied: (name: string) =>
         name === "node01"
           ? "Your access does not allow this: the cluster answers no to KUBECONFIG=FILES kubectl --context CONTEXT auth can-i patch nodes/node01."
           : undefined,
     };
     await open(oneNode());
-    for (const name of ["Cordon", "Uncordon", "Drain"]) {
+    for (const name of ["Cordon", "Drain"]) {
       const button = await screen.findByRole("button", { name });
       expect(button).toHaveAttribute("aria-disabled", "true");
       fireEvent.click(button);
@@ -226,6 +338,49 @@ describe("NodeList for a reader who may not patch nodes", () => {
     expect(cordon).not.toHaveBeenCalled();
     expect(uncordon).not.toHaveBeenCalled();
     expect(drain).not.toHaveBeenCalled();
-    nodeActions.value = { dialogs: null, draining: () => false };
+    nodeActions.value = {
+      dialogs: null,
+      draining: () => false,
+      pending: () => false,
+    };
+  });
+});
+
+describe("NodeList row buttons by the node's state", () => {
+  /** Both Cordon and Uncordon on every row left the reader guessing which one applies; only the one that does may show. */
+  it("offers Cordon on a schedulable node and no Uncordon", async () => {
+    nodeActions.value = {
+      dialogs: null,
+      draining: () => false,
+      pending: () => false,
+      denied: () => undefined,
+    };
+    await open(oneNode());
+    await screen.findByRole("button", { name: "Cordon" });
+    expect(screen.queryByRole("button", { name: "Uncordon" })).toBeNull();
+    nodeActions.value = {
+      dialogs: null,
+      draining: () => false,
+      pending: () => false,
+    };
+  });
+
+  /** A cordon that is still unanswered must show on the row and take no second press, or two mutations and two toasts follow. */
+  it("turns the row's button into a spinner while its cordon is unanswered", async () => {
+    nodeActions.value = {
+      dialogs: null,
+      draining: () => false,
+      pending: (name: string) => name === "node01",
+      denied: () => undefined,
+    };
+    await open(oneNode());
+    const button = await screen.findByRole("button", { name: "Cordon" });
+    expect(button).toBeDisabled();
+    expect(button.querySelector("svg.animate-spin")).not.toBeNull();
+    nodeActions.value = {
+      dialogs: null,
+      draining: () => false,
+      pending: () => false,
+    };
   });
 });

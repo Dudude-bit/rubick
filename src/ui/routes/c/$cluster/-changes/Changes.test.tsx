@@ -60,6 +60,7 @@ let held: {
   spans: SpanLike[];
   meta?: SpanLike[];
   vouched?: TimelinePage["vouched"];
+  down?: TimelinePage["down"];
 } = {
   entries: [],
   spans: [],
@@ -130,6 +131,7 @@ function answer(query: TimelineQuery): TimelinePage {
     rows,
     more: false,
     newest: held.entries.length,
+    down: held.down ?? null,
     spans: {
       followed: held.spans.map((span) => ({
         unwatched: [],
@@ -167,7 +169,9 @@ beforeEach(() => {
   vi.mocked(invoke).mockImplementation(async (command, args) =>
     command === "timeline_read"
       ? answer((args as { query: TimelineQuery }).query)
-      : undefined
+      : command === "timeline_follow"
+        ? { anotherCluster: false }
+        : undefined
   );
   unlaid = layOutVirtualLists();
 });
@@ -195,6 +199,45 @@ async function mount() {
   );
   return () => collect!();
 }
+
+describe("a watch that stopped", () => {
+  /** Changes said only "Not watching" for minutes after a Deployments 500, with no reason and no way back. Fails if the stop loses its why, its when or its Watch again. */
+  it("says why and since when, and watches again on a click", async () => {
+    useClusterStore.setState({
+      isConnected: true,
+      currentContext: "prod",
+      namespaceScope: [],
+    });
+    const at = NOW - 30_000;
+    held.down = { at, kind: "Deployment", message: "the server returned 500" };
+    recorded({
+      spans: { prod: [{ from: NOW - 60_000, seenAt: at, to: at }] },
+    });
+
+    const collect = await mount();
+    const said = `The watch stopped at ${formatWhen(at, "clock")}: Deployment · the server returned 500`;
+    expect(await screen.findByText(said)).toBeInTheDocument();
+    const watched = () =>
+      collect().find((section) => section.id === "changes-watched");
+    expect(JSON.stringify(watched())).toMatch(
+      /The watch stopped at \d\d:\d\d UTC: Deployment · the server returned 500/
+    );
+    act(() => screen.getByRole("button", { name: "Watch again" }).click());
+    await waitFor(() =>
+      expect(vi.mocked(invoke).mock.calls).toContainEqual([
+        "timeline_follow",
+        { scope: null, retry: true },
+      ])
+    );
+    expect(screen.getByText(said)).toBeInTheDocument();
+
+    held.down = null;
+    recorded({ spans: { prod: [{ from: NOW, seenAt: NOW, to: null }] } });
+    await waitFor(() => expect(screen.queryByText(said)).toBeNull());
+    expect(screen.queryByRole("button", { name: "Watch again" })).toBeNull();
+    expect(JSON.stringify(watched())).not.toContain("the server returned 500");
+  });
+});
 
 describe("the stretches this app watched", () => {
   /**

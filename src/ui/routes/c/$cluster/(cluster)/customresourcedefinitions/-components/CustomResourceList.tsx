@@ -1,3 +1,4 @@
+import { requiredUid } from "@/hooks/useReadUid";
 import { useCallback, useMemo } from "react";
 import { columnHeader } from "@/i18n/column-header";
 import { useNavigate } from "@tanstack/react-router";
@@ -150,7 +151,7 @@ export function CustomResourceList({
               return pc.cell(value, t);
             }
             // Default formatting with the status config the vendor supplied
-            if (crdView && typeof value === "string") {
+            if (typeof value === "string" && isKnownStatus(value)) {
               return <StatusBadge status={value} />;
             }
             if (value === null || value === undefined) {
@@ -230,7 +231,6 @@ export function CustomResourceList({
       ],
       [crdName]
     ),
-    reportFailure: crdKind,
   });
 
   const noun = useMemo(
@@ -281,7 +281,8 @@ export function CustomResourceList({
           commands.deleteCustomResource(
             crdName,
             item.name,
-            item.namespace || null
+            item.namespace || null,
+            requiredUid(item.uid, t)
           ),
         invalidateQueryKeys: [queryKeys.customResourceLists(crdName)],
         // With its group, as kubectl spells it: "Delete Service?" over a

@@ -1,4 +1,5 @@
 import { useState, useRef, useCallback, useEffect } from "react";
+import { ERROR_CODES, errorCode, errorToShow } from "@/lib/error-utils";
 import { commands } from "@/lib/commands";
 import { useT } from "@/i18n/useT";
 import { listenEvent } from "@/lib/events";
@@ -173,10 +174,16 @@ export function useGenericTerminalSession({
       if (cleanupCalled) return;
 
       try {
+        let probe = 0;
+        let unverified = false;
         const unlistenOutput = await listenEvent("terminal-output", (event) => {
-          if (event.payload.session_id === sessionId && onOutputRef.current) {
-            onOutputRef.current(event.payload.data);
+          if (cleanupCalled || event.payload.session_id !== sessionId) return;
+          if (unverified) {
+            probe++;
+            unverified = false;
+            setError(null);
           }
+          onOutputRef.current?.(event.payload.data);
         });
         if (cleanupCalled) {
           unlistenOutput();
@@ -192,10 +199,13 @@ export function useGenericTerminalSession({
         }
 
         const closed = (status: string | null) => {
+          if (cleanupCalled || currentSessionIdRef.current !== sessionId)
+            return;
           unlistenRef.current.forEach((u) => u());
           unlistenRef.current = [];
           currentSessionIdRef.current = null;
           if (isMountedRef.current) {
+            setError(null);
             setStatus("closed");
           }
           if (onCloseRef.current) onCloseRef.current(status);
@@ -212,39 +222,40 @@ export function useGenericTerminalSession({
 
         // A dropped `terminal-closed` leaves this pane connected to nothing.
         // Saying "still listening" is refused for a session that is gone.
-        const unlistenLagged = await listenEvent("event-bridge-lagged", () => {
-          commands.terminalSubscribed(sessionId).catch(() => {
-            if (currentSessionIdRef.current === sessionId) closed(null);
-          });
-        });
+        const verify = () => {
+          if (cleanupCalled || currentSessionIdRef.current !== sessionId)
+            return;
+          const attempt = ++probe;
+          unverified = true;
+          const current = () =>
+            !cleanupCalled &&
+            currentSessionIdRef.current === sessionId &&
+            attempt === probe;
+          void commands.terminalSubscribed(sessionId).then(
+            () => {
+              if (!current()) return;
+              unverified = false;
+              setError(null);
+            },
+            (reason: unknown) => {
+              if (!current()) return;
+              // mark_subscribed returns a terminal error only for an absent id.
+              if (errorCode(reason) === ERROR_CODES.TERMINAL) closed(null);
+              else setError(errorToShow(reason));
+            }
+          );
+        };
+        const unlistenLagged = await listenEvent("event-bridge-lagged", verify);
         if (cleanupCalled) {
           unlistenLagged();
           return;
         }
         unlistenRef.current.push(unlistenLagged);
 
-        // Both listeners are now installed. Tell the backend it's safe
-        // to start reading from the adapter — without this signal the
-        // I/O loop blocks (or, after the 60s safety timeout, fires into
-        // the void). See `terminal::manager::create_session`.
-        //
-        // A failure HERE is benign: the listeners are installed and
-        // will catch whatever events do fire. The most likely cause
-        // is a race where the auth flow already finished (success or
-        // error) before we got to subscribe, so the backend removed
-        // the session and `mark_subscribed` returns "Session not
-        // found". Surfacing that as "Failed to setup terminal
-        // listeners" is misleading — the listeners are fine. Log and
-        // move on.
-        try {
-          await commands.terminalSubscribed(sessionId);
-        } catch (subscribeErr) {
-          console.warn(
-            "terminalSubscribed rejected (session likely closed already, listeners still installed):",
-            subscribeErr
-          );
-        }
+        // Release the backend gate only after all listeners are ready.
+        verify();
       } catch (err) {
+        if (cleanupCalled) return;
         console.error("Failed to setup terminal listeners:", err);
         if (isMountedRef.current) {
           setStatus("error");

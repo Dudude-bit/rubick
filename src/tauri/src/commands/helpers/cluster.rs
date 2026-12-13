@@ -8,7 +8,7 @@ use kube::api::DeleteParams;
 use tauri::State;
 
 use super::context::ResourceContext;
-use super::params::build_list_params;
+use super::params::{build_list_params, deletion_for};
 
 /// Get a single cluster-scoped resource
 pub async fn get_cluster_resource<K>(name: String, state: State<'_, AppState>) -> Result<K>
@@ -28,6 +28,7 @@ where
 pub async fn delete_cluster_resource<K>(
     name: String,
     state: State<'_, AppState>,
+    expected_uid: String,
     delete_params: Option<DeleteParams>,
 ) -> Result<()>
 where
@@ -39,7 +40,7 @@ where
 {
     crate::validation::validate_name::<K>(&name)?;
     let ctx = ResourceContext::for_list(&state, None)?;
-    let params = delete_params.unwrap_or_default();
+    let params = deletion_for(expected_uid, delete_params)?;
     ctx.cluster_api::<K>().delete(&name, &params).await?;
     Ok(())
 }

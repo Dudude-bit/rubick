@@ -49,7 +49,7 @@ export function End({ end }: { end: FlowEnd }) {
           name={end.name}
           showKind={false}
         />
-        <span className="flex-none text-[11px] text-fg-fnt">Service</span>
+        <span className="flex-none text-caption text-fg-fnt">Service</span>
       </span>
     );
   const label = endLabel(end);
@@ -59,8 +59,8 @@ export function End({ end }: { end: FlowEnd }) {
       className="flex min-w-0 items-baseline gap-1.5"
       title={`${label} (${sub})`}
     >
-      <span className="min-w-0 truncate font-mono text-[12px]">{label}</span>
-      <span className="min-w-0 truncate text-[11px] text-fg-fnt">{sub}</span>
+      <span className="min-w-0 truncate font-mono text-xs">{label}</span>
+      <span className="min-w-0 truncate text-caption text-fg-fnt">{sub}</span>
     </span>
   );
 }

@@ -128,10 +128,29 @@ pub struct InvolvedObjectInfo {
     /// What tells a kind from a custom one of the same name; absent where the event names none.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub api_version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub field_path: Option<String>,
     pub kind: String,
     pub name: String,
     pub namespace: Option<String>,
     pub uid: Option<String>,
+}
+
+impl EventInfo {
+    pub(crate) fn last_seen(event: &Event) -> Option<DateTime<Utc>> {
+        event
+            .last_timestamp
+            .as_ref()
+            .map(Moment::moment)
+            .or_else(|| {
+                event
+                    .series
+                    .as_ref()
+                    .and_then(|s| s.last_observed_time.as_ref())
+                    .map(Moment::moment)
+            })
+            .or_else(|| event.event_time.as_ref().map(Moment::moment))
+    }
 }
 
 impl From<&Event> for EventInfo {
@@ -142,10 +161,11 @@ impl From<&Event> for EventInfo {
             uid: event.uid().unwrap_or_default(),
             type_: event.type_.clone().unwrap_or_default(),
             reason: event.reason.clone(),
-            message: event.message.clone(),
+            message: event.message.as_deref().map(crate::resources::shown_text),
             source: event.source.as_ref().and_then(|s| s.component.clone()),
             involved_object: InvolvedObjectInfo {
                 api_version: event.involved_object.api_version.clone(),
+                field_path: event.involved_object.field_path.clone(),
                 kind: event.involved_object.kind.clone().unwrap_or_default(),
                 name: event.involved_object.name.clone().unwrap_or_default(),
                 namespace: event.involved_object.namespace.clone(),
@@ -158,26 +178,18 @@ impl From<&Event> for EventInfo {
             // fallbacks those rows arrive undated, and undated sorts
             // last — so the newest events from anything modern landed at
             // the bottom of a feed whose whole promise is "newest first".
-            count: event
-                .count
-                .or_else(|| event.series.as_ref().and_then(|s| s.count)),
+            // `events.k8s.io` leaves `series` unset on an event seen once.
+            count: event.count.or(match (&event.series, &event.event_time) {
+                (Some(series), _) => series.count,
+                (None, Some(_)) => Some(1),
+                (None, None) => None,
+            }),
             first_timestamp: event
                 .first_timestamp
                 .as_ref()
                 .map(Moment::moment)
                 .or_else(|| event.event_time.as_ref().map(Moment::moment)),
-            last_timestamp: event
-                .last_timestamp
-                .as_ref()
-                .map(Moment::moment)
-                .or_else(|| {
-                    event
-                        .series
-                        .as_ref()
-                        .and_then(|s| s.last_observed_time.as_ref())
-                        .map(Moment::moment)
-                })
-                .or_else(|| event.event_time.as_ref().map(Moment::moment)),
+            last_timestamp: Self::last_seen(event),
         }
     }
 }
@@ -242,6 +254,20 @@ mod tests {
             "a series' latest occurrence is newer than the first sighting"
         );
         assert_eq!(info.count, Some(7));
+    }
+
+    /// A singleton written through `events.k8s.io` has no `series`, and its
+    /// row said "none" in the Count column while its story counted it once.
+    /// Fails if a singleton is not counted once, or if an event that says
+    /// nothing of how often it happened is given a count.
+    #[test]
+    fn a_new_api_event_seen_once_counts_once_and_an_unsaid_count_stays_unknown() {
+        let once = Event {
+            event_time: Some(MicroTime(stamp("2026-08-13T10:00:00Z"))),
+            ..Default::default()
+        };
+        assert_eq!(EventInfo::from(&once).count, Some(1));
+        assert_eq!(EventInfo::from(&Event::default()).count, None);
     }
 
     /// The core-v1 fields still win where a controller sets them.

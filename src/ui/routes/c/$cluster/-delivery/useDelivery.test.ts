@@ -36,6 +36,14 @@ describe("what two delivery reads have to agree on to share an answer", () => {
     );
   });
 
+  /** A comma and equals sign in an annotation value cannot forge a second tracking annotation in the cache key. */
+  it("keeps an embedded annotation name apart from a real claim", () => {
+    const key = "argocd.argoproj.io/tracking-id";
+    expect(deliveryDigest([set({}, { a: "note," + key + "=shop" })])).not.toBe(
+      deliveryDigest([set({}, { a: "note", [key]: "shop" })])
+    );
+  });
+
   it("sees an annotated claim, which is the tracking id's form", () => {
     expect(deliveryDigest([set()])).not.toBe(
       deliveryDigest([

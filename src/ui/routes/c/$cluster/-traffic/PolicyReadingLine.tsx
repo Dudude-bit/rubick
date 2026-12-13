@@ -104,7 +104,7 @@ export function ReadingText({
   const t = useT();
   return (
     <span
-      className="mt-0.5 block text-[11px] text-fg-mut"
+      className="mt-0.5 block text-caption text-fg-mut"
       data-testid="policy-reading"
     >
       {readingWords(read, read.others, from, to, t).map((part, at) => (

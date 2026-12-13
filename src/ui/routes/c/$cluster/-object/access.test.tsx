@@ -89,11 +89,11 @@ const API_POD = {
   ],
 };
 
-const mutation = (mutate = vi.fn()) =>
-  ({ mutate, isPending: false }) as unknown as UseMutationResult<
+const mutation = (mutateAsync = vi.fn(() => Promise.resolve())) =>
+  ({ mutateAsync, isPending: false }) as unknown as UseMutationResult<
     void,
     Error,
-    void
+    string | undefined
   >;
 
 beforeEach(() => {
@@ -185,6 +185,7 @@ describe("Delete for a reader who may not delete", () => {
   it("greys the Deployment page's Restart, which needs patch", async () => {
     await renderWithRouter(
       <RestartAction
+        expectedUid="worker-uid"
         kind="Deployment"
         name={WORKER.name}
         namespace={WORKER.namespace}
@@ -324,11 +325,10 @@ describe("Delete when the access review cannot answer", () => {
 
   /** Deletes the Secret through its page's dialog, the cluster answering `refusal`. */
   const deleteRefused = async (refusal: string) => {
-    const mutate = vi.fn(
-      (_: unknown, options: { onError: (e: Error) => void }) =>
-        options.onError(
-          Object.assign(new Error(refusal), { code: ERROR_CODES.PERMISSION })
-        )
+    const mutate = vi.fn(() =>
+      Promise.reject(
+        Object.assign(new Error(refusal), { code: ERROR_CODES.PERMISSION })
+      )
     );
     await renderWithRouter(
       <DeleteAction
@@ -364,6 +364,7 @@ describe("Delete when the access review cannot answer", () => {
     await waitFor(() => expect(checkAccess).toHaveBeenCalled());
     allowed = false;
     await refused;
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
     await waitFor(() =>
       expect(deleteButton()).toHaveAttribute("aria-disabled", "true")
     );
@@ -391,6 +392,7 @@ describe("Delete when the access review cannot answer", () => {
       ).toBe(true)
     );
     await new Promise((resolve) => setTimeout(resolve, 20));
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
     expect(deleteButton()).not.toHaveAttribute("aria-disabled");
   });
 });
@@ -604,6 +606,7 @@ describe("a Role that grants a verb on named objects alone", () => {
     checkAccess.mockImplementation(byName);
     await renderWithRouter(
       <RestartAction
+        expectedUid="worker-uid"
         kind="Deployment"
         name={WORKER.name}
         namespace={WORKER.namespace}

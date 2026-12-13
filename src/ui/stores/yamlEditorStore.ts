@@ -4,6 +4,10 @@ import { keptByName } from "@/lib/kept-by-name";
 import { currentConnection } from "@/lib/refusals";
 import { useClusterStore } from "@/stores/clusterStore";
 import type { ManifestResult } from "@/generated/types";
+import { toast } from "@/components/ui/use-toast";
+import { translate } from "@/i18n";
+import { errorToShow } from "@/lib/error-utils";
+import { currentLocale } from "@/stores/localeStore";
 import { entryOf, named, withEntry, type Named } from "@/lib/named";
 
 export interface HistoryEntry {
@@ -124,6 +128,12 @@ export const useYamlEditorStore = create<YamlEditorState>((set, get) => ({
   openEditor: async ({ title, resourceKey, fetchYaml, readOnly = false }) => {
     const connection = currentConnection();
     const mine = ++opening;
+    const stillOpen = () => {
+      if (mine !== opening) return false;
+      if (connection === currentConnection()) return true;
+      get().closeEditor();
+      return false;
+    };
     const openedOn = useClusterStore.getState().currentContext;
     set({
       open: true,
@@ -145,6 +155,7 @@ export const useYamlEditorStore = create<YamlEditorState>((set, get) => ({
       if (key) {
         try {
           const entries = await commands.getYamlHistory(key);
+          if (!stillOpen()) return;
           const history = entries.map((e) => ({
             timestamp: e.timestamp,
             content: e.content,
@@ -154,26 +165,23 @@ export const useYamlEditorStore = create<YamlEditorState>((set, get) => ({
             history: withEntry(state.history, key, history),
           }));
         } catch (error) {
-          console.error("Failed to load YAML history:", error);
+          if (!stillOpen()) return;
+          toast({
+            title: translate(currentLocale(), "action", "historyUnread"),
+            description: errorToShow(error),
+          });
         }
       }
 
       const content = await fetchYaml();
-      // Closed or replaced while it read: the answer is nobody's.
-      if (mine !== opening) return;
-      // The read may have left after the window moved, and then it is another
-      // cluster's manifest under this one's name: nothing is shown.
-      if (connection !== currentConnection()) {
-        get().closeEditor();
-        return;
-      }
+      if (!stillOpen()) return;
       set({
         originalContent: content,
         editedContent: content,
         isLoading: false,
       });
     } catch (error) {
-      if (mine !== opening) return;
+      if (!stillOpen()) return;
       set({
         open: false,
         isLoading: false,

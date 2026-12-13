@@ -2,6 +2,8 @@ import { useCallback, useMemo } from "react";
 import { useQueryClient, type QueryClient } from "@tanstack/react-query";
 
 import { commands } from "@/lib/commands";
+import { readDeploymentReplicaSets } from "@/lib/deployment-revisions";
+import { useT } from "@/i18n/useT";
 import { useReadEventsUid } from "@/hooks/useReadUid";
 import type { EventInfo, LatestEvents } from "@/generated/types";
 import { queryKeys } from "@/lib/query-keys";
@@ -81,18 +83,19 @@ const WARNINGS_OF_OWNED: Partial<
       owned: (
         client: QueryClient,
         name: string,
-        namespace: string
-      ) => Promise<{ uid: string; name: string }[]>;
+        namespace: string,
+        ownerUid: string | undefined
+      ) => Promise<{ uid: string; name: string }[] | null>;
       unread: "replicaSetWarningsUnread" | "jobWarningsUnread";
     }
   >
 > = {
   [ResourceType.Deployment]: {
     kind: ResourceType.ReplicaSet,
-    owned: (client, name, namespace) =>
+    owned: (client, name, namespace, uid) =>
       client.fetchQuery({
-        queryKey: queryKeys.deploymentReplicaSets(namespace, name),
-        queryFn: () => commands.getDeploymentReplicasets(name, namespace),
+        queryKey: queryKeys.deploymentReplicaSets(namespace, name, uid),
+        queryFn: () => readDeploymentReplicaSets(name, namespace, uid),
         staleTime: STALE_TIMES.resourceList,
       }),
     unread: "replicaSetWarningsUnread",
@@ -136,6 +139,7 @@ export function useObjectEvents(
   }
 ) {
   // A tab restored at launch is drawn before the window has its cluster.
+  const t = useT();
   const reads = useClusterStore((state) => state.isConnected) && enabled;
   const builtIn = typeof of === "string" ? of : null;
   const kind = typeof of === "string" ? of : of.custom;
@@ -193,10 +197,12 @@ export function useObjectEvents(
       "owned",
       kind,
       name ?? "",
+      ...(builtIn === ResourceType.Deployment && uid ? [uid] : []),
     ],
     queryFn: async () => {
+      if (builtIn === ResourceType.Deployment && !uid?.trim()) return null;
       const [sets, warnings] = await Promise.all([
-        from!.owned(client, name!, namespace!),
+        from!.owned(client, name!, namespace!, uid),
         commands.listEvents({
           namespace: namespace!,
           involved_object_name: null,
@@ -206,6 +212,7 @@ export function useObjectEvents(
           limit: OBJECT_EVENTS_READ,
         }),
       ]);
+      if (sets === null) return null;
       const uids = new Set(sets.map((set) => set.uid));
       const names = new Set(sets.map((set) => set.name));
       const group = getResourceDefinition(from!.kind).group;
@@ -223,7 +230,7 @@ export function useObjectEvents(
   const ownEvents = own.data?.events;
   const data = useMemo(() => {
     if (!readsOwned || !ownEvents) return ownEvents;
-    if (owned.error) return ownEvents;
+    if (owned.error || owned.data === null) return ownEvents;
     if (!owned.data) return undefined;
     return owned.data.length === 0
       ? ownEvents
@@ -239,10 +246,17 @@ export function useObjectEvents(
   );
   const ownedUnread = useMemo(
     () =>
-      readsOwned && owned.error && from
-        ? { unread: from.unread, error: owned.error }
+      readsOwned && (owned.error || owned.data === null) && from
+        ? {
+            unread: from.unread,
+            error:
+              owned.error ??
+              new Error(
+                t("action", uid?.trim() ? "writeReplaced" : "writeNeedsUid")
+              ),
+          }
         : null,
-    [readsOwned, owned.error, from]
+    [readsOwned, owned.error, owned.data, from, uid, t]
   );
   return {
     subject: { kind, name: name ?? "", namespace: namespace ?? "" },

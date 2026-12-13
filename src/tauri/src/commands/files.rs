@@ -203,11 +203,11 @@ async fn run_listing(
     let _ = event_tx.send(terminal);
 }
 
-/// The frontend's listener is up; let the rows flow.
+/// False if the listing already ended, possibly before the window could hear it.
 #[tauri::command]
-pub fn files_subscribed(stream_id: String, state: State<'_, AppState>) -> Result<()> {
-    let _ = state.file_listings.subscribed(&stream_id);
-    Ok(())
+#[must_use]
+pub fn files_subscribed(stream_id: String, state: State<'_, AppState>) -> bool {
+    state.file_listings.subscribed(&stream_id)
 }
 
 /// Stop a listing that is still arriving. What arrived stays.
@@ -374,6 +374,27 @@ pub async fn download_container_file(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// No Status body accompanies a rejected upgrade. A filename is not a verdict.
+    #[test]
+    fn a_forbidden_file_upgrade_is_a_refusal_on_every_read_path() {
+        let upgrade = |code| {
+            Error::from(kube::Error::UpgradeConnection(
+                kube::client::UpgradeConnectionError::ProtocolSwitch(code),
+            ))
+        };
+        let refused = upgrade(http::StatusCode::FORBIDDEN);
+        assert!(matches!(failure_reason(&refused), ListingFailure::Refused));
+        assert_eq!(refused.code(), "PERMISSION_DENIED");
+        assert!(!refused.is_unanswered());
+        for other in [
+            upgrade(http::StatusCode::INTERNAL_SERVER_ERROR),
+            Error::Internal("a file named forbidden-403".into()),
+        ] {
+            assert!(matches!(failure_reason(&other), ListingFailure::Failed));
+            assert!(!other.is_refusal());
+        }
+    }
 
     #[test]
     fn a_path_into_a_container_is_absolute() {

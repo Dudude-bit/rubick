@@ -65,7 +65,7 @@ export function CostTrend({
                   aria-pressed={range === candidate}
                   onClick={() => setRange(candidate)}
                   className={cn(
-                    "h-6 whitespace-nowrap rounded px-1.5 font-mono text-[11px] transition-colors hover:bg-hover",
+                    "h-6 whitespace-nowrap rounded px-1.5 font-mono text-caption transition-colors hover:bg-hover",
                     range === candidate ? "bg-sel text-fg" : "text-fg-mut"
                   )}
                 >

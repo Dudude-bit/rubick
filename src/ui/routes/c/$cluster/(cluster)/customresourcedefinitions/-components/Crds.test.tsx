@@ -39,6 +39,7 @@ vi.mock("@/lib/commands", () => ({
 }));
 
 import { commands } from "@/lib/commands";
+import { queryKeys } from "@/lib/query-keys";
 import {
   ScreenShareProvider,
   useScreenSections,
@@ -143,6 +144,7 @@ describe("the CRD list when the read did not answer", () => {
         crds: [
           {
             name: "certificates.cert-manager.io",
+            uid: "crd-certificates.cert-manager.io",
             group: "cert-manager.io",
             kind: "Certificate",
             plural: "certificates",
@@ -164,7 +166,7 @@ describe("the CRD list when the read did not answer", () => {
     await act(() => client.refetchQueries());
 
     expect(
-      await screen.findByText(/Could not read CRDs just now/)
+      await screen.findByText(/Could not read CRDs\./)
     ).toBeInTheDocument();
     expect(document.body.textContent).toContain("Certificate");
     expect(screen.getByText("read failing")).toBeInTheDocument();
@@ -192,6 +194,7 @@ describe("what the page offers Share", () => {
         crds: [
           {
             name: "certificates.cert-manager.io",
+            uid: "crd-certificates.cert-manager.io",
             group: "cert-manager.io",
             kind: "Certificate",
             plural: "certificates",
@@ -236,6 +239,7 @@ describe("the row's way to a CRD's objects", () => {
         crds: [
           {
             name: "certificates.cert-manager.io",
+            uid: "crd-certificates.cert-manager.io",
             group: "cert-manager.io",
             kind: "Certificate",
             plural: "certificates",
@@ -265,6 +269,49 @@ describe("the row's way to a CRD's objects", () => {
 });
 
 describe("deleting a CRD from the list", () => {
+  /** The CRD list has its own confirmation. A replacement may own an entirely new set of objects. */
+  it("drops a typed confirmation when another CRD is registered under the same name", async () => {
+    const name = "widgets.example.com";
+    const groups = (uid: string) => [
+      {
+        group: "example.com",
+        crds: [
+          {
+            uid,
+            name,
+            group: "example.com",
+            kind: "Widget",
+            plural: "widgets",
+            scope: "Namespaced",
+            version: "v1",
+            shortNames: [],
+            categories: [],
+            createdAt: null,
+          },
+        ],
+      },
+    ];
+    listCrds.mockResolvedValue(groups("old"));
+    const { client } = await draw();
+    fireEvent.keyDown(
+      await screen.findByRole("button", { name: "Open actions" }),
+      { key: "Enter" }
+    );
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Delete" }));
+    const dialog = await screen.findByRole("alertdialog");
+    const confirm = within(dialog).getByRole("button", { name: "Delete" });
+    fireEvent.change(within(dialog).getByRole("textbox"), {
+      target: { value: name },
+    });
+    expect(confirm).toBeEnabled();
+    await act(async () => {
+      client.setQueryData(queryKeys.crds(), groups("new"));
+    });
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+    fireEvent.click(confirm);
+    expect(commands.deleteCrd).not.toHaveBeenCalled();
+  });
+
   /**
    * The row's Delete asked one click and said nothing of how many objects
    * go with the definition. It asks for the name and counts them now.
@@ -276,6 +323,7 @@ describe("deleting a CRD from the list", () => {
         crds: [
           {
             name: "certificates.cert-manager.io",
+            uid: "crd-certificates.cert-manager.io",
             group: "cert-manager.io",
             kind: "Certificate",
             plural: "certificates",
@@ -300,6 +348,20 @@ describe("deleting a CRD from the list", () => {
     expect(screen.getByText("4")).toBeInTheDocument();
     expect(screen.getByRole("textbox")).toBeInTheDocument();
     expect(commands.deleteCrd).not.toHaveBeenCalled();
+    fireEvent.change(screen.getByRole("textbox"), {
+      target: { value: "certificates.cert-manager.io" },
+    });
+    fireEvent.click(
+      within(screen.getByRole("alertdialog")).getByRole("button", {
+        name: "Delete",
+      })
+    );
+    await waitFor(() =>
+      expect(commands.deleteCrd).toHaveBeenCalledWith(
+        "certificates.cert-manager.io",
+        "crd-certificates.cert-manager.io"
+      )
+    );
   });
 });
 
@@ -312,6 +374,7 @@ describe("a CRD's scope in the list", () => {
         crds: [
           {
             name: "certificates.cert-manager.io",
+            uid: "crd-certificates.cert-manager.io",
             group: "cert-manager.io",
             kind: "Certificate",
             plural: "certificates",
@@ -323,6 +386,7 @@ describe("a CRD's scope in the list", () => {
           },
           {
             name: "clusterissuers.cert-manager.io",
+            uid: "crd-clusterissuers.cert-manager.io",
             group: "cert-manager.io",
             kind: "ClusterIssuer",
             plural: "clusterissuers",
@@ -355,6 +419,7 @@ describe("a CRD with long names in the list", () => {
         crds: [
           {
             name: "ciliumloadbalancerippools.cilium.io",
+            uid: "crd-ciliumloadbalancerippools.cilium.io",
             group: "cilium.io",
             kind: "CiliumLoadBalancerIPPool",
             plural: "ciliumloadbalancerippools",

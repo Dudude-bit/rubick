@@ -1,21 +1,41 @@
-import { fireEvent, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, screen, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
-import type { AccessQuery } from "@/generated/types";
+import type { DebugOperation, AccessQuery } from "@/generated/types";
 
 const checkAccess = vi.hoisted(() => vi.fn());
 const startNodeDebug = vi.hoisted(() => vi.fn());
-vi.mock("@/lib/commands", () => ({ commands: { checkAccess } }));
+const shown = vi.hoisted(() => vi.fn());
+const deleteDebugPod = vi.hoisted(() => vi.fn(async () => {}));
+const timeout = vi.hoisted(() => ({
+  notify: (_: DebugOperation) => {},
+  error: (_: unknown) => {},
+  unread: false,
+}));
+const cancel = vi.hoisted(() => vi.fn(async (_: DebugOperation) => true));
+const leave = vi.hoisted(() => vi.fn());
+const keepWaiting = vi.hoisted(() => vi.fn());
+vi.mock("@/lib/commands", () => ({
+  commands: { checkAccess, deleteDebugPod },
+}));
 vi.mock("@/components/ui/use-toast", () => ({
-  useToast: () => ({ toast: vi.fn() }),
+  toast: shown,
+  useToast: () => ({ toast: shown }),
 }));
 vi.mock("@/hooks", () => ({
-  useDebugOperation: () => ({
-    state: "idle",
+  useDebugOperation: (options: {
+    onTimeout: (op: DebugOperation) => void;
+    onError: (error: unknown) => void;
+  }) => ({
+    ...((timeout.notify = options.onTimeout), {}),
+    ...((timeout.error = options.onError), {}),
+    state: timeout.unread ? "unread" : "idle",
+    statusReason: timeout.unread ? "cannot read this Pod" : null,
     operation: null,
     startNodeDebug,
-    cancel: vi.fn(),
-    continueWaiting: vi.fn(),
+    cancel,
+    leave,
+    continueWaiting: keepWaiting,
   }),
 }));
 
@@ -25,6 +45,8 @@ const { marcoReview } = await import("@/test/marco");
 const { useClusterStore } = await import("@/stores/clusterStore");
 
 beforeEach(() => {
+  vi.clearAllMocks();
+  timeout.unread = false;
   checkAccess.mockReset();
   startNodeDebug.mockReset();
   useClusterStore.setState((s) => ({
@@ -42,6 +64,7 @@ function open() {
       open
       onOpenChange={() => {}}
       nodeName="node01"
+      expectedUid="node-uid"
       onDebugStart={() => {}}
     />
   );
@@ -50,6 +73,84 @@ function open() {
 const start = () => screen.getByRole("button", { name: "Start Debug" });
 const namespaceField = () =>
   screen.getByRole("textbox", { name: "Debug Pod Namespace" });
+
+const timedOut = (): DebugOperation => ({
+  id: "op",
+  context: "development",
+  podName: "debug-me",
+  podUid: "debug-uid",
+  namespace: "tools",
+  containerName: "debug",
+  operationType: "nodeDebug",
+  createdAt: 1,
+  timeoutSeconds: 30,
+});
+
+/** A timeout belongs to the debug Pod returned by create, even when another Pod has taken its name. */
+it("uses the timed out debug Pod's UID to delete it", async () => {
+  checkAccess.mockImplementation(marcoReview);
+  open();
+  act(() => timeout.notify(timedOut()));
+  fireEvent.click(await screen.findByRole("button", { name: "Delete Pod" }));
+  await waitFor(() => expect(cancel).toHaveBeenCalledWith(timedOut()));
+  await waitFor(() =>
+    expect(shown).toHaveBeenCalledWith(
+      expect.objectContaining({
+        title: "Debug Pod deletion request accepted",
+        description: "debug-me",
+      })
+    )
+  );
+});
+
+/** Leaving a timeout must retire the observation without sending a write. */
+it("forgets a timed out operation without deleting the Pod on Leave", async () => {
+  checkAccess.mockImplementation(marcoReview);
+  open();
+  const op = timedOut();
+  act(() => timeout.notify(op));
+  fireEvent.click(await screen.findByRole("button", { name: "Leave" }));
+  expect(leave).toHaveBeenCalledWith(op);
+  expect(cancel).not.toHaveBeenCalled();
+  expect(deleteDebugPod).not.toHaveBeenCalled();
+});
+
+/** The server might already have stored the Pod or added the ephemeral container. */
+it("reports an unanswered debug write without claiming failure", async () => {
+  checkAccess.mockImplementation(marcoReview);
+  open();
+  act(() =>
+    timeout.error(
+      new Error("connection closed", {
+        cause: { code: "NO_ANSWER", said: "connection closed" },
+      })
+    )
+  );
+  expect(shown).toHaveBeenCalledWith(
+    expect.objectContaining({ title: "The cluster did not answer" })
+  );
+  expect(shown).not.toHaveBeenCalledWith(
+    expect.objectContaining({ title: "Debug failed" })
+  );
+});
+
+/** A denied GET is not a slow start and the retry must not submit a new creation. */
+it("names the failed read and offers to check that Pod again", async () => {
+  checkAccess.mockImplementation(marcoReview);
+  timeout.unread = true;
+  open();
+  act(() => timeout.notify(timedOut()));
+  expect(
+    await screen.findByRole("heading", {
+      name: "Could not check the debug Pod",
+    })
+  ).toBeVisible();
+  expect(screen.getByText(/development.*tools\/debug-me/)).toBeVisible();
+  expect(screen.getByText("cannot read this Pod")).toBeVisible();
+  fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+  expect(keepWaiting).toHaveBeenCalledOnce();
+  expect(cancel).not.toHaveBeenCalled();
+});
 
 describe("DebugNodeDialog where the cluster refuses this user", () => {
   /**
@@ -97,7 +198,8 @@ describe("DebugNodeDialog where the cluster refuses this user", () => {
       expect(startNodeDebug).toHaveBeenCalledWith(
         "node01",
         "sandbox",
-        expect.objectContaining({ image: "busybox:latest" })
+        expect.objectContaining({ image: "busybox:latest" }),
+        "node-uid"
       )
     );
   });

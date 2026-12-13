@@ -19,27 +19,20 @@ import {
 } from "@/components/ui/select";
 import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
 import { Switch } from "@/components/ui/switch";
-import {
-  Bug,
-  Copy,
-  Info,
-  AlertTriangle,
-  Clock,
-  Loader2,
-  Lock,
-} from "lucide-react";
+import { Bug, Copy, Info, Lock } from "lucide-react";
 import type {
   DebugConfig,
   DebugOperation,
   DebugResult,
   MadePod,
 } from "@/generated/types";
-import { commands } from "@/lib/commands";
+import { errorToShow } from "@/lib/error-utils";
 import { useToast } from "@/components/ui/use-toast";
-import { cn, isK8sVersionAtLeast, formatTimeUnit } from "@/lib/utils";
+import { cn, isK8sVersionAtLeast } from "@/lib/utils";
 import { DEBUG_IMAGES } from "./constants";
+import { DebugNotReady, DebugPolling } from "./DebugWaiting";
 import { useDebugOperation } from "@/hooks";
-import { debugFailureWords } from "@/hooks/useDebugOperation";
+import { debugFailureWords, debugLocation } from "@/hooks/useDebugOperation";
 import { useT } from "@/i18n/useT";
 import { toastError, toastWriteError } from "@/lib/toast-error";
 import { ReasonTip } from "@/components/object/detail-blocks";
@@ -52,6 +45,7 @@ export interface DebugPodDialogProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   podName: string;
+  expectedUid: string;
   namespace: string;
   containers: string[];
   /**
@@ -76,6 +70,7 @@ export function DebugPodDialog({
   open,
   onOpenChange,
   podName,
+  expectedUid,
   namespace,
   containers,
   preferredTarget,
@@ -107,7 +102,9 @@ export function DebugPodDialog({
         ? "ephemeralContainer"
         : "copyPod";
   const mode = picked && !deniedOf[picked] ? picked : preferred;
-  const startDenied = deniedOf[mode];
+  const startDenied =
+    deniedOf[mode] ??
+    (!expectedUid?.trim() ? t("action", "writeNeedsUid") : undefined);
   const [selectedImage, setSelectedImage] = useState("busybox:latest");
   const [customImage, setCustomImage] = useState("");
   // Only what the person chose is stored; the default is derived on every
@@ -137,6 +134,7 @@ export function DebugPodDialog({
   const isImageValid = image.trim().length > 0;
 
   const [showTimeoutDialog, setShowTimeoutDialog] = useState(false);
+  const [deleting, setDeleting] = useState(false);
   const [timeoutOperation, setTimeoutOperation] =
     useState<DebugOperation | null>(null);
 
@@ -156,8 +154,19 @@ export function DebugPodDialog({
   );
 
   const handleError = useCallback(
-    (error: string, pod?: MadePod | null) => {
-      toastError(t("action", "debugFailed"), debugFailureWords(error, pod, t));
+    (error: unknown, pod?: MadePod | null, op?: DebugOperation) => {
+      if (!op) {
+        toastWriteError(
+          t("action", "debugFailed"),
+          error,
+          t("action", "startDebug")
+        );
+        return;
+      }
+      toastError(
+        t("action", "debugFailed"),
+        debugFailureWords(errorToShow(error), pod, t, op)
+      );
     },
     [t]
   );
@@ -175,6 +184,7 @@ export function DebugPodDialog({
     startEphemeral,
     startCopyPod,
     cancel,
+    leave,
     continueWaiting,
   } = useDebugOperation({
     onReady: handleReady,
@@ -209,9 +219,9 @@ export function DebugPodDialog({
     };
 
     if (mode === "ephemeralContainer") {
-      await startEphemeral(podName, namespace, config);
+      await startEphemeral(podName, namespace, config, expectedUid);
     } else {
-      await startCopyPod(podName, namespace, config);
+      await startCopyPod(podName, namespace, config, expectedUid);
     }
   };
 
@@ -237,20 +247,14 @@ export function DebugPodDialog({
 
   const handleDeletePod = async () => {
     if (timeoutOperation) {
-      try {
-        await commands.deleteDebugPod(
-          timeoutOperation.podName,
-          timeoutOperation.namespace
-        );
+      setDeleting(true);
+      if (await cancel(timeoutOperation)) {
         toast({
-          title: t("action", "debugPodDeleted"),
-          description: t("action", "podDeletedDetail", {
-            pod: timeoutOperation.podName,
-          }),
+          title: t("action", "debugPodDeletionRequested"),
+          description: timeoutOperation.podName,
         });
-      } catch (err) {
-        toastWriteError(t("action", "failedToDeletePod"), err);
       }
+      setDeleting(false);
     }
     setShowTimeoutDialog(false);
     setTimeoutOperation(null);
@@ -258,101 +262,65 @@ export function DebugPodDialog({
   };
 
   const handleLeave = () => {
+    if (timeoutOperation) void leave(timeoutOperation);
     setShowTimeoutDialog(false);
     setTimeoutOperation(null);
     close();
   };
 
   if (showTimeoutDialog && timeoutOperation) {
+    const unread = state === "unread";
     return (
-      <Dialog open={open} onOpenChange={() => {}}>
-        <DialogContent className="max-w-md">
-          <DialogHeader>
-            <DialogTitle className="flex items-center gap-2">
-              <AlertTriangle className="h-4 w-4 text-warn" />
-              {t("action", "containerNotReady")}
-            </DialogTitle>
-            <DialogDescription>
+      <DebugNotReady
+        open={open}
+        title={t("action", unread ? "debugStatusUnread" : "containerNotReady")}
+        retry={unread}
+        description={
+          unread ? (
+            debugLocation(timeoutOperation, t)
+          ) : (
+            <>
               {t("action", "debugContainerInPod")}{" "}
               <span className="font-mono text-fg">
                 {timeoutOperation.podName}
               </span>{" "}
               {t("action", "didNotBecomeReady")}
-            </DialogDescription>
-          </DialogHeader>
-
-          {statusReason && (
-            <div className="flex items-center gap-2 border-t border-hair pt-2 text-xs">
-              <Clock className="h-3.5 w-3.5 flex-none text-fg-fnt" />
-              <span className="text-fg-mut">{t("action", "lastStatus")}</span>
-              <span className="ml-auto font-mono text-fg">{statusReason}</span>
-            </div>
-          )}
-
-          <DialogFooter className="flex-col sm:flex-row gap-2">
-            <Button variant="outline" onClick={handleLeave}>
-              {t("action", "leave")}
-            </Button>
-            <Button variant="destructive" onClick={handleDeletePod}>
-              {t("action", "deletePod")}
-            </Button>
-            <Button onClick={handleKeepWaiting}>
-              {t("action", "keepWaiting")}
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+            </>
+          )
+        }
+        statusReason={statusReason}
+        deleting={deleting}
+        onLeave={handleLeave}
+        onDelete={
+          timeoutOperation.operationType === "copyPod" ? handleDeletePod : null
+        }
+        onKeepWaiting={handleKeepWaiting}
+      />
     );
   }
 
-  // Render polling UI
   if (isPolling) {
     return (
-      <Dialog open={open} onOpenChange={handleDialogOpenChange}>
-        <DialogContent className="max-w-md">
-          <DialogHeader>
-            <DialogTitle className="flex items-center gap-2">
-              <Loader2 className="h-4 w-4 animate-spin text-fg-fnt" />
-              {state === "creating"
-                ? t("action", "creatingDebugContainer")
-                : t("action", "waitingForContainer")}
-            </DialogTitle>
-            <DialogDescription>
-              {t("action", "debugContainerForPod")}{" "}
-              <span className="font-mono text-fg">{podName}</span>
-            </DialogDescription>
-          </DialogHeader>
-
-          <div className="flex flex-col gap-2 border-t border-hair pt-2 text-xs">
-            <div className="flex items-center justify-between">
-              <span className="text-fg-mut">{t("columns", "status")}</span>
-              <span className="font-mono text-fg">
-                {statusReason || t("action", "initializing")}
-              </span>
-            </div>
-            <div className="flex items-center justify-between">
-              <span className="text-fg-mut">{t("action", "elapsed")}</span>
-              <span className="font-mono text-fg">
-                {formatTimeUnit(elapsedSeconds, "second")}{" "}
-                <span className="text-fg-fnt">/</span>{" "}
-                {formatTimeUnit(timeoutSeconds, "second")}
-              </span>
-            </div>
-            <div className="h-[3px] overflow-hidden rounded-sm bg-sel">
-              <div
-                className="h-full bg-info"
-                style={{ width: `${progressPercent}%` }}
-              />
-            </div>
-          </div>
-
-          <DialogFooter>
-            <Button variant="outline" onClick={handleCancel}>
-              {t("action", "cancel")}
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+      <DebugPolling
+        open={open}
+        onOpenChange={handleDialogOpenChange}
+        title={
+          state === "creating"
+            ? t("action", "creatingDebugContainer")
+            : t("action", "waitingForContainer")
+        }
+        description={
+          <>
+            {t("action", "debugContainerForPod")}{" "}
+            <span className="font-mono text-fg">{podName}</span>
+          </>
+        }
+        statusReason={statusReason}
+        elapsedSeconds={elapsedSeconds}
+        timeoutSeconds={timeoutSeconds}
+        progressPercent={progressPercent}
+        onCancel={handleCancel}
+      />
     );
   }
 
@@ -411,12 +379,12 @@ export function DebugPodDialog({
                       {t("action", "ephemeralContainerMode")}
                     </span>
                     {!supportsEphemeralContainers && (
-                      <span className="text-[11px] text-fg-fnt">
+                      <span className="text-caption text-fg-fnt">
                         (K8s 1.25+)
                       </span>
                     )}
                   </div>
-                  <p className="mt-0.5 text-[11px] text-fg-mut">
+                  <p className="mt-0.5 text-caption text-fg-mut">
                     {t("action", "ephemeralModeHint")}
                   </p>
                   <Refusal reason={denied.ephemeral} />
@@ -448,7 +416,7 @@ export function DebugPodDialog({
                       {t("action", "copyPodMode")}
                     </span>
                   </div>
-                  <p className="mt-0.5 text-[11px] text-fg-mut">
+                  <p className="mt-0.5 text-caption text-fg-mut">
                     {t("action", "copyPodModeHint")}
                   </p>
                   <Refusal reason={denied.copy} />
@@ -501,7 +469,7 @@ export function DebugPodDialog({
                   ))}
                 </SelectContent>
               </Select>
-              <p className="text-[11px] text-fg-mut">
+              <p className="text-caption text-fg-mut">
                 {t("action", "targetContainerHint")}
               </p>
             </div>
@@ -514,7 +482,7 @@ export function DebugPodDialog({
                 <Label htmlFor="share-processes">
                   {t("action", "shareProcessNamespace")}
                 </Label>
-                <p className="text-[11px] text-fg-mut">
+                <p className="text-caption text-fg-mut">
                   {t("action", "shareProcessNamespaceHint")}
                 </p>
               </div>
@@ -531,7 +499,7 @@ export function DebugPodDialog({
               <Label htmlFor="trace-processes">
                 {t("action", "traceProcesses")}
               </Label>
-              <p className="text-[11px] text-fg-mut">
+              <p className="text-caption text-fg-mut">
                 {t("action", "traceProcessesHint")}
               </p>
             </div>
@@ -544,7 +512,7 @@ export function DebugPodDialog({
 
           {/* Info about ephemeral containers support */}
           {!supportsEphemeralContainers && (
-            <p className="flex items-start gap-2 border-t border-hair pt-2 text-[11px] text-fg-mut">
+            <p className="flex items-start gap-2 border-t border-hair pt-2 text-caption text-fg-mut">
               <Info className="mt-px h-3.5 w-3.5 flex-none text-fg-fnt" />
               {t("action", "ephemeralUnsupported", {
                 version: kubernetesVersion || t("action", "unknownVersion"),
@@ -577,7 +545,7 @@ export function DebugPodDialog({
 export function Refusal({ reason }: { reason?: string }) {
   if (!reason) return null;
   return (
-    <p className="mt-1 flex items-start gap-1.5 text-[11px] text-err">
+    <p className="mt-1 flex items-start gap-1.5 text-caption text-err">
       <Lock className="mt-px h-3 w-3 flex-none" aria-hidden="true" />
       {reason}
     </p>

@@ -55,9 +55,9 @@ const revision = (
 
 const SEARCH = [revision(1, "/", false), revision(2, "/healthz", true)];
 
-function Harness() {
+function Harness({ uid = "workload-uid" }: { uid?: string }) {
   const rollback = useRollback({
-    subject: { kind: "Deployment", name: "search", namespace: "shop" },
+    subject: { kind: "Deployment", name: "search", namespace: "shop", uid },
     revisions: SEARCH,
     intercept: null,
   });
@@ -93,9 +93,21 @@ describe("rolling a workload back to a revision", () => {
         "Deployment",
         "search",
         "shop",
-        1
+        1,
+        "workload-uid"
       )
     );
+  });
+
+  /** A rollback chosen on the old object cannot target the replacement's equally numbered revision. */
+  it("discards an open rollback when the workload UID changes", async () => {
+    vi.mocked(commands.rollbackWorkload).mockClear();
+    const view = await renderWithRouter(<Harness />);
+    await userEvent.click(screen.getByRole("button", { name: "offer" }));
+    await screen.findByRole("dialog");
+    await view.rerender(<Harness uid="new" />);
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(commands.rollbackWorkload).not.toHaveBeenCalled();
   });
 
   /** Lena read "deployment" lowercased in a Russian sentence while Restart said "Deployment". Fails if the dialog lowercases the kind again. */

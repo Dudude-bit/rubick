@@ -7,7 +7,7 @@ use k8s_openapi::apiextensions_apiserver::pkg::apis::apiextensions::v1::CustomRe
 use kube::api::Api;
 use tauri::State;
 
-use crate::commands::helpers::ResourceContext;
+use crate::commands::helpers::{delete_cluster_resource, ResourceContext};
 use crate::error::Result;
 use crate::state::AppState;
 
@@ -79,7 +79,10 @@ pub async fn get_crd_yaml(name: String, state: State<'_, AppState>) -> Result<St
 
 /// Delete a CRD
 #[tauri::command]
-pub async fn delete_crd(name: String, state: State<'_, AppState>) -> Result<()> {
-    crate::commands::helpers::delete_cluster_resource::<CustomResourceDefinition>(name, state, None)
-        .await
+pub async fn delete_crd(
+    name: String,
+    expected_uid: String,
+    state: State<'_, AppState>,
+) -> Result<()> {
+    delete_cluster_resource::<CustomResourceDefinition>(name, state, expected_uid, None).await
 }

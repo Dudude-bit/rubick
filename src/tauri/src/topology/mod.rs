@@ -378,6 +378,15 @@ impl Stores {
                 namespace,
                 objects,
             } => {
+                if namespace.is_none() {
+                    let before = self.reads.len();
+                    self.reads
+                        .retain(|(other, ns), _| *other != kind || ns.is_none());
+                    if self.reads.len() != before {
+                        touched.reads = true;
+                        touched.all = true;
+                    }
+                }
                 touched.namespaces = self.objects.clear(kind, namespace.as_deref());
                 for object in objects.into_iter().filter(|object| object.kind() == kind) {
                     touched.namespaces.insert(object.key().0);
@@ -651,7 +660,7 @@ impl Stores {
             .collect();
         match self.reads.get(&(kind, None)) {
             Some(Reading::Synced) => MapKindReading::Live,
-            Some(Reading::Blind { since }) => MapKindReading::Stale {
+            Some(Reading::Blind { since, .. }) => MapKindReading::Stale {
                 since: since.clone(),
             },
             Some(Reading::Refused { message }) if !read_in.is_empty() => {

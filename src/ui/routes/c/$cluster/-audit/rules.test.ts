@@ -287,7 +287,7 @@ describe("the words Audit draws its rules and findings with", () => {
         t
       )
     ).toBe(
-      "CPU peaked at no more than 300m of the 2.0 it requests, over the last day"
+      "CPU peaked at no more than 300m of the 2000m it requests, over the last day"
     );
   });
 

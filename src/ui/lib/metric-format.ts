@@ -45,7 +45,7 @@ export function formatQuantity(
   unit?: string,
   rounding: Rounding = "nearest"
 ): string {
-  if (kind === "cpu") return formatCPU(value, undefined, rounding);
+  if (kind === "cpu") return formatCPU(value, rounding);
   if (kind === "memory") return formatBytes(value, { trim: true, rounding });
   if (kind === "throughput") return `${formatBytes(value, { trim: true })}/s`;
   return `${Math.round(value)}${unit ?? ""}`;

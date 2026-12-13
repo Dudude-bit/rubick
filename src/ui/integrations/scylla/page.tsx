@@ -1,4 +1,6 @@
 import { useMemo, useState } from "react";
+import { Unknown } from "@/components/ui/unknown";
+import { Reading } from "@/components/ui/states";
 import { Link } from "@tanstack/react-router";
 import { useQueryClient } from "@tanstack/react-query";
 import { Box, HardDrive, Layers } from "lucide-react";
@@ -18,11 +20,18 @@ import { objectLink } from "@/lib/links";
 import { ResourceType } from "@/lib/resource-registry";
 import { TONE_TEXT } from "@/lib/tone";
 import { cn, formatSince } from "@/lib/utils";
-import { Cell, Finding, TroubleRow, VendorReadFailure } from "../page-kit";
+import {
+  Cell,
+  Finding,
+  TroubleRow,
+  VendorReadFailure,
+  StaleRead,
+} from "../page-kit";
 import { actionsFor, perform, type ScyllaAction } from "./actions";
 import { nodeConfigsSection } from "./share";
 import {
   CLUSTERS_CRD,
+  CLUSTERS_KEY,
   useClusters,
   useNodeConfigs,
   patchAllowedOn,
@@ -40,7 +49,12 @@ import {
 import { useSearchParam } from "@/hooks/useSearchParam";
 import { useT, type T } from "@/i18n/useT";
 import { ControllerLine, Fact, OperatorActionButton } from "../operator-kit";
-import { troubleMark, reachWord } from "../kit";
+import {
+  operatorFailure,
+  useOperatorWrites,
+  type OperatorWrites,
+} from "../operator-writes";
+import { troubleMark, reachWord, failedWithNothing } from "../kit";
 import { toastWriteError } from "@/lib/toast-error";
 import { ShareScreenAction } from "@/components/share/ShareAction";
 import { useShareSection } from "@/components/share/screen-share";
@@ -51,6 +65,7 @@ export default function ScyllaPage() {
   const t = useT();
   const [tab, setTab] = useSearchParam("tab", "clusters");
   const clustersQuery = useClusters();
+  const writes = useOperatorWrites(clustersQuery, CLUSTERS_KEY);
   const nodeConfigs = useNodeConfigs();
 
   const clusters = useMemo(
@@ -67,7 +82,7 @@ export default function ScyllaPage() {
   // namespace or on one named cluster answers no to.
   const operator = useOperator(clusters);
 
-  if (clustersQuery.error) {
+  if (failedWithNothing(clustersQuery)) {
     return (
       <VendorReadFailure
         title={t("operators", "couldNotReadScyllaClusters")}
@@ -90,6 +105,7 @@ export default function ScyllaPage() {
         <ClustersTab
           clusters={clusters}
           loading={clustersQuery.isPending}
+          writes={writes}
           operator={operator.data}
         />
       ),
@@ -129,7 +145,13 @@ export default function ScyllaPage() {
         }
         description={t("operators", "scyllaPageDescription")}
       />
-      <OperatorStrip operator={operator.data} pending={operator.isPending} />
+      <StaleRead read={clustersQuery} label="Scylla" />
+      <OperatorStrip
+        operator={operator.data}
+        pending={operator.isPending}
+        error={operator.error}
+        onRetry={() => void operator.refetch()}
+      />
       <DetailTabs
         tabs={tabs}
         activeTab={tab}
@@ -156,16 +178,27 @@ export default function ScyllaPage() {
 export function OperatorStrip({
   operator,
   pending,
+  error,
+  onRetry,
 }: {
   operator: OperatorInfo | undefined;
   pending: boolean;
+  error?: unknown;
+  onRetry?: () => unknown;
 }) {
   const t = useT();
   const now = useNow();
-  if (pending || !operator) {
+  if (!operator && error) {
     return (
-      <p className="text-xs text-fg-fnt">{t("action", "readingInline")}</p>
+      <Unknown
+        question={t("operators", "deploymentsUnreadable")}
+        error={error}
+        onRetry={onRetry}
+      />
     );
+  }
+  if (pending || !operator) {
+    return <Reading>{t("action", "readingInline")}</Reading>;
   }
   return (
     <div className="grid gap-x-8 gap-y-2 text-xs md:grid-cols-2">
@@ -230,10 +263,12 @@ export function OperatorStrip({
 
 function ClustersTab({
   clusters,
+  writes,
   loading,
   operator,
 }: {
   clusters: ScyllaCluster[];
+  writes: OperatorWrites;
   loading: boolean;
   operator: OperatorInfo | undefined;
 }) {
@@ -267,10 +302,7 @@ function ClustersTab({
       body: { type: "findings" as const, items: found },
     };
   });
-  if (loading)
-    return (
-      <p className="text-xs text-fg-fnt">{t("action", "readingInline")}</p>
-    );
+  if (loading) return <Reading>{t("action", "readingInline")}</Reading>;
   if (clusters.length === 0) {
     return (
       <p className="max-w-[64ch] text-xs text-fg-mut">
@@ -282,8 +314,9 @@ function ClustersTab({
     <div>
       {clusters.map((cluster, index) => (
         <ClusterRow
-          key={cluster.uid}
+          key={`${writes.scope}:${cluster.uid}`}
           cluster={cluster}
+          writes={writes}
           operator={operator}
           openByDefault={cluster.worst !== null && index < 3}
           last={index === clusters.length - 1}
@@ -301,11 +334,13 @@ const TONE_OF: Record<"err" | "warn" | "none", "err" | "warn" | "ok"> = {
 
 function ClusterRow({
   cluster,
+  writes,
   operator,
   openByDefault,
   last,
 }: {
   cluster: ScyllaCluster;
+  writes: OperatorWrites;
   operator: OperatorInfo | undefined;
   openByDefault: boolean;
   last: boolean;
@@ -317,6 +352,25 @@ function ClusterRow({
   const [value, setValue] = useState("");
   const [busy, setBusy] = useState(false);
   const actions = actionsFor(cluster, patchAllowedOn(operator, cluster));
+  if (
+    pending &&
+    (!writes.known ||
+      !actions.some(
+        (action) =>
+          !action.reason &&
+          action.id === pending.id &&
+          action.input?.current === pending.input?.current &&
+          (pending.input?.kind !== "members" ||
+            (action.input?.kind === "members" &&
+              action.input.rack === pending.input.rack))
+      ))
+  )
+    setPending(null);
+  const declared = cluster.racks.reduce<number | null>(
+    (sum, rack) =>
+      sum === null || rack.members === null ? null : sum + rack.members,
+    0
+  );
   const stateText = cluster.silent
     ? t("operators", "noStatusYet")
     : cluster.upgrade
@@ -337,6 +391,10 @@ function ClusterRow({
                 : t("operators", "rolledOut");
 
   const run = async (action: ScyllaAction) => {
+    if (busy || !writes.current()) {
+      setPending(null);
+      return;
+    }
     setBusy(true);
     try {
       await perform(action, cluster, value);
@@ -351,11 +409,16 @@ function ClusterRow({
       });
     } catch (error) {
       toastWriteError(
-        t("operators", "actionFailed", {
-          action: t("operators", action.label),
-          cluster: cluster.name,
-        }),
-        error
+        operatorFailure(
+          t("operators", "actionFailed", {
+            action: t("operators", action.label),
+            cluster: cluster.name,
+          }),
+          error,
+          t
+        ),
+        error,
+        `${t("operators", action.label)} · ${cluster.name}`
       );
     } finally {
       setBusy(false);
@@ -404,7 +467,7 @@ function ClusterRow({
           )}
           <div className="grid gap-x-6 gap-y-1.5 text-xs md:grid-cols-2">
             <Fact label={t("operators", "conditionsFact")}>
-              <span className="font-mono text-[11px]">
+              <span className="font-mono text-caption">
                 Available {cluster.conditions.available ?? "?"} · Progressing{" "}
                 {cluster.conditions.progressing ?? "?"} · Degraded{" "}
                 {cluster.conditions.degraded ?? "?"}
@@ -415,9 +478,7 @@ function ClusterRow({
                 ? t("operators", "notWritten")
                 : t("operators", "readyMembersOfDeclared", {
                     ready: cluster.readyMembers,
-                    n:
-                      cluster.members ??
-                      cluster.racks.reduce((sum, r) => sum + r.members, 0),
+                    n: cluster.members ?? declared ?? "?",
                   })}
             </Fact>
             <Fact label={t("operators", "specSeenFact")}>
@@ -465,24 +526,30 @@ function ClusterRow({
                 <span
                   className={cn(
                     rack.ready !== null &&
+                      rack.members !== null &&
                       rack.ready < rack.members &&
                       !cluster.silent &&
                       "text-warn",
                     // Unknown is its own tone: not the green of a full rack
                     // and not the warn of a short one.
-                    rack.ready === null && "text-fg-fnt"
+                    (rack.ready === null || rack.members === null) &&
+                      "text-fg-fnt"
                   )}
                 >
-                  {rack.ready === null
-                    ? t("operators", "membersNotWritten", { n: rack.members })
-                    : t("operators", "readyMembersOfDeclared", {
-                        ready: rack.ready,
-                        n: rack.members,
-                      })}
+                  {rack.members === null
+                    ? `${rack.ready ?? "?"}/?`
+                    : rack.ready === null
+                      ? t("operators", "membersNotWritten", { n: rack.members })
+                      : t("operators", "readyMembersOfDeclared", {
+                          ready: rack.ready,
+                          n: rack.members,
+                        })}
                 </span>
                 {rack.version && (
                   <span className="text-fg-fnt">
-                    {rack.updated !== null && rack.updated < rack.members
+                    {rack.updated !== null &&
+                    rack.members !== null &&
+                    rack.updated < rack.members
                       ? t("operators", "rackUpdated", {
                           updated: rack.updated,
                           members: rack.members,
@@ -495,16 +562,19 @@ function ClusterRow({
               </div>
             ))}
           </div>
-          <div className="flex flex-wrap gap-x-3 gap-y-1 text-[11px]">
-            {actions.map((action, i) => (
-              <OperatorActionButton
-                key={`${action.id}:${i}`}
-                action={action}
-                label={scyllaActionLabel(action, t)}
-                busy={busy}
-                onPick={pick}
-              />
-            ))}
+          <div className="flex flex-wrap gap-x-3 gap-y-1 text-caption">
+            {!cluster.uid?.trim()
+              ? t("action", "writeNeedsUid")
+              : actions.map((action, i) => (
+                  <OperatorActionButton
+                    key={`${action.id}:${i}`}
+                    action={action}
+                    label={scyllaActionLabel(action, t)}
+                    busy={busy || !writes.known}
+                    running={busy && pending?.id === action.id}
+                    onPick={pick}
+                  />
+                ))}
           </div>
         </div>
       </TroubleRow>
@@ -526,7 +596,7 @@ function ClusterRow({
             ? pending.id === "restart"
               ? t("operators", "rollingRestartConfirm", {
                   cluster: cluster.name,
-                  members: cluster.racks.reduce((n, r) => n + r.members, 0),
+                  members: declared ?? "?",
                 })
               : t("operators", pending.explains)
             : undefined
@@ -641,10 +711,7 @@ function NodeConfigsTab({
 }) {
   const t = useT();
   useShareSection("scylla-node-configs", () => nodeConfigsSection(read, t));
-  if (!read)
-    return (
-      <p className="text-xs text-fg-fnt">{t("action", "readingInline")}</p>
-    );
+  if (!read) return <Reading>{t("action", "readingInline")}</Reading>;
   if (!read.ok) {
     return (
       <Finding

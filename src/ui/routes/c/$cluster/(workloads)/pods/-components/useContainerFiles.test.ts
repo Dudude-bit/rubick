@@ -23,7 +23,7 @@ vi.mock("@tauri-apps/api/event", () => ({
 vi.mock("@/lib/commands", () => ({
   commands: {
     listContainerFiles: vi.fn(async () => "files-1"),
-    filesSubscribed: vi.fn(async () => undefined),
+    filesSubscribed: vi.fn(async () => true),
     stopFilesListing: vi.fn(async () => undefined),
   },
 }));
@@ -62,6 +62,127 @@ function emit(event: string, payload: Record<string, unknown>) {
 beforeEach(() => {
   vi.clearAllMocks();
   for (const key of Object.keys(listeners)) delete listeners[key];
+});
+
+describe("a listing interrupted before it started", () => {
+  /** A cancelled gate can emit Done before the caller learns its id. */
+  it("stops immediately before the stream id arrives and never reopens that gate", async () => {
+    let answer!: (id: string) => void;
+    vi.mocked(commands.listContainerFiles).mockReturnValueOnce(
+      new Promise((resolve) => {
+        answer = resolve;
+      })
+    );
+    const { result } = renderHook(() => useContainerFiles(TARGET, false));
+    act(() => result.current.stop());
+    expect(result.current.state).toMatchObject({
+      phase: "done",
+      stopped: true,
+      partial: true,
+      entries: [],
+    });
+    await act(async () => answer("files-1"));
+    expect(commands.stopFilesListing).toHaveBeenCalledExactlyOnceWith(
+      "files-1"
+    );
+    expect(commands.filesSubscribed).not.toHaveBeenCalled();
+    expect(result.current.state).toMatchObject({
+      phase: "done",
+      stopped: true,
+    });
+  });
+
+  /** A stream can finish while the window sleeps, before its listener is ready. */
+  it("reports a missed listing when the gate no longer exists", async () => {
+    vi.mocked(commands.filesSubscribed).mockResolvedValueOnce(false);
+    const { result } = renderHook(() => useContainerFiles(TARGET, false));
+    await waitFor(() => expect(result.current.state.phase).toBe("failed"));
+    expect(result.current.state).toMatchObject({ reason: "unheard" });
+    expect(commands.stopFilesListing).toHaveBeenCalledExactlyOnceWith(
+      "files-1"
+    );
+  });
+
+  /** The server signals a cancellation even when Stop did not come from this tab. */
+  it("never reports an empty directory when a listing ends before its first row", async () => {
+    const { result } = renderHook(() => useContainerFiles(TARGET, false));
+    await waitFor(() => expect(commands.filesSubscribed).toHaveBeenCalled());
+    act(() =>
+      emit("files-done", {
+        entries: 0,
+        partial: true,
+        with: null,
+        elapsed_ms: 0,
+        unreadable: 0,
+      })
+    );
+    expect(result.current.state).toMatchObject({
+      phase: "failed",
+      reason: "failed",
+    });
+  });
+
+  /** The final buffered batch still belongs to the read the person stopped. */
+  it("keeps the last rows and the stopped state after the final acknowledgement", async () => {
+    const { result } = renderHook(() => useContainerFiles(TARGET, false));
+    await waitFor(() => expect(commands.filesSubscribed).toHaveBeenCalled());
+    act(() => {
+      emit("files-batch", { entries: rows(0, 1) });
+      result.current.stop();
+      result.current.stop();
+      emit("files-batch", { entries: rows(1, 1) });
+      emit("files-done", {
+        entries: 2,
+        partial: true,
+        with: "gnuFind",
+        elapsed_ms: 20,
+        unreadable: 0,
+      });
+    });
+    expect(commands.stopFilesListing).toHaveBeenCalledExactlyOnceWith(
+      "files-1"
+    );
+    expect(result.current.state).toMatchObject({
+      phase: "done",
+      stopped: true,
+      partial: true,
+      entries: rows(0, 2),
+      lost: 0,
+      elapsedMs: 20,
+    });
+  });
+
+  /** A failed listener registration must not leave a live stream or earlier listeners. */
+  it("tears down partial registration even while the tab remains open", async () => {
+    const listen = vi.spyOn(await import("@/lib/events"), "listenEvent");
+    const detach = vi.fn();
+    listen
+      .mockResolvedValueOnce(detach)
+      .mockRejectedValueOnce(new Error("no bridge"));
+    const { result } = renderHook(() => useContainerFiles(TARGET, false));
+    await waitFor(() => expect(result.current.state.phase).toBe("failed"));
+    listen.mockRestore();
+    expect(detach).toHaveBeenCalledOnce();
+    expect(commands.stopFilesListing).toHaveBeenCalledExactlyOnceWith(
+      "files-1"
+    );
+    expect(commands.filesSubscribed).not.toHaveBeenCalled();
+  });
+
+  /** When the gate itself fails, nothing can be replayed to this tab. */
+  it("unsubscribes and stops the rejected gate", async () => {
+    vi.mocked(commands.filesSubscribed).mockRejectedValueOnce(
+      new Error("gate ended")
+    );
+    const { result } = renderHook(() => useContainerFiles(TARGET, false));
+    await waitFor(() => expect(result.current.state.phase).toBe("failed"));
+    act(() => emit("files-batch", { entries: rows(0, 2) }));
+    expect(commands.stopFilesListing).toHaveBeenCalledExactlyOnceWith(
+      "files-1"
+    );
+    act(() => emit("files-done", { entries: 0, partial: true }));
+    expect(result.current.state.phase).toBe("failed");
+  });
 });
 
 describe("a listing whose batches did not all arrive", () => {
@@ -185,6 +306,18 @@ describe("a listing whose container has been replaced", () => {
     expect(commands.listContainerFiles).toHaveBeenCalledOnce();
   });
 
+  /** A restart can be observed directly, with no intermediate stopped state. */
+  it("ends an outstanding read when a running replacement is seen directly", async () => {
+    const { result, rerender } = listing({ target: TARGET, held: false });
+    await waitFor(() => expect(commands.filesSubscribed).toHaveBeenCalled());
+    rerender({ target: TARGET, held: true });
+    expect(commands.stopFilesListing).toHaveBeenCalledExactlyOnceWith(
+      "files-1"
+    );
+    act(() => emit("files-batch", { entries: rows(0, 1) }));
+    expect(result.current.state.phase).toBe("idle");
+  });
+
   /** The way out: the reader asks, the life is the new one, and it reads. */
   it("reads the new life once the reader asks for it", async () => {
     const { rerender } = listing({ target: TARGET, held: true });
@@ -217,6 +350,16 @@ describe("a listing read while the event bridge drops events", () => {
     expect(state.reason).toBe("unheard");
     expect(state.entries).toHaveLength(2);
     expect(commands.stopFilesListing).toHaveBeenCalledWith("files-1");
+    act(() =>
+      emit("files-done", {
+        entries: 2,
+        partial: true,
+        with: "gnuFind",
+        elapsed_ms: 50,
+        unreadable: 0,
+      })
+    );
+    expect(result.current.state).toEqual(state);
   });
 
   /** A read that had already ended lost nothing it was waiting for. Fails if it is thrown away. */

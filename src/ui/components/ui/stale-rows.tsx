@@ -1,8 +1,7 @@
 import { useShareCaveat } from "@/components/share/screen-share";
 import { Unknown } from "@/components/ui/unknown";
 import { useT } from "@/i18n/useT";
-import { errorToShow } from "@/lib/error-utils";
-import { utcMoment } from "@/lib/report-parts";
+import { staleReadCaveat } from "@/components/share/table-share";
 import { formatWhen } from "@/lib/utils";
 
 /**
@@ -18,25 +17,24 @@ export function StaleRows({
   onRetry,
   object = false,
   shared = true,
+  compact = true,
   className = "mb-2",
 }: {
   /** What the rows are, or which object, as it reads inside a sentence. */
   label: string;
   since: number;
   error: unknown;
-  onRetry?: () => void;
+  onRetry?: () => unknown;
   object?: boolean;
   shared?: boolean;
+  compact?: boolean;
   className?: string;
 }) {
   const t = useT();
-  useShareCaveat(
-    shared
-      ? `${t("share", "staleRead", { label, time: utcMoment(since) })} (${errorToShow(error)})`
-      : null
-  );
+  useShareCaveat(shared ? staleReadCaveat(label, since, error, t) : null);
   return (
     <Unknown
+      compact={compact}
       className={className}
       question={t("empty", object ? "staleObject" : "staleRows", {
         label,

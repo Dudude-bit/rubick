@@ -65,7 +65,7 @@ export function FlowPanel({
     row.requests.source ?? row.bytes.source ?? row.events.source ?? null;
   return (
     <aside
-      className="absolute right-2 top-2 z-10 flex max-h-[calc(100%-16px)] w-80 flex-col gap-2 overflow-y-auto scrollbar-lane rounded-lg border border-hair bg-raise p-3 text-[12px] shadow-lg"
+      className="absolute right-2 top-2 z-10 flex max-h-[calc(100%-16px)] w-80 flex-col gap-2 overflow-y-auto scrollbar-lane rounded-lg border border-hair bg-raise p-3 text-xs shadow-lg"
       aria-label={t("traffic", "panelLabel")}
     >
       <div className="flex items-start justify-between gap-2">
@@ -73,7 +73,7 @@ export function FlowPanel({
           <p className="truncate font-mono text-fg">
             {endLabel(row.from)} → {endLabel(row.to)}
           </p>
-          <p className="truncate text-[11px] text-fg-fnt">
+          <p className="truncate text-caption text-fg-fnt">
             {endSub(row.from, t)} → {endSub(row.to, t)} · {window}
           </p>
         </div>
@@ -102,13 +102,13 @@ export function FlowPanel({
             <p className="font-medium text-fg">
               {t("traffic", "panelCounted", { source: line.source.name })}
             </p>
-            {side && <p className="text-[11.5px] text-fg-mut">{side}</p>}
+            {side && <p className="text-xs text-fg-mut">{side}</p>}
             {lines.length > 0 ? (
               lines.map((said) => (
                 <p
                   key={said.text}
                   className={cn(
-                    "font-mono text-[11.5px]",
+                    "font-mono text-xs",
                     said.tone ? TONE_TEXT[said.tone] : "text-fg-mut"
                   )}
                 >
@@ -121,7 +121,7 @@ export function FlowPanel({
             {line.reasons.map((reason) => (
               <p
                 key={`${reason.reason}:${reason.l7 ? "l7" : ""}:${policyWords(reason.policies ?? [])}`}
-                className="text-[11.5px] text-warn"
+                className="text-xs text-warn"
               >
                 <span className="font-mono">
                   {reason.l7
@@ -147,7 +147,7 @@ export function FlowPanel({
         );
       })}
       {(row.p50.value ?? row.p95.value ?? row.p99.value) !== null && (
-        <p className="text-[11px] text-fg-fnt">
+        <p className="text-caption text-fg-fnt">
           {t("traffic", "panelBuckets", {
             source: row.p50.source ?? row.p95.source ?? row.p99.source ?? "",
           })}

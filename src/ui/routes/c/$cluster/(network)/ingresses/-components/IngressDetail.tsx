@@ -75,6 +75,7 @@ export function IngressDetail() {
     setActiveTab,
     goBack,
     freshness,
+    refetch,
     deleteMutation,
   } = useResourceDetail<IngressInfo>({
     resourceKind: ResourceType.Ingress,
@@ -85,9 +86,9 @@ export function IngressDetail() {
         throw new Error(normalizeTauriError(err), { cause: err });
       }
     },
-    deleteResource: async (name, ns) => {
+    deleteResource: async (name, ns, uid) => {
       try {
-        await commands.deleteIngress(name, ns);
+        await commands.deleteIngress(name, ns, uid);
       } catch (err) {
         throw new Error(normalizeTauriError(err), { cause: err });
       }
@@ -264,7 +265,7 @@ export function IngressDetail() {
                   </span>
                 </p>
                 {behind && (
-                  <p className="max-w-[80ch] text-[11px] text-fg-fnt">
+                  <p className="max-w-[80ch] text-caption text-fg-fnt">
                     {t("count", "ingressProxyHosts", {
                       vendor: behind.vendor,
                       n: behind.hosts,
@@ -307,7 +308,7 @@ export function IngressDetail() {
                     >
                       <TableCell
                         colSpan={3}
-                        className="px-2.5 pb-1 pt-3 text-[11px] text-fg-fnt"
+                        className="px-2.5 pb-1 pt-3 text-caption text-fg-fnt"
                       >
                         <span className="font-mono text-fg-mut">
                           {isWildcard ? t("empty", "allHosts") : rule.host}
@@ -489,6 +490,7 @@ export function IngressDetail() {
         share={share}
         isLoading={isLoading}
         error={error}
+        onRetry={refetch}
         resourceKind={ResourceType.Ingress}
         title={ingress?.name || name || ""}
         namespace={ingress?.namespace || namespace}
@@ -496,13 +498,13 @@ export function IngressDetail() {
         badges={
           <>
             {ingress?.className && (
-              <span className="font-mono text-[11px] text-fg-mut">
+              <span className="font-mono text-caption text-fg-mut">
                 {ingress.className}
               </span>
             )}
             <span
               className={cn(
-                "text-[11px]",
+                "text-caption",
                 tls === "no"
                   ? "text-warn"
                   : tls === "unknown"

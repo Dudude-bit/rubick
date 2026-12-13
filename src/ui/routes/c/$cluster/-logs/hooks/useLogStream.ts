@@ -2,7 +2,12 @@ import { useEffect, useRef, useState, useCallback, useMemo } from "react";
 import { commands } from "@/lib/commands";
 import { listenBridgeLag, listenEvent } from "@/lib/events";
 import type { LogLineEvent, StreamLogConfig } from "@/generated/types";
-import { errorToShow, ERROR_CODES, errorCode } from "@/lib/error-utils";
+import {
+  errorToShow,
+  ERROR_CODES,
+  errorCode,
+  isRefusal,
+} from "@/lib/error-utils";
 import {
   listenForStreamFailures,
   type StreamFailure,
@@ -258,6 +263,12 @@ interface Heard {
 const heardKey = (line: LogBatchLine) =>
   `${line.timestamp}\n${line.raw || line.message}`;
 
+/** The object identifies an open before the backend has assigned its id. */
+interface Attachment {
+  id?: string;
+  state: "opening" | "attached" | "stopped";
+}
+
 /** Everything one session of streams shares, from the listeners to the last epoch per stream. */
 interface Session {
   active: boolean;
@@ -269,9 +280,7 @@ interface Session {
   seeded: boolean;
   /** stream id -> what it reads. */
   sourceOf: Map<string, LogSource>;
-  /** source key -> stream id, or `""` while the open is in flight. */
-  opened: Map<string, string>;
-  live: Set<string>;
+  opened: Map<string, Attachment>;
   /** Last timestamp seen per stream, so an untimestamped line sorts where it arrived. */
   lastEpoch: Map<string, number>;
   /** When the session's streams were first asked for: where a lane that never said a line reads on from. */
@@ -293,19 +302,18 @@ interface Session {
    * `retry` is what empties it.
    */
   refused: Set<string>;
-  /** Sources seen before their container started. */
+  /** Attempts opened before startup that have not yet delivered a line. */
   unstarted: Set<string>;
   /** source key -> the uid of the pod its lane reads. */
   uidOf: Map<string, string>;
   unlistens: Array<() => void>;
 }
 
-/** Stops a lane's stream so that `sync` opens it again, reading on from its last line. */
-function letGo(s: Session, key: string, id: string) {
+function detach(s: Session, key: string, lane: Attachment) {
   s.opened.delete(key);
-  s.again.add(key);
+  const { id } = lane;
+  if (!id) return;
   s.sourceOf.delete(id);
-  s.live.delete(id);
   s.lastEpoch.delete(id);
   s.after.delete(id);
   s.catching.delete(id);
@@ -443,6 +451,21 @@ export function useLogStream({
     setRetryTrigger((prev) => prev + 1);
   }, []);
 
+  const publishStatus = useCallback(
+    (s: Session) => {
+      if (!s.active) return;
+      let connecting = false;
+      let streaming = false;
+      for (const lane of s.opened.values()) {
+        if (lane.state === "opening") connecting = true;
+        if (lane.state === "attached") streaming = true;
+      }
+      setIsConnecting(connecting);
+      setIsStreaming(!previous && streaming);
+    },
+    [previous]
+  );
+
   /**
    * Brings the open streams in line with `wanted`: stops the ones no
    * longer asked for, opens the ones not yet open. Idempotent, and safe
@@ -453,18 +476,8 @@ export function useLogStream({
   const sync = useCallback(
     async (s: Session, wanted: LogSource[], initial: boolean) => {
       const wantedKeys = new Set(wanted.map(sourceKey));
-      for (const [key, id] of [...s.opened]) {
-        if (wantedKeys.has(key)) continue;
-        s.opened.delete(key);
-        if (id === "") continue;
-        s.sourceOf.delete(id);
-        s.live.delete(id);
-        s.lastEpoch.delete(id);
-        s.after.delete(id);
-        s.catching.delete(id);
-        void commands
-          .stopLogStream(id)
-          .catch((err) => console.error("Failed to stop log streaming:", err));
+      for (const [key, lane] of s.opened) {
+        if (!wantedKeys.has(key)) detach(s, key, lane);
       }
       if (!initial) {
         setFailures((prev) =>
@@ -486,30 +499,32 @@ export function useLogStream({
       // opened; and its pod was made again under the same name.
       const again = wanted.filter((source) => {
         const key = sourceKey(source);
-        // An open in flight is answered first; the next pass sees the change.
-        if (s.opened.get(key) === "") return false;
         const before = s.uidOf.get(key);
+        const replaced =
+          before !== undefined &&
+          source.uid !== undefined &&
+          before !== source.uid;
+        const lane = s.opened.get(key);
+        if (!replaced && lane && lane.id === undefined) return false;
         if (source.uid !== undefined) s.uidOf.set(key, source.uid);
-        if (source.started === false) s.unstarted.add(key);
-        const started = source.started === true && s.unstarted.delete(key);
-        if (before !== undefined && before !== (source.uid ?? before)) {
-          return true;
-        }
+        if (replaced) return true;
+        if (source.started !== true || !s.unstarted.has(key)) return false;
+        const last = failuresRef.current.find((failure) =>
+          sameSource(failure, source)
+        );
+        if (!last) return false;
+        s.unstarted.delete(key);
         return (
-          started &&
-          (s.refused.has(key) ||
-            failuresRef.current.some(
-              (failure) =>
-                failure.kind === "broken" && sameSource(failure, source)
-            ))
+          last.kind === "broken" ||
+          (s.refused.has(key) && last.kind !== "refused")
         );
       });
       for (const source of again) {
         const key = sourceKey(source);
-        const id = s.opened.get(key);
+        const lane = s.opened.get(key);
         s.refused.delete(key);
-        if (id === undefined) s.again.add(key);
-        else letGo(s, key, id);
+        if (lane) detach(s, key, lane);
+        s.again.add(key);
       }
       if (again.length > 0) {
         setFailures((prev) =>
@@ -527,13 +542,7 @@ export function useLogStream({
         const key = sourceKey(src);
         return !s.opened.has(key) && !s.refused.has(key);
       });
-      if (added.length === 0) {
-        setIsStreaming(s.live.size > 0);
-        // Nothing is being waited for. Left true, a workload with no pods
-        // yet sits on the skeleton and a disabled toolbar for ever.
-        setIsConnecting(false);
-        return;
-      }
+      if (added.length === 0) return publishStatus(s);
       setIsConnecting(true);
       // The first set opens with the buffer's share of the cap, or with
       // nothing when the buffer is being resumed.
@@ -555,7 +564,11 @@ export function useLogStream({
       await Promise.all(
         added.map(async (source) => {
           const key = sourceKey(source);
-          s.opened.set(key, "");
+          const lane: Attachment = { state: "opening" };
+          s.opened.set(key, lane);
+          // A watch can still say Waiting after this very stream has delivered lines.
+          if (source.started === false) s.unstarted.add(key);
+          else s.unstarted.delete(key);
           const again = s.again.delete(key);
           const heard = again ? s.heard.get(key) : undefined;
           const since = heard?.epoch ?? (previous ? null : s.since);
@@ -580,15 +593,14 @@ export function useLogStream({
           };
           try {
             const streamId = await commands.streamPodLogs(config);
-            if (!s.active || !s.opened.has(key)) {
+            if (!s.active || s.opened.get(key) !== lane) {
               await commands.stopLogStream(streamId).catch(() => {});
               return false;
             }
-            s.opened.set(key, streamId);
+            lane.id = streamId;
             s.sourceOf.set(streamId, source);
             if (again) s.catching.add(streamId);
             if (heard) s.after.set(streamId, heard);
-            if (!previous) s.live.add(streamId);
             // It answered: whatever it said last time is no longer true.
             setFailures((prev) =>
               prev.filter(
@@ -599,11 +611,12 @@ export function useLogStream({
             // Listeners are installed — release the backend gate.
             // See `commands::logs::stream_pod_logs`.
             await commands.logStreamSubscribed(streamId);
+            // A terminal event can beat the acknowledgement back to the window.
+            if (lane.state === "opening") lane.state = "attached";
             return true;
           } catch (err) {
-            console.error(`Failed to stream logs of ${source.container}:`, err);
-            if (!s.active) return false;
-            s.opened.delete(key);
+            if (!s.active || s.opened.get(key) !== lane) return false;
+            detach(s, key, lane);
             s.refused.add(key);
             const message = errorToShow(err);
             setFailures((prev) =>
@@ -616,8 +629,9 @@ export function useLogStream({
                     {
                       container: source.container,
                       pod: source.pod,
-                      kind:
-                        errorCode(err) === ERROR_CODES.NOT_FOUND
+                      kind: isRefusal(err)
+                        ? "refused"
+                        : errorCode(err) === ERROR_CODES.NOT_FOUND
                           ? "gone"
                           : "broken",
                       message,
@@ -628,11 +642,9 @@ export function useLogStream({
           }
         })
       );
-      if (!s.active) return;
-      setIsConnecting(false);
-      setIsStreaming(s.live.size > 0);
+      publishStatus(s);
     },
-    [limit, previous, intakeTerms, namespace]
+    [limit, previous, intakeTerms, namespace, publishStatus]
   );
 
   /**
@@ -653,7 +665,8 @@ export function useLogStream({
       }
       const key = sourceKey({ pod, namespace, container });
       s.refused.delete(key);
-      s.opened.delete(key);
+      const lane = s.opened.get(key);
+      if (lane) detach(s, key, lane);
       s.again.add(key);
       setFailures((prev) =>
         prev.filter((f) => !(f.pod === pod && f.container === container))
@@ -671,7 +684,6 @@ export function useLogStream({
       seeded: false,
       sourceOf: new Map(),
       opened: new Map(),
-      live: new Set(),
       lastEpoch: new Map(),
       since: Date.now(),
       heard: new Map(),
@@ -711,7 +723,6 @@ export function useLogStream({
       const ids = [...s.sourceOf.keys()];
       s.sourceOf.clear();
       s.opened.clear();
-      s.live.clear();
       await Promise.all(
         ids.map((id) =>
           commands
@@ -721,16 +732,16 @@ export function useLogStream({
       );
     };
 
-    const cleanup = async () => {
+    const cleanup = () => {
       s.active = false;
       if (session.current === s) session.current = null;
       if (releaseTimer !== null) clearTimeout(releaseTimer);
       releaseTimer = null;
       pending = [];
       while (s.unlistens.length > 0) s.unlistens.pop()!();
-      await stopAll();
       setIsStreaming(false);
       setIsConnecting(false);
+      void stopAll();
     };
 
     const initStreams = async () => {
@@ -812,10 +823,14 @@ export function useLogStream({
           );
           // A lane still being opened is on its way to this already.
           const lanes = [...s.opened].filter(
-            ([key, id]) => id !== "" && !stopped.has(key)
+            ([key, lane]) =>
+              lane.id && lane.state !== "stopped" && !stopped.has(key)
           );
           if (lanes.length === 0) return;
-          for (const [key, id] of lanes) letGo(s, key, id);
+          for (const [key, lane] of lanes) {
+            detach(s, key, lane);
+            s.again.add(key);
+          }
           setReads((prev) => {
             const next = new Map(prev);
             for (const [key] of lanes) next.delete(key);
@@ -825,7 +840,7 @@ export function useLogStream({
             if (s.active) void sync(s, sourcesRef.current, false);
           };
           if (waitMs === 0) return attach();
-          setIsStreaming(s.live.size > 0);
+          publishStatus(s);
           setIsConnecting(true);
           setTimeout(attach, waitMs);
         });
@@ -833,7 +848,7 @@ export function useLogStream({
           const source = s.sourceOf.get(event.payload.stream_id);
           if (!s.active || source === undefined) return;
           const key = sourceKey(source);
-          if (s.opened.get(key) !== event.payload.stream_id) return;
+          if (s.opened.get(key)?.id !== event.payload.stream_id) return;
           // The lines it counts go into the buffer before the count is
           // believed, or the pane is empty and finished for a moment.
           release();
@@ -848,14 +863,15 @@ export function useLogStream({
           // Lines from the stream that holds the source are the source
           // delivering, whatever an earlier stream of it said: Dana's
           // header said "1 of 5" over four containers' arriving lines.
-          if (s.opened.get(sourceKey(source)) === streamId) {
-            if (!previous && !s.live.has(streamId)) {
-              s.live.add(streamId);
-              setIsStreaming(true);
-            }
-            if (failuresRef.current.some((f) => sameSource(f, source)))
-              setFailures((prev) => prev.filter((f) => !sameSource(f, source)));
+          const lane = s.opened.get(sourceKey(source));
+          if (!s.active || lane?.id !== streamId) return;
+          s.unstarted.delete(sourceKey(source));
+          if (lane.state === "stopped") {
+            lane.state = "attached";
+            publishStatus(s);
           }
+          if (failuresRef.current.some((f) => sameSource(f, source)))
+            setFailures((prev) => prev.filter((f) => !sameSource(f, source)));
 
           let epoch = s.lastEpoch.get(event.payload.stream_id) ?? Date.now();
           const from = sourceKey(source);
@@ -902,27 +918,22 @@ export function useLogStream({
         unlistenFailure = await listenForStreamFailures((streamId, failure) => {
           const source = s.sourceOf.get(streamId);
           if (!s.active || source === undefined) return;
-          s.live.delete(streamId);
-          // A stream the source has since been opened again past says
-          // nothing of the one that holds it now.
-          if (s.opened.get(sourceKey(source)) === streamId)
-            setFailures((prev) =>
-              prev.some((f) => sameSource(f, source))
-                ? prev
-                : [
-                    ...prev,
-                    {
-                      ...failure,
-                      container: source.container,
-                      pod: source.pod,
-                    },
-                  ]
-            );
-          else s.sourceOf.delete(streamId);
-          if (s.live.size === 0) {
-            setIsStreaming(false);
-            setIsConnecting(false);
-          }
+          const lane = s.opened.get(sourceKey(source));
+          if (lane?.id !== streamId) return;
+          lane.state = "stopped";
+          setFailures((prev) =>
+            prev.some((f) => sameSource(f, source))
+              ? prev
+              : [
+                  ...prev,
+                  {
+                    ...failure,
+                    container: source.container,
+                    pod: source.pod,
+                  },
+                ]
+          );
+          publishStatus(s);
         });
       } catch (err) {
         unlistenBatch?.();
@@ -979,6 +990,7 @@ export function useLogStream({
     // to the end, so the client it was built from is never used again. A
     // watch is restarted because `watcher` re-lists with the old token.
     sync,
+    publishStatus,
     writeBuffer,
   ]);
 
@@ -990,6 +1002,23 @@ export function useLogStream({
     if (!s || !s.listening || isPaused) return;
     void sync(s, sources, false);
   }, [sources, sync, isPaused]);
+
+  // Running may arrive before the initial stream reports that the container was still waiting.
+  useEffect(() => {
+    const s = session.current;
+    if (!s?.listening || isPaused || !s.unstarted.size || !failures.length)
+      return;
+    const ready = sourcesRef.current.some((source) => {
+      const key = sourceKey(source);
+      return (
+        source.started &&
+        s.unstarted.has(key) &&
+        (s.opened.get(key)?.state === "stopped" || s.refused.has(key)) &&
+        failures.some((failure) => sameSource(failure, source))
+      );
+    });
+    if (ready) void sync(s, sourcesRef.current, false);
+  }, [failures, isPaused, sync]);
 
   const previousRead = useMemo<PreviousRead | null>(() => {
     if (!previous) return null;

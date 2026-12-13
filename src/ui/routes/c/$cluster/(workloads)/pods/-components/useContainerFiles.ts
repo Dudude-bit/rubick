@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import { commands } from "@/lib/commands";
-import { listenEvent } from "@/lib/events";
-import { errorToShow } from "@/lib/error-utils";
+import { listenAll, listenEvent } from "@/lib/events";
+import { errorToShow, isRefusal } from "@/lib/error-utils";
 import type { FileEntry, ListedWith } from "@/lib/container-files";
 import type { ListingFailure, Via } from "@/generated/types";
 
@@ -65,6 +65,22 @@ export interface ContainerFilesTarget {
 
 const EMPTY: FileEntry[] = [];
 
+function interrupted(
+  entries: FileEntry[],
+  reason: FailureReason,
+  message = ""
+): ListingState {
+  return {
+    phase: "failed",
+    entries,
+    reason,
+    message,
+    exitCode: null,
+    stderr: "",
+    tried: [],
+  };
+}
+
 /**
  * One directory listing, streamed. Subscribes, listens, releases the gate,
  * and stops the stream when the target changes or the tab goes away.
@@ -116,7 +132,8 @@ export function useContainerFiles(
     if (!target || key === null || held) return;
     stopWanted.current = false;
     let active = true;
-    let off: Array<() => void> = [];
+    let ended = false;
+    let off: (() => void) | undefined;
     let streamId: string | null = null;
     const only =
       (update: (was: ListingState) => ListingState) =>
@@ -128,15 +145,25 @@ export function useContainerFiles(
               state: update({ phase: "reading", entries: EMPTY, startedAt: 0 }),
             };
 
-    const takeDown = () => {
-      for (const fn of off) fn();
-      off = [];
-      if (streamId) {
-        const id = streamId;
-        streamId = null;
+    const tearDown = (stop: boolean) => {
+      ended = true;
+      off?.();
+      off = undefined;
+      if (streamId && streamRef.current === streamId) {
         streamRef.current = null;
-        void commands.stopFilesListing(id).catch(() => {});
+        if (stop) void commands.stopFilesListing(streamId).catch(() => {});
       }
+      streamId = null;
+    };
+
+    const missedEnd = () => {
+      if (ended) return;
+      tearDown(true);
+      setSnapshot(
+        only((was) =>
+          was.phase === "reading" ? interrupted(was.entries, "unheard") : was
+        )
+      );
     };
 
     (async () => {
@@ -150,126 +177,94 @@ export function useContainerFiles(
         );
         if (!active || stopWanted.current) {
           void commands.stopFilesListing(id).catch(() => {});
-          if (!active) return;
+          return;
         }
         streamId = id;
-        streamRef.current = stopWanted.current ? null : id;
+        streamRef.current = id;
         setSnapshot({
           key,
           state: { phase: "reading", entries: EMPTY, startedAt: Date.now() },
         });
-
-        const onBatch = await listenEvent("files-batch", (event) => {
-          if (event.payload.stream_id !== id) return;
-          setSnapshot(
-            only((was) => {
-              // The backend flushes its last batch *after* the cancel, and
-              // by then `stop()` has already moved this to "done" — so
-              // testing only for "reading" threw those rows away and the
-              // tab said fewer had arrived than the reader had watched
-              // arrive. No batch ever follows `files-done` for a stream id.
-              if (was.phase !== "reading" && was.phase !== "done") return was;
-              return {
-                ...was,
-                entries: [...was.entries, ...event.payload.entries],
-              };
-            })
-          );
-        });
-        const onDone = await listenEvent("files-done", (event) => {
-          if (event.payload.stream_id !== id) return;
-          setSnapshot(
-            only((was) => {
-              // The backend emits `files-done` after a cancel too, and by
-              // then `stop()` has already moved the state to "done" — so
-              // testing for "reading" threw away every row that had arrived
-              // and the tab announced the directory as empty.
-              const entries =
-                was.phase === "reading" || was.phase === "done"
-                  ? was.entries
-                  : EMPTY;
-              return {
-                phase: "done",
-                entries,
-                with: event.payload.with,
-                elapsedMs: event.payload.elapsed_ms,
-                at: Date.now(),
-                // A listing the reader cut short stays cut short. Overwriting
-                // this relabelled a partial read as the whole directory.
-                stopped: was.phase === "done" ? was.stopped : false,
-                partial: event.payload.partial,
-                unreadable: event.payload.unreadable,
-                lost: Math.max(0, event.payload.entries - entries.length),
-              };
-            })
-          );
-        });
-        const onFailed = await listenEvent("files-failed", (event) => {
-          if (event.payload.stream_id !== id) return;
-          setSnapshot(
-            only((was) => ({
-              phase: "failed",
-              // Whatever arrived is what the reader saw arrive; a failure
-              // at the end does not unsee it. Wiping the rows here turned
-              // a stop-then-fail into "nothing was ever read".
-              entries:
-                was.phase === "reading" || was.phase === "done"
-                  ? was.entries
-                  : EMPTY,
-              reason: event.payload.reason,
-              message: event.payload.message,
-              exitCode: event.payload.exit_code,
-              stderr: event.payload.stderr,
-              tried: event.payload.tried,
-            }))
-          );
-        });
-        // `files-done` may be one of the events the bridge dropped, and
-        // nothing else ends a read: it stops here rather than read for ever.
-        const onLagged = await listenEvent("event-bridge-lagged", () => {
-          setSnapshot(
-            only((was) =>
-              was.phase === "reading"
-                ? {
-                    phase: "failed",
-                    entries: was.entries,
-                    reason: "unheard",
-                    message: "",
-                    exitCode: null,
-                    stderr: "",
-                    tried: [],
-                  }
-                : was
-            )
-          );
-          void commands.stopFilesListing(id).catch(() => {});
-        });
-        off = [onBatch, onDone, onFailed, onLagged];
-        if (!active) {
-          takeDown();
+        off = await listenAll([
+          listenEvent("files-batch", ({ payload }) => {
+            if (ended || payload.stream_id !== id) return;
+            // Stop can be followed by the last buffered batch before Done.
+            setSnapshot(
+              only((was) =>
+                was.phase === "reading" || (was.phase === "done" && was.stopped)
+                  ? { ...was, entries: [...was.entries, ...payload.entries] }
+                  : was
+              )
+            );
+          }),
+          listenEvent("files-done", ({ payload }) => {
+            if (ended || payload.stream_id !== id) return;
+            tearDown(false);
+            setSnapshot(
+              only((was) => {
+                if (was.phase !== "reading" && was.phase !== "done") return was;
+                const stopped = was.phase === "done" && was.stopped;
+                if (!stopped && payload.partial && payload.entries === 0)
+                  return interrupted(was.entries, "failed");
+                return {
+                  phase: "done",
+                  entries: was.entries,
+                  with: payload.with,
+                  elapsedMs: payload.elapsed_ms,
+                  at: Date.now(),
+                  stopped,
+                  partial: stopped || payload.partial,
+                  unreadable: payload.unreadable,
+                  lost: Math.max(0, payload.entries - was.entries.length),
+                };
+              })
+            );
+          }),
+          listenEvent("files-failed", ({ payload }) => {
+            if (ended || payload.stream_id !== id) return;
+            tearDown(false);
+            setSnapshot(
+              only((was) =>
+                was.phase !== "reading"
+                  ? was
+                  : {
+                      phase: "failed",
+                      entries: was.entries,
+                      reason: payload.reason,
+                      message: payload.message,
+                      exitCode: payload.exit_code,
+                      stderr: payload.stderr,
+                      tried: payload.tried,
+                    }
+              )
+            );
+          }),
+          listenEvent("event-bridge-lagged", missedEnd),
+        ]);
+        if (!active || ended || stopWanted.current) {
+          tearDown(true);
           return;
         }
-        await commands.filesSubscribed(id);
+        if (!(await commands.filesSubscribed(id))) missedEnd();
       } catch (error) {
-        if (!active) return;
-        setSnapshot({
-          key,
-          state: {
-            phase: "failed",
-            entries: EMPTY,
-            reason: "failed",
-            message: errorToShow(error),
-            exitCode: null,
-            stderr: "",
-            tried: [],
-          },
-        });
+        if (!active || ended) return;
+        tearDown(true);
+        if (stopWanted.current) return;
+        setSnapshot(
+          only((was) =>
+            interrupted(
+              was.phase === "idle" ? EMPTY : was.entries,
+              isRefusal(error) ? "refused" : "failed",
+              errorToShow(error)
+            )
+          )
+        );
       }
     })();
 
     return () => {
       active = false;
-      takeDown();
+      tearDown(true);
       // A read taken down unfinished is not a listing to come back to.
       setSnapshot((was) =>
         was.key === key && was.state.phase === "reading"
@@ -280,45 +275,36 @@ export function useContainerFiles(
     // `target` is read through `key`: a new object with the same facts is
     // the same listing, and re-subscribing on it would restart the read.
     // oxlint-disable-next-line react-hooks/exhaustive-deps
-  }, [key]);
+  }, [key, held]);
 
   const stop = useCallback(() => {
-    // Pressed before `listContainerFiles` has answered, the button used to
-    // do nothing at all — not even record that it had been pressed — and
-    // the read went on. The intent is kept; the subscribe path honours it
-    // the moment it has an id.
+    if (key === null) return;
     stopWanted.current = true;
     const id = streamRef.current;
     if (id) {
       streamRef.current = null;
       void commands.stopFilesListing(id).catch(() => {});
     }
-    setSnapshot((was) =>
-      was.state.phase === "reading"
-        ? {
-            key: was.key,
-            state: {
-              phase: "done",
-              entries: was.state.entries,
-              // Nothing has said which rung answered, how long it took, or
-              // how many lines it could not read. `files-done` follows and
-              // fills them in; until it does they are unknown, not
-              // "gnuFind", not 0.
-              with: null,
-              elapsedMs:
-                was.state.startedAt === 0
-                  ? null
-                  : Date.now() - was.state.startedAt,
-              at: Date.now(),
-              stopped: true,
-              partial: true,
-              unreadable: null,
-              lost: null,
-            },
-          }
-        : was
-    );
-  }, []);
+    const at = Date.now();
+    setSnapshot((was) => {
+      const reading = was.key === key ? was.state : null;
+      if (reading && reading.phase !== "reading") return was;
+      return {
+        key,
+        state: {
+          phase: "done",
+          entries: reading?.entries ?? EMPTY,
+          with: null,
+          elapsedMs: reading?.startedAt ? at - reading.startedAt : null,
+          at,
+          stopped: true,
+          partial: true,
+          unreadable: null,
+          lost: null,
+        },
+      };
+    });
+  }, [key]);
 
   const reload = useCallback(() => setGeneration((g) => g + 1), []);
 

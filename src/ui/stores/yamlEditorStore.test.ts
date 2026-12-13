@@ -8,6 +8,8 @@ vi.mock("@/lib/commands", () => ({
 }));
 
 import { commands } from "@/lib/commands";
+import { toast } from "@/components/ui/use-toast";
+vi.mock("@/components/ui/use-toast", () => ({ toast: vi.fn() }));
 import { namesRebound } from "@/lib/kept-by-name";
 import { followConnections } from "@/lib/refusals";
 import { useClusterStore } from "@/stores/clusterStore";
@@ -126,6 +128,18 @@ describe("a manifest read that answers after its editor is gone", () => {
     });
     return { read, answer, fail };
   };
+  const readingManifest = async (read: Promise<string>) => {
+    let started!: () => void;
+    const waiting = new Promise<void>((resolve) => {
+      started = resolve;
+    });
+    const finished = openOn("api", () => {
+      started();
+      return read;
+    });
+    await waiting;
+    return { finished };
+  };
   const editing = async () => {
     await openOn("cart", async () => "kind: Deployment\n");
     useYamlEditorStore.getState().setEditedContent("replicas: 3\n");
@@ -140,6 +154,55 @@ describe("a manifest read that answers after its editor is gone", () => {
 
   beforeEach(() => useYamlEditorStore.getState().closeEditor());
 
+  /** Even for the same resource an old history must not replace a newer edit or speak over it. */
+  it.each(["resolve", "reject"])(
+    "ignores a stale history %s before fetching its manifest",
+    async (outcome) => {
+      let finish!: () => void;
+      vi.mocked(toast).mockClear();
+      vi.mocked(commands.getYamlHistory)
+        .mockReturnValueOnce(
+          new Promise((resolve, reject) => {
+            finish = () =>
+              outcome === "reject"
+                ? reject(new Error("old read"))
+                : resolve([{ timestamp: 1, content: "old" }]);
+          })
+        )
+        .mockResolvedValueOnce([{ timestamp: 2, content: "current" }]);
+      const read = vi.fn(async () => "old manifest");
+      const first = openOn("cart", read);
+      await editing();
+      finish();
+      await first;
+      expect(
+        useYamlEditorStore
+          .getState()
+          .getResourceHistory()
+          .map((e) => e.content)
+      ).toEqual(["current"]);
+      expect(toast).not.toHaveBeenCalled();
+      expect(read).not.toHaveBeenCalled();
+      stillEditing();
+    }
+  );
+
+  /** A switch while reading history must not ask the new connection for the old object. */
+  it("closes its own editor without fetching a manifest on another connection", async () => {
+    let connection = 1;
+    followConnections(() => connection);
+    const read = vi.fn(async () => "from the next cluster");
+    try {
+      const first = openOn("api", read);
+      connection++;
+      await first;
+      expect(read).not.toHaveBeenCalled();
+      expect(useYamlEditorStore.getState().open).toBe(false);
+    } finally {
+      followConnections(() => 0);
+    }
+  });
+
   /**
    * The guard against another cluster's manifest closed the store, and the
    * store is whatever editor is open by then: a slow read from the cluster
@@ -150,7 +213,7 @@ describe("a manifest read that answers after its editor is gone", () => {
     let connection = 1;
     followConnections(() => connection);
     const { read, answer } = slow();
-    const first = openOn("api", () => read);
+    const { finished: first } = await readingManifest(read);
 
     useYamlEditorStore.getState().closeEditor();
     connection = 2;
@@ -166,7 +229,7 @@ describe("a manifest read that answers after its editor is gone", () => {
    *  replaces the buffer of the editor opened after it. */
   it("does not put its manifest into the editor opened after it", async () => {
     const { read, answer } = slow();
-    const first = openOn("api", () => read);
+    const { finished: first } = await readingManifest(read);
 
     await editing();
     answer("kind: Deployment\nmetadata: {name: api}\n");
@@ -179,7 +242,7 @@ describe("a manifest read that answers after its editor is gone", () => {
    *  raises its toast over it. */
   it("keeps its failure to itself", async () => {
     const { read, fail } = slow();
-    const first = openOn("api", () => read);
+    const { finished: first } = await readingManifest(read);
 
     await editing();
     fail(new Error("timed out"));
@@ -192,7 +255,7 @@ describe("a manifest read that answers after its editor is gone", () => {
    *  manifest" over a screen that no longer asks for it. */
   it("says nothing of a failure once its own editor was closed", async () => {
     const { read, fail } = slow();
-    const first = openOn("api", () => read);
+    const { finished: first } = await readingManifest(read);
 
     useYamlEditorStore.getState().closeEditor();
     fail(new Error("timed out"));

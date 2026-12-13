@@ -1,11 +1,8 @@
+import { requiredUid } from "@/hooks/useReadUid";
 import { changesTab } from "../../../-changes/changes-tab";
 import { useCallback, useMemo, useState } from "react";
 import { DeleteAction } from "../../../-object/DeleteAction";
-import {
-  keepPreviousData,
-  useMutation,
-  useQueryClient,
-} from "@tanstack/react-query";
+import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { useLiveQuery } from "@/hooks/useLiveQuery";
 import { ResourceRef } from "@/components/object/ResourceRef";
 import { parts } from "@/i18n/parts";
@@ -18,6 +15,7 @@ import { AlignLeft, Info, Layers2, Play } from "lucide-react";
 import { LogViewer } from "../../../-logs/LogViewer";
 import { lanePodOf } from "../../../-logs/lanes";
 import { Section, SectionHeader } from "@/components/ui/section";
+import { Reading } from "@/components/ui/states";
 import { StatusBadge } from "@/components/ui/status-badge";
 import { cronBadge, cronOutcome, outcomeWords } from "@/lib/cron-outcome";
 import { cronJobRunsKey, isPodOfRun, isRunOf } from "@/lib/cron-runs";
@@ -43,7 +41,7 @@ import {
 } from "@/components/object/detail-tab";
 import { ContainerRows } from "../../../-object/container-rows";
 import { deliveryOfKind } from "@/lib/delivery";
-import { InterceptedAction } from "../../../-delivery/delivery-intercept";
+import { DeliveryInterceptBody } from "../../../-delivery/delivery-intercept";
 import { guardedOf, noteDenied, useDeniedOf } from "@/lib/access";
 import { useDeliveryIntercept } from "../../../-delivery/useDelivery";
 import { JobRows } from "../../../-object/child-rows";
@@ -53,7 +51,11 @@ import {
   nextRunMeets,
   type NextRunMeets,
 } from "./cron-schedule";
-import { Composition, Headline } from "@/components/object/detail-blocks";
+import {
+  Composition,
+  Headline,
+  ReasonedAction,
+} from "@/components/object/detail-blocks";
 import {
   CountBlock,
   FactBlock,
@@ -282,7 +284,11 @@ const NO_PODS: PodInfo[] = [];
  * a run starting or ending moves "Last run", the runs and Usage together
  * rather than on three polls that back off apart.
  */
-function useRunsWatch(namespace: string | undefined, name: string | undefined) {
+function useRunsWatch(
+  namespace: string | undefined,
+  name: string | undefined,
+  podsKey: readonly unknown[]
+) {
   const connected = useClusterStore((s) => s.isConnected);
   const visible = useSurfaceVisible();
   const queryKey = useMemo(
@@ -296,10 +302,10 @@ function useRunsWatch(namespace: string | undefined, name: string | undefined) {
   const reads = useMemo(
     () => [
       cronJobRunsKey(namespace, name),
-      ["cronjob-pods", namespace, name],
+      podsKey,
       queryKeys.detail(ResourceType.CronJob, namespace, name),
     ],
-    [namespace, name]
+    [namespace, name, podsKey]
   );
   useResourceWatch<JobInfo>({
     enabled: connected && visible && !!namespace && !!name,
@@ -357,7 +363,7 @@ export function CronJobDetail() {
   } = useResourceDetail<CronJobDetailInfo>({
     resourceKind: ResourceType.CronJob,
     fetchResource: (name, ns) => commands.getCronjob(name, ns),
-    deleteResource: (name, ns) => commands.deleteCronjob(name, ns),
+    deleteResource: (name, ns, uid) => commands.deleteCronjob(name, ns, uid),
     defaultTab: "overview",
   });
 
@@ -365,15 +371,21 @@ export function CronJobDetail() {
   // does is copy the jobTemplate into a new Job, which is what the backend
   // does here. The name is offered rather than imposed: a person who presses
   // this weekly wants to find their run again in a list of forty.
-  const [runOpen, setRunOpen] = useState(false);
+  const [runUid, setRunUid] = useState<string | null>(null);
+  if (runUid !== null && runUid !== cronJob?.uid) setRunUid(null);
   const [runName, setRunName] = useState("");
   const runs = guardedOf(ResourceType.Job, namespace || null, null);
   const [runDenied] = useDeniedOf([runs && { ...runs, verb: "create" }]);
   const queryClient = useQueryClient();
   const { toast } = useToast();
   const runMutation = useMutation({
-    mutationFn: () =>
-      commands.triggerCronjob(name || "", runName, namespace || null),
+    mutationFn: (uid: string) =>
+      commands.triggerCronjob(
+        name || "",
+        runName,
+        namespace || null,
+        requiredUid(uid, t)
+      ),
     onSuccess: (created) => {
       toast({
         title: t("action", "cronRunStarted"),
@@ -382,7 +394,6 @@ export function CronJobDetail() {
       void queryClient.invalidateQueries({
         queryKey: cronJobRunsKey(namespace, name),
       });
-      setRunOpen(false);
     },
     onError: (error: Error) => {
       noteDenied("create", runs, error);
@@ -394,11 +405,11 @@ export function CronJobDetail() {
   // said "could not read this CronJob's runs" beside a page claiming none.
   const {
     data: jobsRead,
+    isPending: jobsPending,
     error: jobsError,
     refetch: refetchJobs,
   } = useCronJobRuns(namespace, name);
   const jobs = jobsRead ?? NO_JOBS;
-  useRunsWatch(namespace, name);
   const refusals = useRefusals(
     namespace ?? null,
     jobs.some((job) => job.status === "Pending")
@@ -421,9 +432,19 @@ export function CronJobDetail() {
   // A CronJob's pods are two hops away, owned by its runs, so they are asked
   // for only while the controller or a Job held here says a run is in flight.
   // Between runs there is nothing to list, and that is already an answer.
-  const inFlight =
-    (cronJob?.active ?? 0) > 0 ||
-    jobs.some((job) => RUNS_IN_FLIGHT.has(job.status));
+  const activeRuns = useMemo(
+    () => jobs.filter((job) => RUNS_IN_FLIGHT.has(job.status)),
+    [jobs]
+  );
+  const inFlight = (cronJob?.active ?? 0) > 0 || activeRuns.length > 0;
+  // A fresh answer for the previous run says nothing about the next one.
+  const podsKey = useMemo(
+    () => ["cronjob-pods", namespace, name, activeRuns.map((job) => job.uid)],
+    [namespace, name, activeRuns]
+  );
+  useRunsWatch(namespace, name, podsKey);
+  const readPods =
+    !!namespace && !!name && inFlight && !jobsPending && !jobsError;
   // From what "Last run" reads, so the badge cannot say Active over it.
   const badge =
     cronJob &&
@@ -444,8 +465,9 @@ export function CronJobDetail() {
     data: jobPods = NO_PODS,
     error: listError,
     isPending: podsPending,
+    refetch: refetchJobPods,
   } = useLiveQuery({
-    queryKey: ["cronjob-pods", namespace, name],
+    queryKey: podsKey,
     queryFn: async () => {
       if (!name || !namespace) return [];
       const all = await commands.listPods({
@@ -459,21 +481,25 @@ export function CronJobDetail() {
       });
       return all.filter((pod) => pod.workload?.kind === "Job");
     },
-    enabled: !!namespace && !!name && inFlight,
-    placeholderData: keepPreviousData,
+    enabled: readPods,
     staleTime: STALE_TIMES.resourceList,
     refresh: "resourceList",
   });
   // Which Job is this CronJob's is said by the runs. Where they were not
   // read, neither are its pods: "none" would be an answer nobody gave.
   const pods = useMemo(
-    () => jobPods.filter((pod) => isPodOfRun(jobs, pod)),
-    [jobPods, jobs]
+    () =>
+      readPods && !listError
+        ? jobPods.filter((pod) => isPodOfRun(activeRuns, pod))
+        : NO_PODS,
+    [jobPods, activeRuns, readPods, listError]
   );
-  const podsError = listError ?? jobsError;
+  const podsError = jobsError ?? (readPods ? listError : null);
+  const waitingForPods = !cronJob || jobsPending || (readPods && podsPending);
 
   const deliveryQuery = deliveryOfKind(ResourceType.CronJob, cronJob);
   const intercept = useDeliveryIntercept(deliveryQuery);
+  const runWarning = intercept("Run");
 
   const events = useObjectEvents(ResourceType.CronJob, name, namespace, {
     refresh: "slow",
@@ -484,7 +510,12 @@ export function CronJobDetail() {
     cronJob ? cronJob.uid : null,
     !!cronJob
   );
-  const share = useCronJobShare(cronJob, told, jobsError, audit);
+  const share = useCronJobShare(
+    cronJob,
+    jobsRead ? told : undefined,
+    jobsError,
+    audit
+  );
 
   const tabs = useMemo(
     () => [
@@ -527,6 +558,8 @@ export function CronJobDetail() {
                       error={jobsError}
                       onRetry={() => void refetchJobs()}
                     />
+                  ) : jobsPending ? (
+                    <Reading>{t("action", "reading")}</Reading>
                   ) : (
                     <Composition
                       total={jobs.length}
@@ -567,7 +600,10 @@ export function CronJobDetail() {
                   template={cronJob}
                   pods={pods}
                   podsError={podsError}
-                  podsPending={inFlight ? podsPending : !cronJob}
+                  podsPending={waitingForPods}
+                  onRetryPods={() =>
+                    readPods ? refetchJobPods() : refetchJobs()
+                  }
                   idle={idle}
                 />
               }
@@ -618,15 +654,20 @@ export function CronJobDetail() {
         id: toPlural(ResourceType.Job),
         label: "Jobs",
         glyph: kindGlyph(ResourceType.Job),
+        reading: jobsPending,
         mark: jobsError
-          ? readCountMark(null, t("empty", "couldNotReadCronJobRuns"))
+          ? readCountMark(
+              null,
+              t("empty", "couldNotReadCronJobRuns"),
+              jobsError
+            )
           : readCountMark(jobsRead ? jobsRead.length : null, null),
         content: (
           <Section>
             <SectionHeader
               title="Jobs"
               count={
-                jobsError
+                jobsError || jobsPending
                   ? undefined
                   : t("action", "keptHistoryLimits", { n: jobs.length })
               }
@@ -637,6 +678,8 @@ export function CronJobDetail() {
                 error={jobsError}
                 onRetry={() => void refetchJobs()}
               />
+            ) : jobsPending ? (
+              <Reading>{t("action", "reading")}</Reading>
             ) : (
               <JobRows jobs={told} />
             )}
@@ -648,21 +691,24 @@ export function CronJobDetail() {
         label: t("action", "logs"),
         glyph: viewGlyph(AlignLeft),
         kind: "surface" as const,
-        content: (
-          <div className="flex h-full flex-col">
-            <div className="min-h-0 flex-1">
-              <LogViewer
-                key={`${namespace}/${name}`}
-                namespace={namespace || ""}
-                pods={pods.map(lanePodOf)}
-                podsError={podsError}
-                laneRule="run"
-                workload={name ? { owner: name, ownerKind: "CronJob" } : null}
-                idle={cronJob ? idle : null}
-              />
+        content:
+          waitingForPods && !podsError ? (
+            <Reading>{t("action", "reading")}</Reading>
+          ) : (
+            <div className="flex h-full flex-col">
+              <div className="min-h-0 flex-1">
+                <LogViewer
+                  key={`${namespace}/${name}`}
+                  namespace={namespace || ""}
+                  pods={pods.map(lanePodOf)}
+                  podsError={podsError}
+                  laneRule="run"
+                  workload={name ? { owner: name, ownerKind: "CronJob" } : null}
+                  idle={cronJob ? idle : null}
+                />
+              </div>
             </div>
-          </div>
-        ),
+          ),
       },
       auditTab(audit, t),
       eventsTab(events, t, { kind: ResourceType.CronJob, name: name ?? "" }),
@@ -694,11 +740,14 @@ export function CronJobDetail() {
       told,
       tally,
       jobsRead,
+      jobsPending,
       jobsError,
       refetchJobs,
+      refetchJobPods,
+      readPods,
       pods,
       podsError,
-      podsPending,
+      waitingForPods,
       inFlight,
       runInFlight,
       idle,
@@ -737,15 +786,15 @@ export function CronJobDetail() {
         actions={
           <>
             <PinAction kind="CronJob" namespace={namespace} name={name} />
-            <InterceptedAction
-              intercept={intercept("Run")}
+            <ReasonedAction
               label={t("action", "runNow")}
               icon={Play}
               onClick={() => {
                 // Offered, not imposed — and unique, because two runs in one
                 // minute are a normal thing to want.
                 setRunName(`${name}-${Math.floor(Date.now() / 1000)}`);
-                setRunOpen(true);
+                runMutation.reset();
+                setRunUid(cronJob?.uid ?? null);
               }}
               busy={runMutation.isPending}
               reason={runDenied}
@@ -766,14 +815,17 @@ export function CronJobDetail() {
       />
 
       <ConfirmDialog
-        open={runOpen}
-        onOpenChange={setRunOpen}
+        open={runUid !== null}
+        onOpenChange={(open) => {
+          if (!open) setRunUid(null);
+        }}
         title={t("action", "runNowTitle")}
         description={t("action", "runNowBody", { name: name ?? "" })}
-        confirmLabel={t("action", "runNow")}
-        confirmDisabled={runName.trim() === "" || runMutation.isPending}
-        onConfirm={() => runMutation.mutate()}
+        confirmLabel={runWarning?.confirmLabel ?? t("action", "runNow")}
+        confirmDisabled={!!runDenied || runName.trim() === ""}
+        onConfirm={() => runUid !== null && runMutation.mutateAsync(runUid)}
       >
+        {runWarning && <DeliveryInterceptBody intercept={runWarning} />}
         <Input
           value={runName}
           onChange={(event) => setRunName(event.target.value)}

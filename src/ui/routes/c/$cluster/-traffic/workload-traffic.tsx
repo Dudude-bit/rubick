@@ -47,7 +47,7 @@ function Peer({ row, peer }: { row: FlowRow; peer: "from" | "to" }) {
       : null;
   const [name, ...rest] = rowWords(row, peer, t);
   return (
-    <li className="flex items-baseline gap-3 text-[12px]">
+    <li className="flex items-baseline gap-3 text-xs">
       {link ? (
         <Link
           {...link}
@@ -205,7 +205,7 @@ export function Block({
       return frame(
         t("traffic", "title"),
         undefined,
-        <p className="px-1.5 text-[11.5px] text-err">
+        <p className="px-1.5 text-xs text-err">
           {state.says === "unreachable" ? (
             <>
               {t("traffic", "unreachable", {
@@ -240,7 +240,7 @@ export function Block({
         }),
         <>
           {state.lastFailed !== null && (
-            <p className="px-1.5 text-[11.5px] text-err">
+            <p className="px-1.5 text-xs text-err">
               {t("traffic", "lastFailed", { said: state.lastFailed })}
             </p>
           )}
@@ -248,7 +248,7 @@ export function Block({
             <p
               key={note.text}
               className={cn(
-                "px-1.5 text-[11.5px]",
+                "px-1.5 text-xs",
                 note.tone === "warn" ? "text-warn" : "text-fg-mut"
               )}
             >
@@ -257,7 +257,7 @@ export function Block({
           ))}
           {callers.length > 0 && (
             <div className="px-1.5 pt-1">
-              <p className="text-[11px] font-medium text-fg-fnt">
+              <p className="text-caption font-medium text-fg-fnt">
                 {t("traffic", "callers")}
               </p>
               <ul className="flex flex-col gap-0.5">
@@ -269,7 +269,7 @@ export function Block({
           )}
           {callees.length > 0 && (
             <div className="px-1.5 pt-1">
-              <p className="text-[11px] font-medium text-fg-fnt">
+              <p className="text-caption font-medium text-fg-fnt">
                 {t("traffic", "callees")}
               </p>
               <ul className="flex flex-col gap-0.5">

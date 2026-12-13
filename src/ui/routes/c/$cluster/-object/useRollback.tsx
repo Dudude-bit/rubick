@@ -1,6 +1,7 @@
 import { useState, type ReactNode } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 
+import { requiredUid } from "@/hooks/useReadUid";
 import { useResourceMutation } from "@/hooks";
 import { useT } from "@/i18n/useT";
 import type { Revision } from "@/lib/changes";
@@ -32,18 +33,29 @@ export function useRollback({
 } {
   const t = useT();
   const queryClient = useQueryClient();
-  const [target, setTarget] = useState<Revision | null>(null);
+  const [selection, setSelection] = useState<{
+    revision: Revision;
+    uid: string | undefined;
+  } | null>(null);
+  if (selection && selection.uid !== subject.uid) setSelection(null);
+  const target = selection?.revision;
   const { kind, name, namespace } = subject;
   const guarded = guardedOf(kind, namespace, name);
   const denied = useDenied(guarded).patch;
 
   const rollback = useResourceMutation(
-    (revision: number) =>
-      commands.rollbackWorkload(kind, name, namespace, revision),
+    ({ revision, uid }: { revision: number; uid: string | undefined }) =>
+      commands.rollbackWorkload(
+        kind,
+        name,
+        namespace,
+        revision,
+        requiredUid(uid, t)
+      ),
     {
       toast: {
         successTitle: t("action", "rollBack"),
-        successDescription: (outcome, revision) =>
+        successDescription: (outcome, { revision }) =>
           t(
             "action",
             outcome.outcome === "alreadyThere"
@@ -60,7 +72,7 @@ export function useRollback({
       ],
       onError: (error) => noteDenied("patch", guarded, error),
       onSuccess: () => {
-        setTarget(null);
+        setSelection(null);
         queryClient.invalidateQueries({
           predicate: (query) => query.queryKey.includes("changes"),
         });
@@ -76,9 +88,15 @@ export function useRollback({
       current={current}
       intercept={intercept}
       busy={rollback.isPending}
-      onOpenChange={(open) => !open && setTarget(null)}
-      onConfirm={() => rollback.mutate(target.number!)}
+      onOpenChange={(open) => !open && setSelection(null)}
+      onConfirm={() =>
+        rollback.mutate({ revision: target.number!, uid: selection.uid })
+      }
     />
   );
-  return { offer: setTarget, denied, dialog };
+  return {
+    offer: (revision) => setSelection({ revision, uid: subject.uid }),
+    denied,
+    dialog,
+  };
 }

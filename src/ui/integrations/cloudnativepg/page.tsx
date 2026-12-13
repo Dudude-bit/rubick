@@ -1,4 +1,5 @@
 import { useMemo, useState } from "react";
+import { Reading } from "@/components/ui/states";
 import { Link } from "@tanstack/react-router";
 import { useQueryClient } from "@tanstack/react-query";
 import { Archive, Box, Database, Network } from "lucide-react";
@@ -14,7 +15,9 @@ import {
 } from "@/components/object/detail-tab";
 import { crdInstancesLink, objectLink } from "@/lib/links";
 import { errorToShow } from "@/lib/error-utils";
-import { toastedUnanswered } from "@/lib/toast-error";
+import { toastedUnanswered, writeTitle } from "@/lib/toast-error";
+import { failureOrigin } from "@/lib/command-origin";
+import { recordWriteFailure } from "@/stores/writeLogStore";
 import { ResourceType } from "@/lib/resource-registry";
 import { TONE_TEXT } from "@/lib/tone";
 import { cn, formatAge, formatSince } from "@/lib/utils";
@@ -23,10 +26,23 @@ import { ShareScreenAction } from "@/components/share/ShareAction";
 import { useShareSection } from "@/components/share/screen-share";
 import { iconSvg } from "@/lib/icon-svg";
 import { ORDER, refOf } from "@/lib/report-parts";
-import { getValueByPath, troubleMark, reachWord } from "../kit";
-import { Cell, Finding, TroubleRow, VendorReadFailure } from "../page-kit";
+import {
+  failedWithNothing,
+  getValueByPath,
+  troubleMark,
+  reachWord,
+} from "../kit";
+import {
+  Cell,
+  Finding,
+  TroubleRow,
+  VendorReadFailure,
+  StaleRead,
+  ReadingMark,
+} from "../page-kit";
 import {
   BACKUP_REFUSED,
+  NO_FENCE_VERSION,
   actionsFor,
   explain,
   labelOf,
@@ -38,6 +54,7 @@ import { backupsSection } from "./share";
 import {
   BACKUPS_CRD,
   CLUSTERS_CRD,
+  CLUSTERS_KEY,
   POOLERS_CRD,
   allowedOn,
   useClusters,
@@ -60,6 +77,11 @@ import { useNow } from "@/hooks/useNow";
 import { useSearchParam } from "@/hooks/useSearchParam";
 import { useT } from "@/i18n/useT";
 import { ControllerLine, Fact, OperatorActionButton } from "../operator-kit";
+import {
+  operatorFailure,
+  useOperatorWrites,
+  type OperatorWrites,
+} from "../operator-writes";
 import { None } from "@/components/ui/none";
 
 /**
@@ -70,6 +92,7 @@ import { None } from "@/components/ui/none";
  */
 function sentenceFor(error: unknown, t: ReturnType<typeof useT>): string {
   const said = error instanceof Error ? error.message : "";
+  if (said === NO_FENCE_VERSION) return t("operators", "fencingVersionUnknown");
   if (said === BACKUP_REFUSED) return t("operators", "backupNotCreated");
   if (said.startsWith("the fenced-instances annotation was not read"))
     return t("operators", "fencingUnknown");
@@ -82,6 +105,7 @@ export default function CloudNativePgPage() {
   const t = useT();
   const [tab, setTab] = useSearchParam("tab", "clusters");
   const clustersQuery = useClusters();
+  const writes = useOperatorWrites(clustersQuery, CLUSTERS_KEY);
   const companions = useCompanions();
 
   const clusters = useMemo(
@@ -93,7 +117,7 @@ export default function CloudNativePgPage() {
   // "no" to the wider question, and every button on their own went dead.
   const operator = useOperator(clusters);
 
-  if (clustersQuery.error) {
+  if (failedWithNothing(clustersQuery)) {
     return (
       <VendorReadFailure
         title={t("operators", "couldNotReadClusters")}
@@ -116,6 +140,7 @@ export default function CloudNativePgPage() {
         <ClustersTab
           clusters={clusters}
           loading={clustersQuery.isPending}
+          writes={writes}
           companions={companions.data}
           operator={operator.data}
         />
@@ -168,6 +193,7 @@ export default function CloudNativePgPage() {
         }
         description={t("operators", "cnpgPageDescription")}
       />
+      <StaleRead read={clustersQuery} label="CloudNativePG" />
       <OperatorStrip operator={operator.data} pending={operator.isPending} />
       <DetailTabs
         tabs={tabs}
@@ -199,6 +225,14 @@ export default function CloudNativePgPage() {
  * version, and whether the reader may act. Each a checked fact, and each
  * with the word "unknown" where the check did not answer.
  */
+const sameAction = (a: PgAction | null, b: PgAction) =>
+  a !== null &&
+  a.id === b.id &&
+  a.instance === b.instance &&
+  a.label === b.label &&
+  a.method?.method === b.method?.method &&
+  a.method?.plugin === b.method?.plugin;
+
 export function OperatorStrip({
   operator,
   pending,
@@ -219,7 +253,7 @@ export function OperatorStrip({
             reason={operator.controllerReason}
           />
         ) : pending ? (
-          <span className="text-fg-fnt">{t("action", "readingInline")}</span>
+          <ReadingMark words />
         ) : (
           // The read that would say whether a controller runs did not
           // answer; "no Deployment carries the label" would be a claim
@@ -272,7 +306,7 @@ export function OperatorStrip({
             </span>
           </>
         ) : (
-          <span className="text-fg-fnt">{t("action", "readingInline")}</span>
+          <ReadingMark words />
         )}
       </Fact>
     </div>
@@ -300,11 +334,13 @@ function pgFindingDetail(finding: PgFinding): string | null {
 
 function ClustersTab({
   clusters,
+  writes,
   loading,
   companions,
   operator,
 }: {
   clusters: PgCluster[];
+  writes: OperatorWrites;
   loading: boolean;
   companions: Companions | undefined;
   operator: OperatorInfo | undefined;
@@ -340,9 +376,7 @@ function ClustersTab({
     };
   });
   if (loading) {
-    return (
-      <p className="text-xs text-fg-fnt">{t("action", "readingInline")}</p>
-    );
+    return <Reading>{t("action", "readingInline")}</Reading>;
   }
   if (clusters.length === 0) {
     return (
@@ -355,8 +389,9 @@ function ClustersTab({
     <div>
       {clusters.map((cluster, index) => (
         <ClusterRow
-          key={cluster.uid}
+          key={`${writes.scope}:${cluster.uid}`}
           cluster={cluster}
+          writes={writes}
           companions={companions}
           operator={operator}
           openByDefault={cluster.worst !== null && index < 3}
@@ -375,12 +410,14 @@ const TONE_OF: Record<"err" | "warn" | "none", "err" | "warn" | "ok"> = {
 
 function ClusterRow({
   cluster,
+  writes,
   companions,
   operator,
   openByDefault,
   last,
 }: {
   cluster: PgCluster;
+  writes: OperatorWrites;
   companions: Companions | undefined;
   operator: OperatorInfo | undefined;
   openByDefault: boolean;
@@ -398,8 +435,18 @@ function ClusterRow({
     ? schedulesOf(cluster, companions.scheduled)
     : null;
   const actions = actionsFor(cluster, allowedOn(operator, cluster));
+  if (
+    pending &&
+    (!writes.known ||
+      !actions.some((action) => !action.reason && sameAction(pending, action)))
+  )
+    setPending(null);
 
   const run = async (action: PgAction) => {
+    if (busy || !writes.current()) {
+      setPending(null);
+      return;
+    }
     setBusy(true);
     try {
       await perform(action, cluster);
@@ -416,15 +463,26 @@ function ClusterRow({
         predicate: (query) => query.queryKey.includes("cloudnativepg"),
       });
     } catch (error) {
-      if (!toastedUnanswered(error))
+      const title = t("operators", "actionFailed", {
+        action: t("operators", action.label),
+        cluster: cluster.name,
+      });
+      if (
+        !toastedUnanswered(
+          error,
+          `${t("operators", action.label)} · ${cluster.name}`
+        )
+      ) {
+        recordWriteFailure(title, error);
         toast({
-          title: t("operators", "actionFailed", {
-            action: t("operators", action.label),
-            cluster: cluster.name,
-          }),
+          title: writeTitle(
+            operatorFailure(title, error, t),
+            failureOrigin(error)
+          ),
           description: sentenceFor(error, t),
           variant: "destructive",
         });
+      }
     } finally {
       setBusy(false);
       setPending(null);
@@ -546,30 +604,42 @@ function ClusterRow({
               ))}
             </div>
           )}
-          <div className="flex flex-wrap gap-x-3 gap-y-1 text-[11px]">
-            {actions
-              .filter((a) => a.id !== "fence" && a.id !== "unfence")
-              .map((action) => (
-                <OperatorActionButton
-                  key={`${action.id}:${action.method ? methodName(action.method) : ""}`}
-                  action={action}
-                  label={labelOf(action, cluster.backupMethods.length > 1, t)}
-                  explained={explain(action, t)}
-                  busy={busy}
-                  onPick={setPending}
-                />
-              ))}
-            {actions
-              .filter((a) => a.id === "fence" || a.id === "unfence")
-              .map((action) => (
-                <OperatorActionButton
-                  key={`${action.id}:${action.instance}`}
-                  action={action}
-                  label={labelOf(action, false, t)}
-                  busy={busy}
-                  onPick={setPending}
-                />
-              ))}
+          <div className="flex flex-wrap gap-x-3 gap-y-1 text-caption">
+            {!cluster.uid?.trim() ? (
+              t("action", "writeNeedsUid")
+            ) : (
+              <>
+                {actions
+                  .filter((a) => a.id !== "fence" && a.id !== "unfence")
+                  .map((action) => (
+                    <OperatorActionButton
+                      key={`${action.id}:${action.method ? methodName(action.method) : ""}`}
+                      action={action}
+                      label={labelOf(
+                        action,
+                        cluster.backupMethods.length > 1,
+                        t
+                      )}
+                      explained={explain(action, t)}
+                      busy={busy || !writes.known}
+                      running={busy && sameAction(pending, action)}
+                      onPick={setPending}
+                    />
+                  ))}
+                {actions
+                  .filter((a) => a.id === "fence" || a.id === "unfence")
+                  .map((action) => (
+                    <OperatorActionButton
+                      key={`${action.id}:${action.instance}`}
+                      action={action}
+                      label={labelOf(action, false, t)}
+                      busy={busy || !writes.known}
+                      running={busy && sameAction(pending, action)}
+                      onPick={setPending}
+                    />
+                  ))}
+              </>
+            )}
           </div>
         </div>
       </TroubleRow>
@@ -716,7 +786,7 @@ function BackupsLine({
 }) {
   const t = useT();
   if (backups === null) {
-    return <span className="text-fg-fnt">{t("action", "readingInline")}</span>;
+    return <ReadingMark words />;
   }
   if (backups.state === "unknown") {
     return (
@@ -761,9 +831,7 @@ function BackupsTab({ companions }: { companions: Companions | undefined }) {
   const t = useT();
   useShareSection("cloudnativepg-backups", () => backupsSection(companions, t));
   if (!companions) {
-    return (
-      <p className="text-xs text-fg-fnt">{t("action", "readingInline")}</p>
-    );
+    return <Reading>{t("action", "readingInline")}</Reading>;
   }
   if (!companions.backups.ok) {
     return (
@@ -790,7 +858,7 @@ function BackupsTab({ companions }: { companions: Companions | undefined }) {
           ))}
         </ul>
       )}
-      <p className="text-[11px] text-fg-fnt">
+      <p className="text-caption text-fg-fnt">
         <Link
           {...crdInstancesLink(BACKUPS_CRD)}
           className="text-info hover:underline"
@@ -827,7 +895,7 @@ function BackupLine({ backup }: { backup: CustomResourceInfo }) {
       </span>
       <span className="text-fg-fnt">{formatAge(backup.createdAt, t)}</span>
       {typeof error === "string" && error && (
-        <span className="font-mono text-[11px] text-err">{error}</span>
+        <span className="font-mono text-caption text-err">{error}</span>
       )}
     </li>
   );
@@ -836,9 +904,7 @@ function BackupLine({ backup }: { backup: CustomResourceInfo }) {
 function PoolersTab({ companions }: { companions: Companions | undefined }) {
   const t = useT();
   if (!companions) {
-    return (
-      <p className="text-xs text-fg-fnt">{t("action", "readingInline")}</p>
-    );
+    return <Reading>{t("action", "readingInline")}</Reading>;
   }
   if (!companions.poolers.ok) {
     return (
@@ -946,7 +1012,7 @@ function OperatorTab({
     <div className="flex max-w-[64ch] flex-col gap-3 text-xs text-fg-mut">
       <p>{t("operators", "cnpgOperatorExplained")}</p>
       {pending ? (
-        <p className="text-fg-fnt">{t("action", "readingInline")}</p>
+        <ReadingMark words />
       ) : operator?.controller ? (
         <p>
           <Link

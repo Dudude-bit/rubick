@@ -18,7 +18,7 @@ mod spans;
 mod store;
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -207,6 +207,7 @@ pub struct SeqStretch {
 #[serde(rename_all = "camelCase")]
 pub struct TimelinePage {
     pub rows: Vec<TimelineRow>,
+    pub down: Option<WatchInterruption>,
     /// Rows past this page remain: older ones for a page read `before`,
     /// newer ones for a page read `after`, which is then read again whole.
     pub more: bool,
@@ -228,6 +229,15 @@ pub struct TimelinePage {
     pub attribution: u64,
 }
 
+/// The oldest failed watch that has not yet answered its relist.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WatchInterruption {
+    pub at: i64,
+    pub kind: String,
+    pub message: Option<String>,
+}
+
 /// What is kept on this machine, for Settings.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -246,6 +256,7 @@ pub struct ClusterTimeline {
 struct Inner {
     store: Store,
     spans: SpanSets,
+    down: std::collections::BTreeMap<recorder::Slot, WatchInterruption>,
     pending: disk::Pending,
     keeping: Keeping,
     unreadable: usize,
@@ -410,6 +421,7 @@ impl ClusterTimeline {
             });
             inner.store.forget_let_go();
             inner.spans = SpanSets::default();
+            inner.down.clear();
             inner.disk_let_go = LetGoes::default();
             inner.pending.rows.retain(|row| {
                 !gone
@@ -451,6 +463,7 @@ impl ClusterTimeline {
         let mut inner = self.inner.lock();
         inner.reconnected(Self::now());
         inner.interim = true;
+        inner.down.clear();
         if inner.checked == Identity::Known {
             inner.checked = Identity::NotChecked;
         }
@@ -528,6 +541,7 @@ impl ClusterTimeline {
                 .any(|span| span.from <= current.from);
         TimelinePage {
             rows,
+            down: inner.down.values().min_by_key(|issue| issue.at).cloned(),
             more,
             newest: inner.store.newest(),
             spans: inner.spans.without(&unvouched(sure, current.from)),
@@ -573,6 +587,7 @@ pub struct Timelines {
     writer: OnceLock<()>,
     /// The one context being recorded: the cluster on screen.
     following: Mutex<Option<follow::Follower>>,
+    next_follow: AtomicU64,
     /// One keeping switch at a time, saved and then applied.
     keeping_turn: tokio::sync::Mutex<()>,
     /// One writer of the files at a time: a flush, or a clear.
@@ -590,9 +605,26 @@ impl Timelines {
             events,
             writer: OnceLock::new(),
             following: Mutex::new(None),
+            next_follow: AtomicU64::new(0),
             keeping_turn: tokio::sync::Mutex::new(()),
             io: Mutex::new(()),
         }
+    }
+
+    // Both ends of a follow request run under the client's lifecycle lock.
+    pub(crate) fn begin_follow(&self) -> u64 {
+        self.next_follow.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    pub(crate) fn latest_follow(&self, request: u64) -> bool {
+        self.next_follow.load(Ordering::Relaxed) == request
+    }
+
+    pub(crate) fn follows(&self, context: &str) -> bool {
+        self.following
+            .lock()
+            .as_ref()
+            .is_some_and(|follower| follower.context == context && !follower.control.is_closed())
     }
 
     /// Records `context` from what `subscription` hands over, in place of
@@ -705,6 +737,7 @@ impl Timelines {
             inner: Mutex::new(Inner {
                 store,
                 spans,
+                down: std::collections::BTreeMap::new(),
                 pending: disk::Pending::default(),
                 keeping,
                 unreadable: loaded.unreadable,

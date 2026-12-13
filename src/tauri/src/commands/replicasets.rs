@@ -6,7 +6,7 @@
 //! have" — and the last one lives here rather than beside
 //! `get_deployment_pods` because of what it returns.
 
-use crate::commands::helpers::ResourceContext;
+use crate::commands::helpers::{check_uid, require_uid, ResourceContext};
 use crate::error::{Error, Result};
 use crate::resources::{PodInfo, ReplicaSetInfo, Selector, REVISION_ANNOTATION};
 use crate::state::AppState;
@@ -68,12 +68,13 @@ pub async fn get_replicaset_pods(
 pub async fn get_deployment_replicasets(
     name: String,
     namespace: Option<String>,
+    expected_uid: String,
     state: State<'_, AppState>,
 ) -> Result<Vec<ReplicaSetInfo>> {
     crate::client::clock::timed(
         &state.perf,
         "getDeploymentReplicasets",
-        deployment_revisions(&state, name, namespace),
+        deployment_revisions(&state, name, namespace, &expected_uid),
     )
     .await
 }
@@ -82,12 +83,14 @@ async fn deployment_revisions(
     state: &AppState,
     name: String,
     namespace: Option<String>,
+    expected_uid: &str,
 ) -> Result<Vec<ReplicaSetInfo>> {
     crate::validation::validate_name::<Deployment>(&name)?;
+    require_uid(expected_uid)?;
     let ctx = ResourceContext::for_command(state, namespace)?;
 
     let deployment: Deployment = ctx.namespaced_api().get(&name).await?;
-    let uid = deployment.uid().unwrap_or_default();
+    check_uid("Deployment", &deployment.metadata, expected_uid)?;
     let current = deployment.annotations().get(REVISION_ANNOTATION).cloned();
 
     let selector = Selector::Query(deployment.spec.as_ref().map(|s| &s.selector))
@@ -103,7 +106,7 @@ async fn deployment_revisions(
         .filter(|rs| {
             rs.owner_references()
                 .iter()
-                .any(|owner| owner.uid == uid && owner.controller.unwrap_or(false))
+                .any(|owner| owner.uid == expected_uid && owner.controller.unwrap_or(false))
         })
         .map(|rs| ReplicaSetInfo::of(rs, current.clone()))
         .collect::<serde_json::Result<Vec<_>>>()?;
@@ -134,5 +137,110 @@ async fn owner_revision(ctx: &ResourceContext, rs: &impl ResourceExt) -> Option<
 
     let api: Api<Deployment> = ctx.namespaced_api();
     let deployment = api.get(&owner.name).await.ok()?;
+    check_uid("Deployment", &deployment.metadata, &owner.uid).ok()?;
     deployment.annotations().get(REVISION_ANNOTATION).cloned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::client::served::{
+        test_server::{connected, Hits},
+        ServedIndex,
+    };
+    use serde_json::json;
+
+    const OWNER: &str = "/apis/apps/v1/namespaces/shop/deployments/api";
+    const LIST: &str = "/apis/apps/v1/namespaces/shop/replicasets";
+
+    async fn cluster(status: u16, uid: &'static str) -> (AppState, Hits) {
+        connected(ServedIndex::default(), move |path, _| match path {
+            OWNER if status == 200 => (
+                200,
+                json!({
+                    "apiVersion": "apps/v1", "kind": "Deployment",
+                    "metadata": {"name":"api", "namespace":"shop", "uid":uid,
+                        "annotations": {REVISION_ANNOTATION: "9"}},
+                    "spec":{"selector":{"matchLabels":{"app":"api"}},"template":{}}
+                })
+                .to_string(),
+            ),
+            OWNER => (
+                status,
+                json!({
+                    "status":"Failure", "message":"owner read failed", "code":status,
+                    "reason": if status==404 {"NotFound"} else {"Forbidden"}
+                })
+                .to_string(),
+            ),
+            LIST => (
+                200,
+                json!({
+                    "kind":"ReplicaSetList", "apiVersion":"apps/v1", "metadata":{}, "items":[]
+                })
+                .to_string(),
+            ),
+            _ => (404, "{}".into()),
+        })
+        .await
+    }
+
+    async fn revisions(state: &AppState, expected: &str) -> Result<Vec<ReplicaSetInfo>> {
+        deployment_revisions(state, "api".into(), Some("shop".into()), expected).await
+    }
+
+    /// A replacement with no children used to be reported as the original Deployment's empty history.
+    #[tokio::test]
+    async fn even_an_empty_history_belongs_to_the_selected_deployment() {
+        let (state, hits) = cluster(200, "new").await;
+        let error = revisions(&state, "old").await.expect_err("replacement");
+        assert_eq!(error.code(), "NOT_FOUND");
+        assert!(!hits.lock().expect("hits").contains_key(LIST));
+        assert!(revisions(&state, "new")
+            .await
+            .expect("owner read")
+            .is_empty());
+        assert_eq!(hits.lock().expect("hits").get(LIST), Some(&1));
+    }
+
+    /// A missing identifier proves neither that an owner went away nor that its history was empty.
+    #[tokio::test]
+    async fn missing_owner_identifiers_do_not_authorise_a_name_only_list() {
+        for (actual, expected) in [("new", " "), ("", "old")] {
+            let (state, hits) = cluster(200, actual).await;
+            let error = revisions(&state, expected).await.expect_err("no UID");
+            assert_eq!(error.code(), "VALIDATION_ERROR");
+            assert!(!hits.lock().expect("hits").contains_key(LIST));
+        }
+    }
+
+    /// The owner might be gone, or its GET refused. Neither case means it owns zero revisions.
+    #[tokio::test]
+    async fn missing_and_unread_owners_keep_their_distinct_answers() {
+        for (status, code) in [(404, "NOT_FOUND"), (403, "PERMISSION_DENIED")] {
+            let (state, _) = cluster(status, "old").await;
+            assert_eq!(
+                revisions(&state, "old")
+                    .await
+                    .expect_err("owner read")
+                    .code(),
+                code
+            );
+        }
+    }
+
+    /// A replacement `Deployment` cannot make an older `ReplicaSet` current.
+    #[tokio::test]
+    async fn a_recreated_owner_cannot_mark_an_old_replica_set_current() {
+        let (state, _) = cluster(200, "new").await;
+        let ctx = ResourceContext::for_command(&state, Some("shop".into())).expect("context");
+        for (uid, expected) in [("old", None), ("", None), ("new", Some("9"))] {
+            let rs: ReplicaSet = serde_json::from_value(json!({
+                "metadata": {"name": "api-1", "ownerReferences":[
+                    {"name":"api","uid":uid,"apiVersion":"apps/v1","kind":"Deployment","controller":true}
+                ]}
+            })).expect("replica set");
+            assert_eq!(owner_revision(&ctx, &rs).await.as_deref(), expected);
+        }
+    }
 }

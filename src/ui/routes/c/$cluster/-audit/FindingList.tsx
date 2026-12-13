@@ -43,7 +43,7 @@ export function SeverityBadge({ severity }: { severity: AuditSeverity }) {
   return (
     <span
       className={cn(
-        "inline-flex items-center rounded-full px-2 text-[11px] font-medium leading-4",
+        "inline-flex items-center rounded-full px-2 text-caption font-medium leading-4",
         TONE_CLASS[toneOf(severity)]
       )}
     >
@@ -61,7 +61,7 @@ export function WhatLine({ what }: { what: What }) {
   for (const [name, value] of Object.entries(values)) {
     if (VERBATIM.has(name))
       verbatim[name] = (
-        <code className="font-mono text-[11px] text-fg">{String(value)}</code>
+        <code className="font-mono text-caption text-fg">{String(value)}</code>
       );
     else shown[name] = value;
   }
@@ -88,33 +88,33 @@ export function RuleExplained({
   return (
     <div className="flex flex-col gap-2 text-xs">
       <div>
-        <div className="mb-0.5 text-[11px] font-medium text-fg-mut">
+        <div className="mb-0.5 text-caption font-medium text-fg-mut">
           {t("audit", "why")}
         </div>
         <p className="text-fg">{ruleWhy(rule, t)}</p>
       </div>
       <div>
-        <div className="mb-0.5 flex items-center gap-2 text-[11px] font-medium text-fg-mut">
+        <div className="mb-0.5 flex items-center gap-2 text-caption font-medium text-fg-mut">
           {t("audit", "fix")}
           <Button
             variant="ghost"
             size="sm"
-            className="h-5 px-1.5 text-[11px]"
+            className="h-5 px-1.5 text-caption"
             onClick={() => void copy(yaml)}
           >
             {t("audit", "copyFix")}
           </Button>
         </div>
-        <pre className="overflow-x-auto rounded border border-hair bg-raise p-2 font-mono text-[11px] text-fg">
+        <pre className="overflow-x-auto rounded border border-hair bg-raise p-2 font-mono text-caption text-fg">
           {yaml}
         </pre>
         {cli.why && yaml.includes("KUBECONFIG=") && (
-          <p className="mt-1 text-[11px] text-warn">
+          <p className="mt-1 text-caption text-warn">
             {t("audit", "cliFilesUnread", { why: cli.why })}{" "}
             <Button
               variant="ghost"
               size="sm"
-              className="h-5 px-1.5 text-[11px]"
+              className="h-5 px-1.5 text-caption"
               onClick={() => cli.retry?.()}
             >
               {t("action", "askAgain")}
@@ -147,7 +147,7 @@ export function RuleHeading({
       {showTitle && (
         <span className="font-medium text-fg">{ruleTitle(rule, t)}</span>
       )}
-      <span className="text-[11px] text-fg-fnt">
+      <span className="text-caption text-fg-fnt">
         {t("audit", CATEGORY_WORDS[meta.category])}
         {meta.standard && ` · ${standardWords(rule, t)}`}
       </span>
@@ -206,7 +206,7 @@ export function UncheckedList({ unchecked }: { unchecked: Unchecked[] }) {
   if (unchecked.length === 0) return null;
   return (
     <div className="flex flex-col gap-0.5 pt-1 text-xs">
-      <div className="flex items-center gap-1 text-[11px] font-medium text-fg-mut">
+      <div className="flex items-center gap-1 text-caption font-medium text-fg-mut">
         <EyeOff className="h-3 w-3" aria-hidden />
         {t("audit", "notCheckedHere")}
       </div>
@@ -228,7 +228,7 @@ function UncheckedCount({ unchecked }: { unchecked: Unchecked[] }) {
   if (rules === 0) return null;
   return (
     <p
-      className="flex items-center gap-1 py-1 text-[11px] text-fg-mut"
+      className="flex items-center gap-1 py-1 text-caption text-fg-mut"
       data-testid="audit-unchecked-count"
     >
       <EyeOff className="h-3 w-3" aria-hidden />
@@ -275,7 +275,7 @@ export function FindingList({
         ))}
       </ul>
       {more > 0 && (
-        <p className="py-1 text-[11px] text-fg-fnt">
+        <p className="py-1 text-caption text-fg-fnt">
           {t("audit", "peekMore", { n: more })}
         </p>
       )}

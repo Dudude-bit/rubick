@@ -191,6 +191,8 @@ pub enum ObjectFacts {
     /// as the healthy steady state while it does. Under another reason the
     /// same condition is the floor or the scale rate.
     Autoscaler {
+        #[serde(default)]
+        uid: String,
         /// `spec.minReplicas` defaults to 1 when it is left out.
         #[serde(rename = "minReplicas")]
         min_replicas: i32,
@@ -535,8 +537,9 @@ pub enum ChainStop {
     PublishesNothingYet {
         service: ObjectRef,
         selector: String,
-        /// Every workload behind it waits on pods that could not be read to
-        /// say whether they are still starting.
+        /// Its pods were not read, and could have said it is no fault: a
+        /// workload behind it at zero, making or waiting on its pods, or the
+        /// workloads not read either.
         #[serde(rename = "podsUnread", default)]
         pods_unread: bool,
     },
@@ -1128,6 +1131,102 @@ mod tests {
                 projected: false,
                 optional: false,
             }]
+        );
+    }
+
+    /// argocd-repo-server, 5/5 Ready, drew its absent `argocd-repo-server-tls`
+    /// in red under Needs to run: the volume says `optional: true` and the
+    /// wire carried no bit to say so. Fails if a mount, an unmounted volume,
+    /// a projection or an `envFrom` stops carrying the source's own
+    /// `optional`, or claims it where a source naming the object does not.
+    #[test]
+    fn an_optional_source_says_so_on_every_way_it_is_drawn_on() {
+        use k8s_openapi::api::core::v1::{
+            EnvFromSource, ProjectedVolumeSource, SecretEnvSource, SecretProjection,
+            SecretVolumeSource, VolumeProjection,
+        };
+        let secret = |optional: Option<bool>| Volume {
+            name: "argocd-repo-server-tls".to_string(),
+            secret: Some(SecretVolumeSource {
+                secret_name: Some("argocd-repo-server-tls".to_string()),
+                optional,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let projection = |optional: Option<bool>| VolumeProjection {
+            secret: Some(SecretProjection {
+                name: "argocd-repo-server-tls".to_string(),
+                optional,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let projected = |sources: Vec<VolumeProjection>| Volume {
+            name: "bundle".to_string(),
+            projected: Some(ProjectedVolumeSource {
+                sources: Some(sources),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let optional = |volume: Volume, mounted: bool, env_from: Option<bool>| {
+            let spec = PodSpec {
+                containers: vec![Container {
+                    name: "argocd-repo-server".to_string(),
+                    volume_mounts: mounted.then(|| {
+                        vec![VolumeMount {
+                            name: volume.name.clone(),
+                            mount_path: "/app/config/reposerver/tls".to_string(),
+                            ..Default::default()
+                        }]
+                    }),
+                    env_from: env_from.map(|optional| {
+                        vec![EnvFromSource {
+                            secret_ref: Some(SecretEnvSource {
+                                name: "argocd-repo-server-tls".to_string(),
+                                optional: Some(optional),
+                            }),
+                            ..Default::default()
+                        }]
+                    }),
+                    ..Default::default()
+                }],
+                volumes: Some(vec![volume]),
+                ..Default::default()
+            };
+            usages_in_pod_spec(&spec, "Secret", "argocd-repo-server-tls")
+                .into_iter()
+                .map(|usage| match usage {
+                    Usage::Mount { optional, .. }
+                    | Usage::Unmounted { optional, .. }
+                    | Usage::EnvFrom { optional, .. } => optional,
+                    other => panic!("{other:?}"),
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(optional(secret(Some(true)), true, None), [true]);
+        assert_eq!(optional(secret(None), true, None), [false]);
+        assert_eq!(optional(secret(Some(true)), false, None), [true]);
+        assert_eq!(
+            optional(secret(Some(false)), false, Some(true)),
+            [false, true]
+        );
+        assert_eq!(
+            optional(
+                projected(vec![projection(Some(true)), projection(Some(true))]),
+                true,
+                None
+            ),
+            [true]
+        );
+        assert_eq!(
+            optional(
+                projected(vec![projection(Some(true)), projection(None)]),
+                true,
+                None
+            ),
+            [false]
         );
     }
 

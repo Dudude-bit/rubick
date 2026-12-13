@@ -12,16 +12,23 @@ const restartDeployment = vi.hoisted(() => vi.fn(async () => undefined));
 vi.mock("@/lib/commands", async (original) => {
   const real = await original<typeof import("@/lib/commands")>();
   return {
-    commands: { ...real.commands, scaleDeployment, restartDeployment },
+    commands: {
+      ...real.commands,
+      detectInClusterExtensions: async () => [],
+      scaleDeployment,
+      restartDeployment,
+    },
   };
 });
 
 import { useClusterStore } from "@/stores/clusterStore";
 import { useTellMeWhenStore } from "@/stores/tellMeWhenStore";
+import { useWriteLog } from "@/stores/writeLogStore";
 import { renderWithRouter } from "@/test/render";
 import { PeekActions } from "../-peek/PeekActions";
 
 const CART = {
+  uid: "cart-uid",
   name: "cart",
   namespace: "shop",
   generation: 1,
@@ -50,6 +57,59 @@ beforeEach(() => {
   });
 });
 
+describe("a confirmation when the object in the peek changes", () => {
+  /** The peek can keep its last read after the object disappears, or fetch the replacement's detail. */
+  it.each(["gone", "replaced"])(
+    "dismisses Restart when the previous object is %s",
+    async (state) => {
+      restartDeployment.mockClear();
+      const view = (uid: string, gone = false) => (
+        <PeekActions
+          target={{
+            kind: "Deployment",
+            name: CART.name,
+            namespace: CART.namespace,
+          }}
+          detail={{ ...CART, uid }}
+          gone={gone}
+          onClose={vi.fn()}
+        />
+      );
+      const { rerender } = await renderWithRouter(view("old"));
+      fireEvent.click(screen.getByRole("button", { name: "Restart" }));
+      const confirm = await within(
+        await screen.findByRole("dialog")
+      ).findByRole("button", { name: "Restart" });
+      await rerender(state === "gone" ? view("old", true) : view("new"));
+      fireEvent.click(confirm);
+      await act(async () => {});
+      expect(restartDeployment).not.toHaveBeenCalled();
+      expect(screen.queryByRole("dialog")).toBeNull();
+    }
+  );
+});
+
+/** A dropped reply may follow a successful restart. Its history entry must leave that open. */
+it("names the operation and object without claiming an unanswered restart failed", async () => {
+  restartDeployment.mockRejectedValueOnce({
+    code: "NO_ANSWER",
+    message: "timeout",
+  });
+  useWriteLog.setState({ records: [] });
+  await peek();
+  fireEvent.click(screen.getByRole("button", { name: "Restart" }));
+  const dialog = await screen.findByRole("dialog");
+  fireEvent.click(
+    await within(dialog).findByRole("button", { name: "Restart" })
+  );
+  await waitFor(() =>
+    expect(useWriteLog.getState().records[0]).toMatchObject({
+      outcome: "unanswered",
+      title: "Restart · Deployment · shop/cart",
+    })
+  );
+});
+
 describe("what a Deployment's actions leave watching", () => {
   /**
    * Dana scaled cart 2 to 3 from its peek and was told "cart rolled out, 3
@@ -60,17 +120,17 @@ describe("what a Deployment's actions leave watching", () => {
     await peek();
     fireEvent.click(screen.getByRole("button", { name: "Scale" }));
     const dialog = await screen.findByRole("dialog");
-    fireEvent.change(within(dialog).getByLabelText(/replicas/i), {
-      target: { value: "3" },
-    });
-    fireEvent.submit(
-      within(dialog)
-        .getByLabelText(/replicas/i)
-        .closest("form")!
-    );
+    const field = await within(dialog).findByLabelText(/replicas/i);
+    fireEvent.change(field, { target: { value: "3" } });
+    fireEvent.submit(field.closest("form")!);
 
     await waitFor(() =>
-      expect(scaleDeployment).toHaveBeenCalledWith("cart", 3, "shop")
+      expect(scaleDeployment).toHaveBeenCalledWith(
+        "cart",
+        3,
+        "shop",
+        "cart-uid"
+      )
     );
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
     expect(open()).toEqual([]);
@@ -82,9 +142,13 @@ describe("what a Deployment's actions leave watching", () => {
     await peek();
     fireEvent.click(screen.getByRole("button", { name: "Restart" }));
     const dialog = await screen.findByRole("dialog");
-    fireEvent.click(within(dialog).getByRole("button", { name: "Restart" }));
+    fireEvent.click(
+      await within(dialog).findByRole("button", { name: "Restart" })
+    );
 
-    await waitFor(() => expect(restartDeployment).toHaveBeenCalled());
+    await waitFor(() =>
+      expect(restartDeployment).toHaveBeenCalledWith("cart", "shop", "cart-uid")
+    );
     await waitFor(() => expect(open()).toHaveLength(1));
     expect(open()[0].after?.action).toBe("restart");
   });

@@ -279,6 +279,7 @@ fn main() {
             commands::debug::delete_debug_pod,
             commands::debug::get_debug_status,
             commands::debug::cancel_debug_operation,
+            commands::debug::release_debug_operation,
             commands::debug::extend_debug_timeout,
             // Deployment commands
             commands::deployments::list_deployments,
@@ -1078,7 +1079,7 @@ mod tests {
     /// touch only memory, or if one of these names a way to the disk.
     #[test]
     fn a_command_on_the_window_thread_touches_only_memory() {
-        const ON_THE_WINDOW_THREAD: [&str; 30] = [
+        const ON_THE_WINDOW_THREAD: [&str; 31] = [
             "cancel_auth_session",
             "cancel_node_drain",
             "cancel_resource_search",
@@ -1100,6 +1101,7 @@ mod tests {
             "port_forward_subscribed",
             "recheck_metrics",
             "release_clusters",
+            "release_debug_operation",
             "resource_search_subscribed",
             "resource_watch_subscribed",
             "stop_files_listing",

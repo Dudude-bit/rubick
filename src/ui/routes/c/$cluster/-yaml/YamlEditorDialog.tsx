@@ -39,8 +39,7 @@ import { Spinner } from "@/components/ui/spinner";
 import { ActionWarnings } from "../-object/action-warnings";
 import { DeliveryMarks } from "../-delivery/delivery";
 import { useConnections } from "@/hooks/useConnections";
-import { useDelivery } from "../-delivery/useDelivery";
-import { deliveryApplyIntercept } from "@/lib/delivery";
+import { checkedIntercept, useDelivery } from "../-delivery/useDelivery";
 import { applyWarnings } from "@/lib/governance";
 import {
   changesReplicaCount,
@@ -57,7 +56,12 @@ import {
 import { useAsk } from "../-object/useAsk";
 import { askableKind } from "@/lib/tell-me-when";
 import { AlertTriangle, Play, FileCheck } from "lucide-react";
-import { ERROR_CODES, errorToShow } from "@/lib/error-utils";
+import { ERROR_CODES, errorToShow, isUnanswered } from "@/lib/error-utils";
+import { toastWriteError, writeTitle } from "@/lib/toast-error";
+import { applyError } from "@/lib/apply-error";
+import { commandOrigin, knownOrigin } from "@/lib/command-origin";
+import { recordWriteFailure } from "@/stores/writeLogStore";
+import { withoutCredentials } from "@/lib/redact";
 import { credentialsExpired } from "@/lib/credentials";
 import { currentConnection } from "@/lib/refusals";
 
@@ -97,7 +101,8 @@ function applyShown(applied: Applied, t: T): ResultShown {
       .map((doc) =>
         t("action", APPLY_LINE[doc.outcome.says], {
           id: doc.id,
-          said: "said" in doc.outcome ? doc.outcome.said : "",
+          said:
+            "said" in doc.outcome ? withoutCredentials(doc.outcome.said) : "",
         })
       )
       .join("\n");
@@ -187,8 +192,8 @@ export function YamlEditorDialog() {
     () => deliveryOfManifest(originalContent),
     [originalContent]
   );
-  const { deliveries } = useDelivery(delivery);
-  const intercept = deliveryApplyIntercept(deliveries, t);
+  const deliveryRead = useDelivery(delivery);
+  const intercept = checkedIntercept(deliveryRead, "Apply", t);
 
   // What the server would store against what it holds now. Asked only once
   // the confirmation is open, of the buffer as it is at that moment; the
@@ -323,20 +328,33 @@ export function YamlEditorDialog() {
     setIsApplying(true);
     setApplyResult(null);
     const connection = currentConnection();
+    const sent = commandOrigin();
 
     try {
       const applied = await commands.applyManifest(
         editedContent,
         resourceKey?.namespace || currentNamespace || null
       );
+      const origin = knownOrigin(sent);
+      const sameConnection =
+        origin !== null &&
+        origin.context === commandOrigin().context &&
+        connection === currentConnection();
       const shown = applyShown(applied, t);
       if (mine()) setApplyResult(shown);
       const lines = [shown.stdout, shown.stderr].filter(Boolean).join("\n");
 
       if (shown.verdict === "ok") {
-        addHistoryEntry(editedContent, "Applied", { resourceKey, openedOn });
+        if (origin)
+          addHistoryEntry(editedContent, "Applied", { resourceKey, openedOn });
         const askable = resourceKey ? askableKind(resourceKey.kind) : null;
-        if (askable && resourceKey && askable !== "Pod" && askable !== "Job") {
+        if (
+          origin &&
+          askable &&
+          resourceKey &&
+          askable !== "Pod" &&
+          askable !== "Job"
+        ) {
           asking.ask(
             {
               kind: askable,
@@ -347,19 +365,36 @@ export function YamlEditorDialog() {
           );
         }
 
-        toast({ title: t("action", "applySucceeded"), description: lines });
+        toast({
+          title: writeTitle(t("action", "applySucceeded"), origin),
+          description: lines,
+        });
       } else {
+        for (const { id, outcome } of applied.documents) {
+          if (outcome.says === "refused" || outcome.says === "unanswered") {
+            recordWriteFailure(
+              `${t("action", "apply")} · ${id}`,
+              applyError(outcome, sent)
+            );
+          }
+        }
         const refusal = applied.documents.find(
           (doc) => doc.outcome.says === "refused"
         )?.outcome;
         // A session that ended after a document went in is that document's
         // answer, not a failed command, so the sign-in screen is told here.
         if (
+          sameConnection &&
           refusal?.says === "refused" &&
           refusal.code === ERROR_CODES.CREDENTIALS_EXPIRED
         )
           credentialsExpired(refusal.said, connection);
-        if (resourceKey && refusal?.says === "refused")
+        if (
+          sameConnection &&
+          resourceKey &&
+          applied.documents.length === 1 &&
+          refusal?.says === "refused"
+        )
           noteDenied(
             "patch",
             guardedOf(
@@ -374,9 +409,12 @@ export function YamlEditorDialog() {
         // verdict on something nobody saw, and invites a second apply.
         const unanswered = shown.verdict === "unanswered";
         toast({
-          title: unanswered
-            ? t("action", "applyUnanswered")
-            : t("action", "applyFailed"),
+          title: writeTitle(
+            unanswered
+              ? t("action", "applyUnanswered")
+              : t("action", "applyFailed"),
+            origin
+          ),
           description: lines,
           variant: unanswered ? "default" : "destructive",
         });
@@ -385,12 +423,12 @@ export function YamlEditorDialog() {
       // The command itself failed: nothing was sent, or the session is over.
       const errorMessage = errorToShow(error);
       if (mine())
-        setApplyResult({ verdict: "failed", stdout: "", stderr: errorMessage });
-      toast({
-        title: t("action", "applyFailed"),
-        description: errorMessage,
-        variant: "destructive",
-      });
+        setApplyResult({
+          verdict: isUnanswered(error) ? "unanswered" : "failed",
+          stdout: "",
+          stderr: errorMessage,
+        });
+      toastWriteError(t("action", "applyFailed"), error);
     } finally {
       if (mine()) setIsApplying(false);
     }
@@ -452,7 +490,7 @@ export function YamlEditorDialog() {
                   editor is a modal that covers that header: "where does this
                   come from" is asked while editing, and answering it here is
                   what lets the confirmation say only what happens next. */}
-              <DeliveryMarks deliveries={deliveries} />
+              <DeliveryMarks deliveries={deliveryRead.deliveries} />
             </DialogDescription>
           </DialogHeader>
 
@@ -643,7 +681,7 @@ export function YamlEditorDialog() {
                 </>
               )}
               <p
-                className="text-[11px] text-fg-fnt"
+                className="text-caption text-fg-fnt"
                 role="status"
                 data-testid="dry-run-standing"
               >
@@ -734,7 +772,7 @@ function DryRunSection({
       {outcome.says === "refused" ||
       outcome.says === "liveUnread" ||
       outcome.says === "unanswered" ? (
-        <p className="mt-1 select-text wrap-break-word font-mono text-[11px] text-fg-fnt">
+        <p className="mt-1 select-text wrap-break-word font-mono text-caption text-fg-fnt">
           {outcome.said}
         </p>
       ) : null}

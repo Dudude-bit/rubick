@@ -20,6 +20,7 @@ use crate::ownership::{KindKey, News, SlotKey};
 /// What the window tells a running follower.
 pub(crate) enum Control {
     Rescope(Option<Vec<String>>),
+    Retry,
     /// The ownership index's news, from now until it stops.
     Meta(mpsc::UnboundedReceiver<News>),
 }
@@ -108,20 +109,27 @@ pub(crate) fn feed(recorder: &mut Recorder, update: Update) {
             let Some(kind) = followed_name(&slot.kind) else {
                 return;
             };
+            let slot = Slot {
+                kind: kind.to_string(),
+                namespace: slot.namespace,
+            };
             let (state, since) = match state {
                 FeedState::Syncing | FeedState::Queued => (SlotState::Listing, None),
                 FeedState::Synced => (SlotState::Live, None),
-                FeedState::Blind { since } => (SlotState::Blind, millis(&since)),
+                FeedState::Blind { since, message } => {
+                    let at = millis(&since);
+                    recorder.interrupted(&slot, at, message.as_deref());
+                    (SlotState::Blind, at)
+                }
                 FeedState::Refused { .. } => (SlotState::Refused, None),
-                FeedState::Failed { .. } => (SlotState::Blind, None),
+                FeedState::Failed { message } => {
+                    recorder.interrupted(&slot, None, Some(&message));
+                    (SlotState::Blind, None)
+                }
                 FeedState::Unserved => {
                     recorder.forget(Source::Followed, kind);
                     return;
                 }
-            };
-            let slot = Slot {
-                kind: kind.to_string(),
-                namespace: slot.namespace,
             };
             // A watch that is live and lists again for this reader alone, a
             // kind the layer keeps nothing of after a lost update, still
@@ -292,6 +300,7 @@ pub(crate) fn spawn(
                         lease.rescope(scope);
                     }
                     Some(Control::Meta(rx)) => meta = Some(rx),
+                    Some(Control::Retry) => lease.retry_failed(),
                     None => break,
                 },
                 news = next_news(&mut meta) => {

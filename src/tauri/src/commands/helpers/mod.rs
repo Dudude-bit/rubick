@@ -14,6 +14,7 @@ mod context;
 mod namespaced;
 mod params;
 mod scope;
+mod temporary_pod;
 mod yaml;
 
 pub use cluster::{
@@ -26,6 +27,8 @@ pub use namespaced::{
     restart_resource, scale_resource,
 };
 pub use params::{build_label_selector, build_list_params};
+pub(crate) use params::{check_uid, deletion_for, require_uid};
 pub(crate) use scope::list_in_scope;
 pub use scope::{across, api_in, gathered, infos_in, reaches, scope_of, Scoped, UnreadNamespace};
+pub(crate) use temporary_pod::{confirmed_gone, TemporaryPod};
 pub use yaml::{editor_yaml, shown_manifest};

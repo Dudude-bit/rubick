@@ -122,7 +122,7 @@ export const ObjectNode = memo(function ObjectNode({
         <KindIcon kind={node.kind} crd={node.crd} className="h-3 w-3" />
         <span
           className={cn(
-            "min-w-0 flex-1 truncate font-mono text-[11.5px]",
+            "min-w-0 flex-1 truncate font-mono text-xs",
             node.tone === "err" || node.tone === "warn"
               ? TONE_TEXT[node.tone]
               : "text-fg"
@@ -133,7 +133,7 @@ export const ObjectNode = memo(function ObjectNode({
         {node.badge && (
           <span
             className={cn(
-              "flex-none text-[9.5px] uppercase tracking-wider",
+              "flex-none text-micro uppercase tracking-wider",
               TONE_TEXT[node.badge.tone]
             )}
           >
@@ -141,7 +141,7 @@ export const ObjectNode = memo(function ObjectNode({
           </span>
         )}
       </span>
-      <span className="mt-0.5 block truncate text-[10px] text-fg-fnt">
+      <span className="mt-0.5 block truncate text-micro text-fg-fnt">
         {subLine(node)}
       </span>
     </div>
@@ -177,7 +177,7 @@ function GroupTitle({ group }: { group: GraphGroup }) {
       <Chevron className="h-3.5 w-3.5 flex-none text-fg-fnt" aria-hidden />
       <span
         className={cn(
-          "truncate text-[12px] font-semibold",
+          "truncate text-xs font-semibold",
           group.tone === "err" || group.tone === "warn"
             ? TONE_TEXT[group.tone]
             : "text-fg"
@@ -203,7 +203,7 @@ export const GroupFrame = memo(function GroupFrame({
         <GroupTitle group={group} />
       </div>
       {group.refused && (
-        <div className="px-3 pt-1 text-[10.5px] text-fg-mut">
+        <div className="px-3 pt-1 text-caption text-fg-mut">
           {group.summary}
         </div>
       )}
@@ -226,7 +226,7 @@ export const GroupCard = memo(function GroupCard({
     >
       <Handles />
       <GroupTitle group={group} />
-      <div className="min-h-0 overflow-hidden text-[10.5px] leading-snug text-fg-mut">
+      <div className="min-h-0 overflow-hidden text-caption leading-snug text-fg-mut">
         {group.summary}
       </div>
     </div>
@@ -302,7 +302,7 @@ export const MapEdge = memo(function MapEdge({
               type="button"
               aria-label={words.join(", ") || edge.id}
               className={cn(
-                "group flex items-center gap-1 rounded-sm border border-hair bg-raise px-1 text-[10px] text-fg-mut",
+                "group flex items-center gap-1 rounded-sm border border-hair bg-raise px-1 text-micro text-fg-mut",
                 "focus-visible:border-info focus-visible:outline-hidden"
               )}
               onClick={() => actions.openEdge?.(edge)}

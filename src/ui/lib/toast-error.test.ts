@@ -3,6 +3,9 @@ import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
 const { toast } = vi.hoisted(() => ({ toast: vi.fn() }));
 vi.mock("@/components/ui/use-toast", () => ({ toast }));
 
+import { useClusterStore } from "@/stores/clusterStore";
+import { namesRebound } from "./kept-by-name";
+import { wrapCommand } from "./commands";
 import { usePrivacyStore } from "@/stores/privacyStore";
 import { toastError, toastWriteError } from "./toast-error";
 
@@ -68,6 +71,46 @@ const NOT_SHOWN = new Map([
 
 describe("a failure shown to the reader", () => {
   beforeEach(() => toast.mockClear());
+
+  /** A late reply must name the old cluster, especially when a write may already have landed. */
+  it.each(["PERMISSION_DENIED", "NO_ANSWER"])(
+    "names the cluster that received a late %s write",
+    async (code) => {
+      useClusterStore.setState({ currentContext: "dev" });
+      const send = wrapCommand(async () => {
+        throw { code, message: "controller unavailable" };
+      }, "deletePod");
+      const pending = send().catch((error: unknown) => error);
+      useClusterStore.setState({ currentContext: "prod" });
+      toastWriteError("Delete api", await pending);
+      expect(toast.mock.calls[0]?.[0].title).toContain("dev");
+    }
+  );
+
+  /** The new default may have the old name, so the label must say which one answered. */
+  it("does not blame a replacement cluster for an old refusal", async () => {
+    useClusterStore.setState({ currentContext: "default" });
+    const send = wrapCommand(async () => {
+      throw new Error("refused");
+    }, "deletePod");
+    const pending = send().catch((error: unknown) => error);
+    namesRebound();
+    toastWriteError("Delete api", await pending);
+    expect(toast.mock.calls[0]?.[0].title).toBe(
+      "Previous cluster · Delete api"
+    );
+  });
+
+  /** Admission replies can echo a repository URL with a signed query string. */
+  it("removes credentials before showing a rejected write", () => {
+    toastWriteError(
+      "Apply",
+      new Error("failed to pull https://example.org/app?sig=fixture-only")
+    );
+    expect(toast.mock.calls[0]?.[0].description).toBe(
+      "failed to pull https://example.org/app?sig=…"
+    );
+  });
 
   /** "Tauri command 'deletePod' failed:" is our framing, not the server's words. */
   it("gives the server's words without the command in front", () => {

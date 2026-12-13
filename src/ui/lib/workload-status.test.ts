@@ -117,9 +117,20 @@ describe("the word a workload's rollout comes to", () => {
       translate("en", section, key, values);
     expect(rolloutLine(down, en)).toEqual({
       tone: "info",
-      text: "Scaling down: 2 pods still exist, 1 is wanted",
+      text: "Scaling down to 1 pod (currently 2)",
       said: null,
     });
+  });
+
+  /** One remaining pod was printed as “1 pods” when the target dropped to zero. */
+  it("labels the last pod going away as progress toward zero", () => {
+    const down: Rollout = { state: "scalingDown", current: 1, desired: 0 };
+    const en: T = (section, key, values) =>
+      translate("en", section, key, values);
+    expect(workloadStatus(down)).toBe("Progressing");
+    expect(rolloutLine(down, en)?.text).toBe(
+      "Scaling down to 0 pods (currently 1)"
+    );
   });
 
   /** Ready and Idle are the whole story; every other state owes a sentence. */

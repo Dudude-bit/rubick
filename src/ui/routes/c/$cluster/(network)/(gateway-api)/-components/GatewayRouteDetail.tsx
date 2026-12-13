@@ -199,10 +199,12 @@ export function GatewayRouteDetail({ kind }: { kind: ResourceKind }) {
     goBack,
     deleteMutation,
     freshness,
+    refetch,
   } = useResourceDetail<RouteInfo>({
     resourceKind: kind,
     fetchResource: (name, ns) => commands.getGatewayRoute(kind, name, ns),
-    deleteResource: (name, ns) => commands.deleteGatewayRoute(kind, name, ns),
+    deleteResource: (name, ns, uid) =>
+      commands.deleteGatewayRoute(kind, name, ns, uid),
     defaultTab: "overview",
   });
 
@@ -309,6 +311,7 @@ export function GatewayRouteDetail({ kind }: { kind: ResourceKind }) {
         share={share}
         isLoading={isLoading}
         error={error}
+        onRetry={refetch}
         resourceKind={kind}
         title={route?.name || ""}
         namespace={route?.namespace}

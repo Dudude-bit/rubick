@@ -26,6 +26,7 @@ function cluster(
     name,
     namespace: "shop",
     uid: `uid-${name}`,
+    resourceVersion: "r12",
     apiVersion: "postgresql.cnpg.io/v1",
     kind: "Cluster",
     spec: {
@@ -66,6 +67,7 @@ describe("readCluster", () => {
   it("reads a healthy cluster as CNPG describes it", () => {
     const read = readCluster(cluster("shop-db", HEALTHY));
     expect(read.phase).toBe("Cluster in healthy state");
+    expect(read.resourceVersion).toBe("r12");
     expect(read.primary).toBe("shop-db-1");
     expect(read.switchingOver).toBe(false);
     expect(read.instances.map((i) => [i.name, i.role, i.health])).toEqual([
@@ -307,6 +309,28 @@ describe("fencing, which is written back as a whole list", () => {
     );
     expect(read.fencedKnown).toBe(false);
   });
+
+  /** A missing version makes even an absent annotation unsafe to replace. */
+  it.each([undefined, " ", ""])(
+    "blocks fencing without a checked resourceVersion (%s)",
+    (resourceVersion) => {
+      const read = readCluster({
+        ...cluster("shop-db", HEALTHY, { [FENCED]: '["shop-db-2"]' }),
+        resourceVersion,
+      });
+      const actions = actionsFor(read, {
+        patchClusters: true,
+        createBackups: true,
+      });
+      expect(actions.find((a) => a.id === "fence")?.reason).toBe(
+        "fencingVersionUnknown"
+      );
+      expect(actions.find((a) => a.id === "unfence")?.reason).toBe(
+        "fencingVersionUnknown"
+      );
+      expect(actions.find((a) => a.id === "restart")?.reason).toBeNull();
+    }
+  );
 
   /** No annotation at all is the other answer: nothing is fenced, and we know. */
   it("reads an absent annotation as nothing fenced, and knows it", () => {

@@ -1,18 +1,22 @@
 import { useState } from "react";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { pickPath } from "@/lib/host";
 import { FolderOpen, RefreshCw } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
 import { PathInput } from "@/components/ui/path-input";
 import { StatusBadge } from "@/components/ui/status-badge";
-import type { CliAvailability } from "@/generated/types";
+import { Unknown } from "@/components/ui/unknown";
+import type { CliAvailability, CliPathsConfig } from "@/generated/types";
 import { commands } from "@/lib/commands";
 import { useShownPath } from "@/lib/hide-paths";
 import { useDependenciesStore } from "@/stores/dependenciesStore";
 import { SettingRow } from "../settings-row";
 import { useT, type T } from "@/i18n/useT";
-import { toastError } from "@/lib/toast-error";
+import { toastWriteError } from "@/lib/toast-error";
+
+// Every save replaces both paths. Read the pair only after the previous edit has landed.
+let writingPaths = Promise.resolve();
 
 /** What the row's hint says depends entirely on whether we found the tool. */
 function availabilityHint(
@@ -63,17 +67,20 @@ export function ToolPathsPanel() {
     checkKubectlAvailability,
     recheckAfterPathChange,
     isChecking,
+    unread,
   } = useDependenciesStore();
-  // Null means "showing what is saved". The field only takes over once it
+  // An untouched field shows what is saved. It only takes over once it
   // has been edited, so a re-check that changes the stored path is
   // reflected instead of being pinned to whatever was on screen.
   const [typed, setTyped] = useState<Record<string, string | undefined>>({});
   const show = useShownPath();
 
-  const { data: cliPaths } = useQuery({
+  const cliPathsQuery = useQuery({
     queryKey: ["cli-paths"],
     queryFn: commands.getCliPaths,
   });
+  const cliPaths = cliPathsQuery.data;
+  const pathsKnown = cliPathsQuery.isSuccess;
 
   const helmPath = typed.helm ?? cliPaths?.helmPath ?? "";
   const kubectlPath = typed.kubectl ?? cliPaths?.kubectlPath ?? "";
@@ -81,19 +88,6 @@ export function ToolPathsPanel() {
     setTyped((prev) => ({ ...prev, helm: value }));
   const setKubectlPath = (value: string) =>
     setTyped((prev) => ({ ...prev, kubectl: value }));
-
-  const save = useMutation({
-    mutationFn: (paths: { helmPath: string; kubectlPath: string }) =>
-      commands.saveCliPaths({
-        helmPath: paths.helmPath || undefined,
-        kubectlPath: paths.kubectlPath || undefined,
-      }),
-    onSuccess: async () => {
-      queryClient.invalidateQueries({ queryKey: ["cli-paths"] });
-      await recheckAfterPathChange();
-    },
-    onError: (error) => toastError(t("settings", "toolPathsSaveFailed"), error),
-  });
 
   const browseFor = async (title: string, setter: (value: string) => void) => {
     const selected = await pickPath({
@@ -126,53 +120,80 @@ export function ToolPathsPanel() {
   ] as const;
 
   /** Leaving a field is the commit; the re-check that follows is the answer. */
-  const applyOn = (id: string) => (value: string) => {
-    const next = {
-      helmPath: id === "helm" ? value.trim() : helmPath,
-      kubectlPath: id === "kubectl" ? value.trim() : kubectlPath,
-    };
+  const applyOn = (id: "kubectl" | "helm") => (value: string) => {
+    const field = id === "helm" ? "helmPath" : "kubectlPath";
     if (
-      next.helmPath === (cliPaths?.helmPath ?? "") &&
-      next.kubectlPath === (cliPaths?.kubectlPath ?? "")
-    ) {
+      !pathsKnown ||
+      (typed[id] === undefined && value === (cliPaths?.[field] ?? ""))
+    )
       return;
-    }
-    setTyped({});
-    save.mutate(next);
+    writingPaths = writingPaths
+      .then(async () => {
+        const current =
+          queryClient.getQueryData<CliPathsConfig>(["cli-paths"]) ??
+          (await commands.getCliPaths());
+        const path = value.trim() || undefined;
+        const next = { ...current, [field]: path };
+        if (current[field] !== path) await commands.saveCliPaths(next);
+        queryClient.setQueryData(["cli-paths"], next);
+        setTyped((prev) =>
+          prev[id] === value ? { ...prev, [id]: undefined } : prev
+        );
+        void recheckAfterPathChange();
+      })
+      .catch((error: unknown) =>
+        toastWriteError(t("settings", "toolPathsSaveFailed"), error)
+      );
   };
 
   return (
     <div className="mt-3 border-t border-hair pt-2">
-      <p className="pb-1 text-[11px] text-fg-mut">
+      <p className="pb-1 text-caption text-fg-mut">
         {t("settings", "toolPathsIntro")}
       </p>
+      {cliPathsQuery.isError && (
+        <Unknown
+          className="my-1.5"
+          question={t("settings", "toolPathsUnread")}
+          error={cliPathsQuery.error}
+          onRetry={() => cliPathsQuery.refetch()}
+        />
+      )}
       {tools.map((tool) => {
-        const pending = isChecking || tool.state === null;
+        const failed = unread[tool.id];
+        const pending = failed === null && (isChecking || tool.state === null);
         return (
           <SettingRow
             key={tool.id}
             label={tool.label}
             htmlFor={`${tool.id}-path`}
-            hint={availabilityHint(tool.state, show, isChecking, tool.label, t)}
+            hint={
+              failed ??
+              availabilityHint(tool.state, show, isChecking, tool.label, t)
+            }
             control={
               <>
                 <StatusBadge
                   status={
-                    pending
-                      ? t("settings", "checking")
-                      : tool.state?.available
-                        ? t("settings", "available")
-                        : t("settings", "notFound")
+                    failed !== null
+                      ? t("settings", "notRead")
+                      : pending
+                        ? t("settings", "checking")
+                        : tool.state?.available
+                          ? t("settings", "available")
+                          : t("settings", "notFound")
                   }
                   roleOverride={
                     pending ? "pending" : tool.state?.available ? "ok" : "warn"
                   }
                 >
-                  {pending
-                    ? t("settings", "checking")
-                    : tool.state?.available
-                      ? t("settings", "available")
-                      : t("settings", "notFound")}
+                  {failed !== null
+                    ? t("settings", "notRead")
+                    : pending
+                      ? t("settings", "checking")
+                      : tool.state?.available
+                        ? t("settings", "available")
+                        : t("settings", "notFound")}
                 </StatusBadge>
                 <Button
                   variant="ghost"
@@ -181,11 +202,9 @@ export function ToolPathsPanel() {
                     tool: tool.label,
                   })}
                   onClick={() => tool.recheck()}
-                  disabled={isChecking}
+                  pending={isChecking}
                 >
-                  <RefreshCw
-                    className={`h-3.5 w-3.5 ${isChecking ? "animate-spin" : ""}`}
-                  />
+                  <RefreshCw className="h-3.5 w-3.5" />
                 </Button>
               </>
             }
@@ -197,6 +216,7 @@ export function ToolPathsPanel() {
                   tool: tool.id,
                 })}
                 value={tool.path}
+                disabled={!pathsKnown}
                 onChange={(event) => tool.setPath(event.target.value)}
                 onBlur={(event) => applyOn(tool.id)(event.target.value)}
                 onKeyDown={(event) => {
@@ -210,6 +230,7 @@ export function ToolPathsPanel() {
                 aria-label={t("settings", "browseForBinary", {
                   tool: tool.label,
                 })}
+                disabled={!pathsKnown}
                 onClick={() =>
                   browseFor(
                     t("settings", "selectBinaryTitle", { tool: tool.label }),
@@ -223,7 +244,7 @@ export function ToolPathsPanel() {
                 <FolderOpen className="h-3.5 w-3.5" />
               </Button>
             </div>
-            <p className="mt-1 text-[11px] text-fg-mut">{tool.note}</p>
+            <p className="mt-1 text-caption text-fg-mut">{tool.note}</p>
           </SettingRow>
         );
       })}

@@ -329,7 +329,8 @@ describe("deleting from a CRD that shares a built-in kind's plural", () => {
       expect(deleteCustom).toHaveBeenCalledWith(
         "services.serving.knative.dev",
         "hello",
-        "default"
+        "default",
+        ksvc.uid
       )
     );
     expect(deleteService).not.toHaveBeenCalled();

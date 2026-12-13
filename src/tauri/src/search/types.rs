@@ -12,16 +12,17 @@ use serde::{Deserialize, Serialize};
 /// than only on the enclosing batch) because the frontend flattens
 /// hits from every cluster into one ranked list and would otherwise
 /// lose the provenance.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SearchHit {
     pub context: String,
     pub kind: String,
     /// Where the kind is served, which is how a kind with no page of its own opens.
     pub group: String,
-    pub plural: String,
-    pub name: String,
     pub namespace: Option<String>,
+    pub name: String,
+    pub plural: String,
+    pub uid: String,
 }
 
 /// A kind whose names a search compared.
@@ -279,13 +280,10 @@ pub struct SearchRequest {
     /// ownership index, which is started for it.
     #[serde(default)]
     pub everything: bool,
-    /// Allow connecting contexts that have no live client yet. False
-    /// on keystroke-driven searches: connecting can run an exec
-    /// credential plugin, and typing must never trigger an auth prompt.
+    /// Only these explicitly chosen contexts may start a credential plugin.
     #[serde(default)]
-    pub connect: bool,
-    /// Hits to collect per cluster before the search stops early and
-    /// reports `truncated`.
+    pub connect_contexts: Vec<String>,
+    /// Maximum matches kept per cluster.
     #[serde(default)]
     pub limit_per_context: Option<u32>,
 }

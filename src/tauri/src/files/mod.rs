@@ -9,7 +9,7 @@
 
 pub mod parse;
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use k8s_openapi::api::core::v1::Pod;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::Status;
@@ -650,49 +650,28 @@ pub async fn read_preview(
     }))
 }
 
+// The owner-only file and its cleanup guard live on the destination filesystem.
+async fn open_download(destination: &Path) -> Result<(tempfile::TempPath, tokio::fs::File)> {
+    let dir = destination
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .to_owned();
+    let temp = tokio::task::spawn_blocking(move || tempfile::NamedTempFile::new_in(dir))
+        .await
+        .map_err(std::io::Error::other)??;
+    let (file, path) = temp.into_parts();
+    Ok((path, tokio::fs::File::from_std(file)))
+}
+
+async fn save_download(scratch: tempfile::TempPath, destination: &Path) -> Result<()> {
+    let destination = destination.to_owned();
+    tokio::task::spawn_blocking(move || scratch.persist(destination).map_err(|e| e.error))
+        .await
+        .map_err(std::io::Error::other)??;
+    Ok(())
+}
+
 /// Copy one file out, byte for byte, refusing past the cap.
-/// A scratch path beside the destination, so the rename onto it is atomic.
-///
-/// The destination itself is never opened until the bytes are known good.
-/// `File::create` truncates, and both failure paths below delete — so a
-/// container read that was refused, or whose exit was merely *unknown*, used
-/// to destroy whatever the reader had picked in the save dialog. They agreed
-/// to have that file replaced by the download, not to be left with nothing.
-fn scratch_beside(destination: &Path) -> PathBuf {
-    let mut name = destination.file_name().unwrap_or_default().to_os_string();
-    name.push(format!(".rubick-{}.part", uuid::Uuid::new_v4()));
-    destination.with_file_name(name)
-}
-
-/// The scratch file, removed on every way out but the one that renames it.
-///
-/// There are seven ways out of `download` before the rename — two deliberate
-/// refusals and five `?`s — and each one that was not spelled out by hand
-/// left a `.rubick-<uuid>.part` beside the file the reader had picked. A
-/// guard cannot forget a path a `?` takes.
-struct Scratch(Option<PathBuf>);
-
-impl Scratch {
-    fn path(&self) -> &Path {
-        self.0.as_deref().unwrap_or(Path::new(""))
-    }
-
-    /// The bytes are good; the file is about to become the reader's.
-    fn keep(&mut self) -> PathBuf {
-        self.0.take().unwrap_or_default()
-    }
-}
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        if let Some(path) = self.0.take() {
-            // Blocking, and deliberately: a `Drop` cannot await, and this is
-            // one unlink of a local file the process just created.
-            let _ = std::fs::remove_file(path);
-        }
-    }
-}
-
 pub async fn download(
     client: Client,
     namespace: &str,
@@ -721,8 +700,7 @@ pub async fn download(
 
     // Declared before the handle, so the handle is dropped first and the
     // unlink is of a closed file — which is the only kind Windows removes.
-    let mut scratch = Scratch(Some(scratch_beside(destination)));
-    let mut file = tokio::fs::File::create(scratch.path()).await?;
+    let (scratch, mut file) = open_download(destination).await?;
     let mut written = 0u64;
     let mut buf = vec![0u8; 64 * 1024];
     loop {
@@ -766,7 +744,7 @@ pub async fn download(
     }
     // Only now, on a confirmed exit 0, does the reader's file change.
     drop(file);
-    tokio::fs::rename(scratch.keep(), destination).await?;
+    save_download(scratch, destination).await?;
     Ok(Ok(written))
 }
 
@@ -774,6 +752,41 @@ pub async fn download(
 mod tests {
     use super::*;
     use k8s_openapi::apimachinery::pkg::apis::meta::v1::{StatusCause, StatusDetails};
+
+    /// If replacement fails the directory must not retain a second copy of the download.
+    #[tokio::test]
+    async fn a_failed_download_rename_removes_the_partial_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("already-a-directory");
+        std::fs::create_dir(&path).unwrap();
+        let (scratch, mut file) = open_download(&path).await.unwrap();
+        file.write_all(b"only a fixture").await.unwrap();
+        file.flush().await.unwrap();
+        drop(file);
+        assert!(save_download(scratch, &path).await.is_err());
+        assert!(path.is_dir());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    /// The path chosen for a private download may already be owner-only.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_download_stays_private_before_and_after_replacing_the_destination() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file");
+        std::fs::write(&path, b"before").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let (scratch, mut file) = open_download(&path).await.unwrap();
+        let before = file.metadata().await.unwrap().permissions().mode() & 0o777;
+        file.write_all(b"after").await.unwrap();
+        file.flush().await.unwrap();
+        drop(file);
+        save_download(scratch, &path).await.unwrap();
+        let after = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(std::fs::read(&path).unwrap(), b"after");
+        assert_eq!((before, after), (0o600, 0o600));
+    }
 
     fn failure(reason: &str, message: &str, code: Option<&str>) -> Status {
         Status {

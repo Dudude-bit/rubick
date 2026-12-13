@@ -1,14 +1,25 @@
 import type { ReactElement } from "react";
 import { describe, expect, it, vi, beforeEach } from "vite-plus/test";
-import { screen, waitFor, within } from "@testing-library/react";
+import {
+  act,
+  fireEvent,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 
 import type { CustomResourceInfo, DetectedExtension } from "@/generated/types";
+import { queryKeys } from "@/lib/query-keys";
 import { renderWithRouter } from "@/test/render";
 
 const detectInClusterExtensions = vi.fn<() => Promise<DetectedExtension[]>>();
 const listCustomResources =
   vi.fn<(crdName: string) => Promise<CustomResourceInfo[]>>();
 const resolveIngressClass = vi.fn();
+const getPrometheusConnection = vi.fn();
+const probePrometheus = vi.fn();
+const savePrometheusConnection = vi.fn();
+const forgetPrometheusConnection = vi.fn();
 
 vi.mock("@/lib/commands", () => ({
   commands: {
@@ -16,6 +27,13 @@ vi.mock("@/lib/commands", () => ({
     listCustomResources: (crdName: string) => listCustomResources(crdName),
     resolveIngressClass: () => resolveIngressClass(),
     getCertificateIssuance: vi.fn(),
+    getPrometheusConnection: () => getPrometheusConnection(),
+    savePrometheusConnection: (...args: unknown[]) =>
+      savePrometheusConnection(...args),
+    forgetPrometheusConnection: () => forgetPrometheusConnection(),
+    getLokiConnection: async () => null,
+    probePrometheus: () => probePrometheus(),
+    forgetDiscovery: async () => undefined,
   },
 }));
 
@@ -85,6 +103,10 @@ beforeEach(() => {
     available: [],
   });
   listCustomResources.mockResolvedValue([]);
+  getPrometheusConnection.mockResolvedValue(null);
+  probePrometheus
+    .mockReset()
+    .mockResolvedValue({ ok: true, at: 5, version: null, latencyMs: 1 });
 });
 
 const { useClusterStore } = await import("@/stores/clusterStore");
@@ -399,5 +421,161 @@ describe("facts", () => {
 
     expect(await screen.findByText("cert-manager")).toBeVisible();
     expect(listCustomResources).not.toHaveBeenCalled();
+  });
+});
+
+describe("a detection scan that failed", () => {
+  /**
+   * A scan error drew a bare sentence with no way to try again, and the same
+   * failure after a good scan replaced the whole list. Fails if the failure
+   * is drawn without the retry, or as the empty list's "nothing installed".
+   */
+  it("says it could not look and offers the read again, never an empty list", async () => {
+    detectInClusterExtensions.mockRejectedValue(new Error("connection reset"));
+
+    await wrap(<IntegrationsCatalog />);
+
+    expect(
+      await screen.findByText("Could not read this cluster’s CRDs")
+    ).toBeVisible();
+    expect(
+      screen.getByRole("button", { name: "Try the read again" })
+    ).toBeVisible();
+    expect(screen.queryByText("detected")).toBeNull();
+  });
+});
+
+describe("the saved connection in the catalog", () => {
+  const saved = {
+    url: "https://metrics.example.com",
+    authType: "none",
+    insecureTls: false,
+    hasToken: false,
+  };
+  const row = () =>
+    within(
+      screen.getByText("Prometheus").closest<HTMLElement>("div[class*=grid]")!
+    );
+
+  /** A rejected read used to offer to configure an address over the one on disk. */
+  it("offers a retry instead of Connect until a read establishes there is no address", async () => {
+    detectInClusterExtensions.mockResolvedValue([]);
+    getPrometheusConnection.mockRejectedValue(
+      new Error("settings unavailable")
+    );
+    await wrap(<IntegrationsCatalog />);
+    expect(await row().findByText(/settings unavailable/)).toBeVisible();
+    expect(row().queryByText("not configured")).toBeNull();
+    expect(row().queryByRole("button", { name: /Connect|Edit/ })).toBeNull();
+    getPrometheusConnection.mockResolvedValue(null);
+    fireEvent.click(row().getByRole("button", { name: "Try the read again" }));
+    const connect = await row().findByRole("button", { name: "Connect" });
+    expect(connect).toBeEnabled();
+    fireEvent.click(connect);
+    const form = within(await screen.findByRole("dialog"));
+    fireEvent.change(form.getByLabelText("Address"), {
+      target: { value: saved.url },
+    });
+    fireEvent.click(form.getByRole("button", { name: "Save" }));
+    await waitFor(() =>
+      expect(savePrometheusConnection).toHaveBeenCalledWith(
+        "test",
+        saved.url,
+        "none",
+        "",
+        false
+      )
+    );
+  });
+
+  /** A cached address is history after a failed read, including in an already open form. */
+  it("protects Save and Disconnect until a fresh address replaces the failed read", async () => {
+    detectInClusterExtensions.mockResolvedValue([]);
+    getPrometheusConnection.mockResolvedValue(saved);
+    const { client } = await wrap(<IntegrationsCatalog />);
+    await waitFor(() =>
+      expect(row().getByRole("button", { name: "Edit" })).toBeEnabled()
+    );
+    fireEvent.click(row().getByRole("button", { name: "Edit" }));
+    const form = within(await screen.findByRole("dialog"));
+    expect(form.getByDisplayValue(saved.url)).toBeVisible();
+    getPrometheusConnection.mockRejectedValue(new Error("read interrupted"));
+    await act(() =>
+      client.refetchQueries({
+        queryKey: queryKeys.integrationConnection("prometheus", "test"),
+      })
+    );
+    expect(await form.findByText(/read interrupted/)).toBeVisible();
+    for (const name of ["Save", "Disconnect"]) {
+      const button = form.getByRole("button", { name });
+      expect(button).toBeDisabled();
+      fireEvent.click(button);
+    }
+    expect(savePrometheusConnection).not.toHaveBeenCalled();
+    expect(forgetPrometheusConnection).not.toHaveBeenCalled();
+    getPrometheusConnection.mockResolvedValue({ ...saved, insecureTls: true });
+    fireEvent.click(form.getByRole("button", { name: "Try the read again" }));
+    await waitFor(() =>
+      expect(form.getByRole("button", { name: "Save" })).toBeEnabled()
+    );
+    expect(form.getByRole("button", { name: "Disconnect" })).toBeEnabled();
+    fireEvent.click(form.getByRole("button", { name: "Save" }));
+    await waitFor(() =>
+      expect(savePrometheusConnection).toHaveBeenCalledWith(
+        "test",
+        saved.url,
+        "none",
+        "",
+        true
+      )
+    );
+  });
+
+  /** Esc closes the first form while its Test still has the old credential. */
+  it("keeps a new token's refusal when Test from the previous dialog finally succeeds", async () => {
+    detectInClusterExtensions.mockResolvedValue([]);
+    getPrometheusConnection.mockResolvedValue({
+      ...saved,
+      authType: "bearer",
+      hasToken: true,
+    });
+    const { rerender } = await wrap(<IntegrationsCatalog />);
+    const edit = async () => {
+      fireEvent.click(await row().findByRole("button", { name: "Edit" }));
+      return within(await screen.findByRole("dialog"));
+    };
+    const first = await edit();
+    let finish!: () => void;
+    probePrometheus.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finish = () =>
+            resolve({ ok: true, at: 1, version: "old", latencyMs: 1 });
+        })
+    );
+    fireEvent.click(first.getByRole("button", { name: "Test" }));
+    await waitFor(() => expect(finish).toBeDefined());
+    fireEvent.keyDown(screen.getByRole("dialog"), {
+      key: "Escape",
+      code: "Escape",
+    });
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    const second = await edit();
+    fireEvent.change(second.getByLabelText("Token"), {
+      target: { value: "new-test-value" },
+    });
+    probePrometheus.mockResolvedValueOnce({
+      ok: false,
+      at: 2,
+      reason: "new credential refused",
+      noAddress: false,
+    });
+    fireEvent.click(second.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(await row().findByText("no answer")).toBeVisible();
+    await act(async () => finish());
+    await rerender(<IntegrationsCatalog key="checked" />);
+    expect(row().getByText("no answer")).toBeVisible();
+    expect(row().queryByText("old")).toBeNull();
   });
 });

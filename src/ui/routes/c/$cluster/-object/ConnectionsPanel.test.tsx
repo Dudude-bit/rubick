@@ -283,6 +283,174 @@ describe("ConnectionsPanel", () => {
     expect(mark).toHaveClass("text-err");
   });
 
+  /** The ConfigMap end of a connection said "0 keys", counting neither its users' keys nor repeated reads correctly. */
+  it("counts distinct keys at both ends and keeps required omissions visible", async () => {
+    const configMap = { ...subject, kind: "ConfigMap", name: "params" };
+    const usages = Array.from({ length: 8 }, (_, n) => ({
+      how: "env" as const,
+      container: "api",
+      name: `VAR_${n}`,
+      key: `setting.${n % 7}`,
+      keyPresent: n % 7 !== 0,
+      optional: n === 0,
+    }));
+    const edge = {
+      from: subject,
+      to: configMap,
+      relation: { verb: "uses" as const, usages },
+    };
+    for (const end of [configMap, subject]) {
+      const { unmount } = await wrap(
+        <ConnectionsPanel
+          query={query({
+            data: { ...answered({ edges: [edge] }), subject: end },
+          })}
+        />
+      );
+      expect(screen.getByText("7 keys referenced, 1 absent")).toBeVisible();
+      const line = screen.getByText("key setting.0 is not in this ConfigMap");
+      expect(line).toBeVisible();
+      expect(line).toHaveClass("text-err");
+      unmount();
+    }
+  });
+
+  /** A row of mounts folded into "0 keys referenced" and hid the paths. */
+  it("leaves mount paths visible even beside a folded list of keys", async () => {
+    const mounts = Array.from({ length: 7 }, (_, n) => ({
+      how: "mount" as const,
+      container: "app",
+      path: `/etc/cfg/${n}`,
+      readOnly: false,
+      subPath: null,
+      volume: "config",
+      projected: false,
+      optional: false,
+    }));
+    const keys = Array.from({ length: 7 }, (_, n) => ({
+      how: "env" as const,
+      container: "app",
+      name: `VAR_${n}`,
+      key: `setting.${n}`,
+      keyPresent: true,
+      optional: false,
+    }));
+    for (const extra of [[], keys]) {
+      const { unmount } = await wrap(
+        <ConnectionsPanel
+          query={query({
+            data: answered({
+              edges: [
+                {
+                  from: subject,
+                  to: { ...subject, kind: "ConfigMap", name: "params" },
+                  relation: { verb: "uses", usages: [...mounts, ...extra] },
+                },
+              ],
+            }),
+          })}
+        />
+      );
+      expect(screen.getByText(/mounted at \/etc\/cfg\/6/)).toBeVisible();
+      if (extra.length)
+        expect(screen.getByText("7 keys referenced")).toBeVisible();
+      else expect(screen.queryByText(/keys referenced/)).toBeNull();
+      unmount();
+    }
+  });
+
+  /**
+   * argocd-cmd-params-cm drew thirty env lines by default, every key present.
+   * Fails if a reference to many keys stops folding into one line that counts
+   * the keys and the absent ones, or if a small one folds.
+   */
+  it("folds a reference to many keys into one counted line", async () => {
+    const configMap: ObjectRef = {
+      kind: "ConfigMap",
+      name: "cmd-params",
+      namespace: "k8s-gui-test",
+      existence: "present",
+      facts: null,
+    };
+    const env = (n: number) => ({
+      how: "env" as const,
+      container: "server",
+      name: `KEY_${n}`,
+      key: `key.${n}`,
+      optional: false,
+      keyPresent: n !== 3,
+    });
+    const edge = (count: number) => ({
+      from: subject,
+      to: configMap,
+      relation: {
+        verb: "uses" as const,
+        usages: Array.from({ length: count }, (_, n) => env(n)),
+      },
+    });
+    const { unmount } = await wrap(
+      <ConnectionsPanel
+        query={query({ data: answered({ edges: [edge(30)] }) })}
+      />
+    );
+    const summary = screen.getByText("30 keys referenced, 1 absent");
+    expect(summary.closest("details")).not.toHaveAttribute("open");
+    expect(screen.getByText("key key.3 is not in this ConfigMap")).toHaveClass(
+      "text-err"
+    );
+    unmount();
+
+    await wrap(
+      <ConnectionsPanel
+        query={query({ data: answered({ edges: [edge(3)] }) })}
+      />
+    );
+    expect(screen.queryByText(/keys referenced/)).toBeNull();
+  });
+
+  /**
+   * argocd-redis listed four keys and the three optional ones it lacked row
+   * by row, where a ConfigMap of the same size folds. Fails if the lines a
+   * row would draw, and not only the keys it reads, decide whether it folds.
+   */
+  it("folds a Secret's few keys and its absent optional ones the way a ConfigMap folds", async () => {
+    const secret: ObjectRef = {
+      kind: "Secret",
+      name: "redis",
+      namespace: "k8s-gui-test",
+      existence: "present",
+      facts: null,
+    };
+    const env = (n: number) => ({
+      how: "env" as const,
+      container: "server",
+      name: `KEY_${n}`,
+      key: `key.${n}`,
+      optional: n > 0,
+      keyPresent: n === 0,
+    });
+    await wrap(
+      <ConnectionsPanel
+        query={query({
+          data: answered({
+            edges: [
+              {
+                from: subject,
+                to: secret,
+                relation: {
+                  verb: "uses" as const,
+                  usages: [0, 1, 2, 3].map(env),
+                },
+              },
+            ],
+          }),
+        })}
+      />
+    );
+    const summary = screen.getByText("4 keys referenced, 3 absent");
+    expect(summary.closest("details")).not.toHaveAttribute("open");
+  });
+
   /**
    * An owner reference names a group. Read by the kind alone, a pod made by
    * a namesake of a built-in controller linked to the built-in's page.

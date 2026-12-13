@@ -69,10 +69,10 @@ function Line({
       className="grid grid-cols-[92px_minmax(0,1fr)] items-baseline gap-3 px-1.5 py-0.5"
       data-testid={testId}
     >
-      <span className="text-[11px] text-fg-mut">{t("nav", "cost")}</span>
+      <span className="text-caption text-fg-mut">{t("nav", "cost")}</span>
       <span
         className={cn(
-          "text-[11px]",
+          "text-caption",
           tone === "warn" ? "text-warn" : "text-fg-mut"
         )}
       >
@@ -169,10 +169,10 @@ export function WorkloadCostLine({
           className="grid grid-cols-[92px_minmax(0,1fr)] items-baseline gap-3 px-1.5 py-0.5"
           data-testid="workload-efficiency"
         >
-          <span className="text-[11px] text-fg-mut">
+          <span className="text-caption text-fg-mut">
             {t("cost", "efficiency")}
           </span>
-          <span className="text-[11px] text-fg-mut">
+          <span className="text-caption text-fg-mut">
             {(() => {
               const line = (["cpu", "memory"] as const).map((resource, i) => (
                 <span

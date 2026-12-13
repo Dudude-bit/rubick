@@ -27,11 +27,14 @@ vi.mock("@/lib/commands", () => ({
       reason: null,
     })),
     getLokiConnection: vi.fn(async () => null),
+    probeLoki: vi.fn(),
     savePrometheusConnection: vi.fn(async () => undefined),
+    forgetPrometheusConnection: vi.fn(async () => undefined),
   },
 }));
 
 import { commands } from "@/lib/commands";
+import { queryKeys } from "@/lib/query-keys";
 import { useClusterStore } from "@/stores/clusterStore";
 import {
   useCapabilityState,
@@ -70,6 +73,110 @@ describe("the configured vendors' probe", () => {
 
   afterEach(() => {
     useClusterStore.setState({ isConnected: false, currentContext: null });
+  });
+
+  /** A callback retained while the dialog was open cannot overwrite settings once a refresh failed. */
+  it("checks the saved address at write time, including for held callbacks", async () => {
+    const editor = renderHook(() => useConnectionEditor("prometheus"), {
+      wrapper,
+    });
+    await waitFor(() => expect(editor.result.current.saved).not.toBeNull());
+    const previous = editor.result.current;
+    vi.mocked(commands.savePrometheusConnection).mockClear();
+    vi.mocked(commands.forgetPrometheusConnection).mockClear();
+    vi.mocked(commands.getPrometheusConnection).mockRejectedValueOnce(
+      new Error("config refused")
+    );
+    await act(() =>
+      client.refetchQueries({
+        queryKey: queryKeys.integrationConnection("prometheus", "prod-eu"),
+      })
+    );
+    await waitFor(() =>
+      expect(editor.result.current.readError?.message).toBe("config refused")
+    );
+    const draft = {
+      url: "https://edited.example.com",
+      authType: "none" as const,
+      token: "",
+      insecureTls: false,
+    };
+    await act(async () => {
+      await expect(previous.save(draft)).rejects.toThrow();
+      await expect(previous.forget()).rejects.toThrow();
+    });
+    expect(commands.savePrometheusConnection).not.toHaveBeenCalled();
+    expect(commands.forgetPrometheusConnection).not.toHaveBeenCalled();
+    vi.mocked(commands.getPrometheusConnection).mockResolvedValueOnce(null);
+    await act(async () => {
+      await editor.result.current.reread();
+    });
+    await waitFor(() => expect(editor.result.current.saved).toBeNull());
+    await act(async () => {
+      await expect(previous.save(draft)).rejects.toThrow();
+    });
+    expect(commands.savePrometheusConnection).not.toHaveBeenCalled();
+  });
+
+  /** Save may be clicked before React has rendered a pending refresh from another reader. */
+  it("blocks old Save and Disconnect callbacks as soon as a reread starts", async () => {
+    const editor = renderHook(() => useConnectionEditor("prometheus"), {
+      wrapper,
+    });
+    await waitFor(() => expect(editor.result.current.saved).not.toBeNull());
+    const previous = editor.result.current;
+    vi.mocked(commands.savePrometheusConnection).mockClear();
+    vi.mocked(commands.forgetPrometheusConnection).mockClear();
+    let answer!: () => void;
+    vi.mocked(commands.getPrometheusConnection).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          answer = () => resolve(null);
+        })
+    );
+    let refresh: unknown;
+    act(() => {
+      refresh = previous.reread();
+    });
+    await waitFor(() => expect(editor.result.current.canWrite).toBe(false));
+    await act(async () => {
+      await expect(
+        previous.save({
+          url: "https://other.example.com",
+          authType: "none",
+          token: "",
+          insecureTls: false,
+        })
+      ).rejects.toThrow();
+      await expect(previous.forget()).rejects.toThrow();
+      answer();
+      await refresh;
+    });
+    expect(commands.savePrometheusConnection).not.toHaveBeenCalled();
+    expect(commands.forgetPrometheusConnection).not.toHaveBeenCalled();
+    await waitFor(() => expect(editor.result.current.canWrite).toBe(true));
+  });
+
+  /** A broken settings read must not masquerade as a missing supplier or a probe of the last address. */
+  it("retries the saved address before probing after a failed read", async () => {
+    vi.mocked(commands.getPrometheusConnection).mockRejectedValueOnce(
+      new Error("cannot read address")
+    );
+    const supplier = renderHook(() => useCapabilityState("usage.history"), {
+      wrapper,
+    });
+    await waitFor(() =>
+      expect(supplier.result.current).toMatchObject({
+        state: "unreachable",
+        reason: "cannot read address",
+      })
+    );
+    expect(commands.probePrometheus).not.toHaveBeenCalled();
+    const unread = supplier.result.current;
+    if (unread.state !== "unreachable") throw new Error("unreachable");
+    act(() => unread.askAgain());
+    await waitFor(() => expect(supplier.result.current.state).toBe("ready"));
+    expect(commands.probePrometheus).toHaveBeenCalledTimes(1);
   });
 
   /**
@@ -189,6 +296,7 @@ describe("saving a connection while the window moves", () => {
     const editor = renderHook(() => useConnectionEditor("prometheus"), {
       wrapper,
     });
+    await waitFor(() => expect(editor.result.current.saved).not.toBeNull());
     vi.mocked(commands.savePrometheusConnection).mockClear();
 
     await act(async () => {
@@ -395,5 +503,404 @@ describe("a basic-auth address where it is drawn", () => {
       expect(facts[0]).toEqual({ text: "prom.example.com" });
       expect(JSON.stringify(facts)).not.toContain("S3cret");
     }
+  });
+});
+
+describe("probes belong to one saved connection", () => {
+  const original = {
+    url: "https://metrics.example.com",
+    authType: "none" as const,
+    insecureTls: false,
+    hasToken: false,
+  };
+  const healthy = {
+    ok: true,
+    noAddress: false,
+    version: "A",
+    at: 1,
+    latencyMs: 4,
+  };
+  const failed = {
+    ok: false,
+    noAddress: false,
+    reason: "new endpoint refused",
+    at: 2,
+    latencyMs: 0,
+  };
+  const read = vi.mocked(commands.getPrometheusConnection);
+  const probe = vi.mocked(commands.probePrometheus);
+
+  let client: QueryClient;
+  const wrapper = ({ children }: { children: ReactNode }) => (
+    <QueryClientProvider client={client}>{children}</QueryClientProvider>
+  );
+  beforeEach(() => {
+    client = new QueryClient({
+      defaultOptions: { queries: { retry: false, gcTime: Infinity } },
+    });
+    useClusterStore.setState({ currentContext: "test", isConnected: true });
+    read.mockReset().mockResolvedValue(original);
+    probe.mockReset().mockResolvedValue(healthy);
+    vi.mocked(commands.getLokiConnection).mockReset().mockResolvedValue(null);
+  });
+  afterEach(() =>
+    useClusterStore.setState({ currentContext: null, isConnected: false })
+  );
+
+  function open() {
+    const { result } = renderHook(
+      () => {
+        const catalog = useIntegrations({ facts: false });
+        const row = catalog.statuses.find(
+          (entry) => entry.vendor.id === "prometheus"
+        )!;
+        const power = useCapabilityState("usage.history");
+        const editor = useConnectionEditor("prometheus");
+        return { row, power, editor };
+      },
+      { wrapper }
+    );
+    return { result, client };
+  }
+
+  /** An outstanding automatic probe of Loki A may finish after B is already in use. */
+  it("ignores a late automatic probe of the old Loki server", async () => {
+    read.mockResolvedValue(null);
+    const lokiRead = vi.mocked(commands.getLokiConnection);
+    const lokiProbe = vi.mocked(commands.probeLoki);
+    lokiRead.mockResolvedValue(original);
+    let finish!: () => void;
+    lokiProbe
+      .mockReset()
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            finish = () => resolve({ ...healthy, labels: [] });
+          })
+      )
+      .mockResolvedValue({ ...failed, labels: [] });
+    const { result } = renderHook(
+      () => {
+        const power = useCapabilityState("logs.history");
+        const editor = useConnectionEditor("loki");
+        return { power, editor };
+      },
+      { wrapper }
+    );
+    await waitFor(() => expect(finish).toBeDefined());
+    lokiRead.mockResolvedValue({
+      ...original,
+      url: "https://loki.example.com",
+    });
+    await act(async () => {
+      await result.current.editor.reread();
+    });
+    await waitFor(() => expect(result.current.power.state).toBe("unreachable"));
+    await act(async () => finish());
+    const another = renderHook(() => useCapabilityState("logs.history"), {
+      wrapper,
+    });
+    expect(another.result.current.state).toBe("unreachable");
+    expect(result.current.power.state).toBe("unreachable");
+    expect(lokiProbe).toHaveBeenCalledTimes(2);
+  });
+
+  /** The previous version and the old capability were reused for the new settings for five minutes. */
+  it.each([
+    ["address", { ...original, url: "https://replacement.example.com" }],
+    ["TLS", { ...original, insecureTls: true }],
+    ["auth", { ...original, authType: "bearer" as const, hasToken: true }],
+  ] as const)(
+    "asks again for a changed %s after settings recovery",
+    async (_, fresh) => {
+      const { result, client } = open();
+      await waitFor(() =>
+        expect(result.current.row.connection?.state).toBe("connected")
+      );
+      expect(result.current.row.version).toBe("A");
+      read.mockRejectedValueOnce(new Error("settings unavailable"));
+      await act(async () => {
+        await result.current.editor.reread();
+      });
+      await waitFor(() =>
+        expect(result.current.row.connection?.state).toBe("unread")
+      );
+      const unread = result.current.row.connection;
+      if (unread?.state !== "unread") throw new Error("unread");
+      read.mockResolvedValue(fresh);
+      let answer!: () => void;
+      probe.mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            answer = () => resolve(failed);
+          })
+      );
+      await act(async () => {
+        await unread.retry();
+      });
+      await waitFor(() => expect(probe).toHaveBeenCalledTimes(2));
+      expect(result.current.row.connection?.state).toBe("reading");
+      expect(result.current.row.version).toBeNull();
+      expect(result.current.power.state).toBe("reading");
+      expect(
+        JSON.stringify(
+          client
+            .getQueryCache()
+            .getAll()
+            .map((q) => q.queryKey)
+        )
+      ).not.toContain("example.com");
+      await act(async () => answer());
+      await waitFor(() =>
+        expect(result.current.row.connection?.state).toBe("unreachable")
+      );
+      expect(result.current.power).toMatchObject({
+        state: "unreachable",
+        reason: failed.reason,
+      });
+      expect(probe).toHaveBeenCalledTimes(2);
+    }
+  );
+
+  /** Retrying a read without changing the configuration must not restart a fresh probe for each reader. */
+  it("reuses the fresh probe when the same settings are recovered", async () => {
+    const { result } = open();
+    await waitFor(() => expect(result.current.power.state).toBe("ready"));
+    read.mockRejectedValueOnce(new Error("settings unavailable"));
+    await act(async () => {
+      await result.current.editor.reread();
+    });
+    await waitFor(() =>
+      expect(result.current.row.connection?.state).toBe("unread")
+    );
+    read.mockResolvedValue({ ...original });
+    await act(async () => {
+      await result.current.editor.reread();
+    });
+    await waitFor(() =>
+      expect(result.current.row.connection?.state).toBe("connected")
+    );
+    expect(result.current.power.state).toBe("ready");
+    expect(probe).toHaveBeenCalledTimes(1);
+  });
+
+  /** A slow manual Test for A must not overwrite the automatic answer for B. */
+  it("keeps late Test results on the address that was tested", async () => {
+    const { result } = open();
+    await waitFor(() => expect(result.current.power.state).toBe("ready"));
+    let finish!: () => void;
+    probe.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finish = () => resolve(healthy);
+        })
+    );
+    const previous = result.current.editor.test({ ...original, token: "" });
+    probe.mockResolvedValueOnce(failed);
+    read.mockResolvedValue({
+      ...original,
+      url: "https://replacement.example.com",
+    });
+    await act(async () => {
+      await result.current.editor.reread();
+    });
+    await waitFor(() =>
+      expect(result.current.row.connection?.state).toBe("unreachable")
+    );
+    await act(async () => {
+      finish();
+      await previous;
+    });
+    const another = renderHook(() => useCapabilityState("usage.history"), {
+      wrapper,
+    });
+    expect(another.result.current.state).toBe("unreachable");
+    expect(result.current.power.state).toBe("unreachable");
+    expect(result.current.row.connection?.state).toBe("unreachable");
+  });
+
+  /** Saving a new endpoint must not probe it once for the old key and again for the new key. */
+  it("checks a saved replacement exactly once and retains the next Test for the same settings", async () => {
+    const { result } = open();
+    await waitFor(() => expect(result.current.power.state).toBe("ready"));
+    const next = { ...original, url: "https://replacement.example.com" };
+    read.mockResolvedValue(next);
+    probe.mockResolvedValueOnce(failed);
+    await act(async () => {
+      await result.current.editor.save({ ...next, token: "" });
+    });
+    await waitFor(() => expect(result.current.power.state).toBe("unreachable"));
+    expect(probe).toHaveBeenCalledTimes(2);
+    await act(async () => {
+      await result.current.editor.test({ ...next, token: "" });
+    });
+    await waitFor(() => expect(result.current.power.state).toBe("ready"));
+    expect(probe).toHaveBeenCalledTimes(3);
+  });
+
+  /** A new draft token does not describe the address on disk until Save succeeds. */
+  it("does not publish a draft token's Test and rechecks a saved token change", async () => {
+    const bearer = { ...original, authType: "bearer" as const, hasToken: true };
+    read.mockResolvedValue(bearer);
+    const { result } = open();
+    await waitFor(() => expect(result.current.power.state).toBe("ready"));
+    probe.mockResolvedValue(failed);
+    const draft = { ...bearer, token: "test-only" };
+    await act(async () => {
+      await result.current.editor.test(draft);
+    });
+    const another = renderHook(() => useCapabilityState("usage.history"), {
+      wrapper,
+    });
+    expect(another.result.current.state).toBe("ready");
+    expect(result.current.power.state).toBe("ready");
+    await act(async () => {
+      await result.current.editor.save(draft);
+    });
+    await waitFor(() => expect(result.current.power.state).toBe("unreachable"));
+    expect(probe).toHaveBeenCalledTimes(3);
+  });
+
+  const draft = { ...original, token: "" };
+
+  /** An older test only belongs in its own closed dialog, whichever promise resolves first. */
+  it.each([true, false])(
+    "allows only the latest manual test to publish (older finishes first: %s)",
+    async (olderFirst) => {
+      const { result } = open();
+      await waitFor(() => expect(result.current.power.state).toBe("ready"));
+      let finishFirst!: () => void;
+      let finishSecond!: () => void;
+      probe
+        .mockImplementationOnce(
+          () =>
+            new Promise((resolve) => {
+              finishFirst = () => resolve(olderFirst ? failed : healthy);
+            })
+        )
+        .mockImplementationOnce(
+          () =>
+            new Promise((resolve) => {
+              finishSecond = () => resolve(olderFirst ? healthy : failed);
+            })
+        );
+      const first = result.current.editor.test(draft);
+      const reopened = renderHook(() => useConnectionEditor("prometheus"), {
+        wrapper,
+      });
+      const second = reopened.result.current.test(draft);
+      const finish = async (older: boolean) =>
+        act(async () => {
+          if (older) {
+            finishFirst();
+            await first;
+          } else {
+            finishSecond();
+            await second;
+          }
+        });
+      const latest = () =>
+        renderHook(() => useCapabilityState("usage.history"), { wrapper })
+          .result.current.state;
+      await finish(olderFirst);
+      expect(latest()).toBe(olderFirst ? "ready" : "unreachable");
+      await finish(!olderFirst);
+      expect(latest()).toBe(olderFirst ? "ready" : "unreachable");
+    }
+  );
+
+  /** Manual results are obsolete after a successful save or when a newer background probe started. */
+  it.each(["save", "refetch"])(
+    "discards the manual answer that predates a %s",
+    async (next) => {
+      const { result } = open();
+      await waitFor(() => expect(result.current.power.state).toBe("ready"));
+      let finish!: () => void;
+      probe.mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            finish = () => resolve(failed);
+          })
+      );
+      const pending = result.current.editor.test(draft);
+      await act(async () => {
+        if (next === "save") await result.current.editor.save(draft);
+        else
+          await client.refetchQueries({
+            queryKey: queryKeys.integrationProbe("prometheus", "test"),
+          });
+        finish();
+        await pending;
+      });
+      const again = renderHook(() => useCapabilityState("usage.history"), {
+        wrapper,
+      });
+      expect(again.result.current.state).toBe("ready");
+    }
+  );
+
+  /** A background probe can still be in flight when Test answers. */
+  it("keeps a late automatic answer from undoing a newer manual check", async () => {
+    const { result } = open();
+    await waitFor(() => expect(result.current.power.state).toBe("ready"));
+    let finish!: () => void;
+    probe
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            finish = () => resolve(healthy);
+          })
+      )
+      .mockResolvedValueOnce(failed);
+    const automatic = client.refetchQueries({
+      queryKey: queryKeys.integrationProbe("prometheus", "test"),
+    });
+    await waitFor(() => expect(finish).toBeDefined());
+    await act(async () => {
+      await result.current.editor.test(draft);
+    });
+    await waitFor(() => expect(result.current.power.state).toBe("unreachable"));
+    await act(async () => {
+      finish();
+      await automatic;
+    });
+    const next = renderHook(() => useCapabilityState("usage.history"), {
+      wrapper,
+    });
+    expect(next.result.current.state).toBe("unreachable");
+  });
+
+  /** Invalidating a still-empty query may otherwise join a request using the previous token. */
+  it("starts a fresh probe on token replacement even before the first probe answers", async () => {
+    const bearer = { ...original, authType: "bearer" as const, hasToken: true };
+    read.mockResolvedValue(bearer);
+    let finish!: () => void;
+    probe
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            finish = () => resolve(healthy);
+          })
+      )
+      .mockResolvedValueOnce(failed);
+    const { result } = open();
+    await waitFor(() => expect(finish).toBeDefined());
+    await waitFor(() => expect(result.current.editor.canWrite).toBe(true));
+    const saving = result.current.editor.save({
+      ...bearer,
+      token: "new-test-value",
+    });
+    try {
+      await waitFor(() => expect(probe).toHaveBeenCalledTimes(2));
+      await waitFor(() =>
+        expect(result.current.power.state).toBe("unreachable")
+      );
+    } finally {
+      await act(async () => {
+        finish();
+        await saving;
+      });
+    }
+    expect(result.current.power.state).toBe("unreachable");
   });
 });

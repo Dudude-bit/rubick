@@ -7,13 +7,22 @@
 import { AskAgain } from "../-supplier/AskAgain";
 import * as React from "react";
 import { Link } from "@tanstack/react-router";
-import { useQuery } from "@tanstack/react-query";
+import { keepPreviousData, useQuery } from "@tanstack/react-query";
 
 import { Section, SectionHeader } from "@/components/ui/section";
+import { SegmentedControl } from "@/components/ui/states";
+import { Spinner } from "@/components/ui/spinner";
+import { Unknown } from "@/components/ui/unknown";
 import { UsageRow } from "@/components/object/detail-blocks";
 import type { TrafficChartProps } from "./traffic-chart";
 import { BAND_H } from "./band-frame";
-import { NO_LIMIT_NOTE, UsageChart, WATCHING_NOTE } from "./usage-chart";
+import {
+  NO_LIMIT_NOTE,
+  UsageChart,
+  UsageNote,
+  UsageRowsSkeleton,
+  WATCHING_NOTE,
+} from "./usage-chart";
 import { useUsageHistory } from "./useUsageHistory";
 import { useCapabilityState, USAGE_RANGES } from "@/integrations";
 import type { CapabilityState } from "@/integrations";
@@ -25,6 +34,7 @@ import type {
   VolumeFullness,
 } from "@/integrations";
 import { errorToShow } from "@/lib/error-utils";
+import { formatWhen } from "@/lib/utils";
 import { pageLink } from "@/lib/links";
 import { formatQuantity } from "@/lib/metric-format";
 import {
@@ -38,7 +48,7 @@ import type { MetricsStatus, ResourceConnections } from "@/generated/types";
 import { useT } from "@/i18n/useT";
 import { parts } from "@/i18n/parts";
 import { sayWords, type Saying } from "@/i18n/say";
-import type { EmptyKey } from "./usage-chart";
+import type { EmptyKey, NoLimitNote } from "./usage-chart";
 import { declaredQuantity } from "@/lib/metric-format";
 
 export interface UsageBlockProps {
@@ -60,12 +70,19 @@ export interface UsageBlockProps {
   memoryRequest?: number | null;
   /** What the ceiling is called here: a pod has limits, a node a capacity. */
   limitNoun?: "limitWord" | "capacityWord";
-  /** The sentence shown when there is no ceiling at all. */
-  noLimitNote?: EmptyKey;
+  /** The sentence shown when there is no ceiling at all; each band says its own measure's when only one lacks one. */
+  noLimitNote?: NoLimitNote;
   restarts?: number | null;
   /** `dataUpdatedAt` of the metrics query. */
   sampledAt: number | null | undefined;
   status: MetricsStatus | null;
+  /**
+   * How the metrics read itself is going. With no answer yet the bands are a
+   * skeleton, and with a failure and no answer they are `Unknown`: neither is
+   * "not reporting", which is what an object metrics-server was asked about
+   * and had nothing for looks like.
+   */
+  reading?: { pending: boolean; error: unknown; retry: () => unknown };
   /** Drives the storage summary; already fetched by every page with a
    *  Connections tab, so this costs nothing. */
   connections?: ResourceConnections | null;
@@ -113,6 +130,23 @@ const DECLARED = {
   },
 } as const;
 
+/**
+ * The sentence one band says alone, while the other measure has a ceiling:
+ * about its own measure, as the line above it is. "No limits declared" under
+ * CPU was untrue beside a Memory band drawing its limit.
+ */
+const ONE_MEASURE_NOTE: Record<
+  NoLimitNote,
+  Record<"cpu" | "memory", EmptyKey>
+> = {
+  noLimitSet: { cpu: "noCpuLimitSet", memory: "noMemoryLimitSet" },
+  noLimitsDeclared: {
+    cpu: "noCpuLimitDeclared",
+    memory: "noMemoryLimitDeclared",
+  },
+  limitsNotKnown: { cpu: "limitsNotKnown", memory: "limitsNotKnown" },
+};
+
 export function UsageBlock({
   title,
   kind,
@@ -129,6 +163,7 @@ export function UsageBlock({
   restarts,
   sampledAt,
   status,
+  reading,
   connections,
   children,
   history,
@@ -138,6 +173,10 @@ export function UsageBlock({
   const t = useT();
   const absence = absenceOf(status);
   const available = absence === null;
+  const unanswered = status === null && live && cpu == null && memory == null;
+  const metricsFailed = unanswered && Boolean(reading?.error);
+  const metricsPending =
+    unanswered && !metricsFailed && reading?.pending === true;
   /** Nothing declares a ceiling for either measure. */
   const neither =
     (cpuLimit === null || cpuLimit <= 0) &&
@@ -178,7 +217,7 @@ export function UsageBlock({
       ? t("empty", noLimitNote)
       : null
     : available && samples.length > 0 && samples.length < 2
-      ? t("empty", WATCHING_NOTE)
+      ? t("empty", WATCHING_NOTE, { time: formatWhen(samples[0].t, "clock") })
       : available && samples.length >= 2 && neither
         ? t("empty", noLimitNote)
         : null;
@@ -189,38 +228,42 @@ export function UsageBlock({
   // With no metrics-server there is no live line to draw, but a window
   // Prometheus kept is a chart on its own: the block used to refuse to
   // draw anything at all, and the history it could have shown went unseen.
-  const drawable = available || past.window !== null;
+  const drawable = !live || available || past.window !== null;
   const liveLine = live && available;
   const declared = past.window?.declared;
   // Absent flag means answered: a supplier that never had the question
   // cannot be the one that failed to answer it.
   const declaredKnown = past.window?.declaredKnown !== false;
 
-  const caption = !available
-    ? // The block cannot promise a comparison the workload does not
-      // declare — that pairing is what made an empty track read as 0%.
-      t("readings", DECLARED[limitNoun][neither ? "none" : "against"])
-    : past.window !== null
-      ? [
-          scope,
-          t("count", "fromEndpoint", { endpoint: past.endpoint }),
-          sayWords(past.window.resolution, t),
-        ]
-          .filter(Boolean)
-          .join(" · ")
-      : [
-          scope,
-          // Nothing is running, so no window is being watched and there is
-          // no honest span to print: the caption is just the scope, and the
-          // range picker beside it is the whole offer.
-          !live
-            ? null
-            : watched === null
-              ? t("count", "watchingFromNow")
-              : t("count", "watchedSincePageOpen", { span: watched }),
-        ]
-          .filter(Boolean)
-          .join(" · ");
+  const caption =
+    live && !available
+      ? // The block cannot promise a comparison the workload does not
+        // declare — that pairing is what made an empty track read as 0%.
+        t("readings", DECLARED[limitNoun][neither ? "none" : "against"])
+      : past.window !== null
+        ? [
+            scope,
+            t("count", "fromEndpoint", { endpoint: past.endpoint }),
+            sayWords(past.window.resolution, t),
+          ]
+            .filter(Boolean)
+            .join(" · ")
+        : [
+            scope,
+            // Nothing is running, so no window is being watched and there is
+            // no honest span to print: the caption is just the scope, and the
+            // range picker beside it is the whole offer.
+            !live
+              ? null
+              : watched === null
+                ? t("count", "watchingFromNow")
+                : t("count", "watchedSincePageOpen", {
+                    span: watched,
+                    time: formatWhen(samples[0].t, "clock"),
+                  }),
+          ]
+            .filter(Boolean)
+            .join(" · ");
 
   const block = (
     <Section>
@@ -240,8 +283,19 @@ export function UsageBlock({
           ) : undefined
         }
       />
-      <div>
-        {drawable ? (
+      <div
+        className={past.switching ? "opacity-60 transition-opacity" : undefined}
+      >
+        {past.window === null && metricsPending ? (
+          <UsageRowsSkeleton />
+        ) : past.window === null && metricsFailed ? (
+          <Unknown
+            className="mx-1.5 my-1"
+            question={t("empty", "usageMetricsNotRead")}
+            error={reading?.error}
+            onRetry={reading?.retry}
+          />
+        ) : drawable ? (
           <>
             <UsageChart
               label="CPU"
@@ -250,10 +304,11 @@ export function UsageBlock({
               limit={cpuLimit}
               request={cpuRequest}
               limitNoun={limitNoun}
-              noLimitNote={neither ? null : noLimitNote}
+              noLimitNote={neither ? null : ONE_MEASURE_NOTE[noLimitNote].cpu}
               current={available ? (cpu ?? null) : null}
               suppressNote={shared !== null}
               live={liveLine}
+              idle={!live}
               ranged={past.window !== null}
               declared={
                 declared === undefined
@@ -270,10 +325,13 @@ export function UsageBlock({
               limit={memoryLimit}
               request={memoryRequest}
               limitNoun={limitNoun}
-              noLimitNote={neither ? null : noLimitNote}
+              noLimitNote={
+                neither ? null : ONE_MEASURE_NOTE[noLimitNote].memory
+              }
               current={available ? (memory ?? null) : null}
               suppressNote={shared !== null}
               live={liveLine}
+              idle={!live}
               ranged={past.window !== null}
               declared={
                 declared === undefined
@@ -286,32 +344,28 @@ export function UsageBlock({
                       }
               }
             />
-            {absence !== null && (
-              <p className="pb-1 pl-[104px] pr-1.5 text-[11px] leading-snug text-fg-fnt">
+            {live && absence !== null && (
+              <UsageNote>
                 {t("empty", "historyWithoutMetricsServer", {
                   vendor: past.vendor,
                   reason: t("cluster", ABSENCE_SHORT[absence]),
                 })}
-              </p>
+              </UsageNote>
             )}
             {/* Only where the supplier actually answered. A refused or
              *  failed probe also lands here as `null`, and saying
              *  "kube-state-metrics is not in this Prometheus" about an
              *  install that is there and answering is the collapse. */}
             {declared === null && declaredKnown && (
-              <p className="pb-1 pl-[104px] pr-1.5 text-[11px] leading-snug text-fg-fnt">
-                {t("empty", "declaredNowOnly")}
-              </p>
+              <UsageNote>{t("empty", "declaredNowOnly")}</UsageNote>
             )}
             {declared === null && !declaredKnown && (
-              <p className="pb-1 pl-[104px] pr-1.5 text-[11px] leading-snug text-fg-fnt">
-                {t("empty", "declaredUnknown")}
-              </p>
+              <UsageNote>{t("empty", "declaredUnknown")}</UsageNote>
             )}
             {past.window?.basis === "pods" && kept && (
-              <p className="pb-1 pl-[104px] pr-1.5 text-[11px] leading-snug text-fg-mut">
+              <UsageNote tone="mut">
                 {t("empty", "nodesFromPods", { vendor: past.vendor })}
-              </p>
+              </UsageNote>
             )}
             {past.traffic && (
               // A window with nothing drawable draws no row, so the space is
@@ -328,26 +382,27 @@ export function UsageBlock({
                 <TrafficChart window={past.traffic} />
               </React.Suspense>
             )}
-            {shared && (
-              <p className="pb-1 pl-[104px] pr-1.5 text-[11px] leading-snug text-fg-fnt">
-                {shared}
-              </p>
-            )}
+            {shared && <UsageNote>{shared}</UsageNote>}
             {!live && idleNote && (
-              <p className="px-1.5 pb-1 pt-1 text-[11px] leading-snug text-fg-fnt">
-                {idleNote}{" "}
-                {kept === null
-                  ? t("empty", "readingWhatVendorKept", {
-                      vendor: past.vendor,
-                    })
-                  : kept
-                    ? t("empty", "noLiveLineVendorKept", {
-                        vendor: past.vendor,
-                      })
-                    : t("empty", "vendorNothingInWindow", {
-                        vendor: past.vendor,
-                      })}
-              </p>
+              <UsageNote>
+                {idleNote}
+                {past.status === "ready" && (
+                  <>
+                    {" "}
+                    {kept === null
+                      ? t("empty", "readingWhatVendorKept", {
+                          vendor: past.vendor,
+                        })
+                      : kept
+                        ? t("empty", "noLiveLineVendorKept", {
+                            vendor: past.vendor,
+                          })
+                        : t("empty", "vendorNothingInWindow", {
+                            vendor: past.vendor,
+                          })}
+                  </>
+                )}
+              </UsageNote>
             )}
           </>
         ) : (
@@ -367,7 +422,18 @@ export function UsageBlock({
          *  Prometheus read that failed there is nothing to draw, and this
          *  note is the only place that failure is spoken. Inside, it was
          *  the silent fallback its own doc comment warns about. */}
-        <HistoryNote state={past} available={available} />
+        <HistoryNote
+          state={past}
+          available={liveLine && samples.length > 0 && past.window === null}
+        />
+        {past.trafficError != null && (
+          <UsageNote tone="warn">
+            {t("empty", "trafficNotRead", {
+              vendor: past.vendor,
+              reason: errorToShow(past.trafficError),
+            })}
+          </UsageNote>
+        )}
         {children}
       </div>
       {storage && <StorageRow summary={storage} />}
@@ -399,8 +465,8 @@ function HistoryNote({
   const t = useT();
   if (state.status === "unreachable") {
     return (
-      <p className="pb-1 pl-[104px] pr-1.5 text-[11px] leading-snug text-warn">
-        {t("empty", "vendorDidNotAnswer", {
+      <UsageNote tone="warn">
+        {t("empty", available ? "vendorDidNotAnswer" : "vendorHistoryNotRead", {
           vendor: state.vendor,
           reason: state.reason,
         })}
@@ -410,12 +476,12 @@ function HistoryNote({
             <AskAgain power={state.unreachable} />
           </>
         )}
-      </p>
+      </UsageNote>
     );
   }
   if (state.status === "absent" && state.offerable) {
     return (
-      <p className="pb-1 pl-[104px] pr-1.5 text-[11px] leading-snug text-fg-fnt">
+      <UsageNote>
         {parts(
           t(
             "empty",
@@ -432,7 +498,7 @@ function HistoryNote({
             ),
           }
         )}
-      </p>
+      </UsageNote>
     );
   }
   return null;
@@ -441,9 +507,8 @@ function HistoryNote({
 /**
  * Live where a supplier is answering, dimmed and inert where none is.
  *
- * `disabled` rather than a styled span, so assistive tech is told what the
- * dimming says; the title names what is missing, because a control that is
- * off for an undiscoverable reason is worse than no control.
+ * The title names what is missing, because a control that is off for an
+ * undiscoverable reason is worse than no control.
  */
 function RangePicker({
   enabled,
@@ -458,41 +523,34 @@ function RangePicker({
 }) {
   const t = useT();
   return (
-    <span className="flex items-center gap-0.5">
+    <span className="flex items-center gap-1">
       {loading && (
-        <span className="mr-1 text-[10px] text-fg-fnt">
-          {t("action", "readingInline")}
-        </span>
+        <Spinner
+          size="xs"
+          aria-label={t("action", "readingInline")}
+          className="flex-none"
+        />
       )}
-      {USAGE_RANGES.map((range) => (
-        <button
-          key={range}
-          type="button"
-          disabled={!enabled}
-          aria-pressed={selected === range}
-          onClick={() => onSelect(selected === range ? null : range)}
-          title={
-            enabled
-              ? t("action", "askForLastRange", { range })
-              : t("action", "rangeNeedsPrometheus")
-          }
-          className={
-            enabled
-              ? selected === range
-                ? "rounded bg-sel px-1.5 py-0.5 text-[11px] text-fg"
-                : "rounded px-1.5 py-0.5 text-[11px] text-fg-mut hover:bg-hover hover:text-fg"
-              : "cursor-default rounded px-1.5 py-0.5 text-[11px] text-fg-mut opacity-40"
-          }
-        >
-          {range}
-        </button>
-      ))}
+      <SegmentedControl
+        label={t("columns", "usage")}
+        value={selected}
+        onChange={onSelect}
+        onClear={() => onSelect(null)}
+        segments={USAGE_RANGES.map((range) => ({
+          value: range,
+          label: range,
+          disabled: !enabled,
+          title: enabled
+            ? t("action", "askForLastRange", { range })
+            : t("action", "rangeNeedsPrometheus"),
+        }))}
+      />
     </span>
   );
 }
 
 interface RangedHistory {
-  /** Which of the three states the supplier is in. */
+  /** Which state the supplier is in. */
   status: "absent" | "reading" | "unreachable" | "ready";
   /** The supplier's probe, where it is what did not answer. */
   unreachable: Extract<
@@ -506,6 +564,8 @@ interface RangedHistory {
   range: UsageRange | null;
   select: (range: UsageRange | null) => void;
   loading: boolean;
+  /** The window on screen is the previous range's while the new one is read. */
+  switching: boolean;
   window: {
     samples: readonly UsageSampleLike[];
     resolution: Saying;
@@ -515,6 +575,7 @@ interface RangedHistory {
     basis?: NodeBasis;
   } | null;
   traffic: TrafficLike | null;
+  trafficError: unknown;
   endpoint: string;
   vendor: string;
   reason: string;
@@ -566,6 +627,11 @@ function useRangedHistory(
         range: range!,
       }),
     enabled: enabled && range !== null,
+    placeholderData: (previous, previousQuery) =>
+      range !== null &&
+      JSON.stringify(previousQuery?.queryKey[1]) === JSON.stringify(scope)
+        ? keepPreviousData(previous)
+        : undefined,
     // A range query is expensive on somebody else's server and the window it
     // describes barely moves; re-asking on every tab switch would be rude.
     staleTime: 30_000,
@@ -613,7 +679,9 @@ function useRangedHistory(
       live && available ? setRange : (next) => next !== null && setRange(next),
     loading: query.isFetching,
     window: range !== null && query.data ? query.data : null,
+    switching: query.isPlaceholderData,
     traffic: range !== null ? (trafficQuery.data ?? null) : null,
+    trafficError: range !== null ? trafficQuery.error : null,
     endpoint: "endpoint" in power ? power.endpoint : "",
     vendor: "vendor" in power ? power.vendor : "",
     reason:
@@ -632,9 +700,11 @@ function useRangedHistory(
  * no supplier is connected — the fallback sentence below is the answer in
  * that case and it costs no requests to say it.
  */
-function useFullness(
-  summary: ReturnType<typeof storageSummary>
-): Map<string, VolumeFullness> {
+function useFullness(summary: ReturnType<typeof storageSummary>): {
+  byClaim: Map<string, VolumeFullness>;
+  error: unknown;
+  retry: () => unknown;
+} {
   const power = useCapabilityState("volume.fullness");
   const namespace = summary?.claims[0]?.namespace ?? null;
   const claims = React.useMemo(
@@ -646,7 +716,7 @@ function useFullness(
     [summary, namespace]
   );
 
-  const { data } = useQuery({
+  const { data, error, refetch } = useQuery({
     queryKey: ["volume-fullness", namespace, claims],
     queryFn: () =>
       (power as Extract<typeof power, { state: "ready" }>).use({
@@ -658,10 +728,11 @@ function useFullness(
     retry: false,
   });
 
-  return React.useMemo(
+  const byClaim = React.useMemo(
     () => new Map((data ?? []).map((entry) => [entry.claim, entry])),
     [data]
   );
+  return { byClaim, error: data ? null : error, retry: refetch };
 }
 
 function StorageRow({
@@ -671,7 +742,7 @@ function StorageRow({
 }) {
   const t = useT();
   const { claims, declared, unbound } = summary;
-  const fullness = useFullness(summary);
+  const { byClaim: fullness, error, retry } = useFullness(summary);
   // The fallback sentence is not replaced wholesale: a cluster where the
   // kubelet reports some volumes and not others still owes the reader the
   // reason the quiet ones are quiet.
@@ -679,8 +750,8 @@ function StorageRow({
   return (
     <div className="mt-1 border-t border-hair pt-2">
       <div className="grid grid-cols-[92px_minmax(0,1fr)] items-baseline gap-3 px-1.5">
-        <span className="text-[11px] text-fg-mut">{t("nav", "storage")}</span>
-        <span className="text-[11px] text-fg-mut">
+        <span className="text-caption text-fg-mut">{t("nav", "storage")}</span>
+        <span className="text-caption text-fg-mut">
           {t("count", "volumes", { n: claims.length })}
           {declared && (
             <>
@@ -706,7 +777,7 @@ function StorageRow({
             className="grid grid-cols-[92px_minmax(0,1fr)] gap-3 px-1.5 py-0.5"
           >
             <span />
-            <span className="text-[11px] text-fg-fnt">
+            <span className="text-caption text-fg-fnt">
               <span className="text-fg-mid">{claim.name}</span>
               {[
                 claim.capacity && declaredQuantity("storage", claim.capacity),
@@ -726,14 +797,23 @@ function StorageRow({
        *  said in words rather than implied by an empty bar — and still said
        *  for the volumes nothing measured, because "no kubelet scraping"
        *  and "an unprovisioned volume" look identical from here. */}
-      {measured < claims.length && (
-        <p className="px-1.5 pt-1 text-[11px] leading-snug text-fg-fnt">
-          {measured === 0
-            ? t("empty", "declaredSizeNotFullness")
-            : t("empty", "declaredSizeForUnreported", {
-                n: claims.length - measured,
-              })}
-        </p>
+      {error != null ? (
+        <Unknown
+          className="mx-1.5 mt-1"
+          question={t("empty", "fullnessNotRead")}
+          error={error}
+          onRetry={retry}
+        />
+      ) : (
+        measured < claims.length && (
+          <p className="px-1.5 pt-1 text-caption leading-snug text-fg-fnt">
+            {measured === 0
+              ? t("empty", "declaredSizeNotFullness")
+              : t("empty", "declaredSizeForUnreported", {
+                  n: claims.length - measured,
+                })}
+          </p>
+        )
       )}
     </div>
   );

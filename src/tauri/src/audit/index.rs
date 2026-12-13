@@ -123,7 +123,7 @@ pub(super) struct Entry {
 /// One namespace's workloads, by uid, as their neighbours judge them.
 pub(super) type Besides = HashMap<String, (Vec<AuditFinding>, Vec<Unchecked>)>;
 
-/// Every object read, by uid, and which slot read it.
+/// Membership follows the object's namespace, even when a cluster watch read it.
 #[derive(Default)]
 pub(super) struct Store {
     pub entries: HashMap<String, Entry>,
@@ -152,7 +152,10 @@ impl Store {
     pub(super) fn apply(&mut self, slot: &SlotKey, uid: String, entry: Entry) {
         self.touch(entry.subject.namespace.as_deref());
         self.slots
-            .entry(slot.clone())
+            .entry(SlotKey {
+                kind: slot.kind.clone(),
+                namespace: entry.subject.namespace.clone(),
+            })
             .or_default()
             .insert(uid.clone());
         self.entries.insert(uid, entry);
@@ -169,9 +172,16 @@ impl Store {
     pub(super) fn delete(&mut self, slot: &SlotKey, uid: &str) {
         if let Some(entry) = self.entries.remove(uid) {
             self.touch(entry.subject.namespace.as_deref());
-        }
-        if let Some(members) = self.slots.get_mut(slot) {
-            members.remove(uid);
+            let key = SlotKey {
+                kind: slot.kind.clone(),
+                namespace: entry.subject.namespace,
+            };
+            if let Some(members) = self.slots.get_mut(&key) {
+                members.remove(uid);
+                if members.is_empty() {
+                    self.slots.remove(&key);
+                }
+            }
         }
     }
 
@@ -574,11 +584,6 @@ impl AuditIndex {
         let uid = object.metadata.uid.clone()?;
         let version = object.metadata.resource_version.clone().unwrap_or_default();
         if store.holds(&uid, &version) {
-            store
-                .slots
-                .entry(slot.clone())
-                .or_default()
-                .insert(uid.clone());
             return Some(uid);
         }
         let kind = self.kinds.get(&slot.kind)?;
@@ -596,13 +601,27 @@ impl AuditIndex {
     pub(super) fn take(&self, update: Update) {
         match update {
             Update::Whole { slot, objects, .. } => {
+                if slot.namespace.is_none() {
+                    self.states
+                        .lock()
+                        .retain(|prior, _| prior.kind != slot.kind || prior.namespace.is_none());
+                }
                 let mut store = self.store.write();
                 let listed: HashSet<String> = objects
                     .iter()
                     .filter_map(|object| self.hold(&mut store, &slot, object))
                     .collect();
                 // What the slot held and the set does not was deleted meanwhile.
-                let held = store.slots.get(&slot).cloned().unwrap_or_default();
+                let held = if slot.namespace.is_some() {
+                    store.slots.get(&slot).cloned().unwrap_or_default()
+                } else {
+                    store
+                        .slots
+                        .iter()
+                        .filter(|(key, _)| key.kind == slot.kind)
+                        .flat_map(|(_, members)| members.iter().cloned())
+                        .collect()
+                };
                 for uid in held.difference(&listed) {
                     store.delete(&slot, uid);
                 }
@@ -1495,6 +1514,7 @@ pub(super) mod tests {
             },
             FeedState::Blind {
                 since: "2026-11-14T10:00:00Z".to_string(),
+                message: None,
             },
         );
         assert_eq!(why_unread(&slots, &kind, Some("shop")), None);
@@ -1593,6 +1613,100 @@ pub(super) mod tests {
         );
         indexes.forget("prod");
         assert!(!indexes.decoded.contains_key("prod"));
+    }
+
+    fn shop_list(index: &AuditIndex, names: &[&str]) {
+        let resource = deployments();
+        index.set(&resource, Some("shop"), FeedState::Synced);
+        index.take(Update::Whole {
+            slot: SlotKey {
+                kind: key_of(&resource),
+                namespace: Some("shop".into()),
+            },
+            why: crate::feeds::Whole::Fresh,
+            objects: names
+                .iter()
+                .map(|name| {
+                    Arc::new(
+                        serde_json::from_value(deployment("shop", name, "1", "web:1")).unwrap(),
+                    )
+                })
+                .collect(),
+        });
+    }
+
+    /// After access expands a successful cluster list is authoritative
+    /// even for objects formerly read by a namespace watch alone.
+    #[tokio::test]
+    async fn audit_recovery_removes_a_missing_fallback_object_only_when_the_list_answers() {
+        let index = AuditIndex::holding(client().await, None);
+        let resource = deployments();
+        let denied = || FeedState::Refused {
+            message: "denied".into(),
+        };
+        index.set(&resource, None, denied());
+        shop_list(&index, &["web", "gone"]);
+        index.set(&resource, None, FeedState::Syncing);
+        index.set(&resource, None, denied());
+        index.take(Update::HandedOver);
+        assert_eq!(index.store.read().entries.len(), 2);
+        index.set(&resource, None, FeedState::Synced);
+        assert_eq!(index.store.read().entries.len(), 2);
+        index.relist(&resource, vec![deployment("shop", "web", "1", "web:1")]);
+        let store = index.store.read();
+        assert!(store.entries.contains_key("shop-web"));
+        assert!(!store.entries.contains_key("shop-gone"));
+        assert_eq!(store.judged, 2);
+    }
+
+    /// When cluster access goes away again the retired fallback cannot
+    /// speak for a namespace until a new list succeeds.
+    #[tokio::test]
+    async fn audit_recovery_does_not_reuse_a_retired_namespace_read() {
+        let index = AuditIndex::holding(client().await, None);
+        let resource = deployments();
+        let denied = || FeedState::Refused {
+            message: "denied".into(),
+        };
+        index.set(&resource, None, denied());
+        shop_list(&index, &["web"]);
+        index.set(&resource, None, FeedState::Synced);
+        index.relist(&resource, vec![deployment("shop", "web", "1", "web:1")]);
+        index.set(&resource, None, denied());
+        assert!(matches!(
+            why_unread(&index.states.lock(), &key_of(&resource), Some("shop")),
+            Some(Why::Refused { .. })
+        ));
+        assert!(index.store.read().entries.contains_key("shop-web"));
+    }
+
+    /// Downgrading to a namespace list replaces just that portion of
+    /// the previous cluster list, leaving other namespaces untouched.
+    #[tokio::test]
+    async fn audit_recovery_reconciles_only_the_fallback_namespace_on_loss_of_access() {
+        let index = AuditIndex::holding(client().await, None);
+        let resource = deployments();
+        index.relist(
+            &resource,
+            vec![
+                deployment("shop", "web", "1", "web:1"),
+                deployment("shop", "gone", "1", "web:1"),
+                deployment("ops", "other", "1", "web:1"),
+            ],
+        );
+        index.set(
+            &resource,
+            None,
+            FeedState::Refused {
+                message: "denied".into(),
+            },
+        );
+        shop_list(&index, &["web"]);
+        let store = index.store.read();
+        assert!(store.entries.contains_key("shop-web"));
+        assert!(store.entries.contains_key("ops-other"));
+        assert!(!store.entries.contains_key("shop-gone"));
+        assert_eq!(store.judged, 3);
     }
 
     /// A relist hands the whole set again; what the index held and the set

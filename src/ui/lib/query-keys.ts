@@ -10,6 +10,7 @@
  */
 
 import { hashKey } from "@tanstack/react-query";
+import type { TimelineSubject } from "@/generated/types";
 
 import { segmentOf } from "./access-kinds";
 import { scopeCacheKey } from "./namespace-scope";
@@ -64,6 +65,13 @@ export const askedKind = (asked: ListQuestion): string =>
   segmentOf({ group: asked.group, plural: asked.resource });
 
 export const queryKeys = {
+  delivery: (
+    provider: string,
+    connection: number,
+    count: number,
+    digest: string
+  ) => ["delivery", provider, connection, count, digest] as const,
+
   // Resource lists
   resources: (type: ResourceKind, namespace?: string | null): string[] => [
     toPlural(type),
@@ -319,13 +327,14 @@ export const queryKeys = {
    */
   timeline: (
     context: string | null,
-    subject: { kind: string; namespace: string | null; name: string } | null,
+    subject: TimelineSubject | null,
     namespaces: readonly string[],
     windowMs: number,
     show: string
   ): (string | number | null)[] => [
     "timeline",
     context,
+    subject?.group ?? null,
     subject
       ? `${subject.kind}/${home(subject.namespace) ?? ""}/${subject.name}`
       : null,
@@ -380,6 +389,7 @@ export const queryKeys = {
   // Helm: everything about a release sits under one prefix, so a rollback or
   // an upgrade reaches the list, the release and its history at once.
   helm: {
+    charts: (keyword: string): string[] => ["helm", "charts", keyword],
     everyRelease: (): string[] => ["helm", "releases"],
     releases: (namespace?: string | null): string[] => [
       "helm",
@@ -588,11 +598,13 @@ export const queryKeys = {
 
   deploymentReplicaSets: (
     namespace: string | null | undefined,
-    name: string | undefined
+    name: string | undefined,
+    uid?: string
   ): (string | null | undefined)[] => [
     "deployment-replicasets",
     home(namespace),
     name,
+    ...(uid ? [uid] : []),
   ],
 
   // Routing. The cluster-wide Gateways every verdict is drawn from: the list

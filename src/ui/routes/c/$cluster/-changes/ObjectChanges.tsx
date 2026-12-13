@@ -1,11 +1,14 @@
 import { useMemo, useState, type ReactNode } from "react";
 
 import { ChangesTimeline } from "./ChangesTimeline";
+import { ReadAgain } from "@/components/ui/read-again";
 import { ShowFilter } from "./ShowFilter";
+import { Reading } from "@/components/ui/states";
 import { keepingWords } from "./changes-share";
 import { Section, SectionBody, SectionHeader } from "@/components/ui/section";
 import type { HelmRevision, Show } from "@/generated/types";
 import { commands } from "@/lib/commands";
+import { readDeploymentReplicaSets } from "@/lib/deployment-revisions";
 import { queryKeys } from "@/lib/query-keys";
 import { normalizeTauriError, errorToShow } from "@/lib/error-utils";
 import { formatWhen } from "@/lib/utils";
@@ -15,6 +18,7 @@ import {
   helmReleaseOf,
   revisionOfController,
   revisionOfReplicaSet,
+  revisionsOfOwner,
   REVISED_KINDS,
   spansFor,
   timelineOf,
@@ -42,6 +46,7 @@ const WINDOW_MS = 7 * 24 * 60 * 60_000;
 
 /** The object a Changes tab is about. */
 export interface ObjectChangesSubject {
+  uid?: string;
   kind: string;
   /** Where a kind's name alone does not say which kind it is. */
   group?: string | null;
@@ -129,27 +134,31 @@ function RevisedChanges({
     subject.kind,
     namespace,
     subject.name,
+    subject.uid,
   ];
   const revisionsRead = useLiveQuery({
     // The rate the page's header and Revisions read the same fact at: which
     // revision is current decides what Roll back offers and compares with.
     refresh: "resourceList",
     queryKey: revisionsKey,
-    queryFn: async (): Promise<Revision[]> => {
+    queryFn: async (): Promise<Revision[] | null> => {
       try {
         if (subject.kind === "Deployment") {
-          const list = await commands.getDeploymentReplicasets(
+          const list = await readDeploymentReplicaSets(
             subject.name,
-            namespace
+            namespace,
+            subject.uid
           );
-          return list.map(revisionOfReplicaSet);
+          return list?.map(revisionOfReplicaSet) ?? null;
         }
         const list = await commands.getControllerRevisions(
           subject.kind,
           subject.name,
           namespace
         );
-        return list.map(revisionOfController);
+        return (
+          revisionsOfOwner(list, subject.uid)?.map(revisionOfController) ?? null
+        );
       } catch (error) {
         throw new Error(normalizeTauriError(error), { cause: error });
       }
@@ -180,7 +189,12 @@ function RevisedChanges({
   const deliveries = useDeliveries(deliveryQuery ? [deliveryQuery] : []);
   const intercept = useDeliveryIntercept(deliveryQuery);
   const rollback = useRollback({
-    subject: { kind: subject.kind, name: subject.name, namespace },
+    subject: {
+      kind: subject.kind,
+      name: subject.name,
+      namespace,
+      uid: subject.uid,
+    },
     revisions: revisions.data ?? [],
     intercept: intercept(t("action", "rollBack")),
   });
@@ -217,10 +231,12 @@ function RevisedChanges({
   });
 
   const unread: string[] = [];
-  if (revisions.error)
+  if (revisions.error || revisions.data === null)
     unread.push(
       t("changes", "revisionsUnread", {
-        reason: errorToShow(revisions.error),
+        reason: revisions.error
+          ? errorToShow(revisions.error)
+          : t("action", subject.uid ? "writeReplaced" : "writeNeedsUid"),
       })
     );
   if (deliveries.error)
@@ -253,7 +269,7 @@ function RevisedChanges({
   return (
     <ChangesPanel
       subject={subject}
-      revisions={revisions.data}
+      revisions={revisions.data ?? undefined}
       deliveries={histories.data}
       helm={helm.data}
       unread={unread}
@@ -366,9 +382,12 @@ function ChangesPanel({
             {line}
           </p>
         ))}
+        {read.olderError && (
+          <ReadAgain error={read.olderError} onRetry={read.loadOlder} />
+        )}
         {/* Nothing is known since a moment of a timeline that was not read, or whose last read failed. */}
         {read.read && !read.error && Number.isFinite(sinceMs) ? (
-          <p className="px-1.5 pb-1 text-[11px] text-fg-fnt">
+          <p className="px-1.5 pb-1 text-caption text-fg-fnt">
             {items.some((i) => i.at !== null && i.at >= sinceMs)
               ? t("changes", "sinceMarker")
               : t("changes", "sinceNothing", {
@@ -377,26 +396,31 @@ function ChangesPanel({
           </p>
         ) : null}
         {read.isPending ? (
-          <p className="px-1.5 py-1 text-xs text-fg-fnt">
+          <Reading className="px-1.5 py-1">
             {t("changes", "readingKept")}
-          </p>
-        ) : (
+          </Reading>
+        ) : items.length > 0 ||
+          (read.read && !read.error && unread.length === 0) ? (
           <ChangesTimeline
             items={items}
             since={Number.isFinite(sinceMs) ? sinceMs : null}
             onRollback={onRollback}
             rollbackDenied={rollbackDenied}
             revisions={revisions}
-            onEnd={read.readFrom === null ? undefined : read.loadOlder}
+            onEnd={
+              read.readFrom === null || read.olderError
+                ? undefined
+                : read.loadOlder
+            }
             empty={
               show === "warnings"
                 ? t("changes", "noWarningsInWindow")
                 : undefined
             }
           />
-        )}
+        ) : null}
         {dialog}
-        <p className="px-1.5 pt-2 text-[11px] text-fg-fnt">
+        <p className="px-1.5 pt-2 text-caption text-fg-fnt">
           {t("changes", "explained")}
         </p>
       </SectionBody>

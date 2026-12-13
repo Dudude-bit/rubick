@@ -65,7 +65,8 @@ export const GatewayList = createResourceListPage<GatewayInfo>({
   resourceType: ResourceType.Gateway,
   title: "Gateways",
   fetcher: ({ scope }) => commands.listGatewaysIn(scope),
-  deleter: (item) => commands.deleteGateway(item.name, item.namespace),
+  deleter: (item) =>
+    commands.deleteGateway(item.name, item.namespace, item.uid),
   // Polled, not watched: the listener count folds in the ListenerSets that
   // attach to each Gateway, which a watch event cannot see from the object
   // alone, and every status update replaced the merged row with a bare one.
@@ -90,7 +91,10 @@ export const GatewayList = createResourceListPage<GatewayInfo>({
     {
       id: "listeners",
       header: columnHeader("columns", "listeners"),
-      meta: { share: (row: GatewayInfo, t) => listenersOf(row, t) },
+      meta: {
+        sort: (row: GatewayInfo) => row.listeners.length,
+        share: (row: GatewayInfo, t) => listenersOf(row, t),
+      },
       size: 90,
       cell: ({ row }) => <ListenersCell gateway={row.original} />,
     },

@@ -1,4 +1,4 @@
-import { render, screen, waitFor } from "@testing-library/react";
+import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
@@ -14,6 +14,7 @@ vi.mock("@/lib/commands", () => ({
       kubectlPath: "/usr/local/bin/kubectl",
     })),
     saveCliPaths: (paths: unknown) => saveCliPaths(paths),
+    forgetDiscovery: vi.fn(async () => undefined),
     checkHelmAvailability: vi.fn(async () => ({
       available: true,
       version: "v3.16.0",
@@ -114,5 +115,58 @@ describe("the tool path fields while names and paths are hidden", () => {
     usePrivacyStore.setState({ hidePaths: false });
     mount();
     expect((await helmField()).value).toBe(HOME_HELM);
+  });
+});
+
+/** Both fields are saved in one write. A second blur used to restore the first field from old data. */
+it("keeps both path edits when the first save is still on its way", async () => {
+  const user = userEvent.setup();
+  let finish!: () => void;
+  saveCliPaths.mockReturnValueOnce(
+    new Promise<undefined>((resolve) => {
+      finish = () => resolve(undefined);
+    })
+  );
+  mount();
+  const kubectl = await screen.findByDisplayValue("/usr/local/bin/kubectl");
+  await user.type(kubectl, "2");
+  await user.tab();
+  await waitFor(() => expect(saveCliPaths).toHaveBeenCalledTimes(1));
+  const helm = await helmField();
+  await user.type(helm, "3");
+  await user.tab();
+  await act(async () => finish());
+  await waitFor(() => expect(saveCliPaths).toHaveBeenCalledTimes(2));
+  expect(saveCliPaths).toHaveBeenLastCalledWith({
+    helmPath: HOME_HELM + "3",
+    kubectlPath: "/usr/local/bin/kubectl2",
+  });
+});
+
+describe("the tool path fields when the saved paths could not be read", () => {
+  /**
+   * An unread `cliPaths` left both fields empty and writable, and editing
+   * one saved the other as empty over the stored value. Fails if the fields
+   * take input before the saved paths have been read.
+   */
+  it("locks both fields and says so instead of offering to overwrite", async () => {
+    const { commands } = await import("@/lib/commands");
+    vi.mocked(commands.getCliPaths).mockRejectedValueOnce(new Error("locked"));
+    render(
+      <QueryClientProvider
+        client={
+          new QueryClient({ defaultOptions: { queries: { retry: false } } })
+        }
+      >
+        <ToolPathsPanel />
+      </QueryClientProvider>
+    );
+
+    expect(
+      await screen.findByText(/Could not read the saved tool paths/)
+    ).toBeInTheDocument();
+    for (const field of screen.getAllByRole("textbox"))
+      expect(field).toBeDisabled();
+    expect(saveCliPaths).not.toHaveBeenCalled();
   });
 });

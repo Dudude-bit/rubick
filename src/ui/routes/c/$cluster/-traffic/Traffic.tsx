@@ -88,7 +88,7 @@ function TrafficScreen() {
     pick: (each: string) => void,
     words: (each: string) => string
   ) => (
-    <div className="flex items-center rounded-md border border-hair p-0.5 text-[11px]">
+    <div className="flex items-center rounded-md border border-hair p-0.5 text-caption">
       {choices.map((each) => (
         <button
           key={each}
@@ -404,7 +404,7 @@ function FlowsView({
   return (
     <>
       {(notes.length > 0 || stopped !== null) && (
-        <div className="flex flex-col gap-0.5 px-1 text-[11.5px]">
+        <div className="flex flex-col gap-0.5 px-1 text-xs">
           {stopped !== null && <p className="text-err">{stopped}</p>}
           {notes.map((note) => (
             <p key={note.text} className={NOTE_TONE[note.tone]}>
@@ -443,7 +443,7 @@ function FlowsView({
               <Maximize className="h-3.5 w-3.5" aria-hidden />
             </Button>
             {rows.length === 0 && (
-              <p className="absolute inset-0 flex items-center justify-center px-6 text-center text-sm text-fg-mut">
+              <p className="absolute inset-0 flex items-center justify-center px-6 text-center text-title text-fg-mut">
                 {quiet}
               </p>
             )}

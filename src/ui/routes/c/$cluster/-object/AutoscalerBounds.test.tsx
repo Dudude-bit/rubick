@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vite-plus/test";
-import { screen, waitFor } from "@testing-library/react";
+import { fireEvent, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 
 import type { ActionWarning } from "@/lib/governance";
@@ -11,6 +11,7 @@ vi.mock("@/lib/commands", () => ({
 
 import { commands } from "@/lib/commands";
 import { useClusterStore } from "@/stores/clusterStore";
+import { useWriteLog } from "@/stores/writeLogStore";
 import type { AccessQuery } from "@/generated/types";
 import { ScaleDialog } from "./ScaleDialog";
 
@@ -21,6 +22,7 @@ const stuck: ActionWarning = {
   description: "It cannot act right now (FailedGetResourceMetric).",
   to: null,
   autoscaler: {
+    uid: "hpa-cart",
     name: "cart",
     namespace: "shop",
     minReplicas: 2,
@@ -28,20 +30,24 @@ const stuck: ActionWarning = {
   },
 };
 
-const open = (onSubmit: (replicas: number) => void = () => {}) =>
-  renderWithRouter(
-    <ScaleDialog
-      open
-      kind="Deployment"
-      name="web"
-      namespace="shop"
-      current={2}
-      busy={false}
-      warnings={[stuck]}
-      onOpenChange={() => {}}
-      onSubmit={onSubmit}
-    />
-  );
+const dialog = (
+  warning: ActionWarning,
+  onSubmit: (replicas: number) => void = () => {}
+) => (
+  <ScaleDialog
+    open
+    kind="Deployment"
+    name="web"
+    namespace="shop"
+    current={2}
+    busy={false}
+    warnings={[warning]}
+    onOpenChange={() => {}}
+    onSubmit={onSubmit}
+  />
+);
+const open = (onSubmit?: (replicas: number) => void) =>
+  renderWithRouter(dialog(stuck, onSubmit));
 
 const field = (name: string) => screen.getByLabelText(name);
 
@@ -79,8 +85,68 @@ describe("changing the autoscaler's bounds from the Scale dialog", () => {
         "cart",
         "shop",
         3,
-        6
+        6,
+        "hpa-cart"
       )
+    );
+  });
+
+  /** A replacement can be pointed at another workload even if its name stayed the same. */
+  it("withdraws the old bounds confirmation and draft when only the autoscaler changes", async () => {
+    const view = await open();
+    await setBounds("3", "6");
+    await userEvent.click(
+      screen.getByRole("button", { name: "Change bounds" })
+    );
+    const confirm = screen.getByRole("button", { name: "Apply" });
+    await view.rerender(
+      dialog({
+        ...stuck,
+        autoscaler: { ...stuck.autoscaler!, uid: "next", maxReplicas: 9 },
+      })
+    );
+    expect(screen.queryByText(/Set cart to minReplicas/)).toBeNull();
+    fireEvent.click(confirm);
+    expect(commands.setAutoscalerBounds).not.toHaveBeenCalled();
+    expect(field("minReplicas")).toHaveValue(2);
+    expect(field("maxReplicas")).toHaveValue(9);
+  });
+
+  /** An HPA without its own UID is still useful to read, but a workload UID cannot substitute for it. */
+  it("explains why an autoscaler with no UID cannot be changed", async () => {
+    await renderWithRouter(
+      dialog({ ...stuck, autoscaler: { ...stuck.autoscaler!, uid: "" } })
+    );
+    const change = screen.getByRole("button", { name: "Change bounds" });
+    expect(change).toHaveAttribute("aria-disabled", "true");
+    await userEvent.hover(change);
+    expect(
+      (await screen.findAllByText(/UID is missing/)).length
+    ).toBeGreaterThan(0);
+    await setBounds("3", "6");
+    await userEvent.click(change);
+    expect(screen.queryByText(/Set cart to minReplicas/)).toBeNull();
+    expect(commands.setAutoscalerBounds).not.toHaveBeenCalled();
+  });
+
+  /** A lost response may follow an applied patch. History must identify the HPA without claiming the patch failed. */
+  it("names the autoscaler when nobody answered the bounds update", async () => {
+    useWriteLog.setState({ records: [] });
+    vi.mocked(commands.setAutoscalerBounds).mockRejectedValueOnce({
+      code: "NO_ANSWER",
+      message: "timeout",
+    });
+    await open();
+    await setBounds("3", "6");
+    await userEvent.click(
+      screen.getByRole("button", { name: "Change bounds" })
+    );
+    await userEvent.click(screen.getByRole("button", { name: "Apply" }));
+    await waitFor(() =>
+      expect(useWriteLog.getState().records[0]).toMatchObject({
+        title: "Change bounds · HorizontalPodAutoscaler · shop/cart",
+        outcome: "unanswered",
+      })
     );
   });
 

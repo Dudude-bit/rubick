@@ -101,14 +101,14 @@ function Tile({
 }) {
   return (
     <div className="flex min-w-[150px] flex-1 flex-col gap-0.5 rounded-md border border-hair px-3 py-2">
-      <span className="text-[11px] text-fg-mut">{label}</span>
+      <span className="text-caption text-fg-mut">{label}</span>
       <span
-        className="font-mono text-base tabular-nums text-fg"
+        className="font-mono text-display tabular-nums text-fg"
         data-testid={testId}
       >
         {value}
       </span>
-      {note && <span className="text-[11px] text-fg-fnt">{note}</span>}
+      {note && <span className="text-caption text-fg-fnt">{note}</span>}
     </div>
   );
 }

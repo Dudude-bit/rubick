@@ -23,7 +23,8 @@ export type PageDecision =
 export function pageDecision(
   vendor: { id: string; configured: boolean } | undefined,
   detected: Array<{ id: string; installed: boolean | null }> | undefined,
-  connection: { state: string } | undefined
+  connection: { state: string } | undefined,
+  scanFailed = false
 ): PageDecision {
   if (!vendor) return "unknown";
 
@@ -35,6 +36,7 @@ export function pageDecision(
 
   if (vendor.configured) {
     if (!connection || connection.state === "reading") return "detecting";
+    if (connection.state === "unread") return "cannotTell";
     // An address that was given opens the page whether or not the scan
     // found the vendor's kinds: unreachable is said on the page, and a
     // cluster without the kinds still has the connection to show.
@@ -43,7 +45,7 @@ export function pageDecision(
     if (!scanned) return "notConfigured";
   }
 
-  if (!detected) return "detecting";
+  if (!detected) return scanFailed ? "cannotTell" : "detecting";
   // An entry with no answer in it is the cluster declining to look, and
   // "absent" is a claim about the cluster that nothing established.
   const entry = detected.find((candidate) => candidate.id === vendor.id);

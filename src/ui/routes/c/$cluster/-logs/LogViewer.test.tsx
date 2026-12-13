@@ -122,6 +122,80 @@ describe("LogViewer when a live stream dies", () => {
     vi.clearAllMocks();
   });
 
+  /** Pod status and old exits cannot explain a denied read of pods/log. */
+  it.each(["running", "waiting"])(
+    "keeps an access refusal visible on a %s container",
+    async (state) => {
+      const info =
+        state === "waiting"
+          ? container("app", {
+              started: false,
+              ready: false,
+              state: {
+                type: "waiting",
+                reason: "ContainerCreating",
+                message: null,
+              },
+            })
+          : container("app", {
+              restartCount: 3,
+              lastTerminated: {
+                exitCode: 1,
+                signal: null,
+                startedAt: null,
+                finishedAt: null,
+                reason: "Error",
+                message: null,
+              },
+            });
+      await mount(<LogViewer {...props} containers={[info]} />);
+      await screen.findByRole("button", { name: "Live" });
+      fireFailure("refused", "RBAC denied pods/log");
+      const failure = await screen.findByTestId("log-stream-failure");
+      expect(failure).toHaveTextContent("The cluster refused the log");
+      expect(failure).toHaveTextContent("RBAC denied pods/log");
+      expect(failure).not.toHaveTextContent(
+        /Nothing left to reconnect|has not started|It exited/
+      );
+      expect(screen.queryByTestId("log-stream-termination")).toBeNull();
+      expect(screen.queryByRole("button", { name: "Reconnect" })).toBeNull();
+    }
+  );
+
+  /** A denied sidecar must appear in the totals, including when both lanes are denied. */
+  it("counts refused sources and never claims every stream ended", async () => {
+    await mount(
+      <LogViewer
+        {...props}
+        containers={[container("app"), container("worker")]}
+      />
+    );
+    await screen.findByRole("button", { name: "Live" });
+    fireFailure("refused", "worker denied", "stream-worker");
+    await screen.findByRole("button", { name: "Live, 1 of 2" });
+    expect(screen.getByText("Streaming 1 of 2")).toBeInTheDocument();
+    fireFailure("refused", "app denied");
+    const stopped = await screen.findByRole("button", { name: "Stopped" });
+    expect(stopped.title).toMatch(/access/i);
+    expect(screen.getByRole("button", { name: "Follow" }).title).toMatch(
+      /access/i
+    );
+    await userEvent.click(stopped);
+    expect(screen.queryByRole("button", { name: "Paused" })).toBeNull();
+    expect(commands.streamPodLogs).toHaveBeenCalledTimes(2);
+  });
+
+  /** Reconnect directly from the status button, without first inventing a pause. */
+  it("takes one click to restart a stopped stream", async () => {
+    await renderStreaming();
+    fireFailure("broken", "dropped");
+    await userEvent.click(
+      await screen.findByRole("button", { name: "Stopped" })
+    );
+    await screen.findByRole("button", { name: "Live" });
+    expect(commands.streamPodLogs).toHaveBeenCalledTimes(2);
+  });
+
   it("shows the failure instead of the empty state", async () => {
     await renderStreaming();
 
@@ -2244,5 +2318,23 @@ describe("the notice of a stream that broke while intake is set", () => {
     );
     const notice = await brokenUnderIntake(2);
     expect(notice).not.toHaveTextContent(RESUMES_FROM_NOW);
+  });
+});
+
+describe("LogViewer before its first attach", () => {
+  beforeEach(() => {
+    for (const k of Object.keys(listeners)) delete listeners[k];
+    vi.clearAllMocks();
+  });
+
+  /**
+   * The first frames said "Not streaming" and then streamed. Fails if a pane
+   * that has not yet tried to attach claims to be stopped, or if the claim
+   * does not come back once the reader stops it.
+   */
+  it("says connecting, not stopped, until a stream has been tried", async () => {
+    await mount(<LogViewer {...props} />);
+    expect(screen.queryByText(/Not streaming/)).toBeNull();
+    expect(screen.getByTestId("log-skeleton")).toHaveTextContent("Connecting");
   });
 });

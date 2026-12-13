@@ -1,9 +1,11 @@
 import { useMemo, useState } from "react";
 
 import { ChangesTimeline } from "./ChangesTimeline";
+import { ReadAgain } from "@/components/ui/read-again";
 import { RefusedWords } from "./RefusedWords";
 import { ShowFilter } from "./ShowFilter";
-import { TOGGLE } from "./toggle";
+import { Reading, SegmentedControl } from "@/components/ui/states";
+import { Button } from "@/components/ui/button";
 import { ConnectClusterEmptyState } from "@/components/ui/connect-cluster-empty-state";
 import { Section, SectionBody, SectionHeader } from "@/components/ui/section";
 import { ShareScreenAction } from "@/components/share/ShareAction";
@@ -13,6 +15,7 @@ import {
   journalKindsWords,
   keepingWords,
   watchedSection,
+  watchDownWords,
 } from "./changes-share";
 import {
   changesKnownFrom,
@@ -31,13 +34,17 @@ import {
   windowEnd,
   type ObservedSpan,
 } from "@/lib/changes";
-import { Eye, History, Lock } from "lucide-react";
+import { Eye, History, Lock, RefreshCw } from "lucide-react";
 import type { Show } from "@/generated/types";
-import { cn, formatTimeUnit, formatWhen } from "@/lib/utils";
+import { formatTimeUnit, formatWhen } from "@/lib/utils";
 import { errorToShow } from "@/lib/error-utils";
 import { useNow } from "@/hooks/useNow";
 import { useNamespaceScope } from "@/hooks/useNamespaceScope";
-import { useTimeline, useTimelineHold } from "@/hooks/useTimeline";
+import {
+  useTimeline,
+  useTimelineHold,
+  useWatchAgain,
+} from "@/hooks/useTimeline";
 import { useClusterStore } from "@/stores/clusterStore";
 import { useT } from "@/i18n/useT";
 
@@ -45,7 +52,7 @@ const WINDOWS = {
   "24h": 24 * 60 * 60_000,
   "7d": 7 * 24 * 60 * 60_000,
 } as const;
-type Window = keyof typeof WINDOWS;
+type Range = keyof typeof WINDOWS;
 
 const NO_SPANS: ObservedSpan[] = [];
 const NO_KINDS: string[] = [];
@@ -58,13 +65,14 @@ export function Changes() {
   const t = useT();
   const { isConnected } = useClusterStore();
   const scope = useNamespaceScope();
-  const [window, setWindow] = useState<Window>("24h");
+  const [range, setRange] = useState<Range>("24h");
   const [show, setShow] = useState<Show>("all");
   const now = useNow();
   useTimelineHold(isConnected);
+  const again = useWatchAgain();
   const read = useTimeline({
     scope: scope.scope,
-    windowMs: WINDOWS[window],
+    windowMs: WINDOWS[range],
     show,
     enabled: isConnected,
   });
@@ -81,7 +89,7 @@ export function Changes() {
   const end = windowEnd(ours, now);
   const knownFrom = changesKnownFrom(read);
   const items = useMemo(() => {
-    const from = now - WINDOWS[window];
+    const from = now - WINDOWS[range];
     const timeline = timelineOf({
       revisions: [],
       deliveries: [],
@@ -116,7 +124,7 @@ export function Changes() {
     events,
     now,
     end,
-    window,
+    range,
     scope.scope,
     show,
     knownFrom,
@@ -139,14 +147,14 @@ export function Changes() {
   const keeping = keepingWords(read, t);
   const named = metaWords(meta, t, moment);
   const windowWords =
-    window === "24h" ? formatTimeUnit(24, "hour") : formatTimeUnit(7, "day");
+    range === "24h" ? formatTimeUnit(24, "hour") : formatTimeUnit(7, "day");
 
   // A read that failed or has not answered says nothing of watching, and
   // holds no rows to call the window empty by.
-  const unread = read.read
-    ? null
-    : read.error
-      ? t("changes", "readFailed", { reason: errorToShow(read.error) })
+  const unread = read.error
+    ? t("changes", "readFailed", { reason: errorToShow(read.error) })
+    : read.read
+      ? null
       : t("share", "stillReading");
 
   useShareSection("changes", () => [
@@ -170,6 +178,13 @@ export function Changes() {
                     since: moment(watching.from),
                   })
                 : t("changes", "notWatchingNow")}
+              {!running && read.down && (
+                <span className="ml-2 wrap-anywhere text-warn">
+                  {watchDownWords(read.down, t, (at) =>
+                    formatWhen(at, "clock")
+                  )}
+                </span>
+              )}
               {refused && running && (
                 <span
                   className="ml-2 inline-flex items-center gap-1 text-warn"
@@ -195,26 +210,31 @@ export function Changes() {
         }
         actions={
           <>
+            {read.read && !running && (
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => again.mutate()}
+                disabled={again.isPending}
+              >
+                <RefreshCw className="mr-1.5 h-3.5 w-3.5" aria-hidden="true" />
+                {t("changes", "watchAgain")}
+              </Button>
+            )}
             <ShowFilter show={show} onShow={setShow} watching={running} />
-            <div className="flex items-center gap-0.5" role="group">
-              {(Object.keys(WINDOWS) as Window[]).map((candidate) => (
-                <button
-                  key={candidate}
-                  type="button"
-                  aria-pressed={window === candidate}
-                  onClick={() => setWindow(candidate)}
-                  className={cn(
-                    TOGGLE,
-                    "font-mono",
-                    window === candidate ? "bg-sel text-fg" : "text-fg-mut"
-                  )}
-                >
-                  {candidate === "24h"
+            <SegmentedControl
+              label={t("changes", "range")}
+              value={range}
+              onChange={setRange}
+              mono
+              segments={(Object.keys(WINDOWS) as Range[]).map((candidate) => ({
+                value: candidate,
+                label:
+                  candidate === "24h"
                     ? formatTimeUnit(24, "hour")
-                    : formatTimeUnit(7, "day")}
-                </button>
-              ))}
-            </div>
+                    : formatTimeUnit(7, "day"),
+              }))}
+            />
             <ShareScreenAction
               screen={{ title: t("changes", "title"), scope: scope.scope }}
             />
@@ -232,6 +252,13 @@ export function Changes() {
               {line}
             </p>
           ))}
+          {read.olderError && (
+            <ReadAgain
+              error={read.olderError}
+              onRetry={read.loadOlder}
+              className="self-start"
+            />
+          )}
           {quiet !== null && (
             <p
               className="flex items-center gap-1.5 px-1.5 pb-1 text-xs text-fg-mut"
@@ -248,17 +275,21 @@ export function Changes() {
             </p>
           )}
           {read.isPending ? (
-            <p className="px-1.5 py-1 text-xs text-fg-fnt">
+            <Reading className="px-1.5 py-1">
               {t("changes", "readingKept")}
-            </p>
+            </Reading>
           ) : (
             read.read &&
-            (items.length > 0 || quiet === null) && (
+            (items.length > 0 || (quiet === null && !read.error)) && (
               <ChangesTimeline
                 items={items}
                 showObject
                 fill
-                onEnd={read.readFrom === null ? undefined : read.loadOlder}
+                onEnd={
+                  read.readFrom === null || read.olderError
+                    ? undefined
+                    : read.loadOlder
+                }
                 empty={
                   show === "warnings"
                     ? t("changes", "noWarningsInWindow")
@@ -267,7 +298,7 @@ export function Changes() {
               />
             )
           )}
-          <p className="px-1.5 pt-2 text-[11px] text-fg-fnt">
+          <p className="px-1.5 pt-2 text-caption text-fg-fnt">
             {t("changes", "clusterExplained")} {named.said}
             {named.open && unwatchedWords(named.open, t) && (
               <>

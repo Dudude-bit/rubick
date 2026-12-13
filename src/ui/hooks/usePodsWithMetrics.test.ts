@@ -20,6 +20,8 @@ interface ClusterState {
 const state = vi.hoisted(() => ({
   pods: [] as PodRow[],
   unread: [] as UnreadNamespace[],
+  error: null as Error | null,
+  resyncing: false,
   placeholder: false,
   answered: true,
   read: undefined as
@@ -57,7 +59,7 @@ vi.mock("@/hooks/useLiveQuery", () => ({
         : undefined,
       isPlaceholderData: state.placeholder,
       isLoading: false,
-      error: null,
+      error: state.error,
       freshness: { slowed: false, waitingSince: null },
     };
   },
@@ -83,16 +85,25 @@ vi.mock("@/hooks/useSilentNodes", () => ({
   useSilentNodes: () => state.silent,
 }));
 vi.mock("@/hooks/useResourceWatch", () => ({
-  useResourceWatch: () => ({ resyncing: false }),
+  useResourceWatch: () => ({ resyncing: state.resyncing }),
 }));
 
 beforeEach(() => {
+  state.error = null;
+  state.resyncing = false;
   state.unread = [];
   state.placeholder = false;
   state.answered = true;
   client.clear();
   state.pods = ["a", "b"].map(
-    (name) => ({ name, namespace: "default", nodeName: "gone" }) as PodRow
+    (name) =>
+      ({
+        name,
+        namespace: "default",
+        nodeName: "gone",
+        status: { phase: "Running" },
+        containers: [],
+      }) as unknown as PodRow
   );
   state.metrics = state.pods.map(({ name, namespace }) => ({
     name,
@@ -157,6 +168,26 @@ it("marks the rows of the pods the overview found the kubelet warning about", ()
   ]);
 });
 
+/** A CPU sample cannot change the kubelet's warning or require a new diagnosis of every workload. */
+it("keeps the warned status input stable when only the CPU sample changes", () => {
+  state.pods = state.pods.map((pod, i) => ({ ...pod, uid: "pod-" + i }));
+  client.setQueryData(
+    queryKeys.clusterOverview("kind-dev", state.cluster.namespaceScope),
+    { podsWarned: ["pod-0"] }
+  );
+  const { result, rerender } = renderHook(() => usePodsWithMetrics());
+  const statuses = result.current.pods;
+  expect(statuses[0].kubeletWarned).toBe(true);
+  state.metrics = [
+    { ...state.metrics[0], cpuMillicores: 40 },
+    state.metrics[1],
+  ];
+  rerender();
+  expect(result.current.data[0].cpuMillicores).toBe(40);
+  expect(result.current.data[0].kubeletWarned).toBe(true);
+  expect(result.current.pods).toBe(statuses);
+});
+
 /** The hook must expose changed CPU while leaving other annotated rows stable. */
 it("replaces only the final row whose CPU changed", () => {
   const { result, rerender } = renderHook(() => usePodsWithMetrics());
@@ -215,6 +246,23 @@ it("says the pods were read only once this scope answered", () => {
   );
 });
 
+/** Cached rows survive a broken re-read or a resync but cannot prove the current absence of pods. */
+it("keeps cached rows without certifying them through a failed read or a resync", () => {
+  const { result, rerender } = renderHook(() => usePodsWithMetrics());
+  state.error = new Error("pods is forbidden");
+  rerender();
+  expect(result.current.data).toHaveLength(2);
+  expect(result.current.read).toBe(false);
+  state.error = null;
+  state.resyncing = true;
+  rerender();
+  expect(result.current.data).toHaveLength(2);
+  expect(result.current.read).toBe(false);
+  state.resyncing = false;
+  rerender();
+  expect(result.current.read).toBe(true);
+});
+
 /**
  * A re-read under a live watch that timed out in one namespace. The watch
  * still streams that namespace's pods; the answer took them away and called
@@ -224,7 +272,12 @@ it("keeps a watched namespace's pods when a re-read misses it", async () => {
   state.cluster.namespaceScope = ["default", "staging"];
   try {
     const { result } = renderHook(() => usePodsWithMetrics());
-    const worker = { name: "worker", namespace: "staging" } as PodRow;
+    const worker = {
+      name: "worker",
+      namespace: "staging",
+      status: { phase: "Running" },
+      containers: [],
+    } as unknown as PodRow;
     expect(result.current.watchLive).toBe(true);
     state.fresh = {
       rows: [state.pods[0]],

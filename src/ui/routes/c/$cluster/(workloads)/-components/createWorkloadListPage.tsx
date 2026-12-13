@@ -25,9 +25,9 @@ import { keepWatched, scopeCacheKey } from "@/lib/namespace-scope";
 import type { Scoped } from "@/generated/types";
 import { useResourceList } from "@/hooks/useResource";
 import { usePodsWithMetrics } from "@/hooks/usePodsWithMetrics";
-import { useScopeRefusals } from "@/hooks/useRefusals";
+import { useScopeRefusals, type ScopeRefusals } from "@/hooks/useRefusals";
+import { shareStructure } from "@/lib/watched-rows";
 import { attachAggregatedPodMetrics, type PodOwner } from "@/lib/metrics";
-import { MetricsStatusBanner } from "../../-metrics";
 import { queryKeys } from "@/lib/query-keys";
 import { hrefOf, objectLink } from "@/lib/links";
 import { getResourceRowId } from "@/lib/table-utils";
@@ -39,6 +39,7 @@ import {
 import type { QuickAction } from "@/components/ui/quick-actions";
 import { useWatchedList } from "@/hooks/useWatchedList";
 import { useLastPassed } from "@/hooks/useNow";
+import { useAttention } from "@/hooks/useAttention";
 import { useT } from "@/i18n/useT";
 import type { Rollout } from "@/generated/types";
 import { rowsWithStarts, startsOf } from "@/lib/workload-status";
@@ -48,8 +49,10 @@ import {
   rowPods,
   rowRefusal,
   type CauseOwner,
+  type RowPods,
   type WorkloadRow,
 } from "./row-cause";
+import { problemOfRow, rowProblems } from "../../-object/row-items";
 
 type Workload = { name: string; namespace: string; uid?: string };
 
@@ -118,7 +121,8 @@ export function createWorkloadListPage<T extends Workload>(
     // Read for the aggregated CPU and memory columns only. The workloads are
     // this page's subject and do not wait on them — see `usePodsWithMetrics`.
     const {
-      data: pods,
+      data: measuredPods,
+      pods,
       read: podsRead,
       error: podsError,
       unread: podsUnread,
@@ -144,7 +148,6 @@ export function createWorkloadListPage<T extends Workload>(
       subscribe,
       queryKey,
       detail,
-      reportFailure: config.title,
     });
 
     // Under a live watch, a namespace this read missed keeps the rows the
@@ -178,6 +181,7 @@ export function createWorkloadListPage<T extends Workload>(
         : read;
     }, [listQuery.data, starts, ranOut]);
 
+    const items = useAttention()?.items;
     const podsFailed = !podsRead && !!podsError;
     const causePods = useMemo(
       () =>
@@ -185,35 +189,74 @@ export function createWorkloadListPage<T extends Workload>(
       [pods, podsRead, podsUnread, podsFailed]
     );
     const causeAt = useLastPassed(causePods?.deadlines ?? []);
+    const problems = useMemo(() => rowProblems(items ?? []), [items]);
     const refusalsIn = useScopeRefusals(
       scope.wire,
       config.resourceType !== ResourceType.Deployment
     );
-    const dataWithMetrics = useMemo(
-      () =>
-        attachAggregatedPodMetrics<T>(rows, pods, config.matchPods).map(
-          (row): WorkloadRow<T> => {
-            const owner = ownerOf(row);
-            const refused = rowRefusal(
-              row,
-              owner,
-              causePods,
-              refusalsIn(row.namespace)
-            );
-            return {
+    // Delivery, table cells and the answer held under a pointer all read these final rows.
+    const decorate = useMemo(() => {
+      type Described = T & Pick<WorkloadRow<Workload>, "podsCause" | "problem">;
+      const known = new WeakMap<T, Described>();
+      return (
+        input: T[],
+        causes: RowPods | null,
+        now: number,
+        refusals: ScopeRefusals,
+        byRow: ReturnType<typeof rowProblems>
+      ) => {
+        return input.map((row) => {
+          const owner = ownerOf(row);
+          const refused = rowRefusal(
+            row,
+            owner,
+            causes,
+            refusals(row.namespace)
+          );
+          const podsCause = rowCause(
+            row.namespace,
+            owner,
+            causes,
+            now,
+            refused
+          );
+          const problem = problemOfRow(
+            byRow,
+            config.resourceType,
+            row.namespace,
+            row.name
+          );
+          let result = known.get(row);
+          if (
+            !result ||
+            shareStructure(result.podsCause, podsCause) !== result.podsCause ||
+            shareStructure(result.problem, problem) !== result.problem
+          ) {
+            result = {
               ...row,
               ...(config.refused?.(row, refused) ?? {}),
-              podsCause: rowCause(
-                row.namespace,
-                owner,
-                causePods,
-                causeAt,
-                refused
-              ),
+              podsCause,
+              problem,
             };
+            known.set(row, result);
           }
+          return result;
+        });
+      };
+    }, []);
+    const described = useMemo(
+      () => decorate(rows, causePods, causeAt, refusalsIn, problems),
+      [decorate, rows, causePods, causeAt, refusalsIn, problems]
+    );
+    const dataWithMetrics = useMemo(
+      () =>
+        attachAggregatedPodMetrics(
+          described,
+          measuredPods,
+          config.matchPods,
+          causePods?.unread ?? null
         ),
-      [rows, pods, causePods, causeAt, refusalsIn]
+      [described, measuredPods, causePods]
     );
 
     const columns = useMemo(() => config.columns(), []);
@@ -246,16 +289,11 @@ export function createWorkloadListPage<T extends Workload>(
         unread={listQuery.data?.unread}
         placeholder={listQuery.isPlaceholderData}
         onRetry={() => void listQuery.refetch()}
-        // A resync holds the rows it has until the new state is complete, so
-        // there is normally something to show. With nothing to show, "still
-        // finding out" is the skeleton — the empty state would be claiming the
-        // scope holds none of these while the answer is still arriving.
-        isLoading={
-          listQuery.isLoading || (resyncing && dataWithMetrics.length === 0)
-        }
+        isLoading={listQuery.isLoading}
         error={listQuery.error}
         dataUpdatedAt={listQuery.dataUpdatedAt}
         live={live}
+        resyncing={resyncing}
         slowed={listQuery.freshness.slowed}
         waitingSince={listQuery.freshness.waitingSince}
         getRowId={getResourceRowId}
@@ -265,14 +303,11 @@ export function createWorkloadListPage<T extends Workload>(
         emptyStateLabel={
           config.emptyStateLabel ?? toPlural(config.resourceType)
         }
-        // Inside the list, as the Nodes page has it — see `PodList`.
-        headerContent={
-          <MetricsStatusBanner
-            status={podStatus}
-            unread={podUnread}
-            onRetry={() => void refetchPodMetrics()}
-          />
-        }
+        metricsNotice={{
+          status: podStatus,
+          unread: podUnread,
+          onRetry: () => void refetchPodMetrics(),
+        }}
         getRowHref={(row) => hrefOf(linkOf(row))}
         deleteConfig={{
           mutationFn: async (item) => {

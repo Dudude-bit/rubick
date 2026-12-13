@@ -6,6 +6,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
+import { Alert } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -20,6 +21,7 @@ import { WITHHELD_MARKER } from "@/lib/withheld";
 export interface HelmUpgradeDialogProps {
   /** Release to upgrade */
   release: HelmRelease | null;
+  blocked?: boolean;
   /** Close the dialog */
   onClose: () => void;
   /** Where helm gets the chart: the release itself does not say. */
@@ -42,6 +44,7 @@ export interface HelmUpgradeDialogProps {
 
 export function HelmUpgradeDialog({
   release,
+  blocked = false,
   onClose,
   chart,
   onChartChange,
@@ -74,6 +77,9 @@ export function HelmUpgradeDialog({
             })}
           </DialogDescription>
           {gate.notice}
+          {blocked && (
+            <Alert variant="warn">{t("empty", "helmReleaseChanged")}</Alert>
+          )}
         </DialogHeader>
         <div className="space-y-4 py-4">
           <dl className="max-w-sm">
@@ -93,7 +99,7 @@ export function HelmUpgradeDialog({
               placeholder="repo/chart"
               autoComplete="off"
             />
-            <p className="text-[11px] text-fg-fnt">
+            <p className="text-caption text-fg-fnt">
               {t("action", "upgradeChartHint")}
             </p>
           </div>
@@ -117,7 +123,7 @@ export function HelmUpgradeDialog({
               value={values}
               onChange={(e) => onValuesChange(e.target.value)}
               placeholder={t("action", "valuesPlaceholder")}
-              className="font-mono text-sm h-32"
+              className="font-mono text-xs h-32"
             />
             {carriesWithheld && (
               <p role="status" className="text-xs text-warn">
@@ -131,7 +137,7 @@ export function HelmUpgradeDialog({
               checked={wait}
               onCheckedChange={(checked) => onWaitChange(checked === true)}
             />
-            <Label htmlFor="upgrade-wait" className="text-sm">
+            <Label htmlFor="upgrade-wait" className="text-xs">
               {t("action", "waitForReady")}
             </Label>
           </div>
@@ -146,6 +152,7 @@ export function HelmUpgradeDialog({
             disabled={
               isUpgrading ||
               gate.blocked ||
+              blocked ||
               chart.trim() === "" ||
               carriesWithheld
             }

@@ -4,9 +4,25 @@ import type { AppColumnMeta } from "@/components/ui/table-features";
 import type { T } from "@/i18n/useT";
 import { columnLabel } from "@/lib/column-label";
 import { iconSvg } from "@/lib/icon-svg";
+import { errorToShow } from "@/lib/error-utils";
 import type { ReportValue } from "@/lib/report";
-import { ORDER, refOf, slugOf, type PlacedSection } from "@/lib/report-parts";
+import {
+  ORDER,
+  refOf,
+  slugOf,
+  utcMoment,
+  type PlacedSection,
+} from "@/lib/report-parts";
 import { statusRole } from "@/lib/status-role";
+
+export function staleReadCaveat(
+  label: string,
+  since: number,
+  error: unknown,
+  t: T
+) {
+  return `${t("share", "staleRead", { label, time: utcMoment(since) })} (${errorToShow(error)})`;
+}
 
 /** A table in a file is read, not scrolled: past this the app is the place. */
 const MAX_ROWS = 300;
@@ -191,6 +207,7 @@ export function tableSection(
     )
       return true;
     if (!def.accessorKey && !def.accessorFn) return false;
+    if ((def.meta as AppColumnMeta | undefined)?.sortOnly) return false;
     return cellsOf.every((cells) => {
       const value = cells.get(column.id)?.getValue();
       return value === null || value === undefined || textOf(value) !== "";

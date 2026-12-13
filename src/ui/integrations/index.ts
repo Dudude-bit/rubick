@@ -41,6 +41,7 @@ import type { ListQuery } from "@/generated/types";
 import { askListAccess } from "@/hooks/useListAccess";
 import { commands } from "@/lib/commands";
 import { pageLink, vendorLink, type AppLink } from "@/lib/links";
+import { scopeCacheKey } from "@/lib/namespace-scope";
 import { heldWhileAskedAgain, queryKeys } from "@/lib/query-keys";
 import { useRightsAsked } from "@/lib/refusals";
 import { useClusterStore } from "@/stores/clusterStore";
@@ -175,6 +176,7 @@ export type {
   DeliveryQuery,
   DeliveryRevision,
   DeliverySource,
+  DeliveryThrough,
   GitLink,
 } from "./gitops";
 
@@ -250,12 +252,12 @@ const CONNECTED: ReadonlyArray<Vendor & { connect: Connect }> = VENDORS.filter(
 /**
  * What a configured vendor is doing for this cluster.
  *
- * Three states because there are three, and the middle one is the whole
- * reason this exists: a vendor that was configured and is not answering must
- * never look like one nobody set up.
+ * A saved address we could not read is different from an address we
+ * could read but could not reach. Each retries its own request.
  */
 export type ConnectionState =
   | { state: "reading" }
+  | { state: "unread"; error: Error; retry: () => unknown; asking: boolean }
   | { state: "notConfigured" }
   | { state: "connected"; saved: SavedConnection; probe: ProbeResult }
   | {
@@ -265,6 +267,28 @@ export type ConnectionState =
       /** Asked again and not answered yet. */
       asking: boolean;
     };
+
+// Structural sharing keeps the same object for unchanged settings. An opaque
+// key keeps URLs with credentials out of query logs.
+const probeIds = new WeakMap<SavedConnection, number>();
+// Dialogs can close and reopen while Test is running. The saved object is
+// shared across openings, even after a change to the token alone.
+const latestTest = new WeakMap<SavedConnection, symbol>();
+let nextProbeId = 0;
+function probeKey(
+  vendor: string,
+  context: string | null,
+  saved: SavedConnection | null | undefined
+) {
+  const key = queryKeys.integrationProbe(vendor, context);
+  if (!saved) return key;
+  let id = probeIds.get(saved);
+  if (id === undefined) {
+    id = ++nextProbeId;
+    probeIds.set(saved, id);
+  }
+  return [...key, id];
+}
 
 /**
  * The saved address and the probe, for every tier-3 vendor.
@@ -295,14 +319,22 @@ function useConnections(): Map<string, ConnectionState> {
 
   const probes = useQueries({
     queries: CONNECTED.map((vendor, index) => ({
-      queryKey: queryKeys.integrationProbe(vendor.id, context),
-      queryFn: () => vendor.connect.probe(),
+      queryKey: probeKey(vendor.id, context, saved[index]?.data),
+      queryFn: () => {
+        const connection = saved[index]?.data;
+        if (connection) latestTest.delete(connection);
+        return vendor.connect.probe();
+      },
       // The same connected gate the read above has, and it matters more
       // here: a probe fired between sessions comes back as an *answer* —
       // "did not answer, no cluster is connected" — and a failure that is
       // data rather than an error sits on the row until something happens
       // to ask again.
-      enabled: context !== null && isConnected && Boolean(saved[index]?.data),
+      enabled:
+        context !== null &&
+        isConnected &&
+        !saved[index]?.error &&
+        Boolean(saved[index]?.data),
       staleTime: CONNECTION_STALE_TIME,
       // A Prometheus that has gone away should stop being retried behind the
       // reader's back; the row and the chart both say so, and there is a
@@ -313,15 +345,24 @@ function useConnections(): Map<string, ConnectionState> {
 
   return new Map(
     CONNECTED.map((vendor, index): [string, ConnectionState] => {
-      // No cluster is no question: an address is stored against a context,
-      // so without one there is nothing to have configured. `isLoading`
-      // rather than `isPending` for the same reason — a disabled query is
-      // pending forever, and a row stuck on "asking…" would be a lie.
+      // Without a context there is no address to look up.
       if (context === null) return [vendor.id, { state: "notConfigured" }];
       const connection = saved[index];
       const probe = probes[index];
-      if (connection?.isLoading) return [vendor.id, { state: "reading" }];
-      if (!connection?.data) return [vendor.id, { state: "notConfigured" }];
+      if (connection?.error)
+        return [
+          vendor.id,
+          {
+            state: "unread",
+            error: connection.error,
+            retry: connection.refetch,
+            asking: connection.isFetching,
+          },
+        ];
+      if (connection?.data === undefined)
+        return [vendor.id, { state: "reading" }];
+      if (connection.data === null)
+        return [vendor.id, { state: "notConfigured" }];
       if (probe?.isLoading) return [vendor.id, { state: "reading" }];
       if (probe?.error) {
         return [
@@ -476,8 +517,19 @@ function useCapabilityStateNow<K extends CapabilityKey>(
       reading = true;
       continue;
     }
+    if (connection.state === "unread") {
+      return {
+        state: "unreachable",
+        vendor: vendor.name,
+        endpoint: "",
+        reason: errorToShow(connection.error),
+        askAgain: () => void connection.retry(),
+        asking: connection.asking,
+        settings: vendorLink(vendor.id, { tab: "connection" }),
+      };
+    }
     if (connection.state === "unreachable") {
-      const probe = queryKeys.integrationProbe(vendor.id, context);
+      const probe = probeKey(vendor.id, context, connection.saved);
       return {
         state: "unreachable",
         vendor: vendor.name,
@@ -544,14 +596,28 @@ function answeredAt(vendor: Vendor, key: CapabilityKey): AppLink | null {
 export function useCapabilities<K extends CapabilityKey>(
   key: K
 ): Array<Capabilities[K]> {
-  const { data } = useDetected();
-  const installed = new Set(
-    (data ?? []).filter((entry) => entry.installed).map((entry) => entry.id)
+  return useCapabilityProviders(key).providers.map(
+    ({ capability }) => capability
   );
-  return VENDORS.flatMap((vendor) => {
-    const found = installed.has(vendor.id) ? vendor.provides?.[key] : undefined;
-    return found ? [found as Capabilities[K]] : [];
-  });
+}
+
+/** The registry id stays with a cached answer when other providers come and go. */
+export function useCapabilityProviders<K extends CapabilityKey>(key: K) {
+  const scan = useDetected();
+  const states = new Map(
+    scan.data?.map(({ id, installed }) => [id, installed])
+  );
+  const providers: Array<{ id: string; capability: Capabilities[K] }> = [];
+  let unknown = false;
+  for (const { id, provides } of VENDORS) {
+    const capability = provides?.[key];
+    if (!capability) continue;
+    const installed = states.get(id);
+    if (installed === null) unknown = true;
+    if (installed)
+      providers.push({ id, capability: capability as Capabilities[K] });
+  }
+  return { providers, unknown, scan };
 }
 
 /**
@@ -567,6 +633,11 @@ export function vendorIcon(vendorId: string): LucideIcon | null {
   return (
     VENDORS.find((vendor) => vendor.id === vendorId)?.extension?.icon ?? null
   );
+}
+
+/** The name a vendor goes by, or `null` for an id this registry does not know. */
+export function vendorName(vendorId: string): string | null {
+  return VENDORS.find((vendor) => vendor.id === vendorId)?.name ?? null;
 }
 
 /**
@@ -666,8 +737,11 @@ export function useIntegrations({ facts = true }: { facts?: boolean } = {}): {
   statuses: IntegrationStatus[];
   isPending: boolean;
   error: Error | null;
+  hasScan: boolean;
+  scannedAt: number;
+  rescan: () => unknown;
 } {
-  const { data, isPending, error } = useDetected();
+  const { data, isPending, error, dataUpdatedAt, refetch } = useDetected();
   const connections = useConnections();
   const context = useClusterStore((state) => state.currentContext);
 
@@ -685,7 +759,10 @@ export function useIntegrations({ facts = true }: { facts?: boolean } = {}): {
     return {
       vendor,
       connection,
-      installed: isInstalled(found, connected, connection !== null),
+      installed:
+        connection?.state === "unread" && !found
+          ? null
+          : isInstalled(found, connected, connection !== null),
       version: connected
         ? connection.probe.ok
           ? connection.probe.version
@@ -727,6 +804,9 @@ export function useIntegrations({ facts = true }: { facts?: boolean } = {}): {
     }),
     isPending,
     error,
+    hasScan: data !== undefined,
+    scannedAt: dataUpdatedAt,
+    rescan: refetch,
   };
 }
 
@@ -747,6 +827,8 @@ function connectionFacts(
       return { state: "loading" };
     case "notConfigured":
       return { state: "none" };
+    case "unread":
+      return { state: "failed", reason: errorToShow(connection.error) };
     case "unreachable":
       return {
         state: "ready",
@@ -778,24 +860,15 @@ export function useConnectionEditor(vendorId: string): {
   forget: () => Promise<void>;
   test: (draft: ConnectionDraft) => Promise<ProbeResult>;
   isSaving: boolean;
+  canWrite: boolean;
+  readError: Error | null;
+  reread: () => unknown;
 } {
   const t = useT();
   const context = useClusterStore((state) => state.currentContext);
   const client = useQueryClient();
+  const isConnected = useClusterStore((state) => state.isConnected);
   const vendor = CONNECTED.find((candidate) => candidate.id === vendorId);
-
-  // Both keys, because saving an address changes what is stored *and*
-  // whether it answers, and a row still reading "not configured" after a
-  // successful save would be the app disagreeing with itself.
-  const refresh = (on: string) =>
-    Promise.all([
-      client.invalidateQueries({
-        queryKey: queryKeys.integrationConnection(vendorId, on),
-      }),
-      client.invalidateQueries({
-        queryKey: queryKeys.integrationProbe(vendorId, on),
-      }),
-    ]).then(() => undefined);
 
   // The cluster is taken when Save is pressed: the write can wait behind
   // another, and the window may have moved on by the time it runs.
@@ -803,62 +876,95 @@ export function useConnectionEditor(vendorId: string): {
     mutationFn: async ({
       on,
       draft,
+      expected,
     }: {
       on: string | null;
       draft: ConnectionDraft | null;
+      expected: SavedConnection | null | undefined;
     }) => {
-      if (!vendor) return;
-      if (on === null) throw new Error(t("cluster", "noClusterSelected"));
+      if (!vendor || on === null)
+        throw new Error(t("cluster", "noClusterSelected"));
+      const key = queryKeys.integrationConnection(vendorId, on);
+      const latest = client.getQueryState(key);
+      if (
+        expected === undefined ||
+        latest?.status !== "success" ||
+        latest.fetchStatus !== "idle" ||
+        latest.data !== expected
+      )
+        throw new Error(t("settings", "couldNotReadSavedConnection"));
       if (draft === null) await vendor.connect.forget(on);
       else await vendor.connect.save(on, draft);
-      await refresh(on);
+      if (expected) latestTest.delete(expected);
+      await client.invalidateQueries({ queryKey: key });
+      // A replacement token is the only change that can leave every visible
+      // field identical. A changed address or TLS setting gets its own probe.
+      if (draft?.token && expected && client.getQueryData(key) === expected)
+        await client.resetQueries({
+          queryKey: probeKey(vendorId, on, expected),
+          exact: true,
+        });
     },
   });
 
-  const { data: saved = null } = useQuery({
+  const read = useQuery({
     queryKey: queryKeys.integrationConnection(vendorId, context),
     queryFn: () => vendor!.connect.read(),
-    enabled: vendor !== undefined && context !== null,
+    enabled: vendor !== undefined && context !== null && isConnected,
     staleTime: CONNECTION_STALE_TIME,
   });
+  const saved = read.data ?? null;
+  const expected =
+    isConnected &&
+    read.isSuccess &&
+    read.fetchStatus === "idle" &&
+    !read.isPlaceholderData
+      ? read.data
+      : undefined;
 
   return {
     connect: vendor?.connect ?? null,
     saved,
-    save: (draft) =>
-      saving.mutateAsync({ on: context, draft }).then(() => undefined),
-    forget: () =>
-      saving.mutateAsync({ on: context, draft: null }).then(() => undefined),
-    test: async (draft) =>
-      vendor
-        ? vendor.connect.probe(draft).then((result) => {
-            // Seeds the shared probe answer, so pressing Test and watching
-            // it succeed does not leave the row behind the dialog showing
-            // "no answer" from the cached probe. Only when the tested draft
-            // *is* the saved connection: a test against an edited address is
-            // about a different address.
-            if (
-              saved &&
-              saved.url === draft.url &&
-              saved.authType === draft.authType &&
-              saved.insecureTls === draft.insecureTls
-            ) {
-              client.setQueryData(
-                queryKeys.integrationProbe(vendorId, context),
-                result
-              );
-            }
-            return result;
-          })
-        : Promise.resolve({
-            ok: false as const,
-            at: Date.now(),
-            reason: {
-              key: "verbatimLine" as const,
-              values: { said: t("empty", "noSuchIntegration") },
-            },
-          }),
+    save: (draft) => saving.mutateAsync({ on: context, draft, expected }),
+    forget: () => saving.mutateAsync({ on: context, draft: null, expected }),
+    test: async (draft) => {
+      if (!vendor)
+        return {
+          ok: false as const,
+          at: Date.now(),
+          reason: {
+            key: "verbatimLine" as const,
+            values: { said: t("empty", "noSuchIntegration") },
+          },
+        };
+      const attempt = Symbol();
+      if (saved) latestTest.set(saved, attempt);
+      const result = await vendor.connect.probe(draft);
+      if (
+        expected &&
+        !draft.token &&
+        expected.url === draft.url &&
+        expected.authType === draft.authType &&
+        expected.insecureTls === draft.insecureTls &&
+        latestTest.get(expected) === attempt
+      ) {
+        const queryKey = probeKey(vendorId, context, expected);
+        // A background request that started before Test can still be in flight.
+        await client.cancelQueries({ queryKey, exact: true });
+        if (
+          latestTest.get(expected) === attempt &&
+          client.getQueryData(
+            queryKeys.integrationConnection(vendorId, context)
+          ) === expected
+        )
+          client.setQueryData(queryKey, result);
+      }
+      return result;
+    },
     isSaving: saving.isPending,
+    canWrite: expected !== undefined,
+    readError: read.error,
+    reread: read.refetch,
   };
 }
 
@@ -916,6 +1022,10 @@ export interface IntegrationPageEntry {
   link: AppLink;
   /** `null` while it is being read, and where the cluster refused to say. */
   count: number | null;
+  /** The count is of the window's namespaces, so a scope with no namespace has none. */
+  scoped: boolean;
+  /** The row carries a count at all; one that does is read in a scope that may not exist. */
+  counted: boolean;
   /**
    * The dot beside the count — the worst thing on the vendor's page, or
    * nothing. `null` wherever {@link count} is, and for a vendor whose page
@@ -1008,6 +1118,7 @@ export function useIntegrationPages(): {
   const connections = useConnections();
 
   const context = useClusterStore((state) => state.currentContext);
+  const scope = useClusterStore((state) => state.namespaceScope);
   const isConnected = useClusterStore((state) => state.isConnected);
   const saved = useClusterForwardStore((state) => state.forwards);
   const forwarded = new Set(
@@ -1054,8 +1165,12 @@ export function useIntegrationPages(): {
         // read cluster A's numbers, which is the same rule the detection
         // scan states. A page sharing this cache entry prefixes the same
         // way — see PageCount.
-        queryKey: [context, ...declared.queryKey],
-        queryFn: declared.queryFn,
+        queryKey: [
+          context,
+          ...declared.queryKey,
+          ...(declared.scoped ? [scopeCacheKey(scope)] : []),
+        ],
+        queryFn: () => declared.queryFn(scope),
         staleTime: declared.staleTime,
         select: measureOf(declared),
       } as UseQueryOptions<unknown, Error, Measured>;
@@ -1147,6 +1262,8 @@ export function useIntegrationPages(): {
         forwarded.has(vendor.id) &&
         connections.get(vendor.id)?.state !== "connected",
       count: measured?.count ?? null,
+      scoped: vendor.page?.count?.scoped === true,
+      counted: vendor.page?.count !== undefined,
       tone: measured?.tone ?? null,
       own: index !== -1,
       operator: vendor.extension.operator === true,
@@ -1184,7 +1301,15 @@ export type IntegrationPageState =
   | { state: "unknown" }
   | { state: "absent"; name: string; icon: LucideIcon }
   /** The scan was refused; neither presence nor absence was established. */
-  | { state: "cannotTell"; name: string; icon: LucideIcon }
+  | {
+      state: "cannotTell";
+      source: "connection" | "scan";
+      readAt: number;
+      name: string;
+      icon: LucideIcon;
+      error: unknown;
+      retry: () => unknown;
+    }
   | { state: "notConfigured"; name: string; icon: LucideIcon }
   | {
       state: "ready";
@@ -1196,14 +1321,16 @@ export type IntegrationPageState =
 export function useIntegrationPage(
   slug: string | undefined
 ): IntegrationPageState {
-  const { data } = useDetected();
+  const { data, error, refetch, dataUpdatedAt } = useDetected();
   const connections = useConnections();
   const vendor = PAGES.find((candidate) => candidate.id === slug);
 
+  const connection = vendor && connections.get(vendor.id);
   const decision = pageDecision(
     vendor && { id: vendor.id, configured: vendor.connect !== undefined },
     data,
-    vendor && connections.get(vendor.id)
+    connection,
+    error !== null
   );
 
   switch (decision) {
@@ -1211,8 +1338,19 @@ export function useIntegrationPage(
       return { state: "unknown" };
     case "detecting":
       return { state: "detecting" };
+    case "cannotTell": {
+      const unread = connection?.state === "unread";
+      return {
+        state: decision,
+        source: unread ? "connection" : "scan",
+        readAt: dataUpdatedAt,
+        name: vendor!.name,
+        icon: vendor!.extension.icon,
+        error: unread ? connection.error : error,
+        retry: unread ? connection.retry : refetch,
+      };
+    }
     case "absent":
-    case "cannotTell":
     case "notConfigured":
       return {
         state: decision,

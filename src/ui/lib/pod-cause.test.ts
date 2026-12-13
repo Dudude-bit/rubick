@@ -126,6 +126,62 @@ describe("causeWords", () => {
     expect(gone.note).toBeTruthy();
   });
 
+  /** A database password printed by the app was the top line of the pod's peek and page, beside Copy. Fails if a quote of the container's own words is drawn or copied raw. */
+  it.each([
+    [
+      "a DSN",
+      'error: failed to open database "postgres://app:hunter2pw@db-0.db:5432/shop?sslmode=disable": no schema',
+      "hunter2pw",
+      "postgres://…@db-0.db:5432/shop",
+    ],
+    [
+      "password=",
+      "fatal: login failed host=db user=app password=hunter3pw",
+      "hunter3pw",
+      "login failed host=db user=app",
+    ],
+    [
+      "a bearer token",
+      "upstream said 401 to Authorization: Bearer abcdefghijklmnop123456",
+      "abcdefghijklmnop123456",
+      "upstream said 401",
+    ],
+    [
+      "a signed URL",
+      "download failed https://store.example/file?X-Amz-Signature=sample-signature&part=2",
+      "sample-signature",
+      "https://store.example/file?X-Amz-Signature=…&part=2",
+    ],
+    [
+      "a quoted password with an escaped quote",
+      String.raw`{"password":"part\"trailing","user":"app"}`,
+      "trailing",
+      '"user":"app"',
+    ],
+    [
+      "a truncated quoted field",
+      'fatal: apiToken="truncated value',
+      "truncated",
+      "fatal: apiToken=",
+    ],
+    [
+      "a short bearer token",
+      "request refused: Authorization: Bearer sample",
+      "sample",
+      "Authorization: Bearer …",
+    ],
+  ])("never quotes %s from a container", (_, line, secret, kept) => {
+    for (const ended of [
+      run({ log: { says: "line", text: line, last: true } }),
+      run({ said: `starting\n${line}` }),
+    ]) {
+      const words = causeWords(exits(ended), t);
+      expect(words.quote?.text).toContain(kept);
+      expect(words.quote?.text).not.toContain(secret);
+      expect(causeText(exits(ended), t)).not.toContain(secret);
+    }
+  });
+
   /** The kubelet reported no exit: the sentence says so instead of inventing one. */
   it("says the exit was not reported where there is no run", () => {
     expect(causeWords(exits(null), t).sentence).toContain(
@@ -480,6 +536,69 @@ describe("a taint the scheduler does not name", () => {
     );
     expect(unfitWords({ ...unnamed, taint: "{gpu: }" }, t)).toBe(
       "1 node has a taint it does not tolerate, {gpu: }"
+    );
+  });
+});
+describe("the evidence a pod's diagnosis shows and copies", () => {
+  const url =
+    "https://registry.example/a?X-Amz-Signature=fixture-only&arch=arm64";
+  const causes: PodCause[] = [
+    {
+      says: "blocked",
+      reason: "ErrImagePull",
+      image: url,
+      container: "api",
+      said: `no basic authentication for ${url}`,
+      pull: "denied",
+      secrets: [],
+    },
+    {
+      says: "unplaced",
+      since: null,
+      nodes: 1,
+      why: [{ says: "other", nodes: 1, text: url }],
+      said: url,
+    },
+    {
+      says: "creating",
+      uid: "a",
+      since: null,
+      sandbox: null,
+      kubelet: {
+        says: "read",
+        warnings: [
+          {
+            at: "2026-10-14T22:59:19Z",
+            count: 1,
+            reason: "FailedMount",
+            said: url,
+            fault: {
+              says: "missing",
+              volume: "cfg",
+              kind: "Secret",
+              name: "cfg",
+            },
+          },
+        ],
+      },
+    },
+  ];
+
+  /** Server words are reused for the small quote, the diagnosis and the shared text. */
+  it.each(causes)("masks signed URLs in $says on every surface", (cause) => {
+    const words = causeWords(cause, t);
+    expect(words.quote?.text).toContain("?X-Amz-Signature=…&arch=arm64");
+    expect(words.sentence).not.toContain("fixture-only");
+    expect(causeText(cause, t)).not.toContain("fixture-only");
+    if (cause.says === "blocked")
+      expect(words.quote?.text).toContain("basic authentication");
+  });
+
+  /** The authentication method in a registry error is useful, unlike the credential itself. */
+  it("preserves the ordinary name of an authentication method in a log quote", () => {
+    const message = "pull refused: no basic authentication available";
+    expect(causeWords(exits(run({ said: message })), t).quote?.text).toBe(
+      message
     );
   });
 });

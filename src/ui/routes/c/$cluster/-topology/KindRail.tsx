@@ -51,7 +51,7 @@ export function KindRail({
           <li
             key={row.kind}
             className={cn(
-              "flex flex-col rounded-md px-1.5 py-1 text-[11.5px]",
+              "flex flex-col rounded-md px-1.5 py-1 text-xs",
               row.hidden && "opacity-60"
             )}
           >
@@ -82,7 +82,7 @@ export function KindRail({
             {words && (
               <span
                 className={cn(
-                  "pl-9 text-[10.5px]",
+                  "pl-9 text-caption",
                   locked ? "text-warn" : "text-fg-fnt"
                 )}
               >

@@ -25,10 +25,6 @@ import { useT } from "@/i18n/useT";
  * each dialog's close handler let the next restart through on a stale match.
  */
 export function useCriticalGate(open: boolean): {
-  /** The cluster is marked critical, so the gate applies at all. A caller that
-   *  otherwise fires with no dialog (an InterceptedAction with no delivery to
-   *  warn about) uses this to decide it must interpose one after all. */
-  active: boolean;
   /** True while the action must stay disabled: marked critical and the typed
    *  name does not match yet. False on a cluster that is not critical. */
   blocked: boolean;
@@ -51,12 +47,11 @@ export function useCriticalGate(open: boolean): {
   const reset = useCallback(() => setTyped(""), []);
 
   return {
-    active: gate !== null,
     blocked,
     notice: gate ? <CriticalNotice context={gate} /> : null,
     input: gate ? (
       <div className="space-y-2">
-        <Label htmlFor={id} className="text-sm">
+        <Label htmlFor={id} className="text-xs">
           {t("action", "typeWord")}{" "}
           <code className="rounded bg-err/16 px-1.5 py-0.5 font-mono text-xs text-err">
             {gate}

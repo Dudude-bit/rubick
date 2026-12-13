@@ -420,7 +420,7 @@ function TopologyMap() {
         }
         actions={
           <>
-            <div className="flex items-center rounded-md border border-hair p-0.5 text-[11px]">
+            <div className="flex items-center rounded-md border border-hair p-0.5 text-caption">
               {(["namespace", "app"] as const).map((mode) => (
                 <button
                   key={mode}
@@ -504,7 +504,7 @@ function TopologyMap() {
         matches !== null ||
         stopped !== null) && (
         <div
-          className="flex max-h-[24vh] flex-none flex-col gap-0.5 overflow-y-auto scrollbar-lane px-1 text-[11.5px]"
+          className="flex max-h-[24vh] flex-none flex-col gap-0.5 overflow-y-auto scrollbar-lane px-1 text-xs"
           data-testid="topology-not-read"
         >
           {stopped !== null && <p className="text-err">{stopped}</p>}
@@ -517,7 +517,7 @@ function TopologyMap() {
                     {t("topology", "clusterSaid")}
                   </summary>
                   {entry.said.map((said) => (
-                    <p key={said} className="font-mono text-[10.5px]">
+                    <p key={said} className="font-mono text-caption">
                       {said}
                     </p>
                   ))}
@@ -572,12 +572,12 @@ function TopologyMap() {
           />
           {/* A kind still listing is said in the notes above the map. */}
           {map.phase === "opening" && syncing.length === 0 && (
-            <p className="pointer-events-none absolute left-3 top-3 rounded-md bg-raise/90 px-2 py-1 text-[11.5px] text-fg-mut">
+            <p className="pointer-events-none absolute left-3 top-3 rounded-md bg-raise/90 px-2 py-1 text-xs text-fg-mut">
               {t("count", "namespacesDrawn", { n: drawnNamespaces })}
             </p>
           )}
           {nothing && (
-            <p className="absolute inset-0 flex items-center justify-center text-sm text-fg-mut">
+            <p className="absolute inset-0 flex items-center justify-center text-title text-fg-mut">
               {t("topology", "nothingToDraw", { scope: scope.inWords })}
             </p>
           )}

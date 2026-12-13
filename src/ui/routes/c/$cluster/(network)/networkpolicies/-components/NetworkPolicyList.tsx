@@ -127,6 +127,6 @@ export const NetworkPolicyList = createResourceListPage<NetworkPolicyInfo>({
   title: "NetworkPolicies",
   fetcher: ({ scope }) => commands.listNetworkPoliciesIn(scope),
   deleter: (item) =>
-    commands.deleteNetworkPolicy(item.name, item.namespace ?? null),
+    commands.deleteNetworkPolicy(item.name, item.namespace ?? null, item.uid),
   columns: () => networkPolicyColumns,
 });

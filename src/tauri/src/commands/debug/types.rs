@@ -46,10 +46,14 @@ pub struct DebugResult {
 pub struct DebugOperation {
     /// Unique operation ID
     pub id: String,
+    pub context: String,
+    #[serde(skip)]
+    pub(super) session_id: Option<String>,
     /// Operation type
     pub operation_type: DebugOperationType,
     /// Pod name (target or being created)
     pub pod_name: String,
+    pub pod_uid: String,
     /// Container name
     pub container_name: String,
     /// Namespace

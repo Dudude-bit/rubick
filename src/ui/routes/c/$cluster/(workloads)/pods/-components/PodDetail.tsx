@@ -1,8 +1,10 @@
+import { requiredUid } from "@/hooks/useReadUid";
 import { changesTab } from "../../../-changes/changes-tab";
 import {
   useCallback,
   useEffect,
   useMemo,
+  useRef,
   useState,
   type ReactNode,
 } from "react";
@@ -83,6 +85,8 @@ import { PortForwardDialog } from "@/components/port-forward/PortForwardDialog";
 import { podForwardPorts } from "@/lib/port-forward";
 import { PodNetworkPolicies } from "./PodNetworkPolicies";
 import { usePodReplacementSearch } from "./usePodReplacementSearch";
+import { probeFailure, probeFailureHeadline } from "@/lib/probe-failure";
+import { unreadOf, type Problem } from "../../../-object/problem";
 import { useMetrics, useResourceDetail, useClusterInfo } from "@/hooks";
 import { isResourceNotFoundError } from "@/hooks/useResourceDetail";
 import { useSilentNodes } from "@/hooks/useSilentNodes";
@@ -94,6 +98,7 @@ import { eventsTab } from "../../../-object/events-tab";
 import { useNodePlacement } from "./useNodePlacement";
 import { SpotMark } from "../../../-object/spot-mark";
 import { ExitWords, RestartsWords } from "../../../-object/ExitAgo";
+import { ProbeFailureDetail } from "../../../-object/FindingLine";
 import { RunLogWords } from "../../../-object/RunLogWords";
 import { parts } from "@/i18n/parts";
 import { commands } from "@/lib/commands";
@@ -142,11 +147,7 @@ import type {
 import { useT } from "@/i18n/useT";
 import { auditTab } from "../../../-audit/audit-tab";
 import { useObjectAudit } from "../../../-audit/useAudit";
-import {
-  toastedUnanswered,
-  toastError,
-  toastWriteError,
-} from "@/lib/toast-error";
+import { toastError, toastWriteError } from "@/lib/toast-error";
 import { errorToShow } from "@/lib/error-utils";
 import { TONE_TEXT } from "@/lib/tone";
 
@@ -275,6 +276,27 @@ function crashLoop(
   };
 }
 
+/** A container the kubelet keeps restarting while its events say a probe fails: the exit it left and the probe's own words, the link between them named as the guess it is. */
+function probeProblem(
+  pod: PodInfo,
+  events: readonly EventInfo[] | undefined,
+  t: ReturnType<typeof useT>
+): Omit<PodProblem, "tab"> | null {
+  const containers = lifetimeContainers(pod);
+  const failure = probeFailure(
+    containers.map((c) => ({ container: c.name, n: c.restartCount })),
+    events,
+    Date.now()
+  );
+  if (!failure) return null;
+  return {
+    reason: failure.probe,
+    headline: probeFailureHeadline(failure, t),
+    detail: <ProbeFailureDetail pod={pod} failure={failure} />,
+    tone: "warn",
+  };
+}
+
 /**
  * What is wrong with this pod, in one sentence, or nothing.
  *
@@ -286,6 +308,7 @@ function crashLoop(
 function podProblem(
   pod: PodInfo | null | undefined,
   waiting: boolean,
+  events: readonly EventInfo[] | undefined,
   t: ReturnType<typeof useT>
 ): PodProblem | null {
   if (!pod || pod.status.phase === "Succeeded") return null;
@@ -364,6 +387,9 @@ function podProblem(
     };
   }
 
+  const probing = probeProblem(pod, events, t);
+  if (probing) return { ...probing, tab: "containers" };
+
   const condition = failingCondition(pod.status.conditions, [
     "Ready",
     "ContainersReady",
@@ -433,7 +459,7 @@ export function PodDetail() {
   const navigate = useNavigate();
   const router = useRouter();
   const { toast } = useToast();
-  const { currentContext } = useClusterStore();
+  const { currentContext, connectionAttemptId } = useClusterStore();
   const queryClient = useQueryClient();
   const { data: clusterInfo } = useClusterInfo();
 
@@ -449,6 +475,7 @@ export function PodDetail() {
   // it wants read. Set whole at every opening, so no opening inherits the
   // last one's purpose.
   const [debug, setDebug] = useState<{
+    uid: string;
     for: "shell" | "files";
     target: string | null;
   } | null>(null);
@@ -485,8 +512,8 @@ export function PodDetail() {
   } = useResourceDetail<PodInfo>({
     resourceKind: ResourceType.Pod,
     fetchResource: (name, namespace) => commands.getPod(name, namespace),
-    deleteResource: (name, namespace) =>
-      commands.deletePod(name, namespace, null),
+    deleteResource: (name, namespace, uid) =>
+      commands.deletePod(name, namespace, null, uid),
     // A link that asked for a shell asked to land on it, not to arrive at the
     // Overview with a terminal running somewhere off screen.
     defaultTab: requestedShell ? "shell" : undefined,
@@ -507,6 +534,7 @@ export function PodDetail() {
     refresh: "slow",
   });
   const pod = useKnownLoop(read, podEvents.data);
+  if (debug && debug.uid !== pod?.uid) setDebug(null);
   const trouble = pod ? troubleCause(pod) : null;
   const evidence = useCauseEvidence(
     pod ?? { name: "", namespace: "" },
@@ -540,7 +568,7 @@ export function PodDetail() {
     name ?? null
   );
 
-  const { podMetrics, podStatus, podSampledAt } = useMetrics({
+  const { podMetrics, podStatus, podSampledAt, podMetricsQuery } = useMetrics({
     namespace: namespace || null,
     includeNodes: false,
     enabled: !!pod && !gone,
@@ -552,10 +580,10 @@ export function PodDetail() {
   }, [pod, podMetrics]);
 
   const restartMutation = useMutation({
-    mutationFn: async () => {
+    mutationFn: async (uid: string | undefined) => {
       if (!name) return;
       try {
-        await commands.restartPod(name, namespace || null);
+        await commands.restartPod(name, namespace || null, requiredUid(uid, t));
       } catch (err) {
         throw new Error(normalizeTauriError(err), { cause: err });
       }
@@ -570,16 +598,11 @@ export function PodDetail() {
       });
       refetch();
     },
-    onError: (err) => {
-      if (toastedUnanswered(err)) return;
-      toast({
-        title: t("action", "error"),
-        description: t("action", "failedToRestartPod", {
-          error: errorToShow(err),
-        }),
-        variant: "destructive",
-      });
-    },
+    onError: (err) =>
+      toastWriteError(
+        t("action", "failedToRestartPod", { name: name ?? "" }),
+        err
+      ),
   });
 
   const podKey = `${namespace}/${name}`;
@@ -728,6 +751,15 @@ export function PodDetail() {
     pod?.labels?.["k8s-gui/debug-pod"] === "true" ||
     pod?.labels?.["k8s-gui/check-pod"] === "true";
 
+  const reminder = useRef<ReturnType<typeof toast> | null>(null);
+  useEffect(
+    () => () => {
+      reminder.current?.dismiss();
+      reminder.current = null;
+    },
+    [currentContext, connectionAttemptId, podKey, pod?.uid]
+  );
+
   const handleTerminalClose = useCallback(() => {
     setShellPane((prev) =>
       prev?.pod === podKey ? { ...prev, ended: true, unspent: false } : prev
@@ -737,18 +769,27 @@ export function PodDetail() {
     if (requestedShell) setSearch({ shell: undefined }, { replace: true });
 
     if (isDebugPod && pod) {
-      toast({
-        title: t("action", "debugPodStillRunning"),
+      let requested = false;
+      const offered = toast({
+        title: t("action", "deleteDebugPod", { pod: pod.name }),
         description: t("action", "debugPodDeleteHint"),
         action: (
           <Button
             size="sm"
             variant="destructive"
             onClick={async () => {
+              if (requested || reminder.current !== offered) return;
+              requested = true;
+              offered.dismiss();
               try {
-                await commands.deleteDebugPod(pod.name, pod.namespace);
+                await commands.deleteDebugPod(
+                  pod.name,
+                  pod.namespace,
+                  requiredUid(pod.uid, t)
+                );
+                if (reminder.current !== offered) return;
                 toast({
-                  title: t("action", "debugPodDeleted"),
+                  title: t("action", "debugPodDeletionRequested"),
                   description: pod.name,
                 });
                 router.history.back();
@@ -762,6 +803,7 @@ export function PodDetail() {
         ),
         duration: 10000,
       });
+      reminder.current = offered;
     }
   }, [isDebugPod, pod, podKey, t, toast, router, requestedShell, setSearch]);
 
@@ -798,11 +840,14 @@ export function PodDetail() {
         })
     : undefined;
 
+  const podEnded =
+    pod?.status.phase === "Succeeded" || pod?.status.phase === "Failed";
+  const podIdle = podEnded || podWithMetrics?.idle === true;
   const placement: KeyValue[] = [
     {
       label: t("columns", "node"),
       value: pod?.nodeName ? (
-        <span className="inline-flex items-baseline gap-2">
+        <span className="inline-flex min-w-0 flex-wrap items-baseline gap-x-2">
           <NodeRef name={pod.nodeName} />
           {nodeIsSpot && <SpotMark says="spot" />}
         </span>
@@ -860,8 +905,24 @@ export function PodDetail() {
     serviceAccountRow(pod?.serviceAccountName, pod?.namespace, t),
   ];
 
-  const problem = useMemo(() => podProblem(pod, waiting, t), [pod, waiting, t]);
+  const eventsRead = podEvents.error ? undefined : podEvents.data;
+  const problem = useMemo(
+    () => podProblem(pod, waiting, eventsRead, t),
+    [pod, waiting, eventsRead, t]
+  );
   const causeSaid = cause && causeWords(cause, t);
+  const toneSaid = causeSaid?.tone ?? problem?.tone;
+  const badgeRole = statusRole(pod?.status.display ?? "");
+  const chipProblem: Problem | null =
+    (toneSaid === "err" || toneSaid === "warn") &&
+    badgeRole !== "err" &&
+    badgeRole !== "warn"
+      ? {
+          tone: toneSaid,
+          n: 1,
+          title: causeSaid?.sentence ?? problem?.headline ?? "",
+        }
+      : null;
 
   // A shell the reader opened and left is invisible the moment they click
   // Logs. The store already knows it is there; the dot is how the tab says so.
@@ -875,6 +936,22 @@ export function PodDetail() {
   const deliveryQuery = deliveryOfKind(ResourceType.Pod, pod);
   const intercept = useDeliveryIntercept(deliveryQuery);
 
+  const likely = (part: "panel" | "actions" = "panel") =>
+    pod && (
+      <MostLikelyPanel
+        part={part}
+        pod={pod}
+        cause={cause}
+        events={podEvents.data ?? []}
+        eventsError={podEvents.error ? errorToShow(podEvents.error) : null}
+        // The log tab opened on the current run with no container selected
+        // landed on whatever the pane happened to be showing.
+        onOpenTab={(tab, container) =>
+          tab === "logs" && container ? openLogs(container) : openTab(tab)
+        }
+      />
+    );
+
   return (
     <>
       <ChainWatches services={chain.services} reads={[chain.key]} />
@@ -886,6 +963,9 @@ export function PodDetail() {
         isLoading={isLoading}
         error={error}
         resourceKind={ResourceType.Pod}
+        unread={unreadOf([[t("columns", "events"), podEvents.error]])}
+        trouble={chipProblem}
+        statusRole={badgeRole}
         title={pod?.name || name || "Pod"}
         namespace={pod?.namespace || namespace}
         createdAt={pod?.createdAt}
@@ -911,13 +991,13 @@ export function PodDetail() {
               // `endsWith`: `Init:CrashLoopBackOff` already ends in the init
               // container's own reason, and both would say it twice.
               !pod?.status.display?.endsWith(problem.reason) && (
-                <span className={`text-[11px] ${TONE_TEXT[problem.tone]}`}>
+                <span className={`text-caption ${TONE_TEXT[problem.tone]}`}>
                   {problem.reason}
                 </span>
               )}
             {pod?.status.failedAt && <EndedAgo at={pod.status.failedAt} />}
             {pod?.status.gone === "replaced" && (
-              <span className="text-[11px] text-fg-mut">
+              <span className="text-caption text-fg-mut">
                 {t("cluster", "attentionReplacedPod")}
               </span>
             )}
@@ -933,6 +1013,7 @@ export function PodDetail() {
             </p>
           )
         }
+        tellsCause={Boolean(problem || causeSaid)}
         summary={
           (problem || causeSaid || pod?.status.gone === "replaced") && (
             <>
@@ -948,16 +1029,21 @@ export function PodDetail() {
                   }
                   tone={causeSaid?.tone ?? problem?.tone}
                   action={
-                    <DetailAction
-                      label={t(
-                        "action",
-                        (problem?.tab ?? "conditions") === "containers"
-                          ? "seeContainers"
-                          : "seeConditions"
-                      )}
-                      icon={ArrowRight}
-                      onClick={() => setActiveTab(problem?.tab ?? "conditions")}
-                    />
+                    <>
+                      <DetailAction
+                        label={t(
+                          "action",
+                          (problem?.tab ?? "conditions") === "containers"
+                            ? "seeContainers"
+                            : "seeConditions"
+                        )}
+                        icon={ArrowRight}
+                        onClick={() =>
+                          setActiveTab(problem?.tab ?? "conditions")
+                        }
+                      />
+                      {likely("actions")}
+                    </>
                   }
                 />
               )}
@@ -970,7 +1056,9 @@ export function PodDetail() {
             <ReasonedAction
               label={t("action", "debug")}
               icon={Bug}
-              onClick={() => setDebug({ for: "shell", target: null })}
+              onClick={() =>
+                pod && setDebug({ uid: pod.uid, for: "shell", target: null })
+              }
               disabled={!currentContext || !pod}
               reason={denied.debug}
             />
@@ -1012,25 +1100,7 @@ export function PodDetail() {
                 {podStatus?.status !== "available" && (
                   <MetricsStatusBanner status={podStatus} />
                 )}
-                {pod && (
-                  <MostLikelyPanel
-                    pod={pod}
-                    cause={cause}
-                    events={podEvents.data ?? []}
-                    eventsError={
-                      podEvents.error ? errorToShow(podEvents.error) : null
-                    }
-                    // The log tab opened on the current run with no
-                    // container selected, so the row that says "read the
-                    // last lines of X before the exit" landed on whatever
-                    // the pane happened to be showing.
-                    onOpenTab={(tab, container) =>
-                      tab === "logs" && container
-                        ? openLogs(container)
-                        : openTab(tab)
-                    }
-                  />
-                )}
+                {likely()}
 
                 {/* A Pod is the only member of the family with no count block: it
                   does not have a replica count, it *is* one, and the page that
@@ -1057,6 +1127,14 @@ export function PodDetail() {
                     <UsageBlock
                       kind={ResourceType.Pod}
                       uid={pod?.uid}
+                      live={!podIdle}
+                      scope={podIdle ? t("empty", "nothingRunning") : undefined}
+                      idleNote={t(
+                        "empty",
+                        podEnded
+                          ? "usagePodEndedNote"
+                          : "usagePodNotRunningNote"
+                      )}
                       cpu={podWithMetrics?.cpuMillicores}
                       memory={podWithMetrics?.memoryBytes}
                       cpuLimit={pod?.cpuLimits ? parseCPU(pod.cpuLimits) : null}
@@ -1074,6 +1152,13 @@ export function PodDetail() {
                       restarts={pod?.restartCount ?? null}
                       sampledAt={podSampledAt}
                       status={podStatus}
+                      reading={{
+                        pending: podMetricsQuery.isPending,
+                        error: podMetricsQuery.data
+                          ? null
+                          : podMetricsQuery.error,
+                        retry: podMetricsQuery.refetch,
+                      }}
                       connections={connections.data}
                       history={
                         pod?.namespace && pod?.name
@@ -1190,7 +1275,9 @@ export function PodDetail() {
                 onClaim={claimShell}
                 onChoose={openTerminal}
                 onOpenLogs={openLogs}
-                onDebug={() => setDebug({ for: "shell", target: null })}
+                onDebug={() =>
+                  pod && setDebug({ uid: pod.uid, for: "shell", target: null })
+                }
                 denied={denied}
                 onEnd={handleTerminalClose}
               />
@@ -1207,7 +1294,9 @@ export function PodDetail() {
                 key={`files:${pod.uid}:${through?.via.container ?? ""}`}
                 pod={pod}
                 through={through}
-                onDebug={(target) => setDebug({ for: "files", target })}
+                onDebug={(target) =>
+                  pod && setDebug({ uid: pod.uid, for: "files", target })
+                }
                 debugDenied={denied.ephemeral}
                 onStopVia={() => setFilesVia(null)}
               />
@@ -1291,6 +1380,8 @@ export function PodDetail() {
 
       {pod && (
         <DebugPodDialog
+          key={pod.uid}
+          expectedUid={pod.uid}
           open={debug !== null}
           onOpenChange={(open) => {
             if (!open) setDebug(null);

@@ -4,6 +4,7 @@
 export interface CronJobInfo {
   name: string;
   namespace: string;
+  uid: string;
   schedule: string;
   suspend: boolean;
   active: number;
@@ -126,8 +127,10 @@ export interface DebugResult {
 
 export interface DebugOperation {
   id: string;
+  context: string;
   operationType: DebugOperationType;
   podName: string;
+  podUid: string;
   containerName: string;
   namespace: string;
   createdAt: number;
@@ -378,9 +381,10 @@ export interface SearchHit {
   context: string;
   kind: string;
   group: string;
-  plural: string;
-  name: string;
   namespace: string | null;
+  name: string;
+  plural: string;
+  uid: string;
 }
 
 export interface WatchChange {
@@ -572,6 +576,7 @@ export interface ClusterOverview {
   scheduler: SchedulerPressure;
   nodes: NodeSummary[];
   nodesKnown: boolean;
+  nodePodsUnread: OverviewUnread | null;
   warnings: WarningGroup[];
   warningsShort: EventsShort[];
   namespaces: NamespaceLoad[];
@@ -596,17 +601,11 @@ export interface PartialCount {
   unreadIn: string[];
 }
 
-export interface OverviewUnread {
-  kind: string;
-  namespace: string | null;
-  code: string;
-  message: string;
-}
-
 export interface RolloutCount {
   reason: string;
   count: number;
   podsUnread: boolean;
+  troubled: number;
 }
 
 export interface JobCount {
@@ -627,6 +626,7 @@ export interface PodComposition {
   terminating: number;
   stuck: ReasonCount[];
   starting: number;
+  troubled: number;
 }
 
 export interface Census<T> {
@@ -684,12 +684,19 @@ export interface OlderTally {
   since: string;
 }
 
+export interface OverviewUnread {
+  kind: string;
+  namespace: string | null;
+  code: string;
+  message: string;
+}
+
 export interface NodeSummary {
   name: string;
   ready: boolean;
   schedulable: boolean;
   roles: string[];
-  podCount: number;
+  podCount: number | null;
   podCapacity: number | null;
   cpu: ResourcePressure;
   memory: ResourcePressure;
@@ -718,6 +725,15 @@ export interface ClusterProblem {
   foldedPods: number | null;
   replaced: boolean;
   workload?: PodWorkload;
+  node?: string;
+}
+
+export interface ProbeFailure {
+  container: string | null;
+  probe: ProbeKind;
+  restarts: number;
+  said: string;
+  since: string | null;
 }
 
 export interface ContainerRestarts {
@@ -818,6 +834,7 @@ export interface ServiceHealthInputs {
   namespace: string;
   groups: ServiceHealthGroup[];
   networks: string[];
+  unread: OverviewUnread[];
 }
 
 export interface ServiceHealthGroup {
@@ -1094,7 +1111,7 @@ export interface SearchRequest {
   kinds?: string[];
   session?: string;
   everything: boolean;
-  connect: boolean;
+  connectContexts: string[];
   limitPerContext?: number;
 }
 
@@ -1924,6 +1941,7 @@ export interface Following {
 
 export interface TimelinePage {
   rows: TimelineRow[];
+  down: WatchInterruption | null;
   more: boolean;
   newest: number;
   spans: SpanSets;
@@ -1965,6 +1983,12 @@ export interface ObservedSpan {
   unwatchedIn: string[];
   scope: string[];
   kinds: string[];
+}
+
+export interface WatchInterruption {
+  at: number;
+  kind: string;
+  message: string | null;
 }
 
 export interface TimelineRow {
@@ -2176,6 +2200,7 @@ export interface CopyWith {
 
 export interface ControllerRevisionInfo {
   name: string;
+  ownerUid: string;
   revision: number;
   current: boolean;
   changeCause: string | null;
@@ -2259,6 +2284,7 @@ export interface EventInfo {
 
 export interface InvolvedObjectInfo {
   apiVersion?: string;
+  fieldPath?: string;
   kind: string;
   name: string;
   namespace: string | null;
@@ -2576,6 +2602,7 @@ export interface CrdGroup {
 
 export interface CrdInfo {
   name: string;
+  uid: string;
   group: string;
   kind: string;
   plural: string;
@@ -2621,6 +2648,7 @@ export interface CustomResourceInfo {
   name: string;
   namespace: string | null;
   uid: string;
+  resourceVersion?: string;
   apiVersion: string;
   kind: string;
   spec: unknown;
@@ -3081,6 +3109,7 @@ export type ObjectFacts =
     }
   | {
       kind: "autoscaler";
+      uid: string;
       minReplicas: number;
       maxReplicas: number;
       currentReplicas: number;
@@ -3149,6 +3178,7 @@ export type AppEvent =
       channel: "search-hits";
       search_id: string;
       context: string;
+      replace: boolean;
       hits: SearchHit[];
     }
   | {
@@ -3674,7 +3704,12 @@ export type ListedWith = "gnuFind" | "busyboxStat";
 
 export type FileKind = "file" | "dir" | "symlink" | "other";
 
-export type DrainOutcome = "drained" | "stopped" | "cancelled" | "failed";
+export type DrainOutcome =
+  | "drained"
+  | "stopped"
+  | "cancelled"
+  | "failed"
+  | "refused";
 
 export type DrainRefusal =
   | "notNow"
@@ -3723,7 +3758,8 @@ export type StreamFailureKind =
   | "broken"
   | "no-previous-run"
   | "log-not-kept"
-  | "follow-stopped";
+  | "follow-stopped"
+  | "refused";
 
 export type WatchOp = "applied" | "deleted" | "restarted" | "synced" | "failed";
 
@@ -3846,7 +3882,10 @@ export type ProblemDetail =
       said: string | null;
     }
   | { says: "cause"; cause: PodCause; by: ContainerRestarts[] | null }
-  | { says: "podsRefused"; said: string };
+  | { says: "podsRefused"; said: string }
+  | { says: "probe"; failure: ProbeFailure };
+
+export type ProbeKind = "liveness" | "readiness" | "startup";
 
 export type ProblemSeverity = "critical" | "warning";
 
@@ -3918,6 +3957,7 @@ export type MetricsStatusKind =
   | "available"
   | "notInstalled"
   | "forbidden"
+  | "notAnswering"
   | "error";
 
 export type FileRead =

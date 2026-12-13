@@ -1,8 +1,10 @@
 import { commands } from "@/lib/commands";
-import { ERROR_CODES } from "@/lib/error-utils";
+import { applyError } from "@/lib/apply-error";
+import { commandOrigin, fromCommand } from "@/lib/command-origin";
 import type { en } from "@/i18n/catalogue";
 import type { T } from "@/i18n/useT";
 import { CLUSTERS_CRD } from "./data";
+import { operatorUid } from "../operator-writes";
 import {
   FENCED,
   HIBERNATION,
@@ -76,9 +78,11 @@ export function actionsFor(cluster: PgCluster, allowed: Allowed): PgAction[] {
     cluster.switchingOver || cluster.failingOver ? "notDuringSwitchover" : null;
   // Fencing is written back as a whole list, so acting on a list we did not
   // read would overwrite it — and unfence every instance it really named.
-  const blind: OperatorsKey | null = cluster.fencedKnown
-    ? null
-    : "fencingUnknown";
+  const blind: OperatorsKey | null = !cluster.fencedKnown
+    ? "fencingUnknown"
+    : !cluster.resourceVersion?.trim()
+      ? "fencingVersionUnknown"
+      : null;
 
   if (cluster.hibernated) {
     return [
@@ -163,12 +167,20 @@ function annotate(
   cluster: PgCluster,
   annotations: Record<string, string | null>
 ) {
+  const uid = operatorUid(cluster.uid);
+  const fencing = FENCED in annotations;
+  if (fencing && !cluster.resourceVersion?.trim())
+    throw new Error(NO_FENCE_VERSION);
   return commands.patchCustomResource(
     CLUSTERS_CRD,
     cluster.name,
     cluster.namespace,
     {
-      metadata: { annotations },
+      metadata: {
+        uid,
+        annotations,
+        ...(fencing ? { resourceVersion: cluster.resourceVersion } : {}),
+      },
     }
   );
 }
@@ -186,6 +198,7 @@ const NO_METHOD = "no backup method was chosen, so none may be sent";
 
 /** Matched by the caller, which turns it into a catalogue sentence. */
 export const BACKUP_REFUSED = "cnpg:backup-not-created";
+export const NO_FENCE_VERSION = "cnpg:missing-resource-version";
 
 const WOULD_NARROW =
   "the whole cluster is fenced with `*`; one instance cannot be taken out of it";
@@ -242,20 +255,13 @@ export async function perform(
           ? ["  pluginConfiguration:", `    name: ${JSON.stringify(plugin)}`]
           : []),
       ].join("\n");
+      const sent = commandOrigin();
       const applied = await commands.applyManifest(manifest, cluster.namespace);
       const outcome = applied.documents[0]?.outcome;
-      if (outcome?.says !== "applied") {
-        // The cluster's own words when it has any; otherwise the caller
-        // says it in the reader's language — a literal here is invisible to
-        // every scanner in this project.
-        const words =
-          (outcome && "said" in outcome && outcome.said) || BACKUP_REFUSED;
-        // Nobody answering keeps its code: the Backup may have been created.
-        throw Object.assign(
-          new Error(words),
-          outcome?.says === "unanswered" && { code: ERROR_CODES.NO_ANSWER }
-        );
-      }
+      if (!outcome || outcome.says === "notSent")
+        throw fromCommand(new Error(BACKUP_REFUSED), sent);
+      if (outcome.says !== "applied")
+        throw applyError(outcome, sent, BACKUP_REFUSED);
       return;
     }
   }

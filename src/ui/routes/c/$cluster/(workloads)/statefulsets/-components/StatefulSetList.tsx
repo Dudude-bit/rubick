@@ -36,6 +36,7 @@ export const StatefulSetList = createWorkloadListPage<StatefulSetInfo>({
   matchPods: matchStatefulSetPods,
   watch: ({ scope }) => commands.subscribeStatefulsetWatch(scope),
   rolloutFromPods: true,
-  deleter: (item) => commands.deleteStatefulset(item.name, item.namespace),
+  deleter: (item) =>
+    commands.deleteStatefulset(item.name, item.namespace, item.uid),
   columns,
 });

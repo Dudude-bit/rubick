@@ -43,7 +43,6 @@ mod workloads;
 pub use connections::*;
 pub use gateway::*;
 pub use helm::*;
-#[cfg(test)]
 pub(crate) use kinds::every_kind;
 pub use kinds::{facts_of, KindFacts, KindScope};
 pub use network::*;

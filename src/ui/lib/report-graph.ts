@@ -8,12 +8,14 @@ import {
   connectionCount,
   connectionGroups,
   describeExistence,
+  rowExistence,
   chainStopHop,
   ownPods,
   hopTone,
   chainBlindSpots,
   trafficChains,
   type ChainHop,
+  type ConnRow,
   type HopTone,
 } from "./connections";
 
@@ -177,6 +179,15 @@ export function trafficOf(
   return paths;
 }
 
+function reportedExistence(row: ConnRow, t: T) {
+  const { existence, missing, optionalNote } = rowExistence(row, t);
+  return {
+    existence: optionalNote ? `${existence} · ${optionalNote}` : existence,
+    missing,
+    optional: optionalNote !== null,
+  };
+}
+
 /**
  * Traffic and connections from one read of the graph, with the page's own
  * sentence in both when the read failed or has not landed.
@@ -212,6 +223,7 @@ export function graphSections(
             name: row.outside?.name ?? null,
             detail: [
               ...row.ways,
+              ...(row.foldedKeys?.ways ?? []),
               ...(row.missingKeys ?? []).map((missing) =>
                 t(
                   "nav",
@@ -225,18 +237,7 @@ export function graphSections(
             ]
               .filter(Boolean)
               .join(" · "),
-            existence: row.object
-              ? [
-                  describeExistence(row.object, t, row.verifiable ?? false),
-                  row.object.existence === "missing" && row.optional
-                    ? t("readings", "envRefOptional")
-                    : null,
-                ]
-                  .filter(Boolean)
-                  .join(" · ") || null
-              : null,
-            missing: row.object?.existence === "missing",
-            optional: row.optional === true,
+            ...reportedExistence(row, t),
           })),
         }))
     : [];

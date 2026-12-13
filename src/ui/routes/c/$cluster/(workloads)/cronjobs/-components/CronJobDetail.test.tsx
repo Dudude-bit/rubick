@@ -35,9 +35,23 @@ vi.mock("@/hooks", () => ({
 vi.mock("@/lib/commands", () => ({
   commands: {
     getCronjob: vi.fn(async () => buildCronJob()),
+    detectInClusterExtensions: vi.fn(async () => []),
+    detectGatewayApi: async () => ({
+      installed: false,
+      bundleVersion: null,
+      channel: null,
+      mixedBundle: null,
+      kinds: [],
+    }),
     deleteCronjob: vi.fn(),
     listJobs: vi.fn(async () => []),
+    listGatewayClasses: vi.fn(async () => []),
     listPods: vi.fn(async () => []),
+    getPodsMetrics: vi.fn(async () => ({
+      data: [],
+      unread: [],
+      status: { status: "available", message: null },
+    })),
     listEvents: vi.fn(async () => []),
     triggerCronjob: vi.fn(async () => "nightly-backup-1"),
     checkAccess: vi.fn(),
@@ -50,6 +64,7 @@ vi.mock("@/lib/commands", () => ({
 import { useResourceDetail } from "@/hooks";
 import { commands } from "@/lib/commands";
 import { renderWithRouter } from "@/test/render";
+import { cronJobRunsKey } from "@/lib/cron-runs";
 import { CronJobDetail } from "./CronJobDetail";
 import { useClusterStore } from "@/stores/clusterStore";
 import { marcoReview } from "@/test/marco";
@@ -133,6 +148,18 @@ const ownedByRun = {
   uid: "run",
   controller: true,
 };
+
+const runningPod = (job: JobInfo) =>
+  ({
+    name: job.name + "-pod",
+    namespace: job.namespace,
+    uid: job.uid + "-pod",
+    status: { phase: "Running", display: "Running", ready: true },
+    containers: [],
+    initContainers: [],
+    ownerReferences: [{ ...ownedByRun, name: job.name, uid: job.uid }],
+    workload: { kind: "Job", name: job.name },
+  }) as never;
 
 const usageSection = async () =>
   (await screen.findByText("Usage")).closest("section") as HTMLElement;
@@ -418,6 +445,89 @@ describe("CronJobDetail", () => {
     );
   });
 
+  /** A controller may not yet see a new Job. Until the runs answer there is no count or idle verdict. */
+  it("waits for its runs before declaring an idle CronJob", async () => {
+    vi.mocked(commands.listJobs).mockImplementationOnce(
+      () => new Promise(() => {})
+    );
+    await renderPage();
+    expect(await usageSection()).toHaveTextContent("still reading");
+    expect(
+      screen.queryByText(/nothing running|jobs kept|No run of this CronJob/)
+    ).toBeNull();
+  });
+
+  /** Switching objects used to put another schedule's runs and count under the new title. */
+  it("keeps the previous CronJob's runs out of a pending Jobs tab", async () => {
+    mockDetail(buildCronJob(), "jobs");
+    vi.mocked(commands.listJobs).mockResolvedValueOnce([
+      run("manual-first-job", "Complete"),
+    ]);
+    const view = await renderPage();
+    await screen.findByText("manual-first-job");
+    mockDetail(buildCronJob({ name: "next-job", uid: "next-uid" }), "jobs");
+    vi.mocked(commands.listJobs).mockImplementationOnce(
+      () => new Promise(() => {})
+    );
+    await view.rerender(<CronJobDetail />);
+    expect(screen.queryByText("manual-first-job")).toBeNull();
+    expect(
+      screen.queryByText(/kept · history limits|has not run yet/)
+    ).toBeNull();
+    expect(screen.getByText("Reading…")).toBeVisible();
+  });
+
+  /** Two namespaces may have a run with the same Job name. Its pods belong only to the one that answered. */
+  it("waits for the new namespace's pods after switching between identically named active runs", async () => {
+    mockDetail(buildCronJob({ active: 1 }));
+    vi.mocked(commands.listJobs).mockImplementation(async (filter) => [
+      {
+        ...run(ownedByRun.name, "Running"),
+        namespace: filter?.namespace ?? "ops",
+      },
+    ]);
+    vi.mocked(commands.listPods).mockImplementation(async (filters) =>
+      filters?.labelSelector
+        ? []
+        : filters?.namespace === "team"
+          ? new Promise(() => {})
+          : [
+              {
+                name: "nightly-backup-29000000-x",
+                namespace: "ops",
+                uid: "pod-x",
+                status: { phase: "Running", display: "Running", ready: true },
+                containers: [],
+                initContainers: [],
+                ownerReferences: [ownedByRun],
+                workload: { kind: "Job", name: ownedByRun.name },
+              } as never,
+            ]
+    );
+    try {
+      const view = await renderPage();
+      await waitFor(async () =>
+        expect(await usageSection()).toHaveTextContent("summed over 1 pod")
+      );
+      mockDetail(
+        buildCronJob({ active: 1, namespace: "team", uid: "other-cron" })
+      );
+      await view.rerender(<CronJobDetail />);
+      await waitFor(() =>
+        expect(commands.listPods).toHaveBeenCalledWith(
+          expect.objectContaining({ namespace: "team", labelSelector: null })
+        )
+      );
+      expect(await usageSection()).toHaveTextContent("still reading");
+      expect(await usageSection()).not.toHaveTextContent(
+        /summed over|nothing running/
+      );
+    } finally {
+      vi.mocked(commands.listPods).mockResolvedValue([]);
+      vi.mocked(commands.listJobs).mockResolvedValue([]);
+    }
+  });
+
   /** The other side: a list that was read and is empty says so. */
   it("says on the Jobs tab that a CronJob with no runs has not run", async () => {
     mockDetail(buildCronJob(), "jobs");
@@ -449,6 +559,128 @@ describe("CronJobDetail", () => {
     expect(screen.queryByText("nightly-backup-weekly-29000000")).toBeNull();
   });
 
+  /** Disabling the pod query kept both a previous answer and a previous refusal alive between runs. */
+  it.each([
+    ["overview", false],
+    ["overview", true],
+    ["logs", false],
+    ["logs", true],
+  ] as const)(
+    "drops the finished run's pod read on %s (refused=%s)",
+    async (tab, refused) => {
+      const active = run(ownedByRun.name, "Running");
+      vi.mocked(commands.listJobs).mockResolvedValueOnce([active]);
+      vi.mocked(commands.listPods).mockImplementation(async (filters) => {
+        if (filters?.labelSelector) return [];
+        if (refused) throw new Error("pods is forbidden: cannot list pods");
+        return [runningPod(active)];
+      });
+      try {
+        const view = await renderPage();
+        await waitFor(async () =>
+          expect(await usageSection()).toHaveTextContent(
+            refused ? "pods not read" : "summed over 1 pod"
+          )
+        );
+        const reads = () =>
+          vi
+            .mocked(commands.listPods)
+            .mock.calls.filter(([filter]) => filter?.labelSelector === null)
+            .length;
+        const before = reads();
+        act(() => {
+          view.client.setQueryData(cronJobRunsKey("ops", "nightly-backup"), [
+            run(active.name, "Complete"),
+          ]);
+        });
+        await screen.findByText(/1 succeeded/);
+        if (tab === "logs") {
+          mockDetail(buildCronJob(), "logs");
+          await view.rerender(<CronJobDetail />);
+          expect(await screen.findByTestId("log-idle")).toHaveTextContent(
+            "No run of this CronJob is in flight."
+          );
+        } else {
+          expect(await usageSection()).toHaveTextContent("nothing running");
+          expect(await usageSection()).not.toHaveTextContent(
+            /summed over|pods not read/
+          );
+        }
+        expect(reads()).toBe(before);
+      } finally {
+        vi.mocked(commands.listPods).mockResolvedValue([]);
+      }
+    }
+  );
+
+  /** A new run needs its own answer even while its predecessor's pod list is fresh in the cache. */
+  it("waits for the next run and excludes an old pod with the same Job name", async () => {
+    const active = run(ownedByRun.name, "Running");
+    const next = { ...active, uid: "replacement" };
+    const key = cronJobRunsKey("ops", "nightly-backup");
+    vi.mocked(commands.listJobs).mockResolvedValueOnce([active]);
+    let answer: (() => void) | undefined;
+    let again = false;
+    vi.mocked(commands.listPods).mockImplementation(async (filters) => {
+      if (filters?.labelSelector) return [];
+      if (!again) return [runningPod(active)];
+      await new Promise<void>((resolve) => {
+        answer = resolve;
+      });
+      return [runningPod(active), runningPod(next)];
+    });
+    try {
+      const view = await renderPage();
+      await waitFor(async () =>
+        expect(await usageSection()).toHaveTextContent("summed over 1 pod")
+      );
+      again = true;
+      act(() => {
+        view.client.setQueryData(key, [next]);
+      });
+      await waitFor(async () =>
+        expect(await usageSection()).toHaveTextContent("still reading")
+      );
+      expect(await usageSection()).not.toHaveTextContent("summed over");
+      await act(async () => answer!());
+      await waitFor(async () =>
+        expect(await usageSection()).toHaveTextContent("summed over 1 pod")
+      );
+    } finally {
+      vi.mocked(commands.listPods).mockResolvedValue([]);
+    }
+  });
+
+  /** Cached running pods cannot answer for a run whose Job list can no longer be read. */
+  it("reports an unread Job list after a running pod was visible", async () => {
+    const active = run(ownedByRun.name, "Running");
+    vi.mocked(commands.listJobs).mockResolvedValueOnce([active]);
+    vi.mocked(commands.listPods).mockImplementation(async (filters) =>
+      filters?.labelSelector ? [] : [runningPod(active)]
+    );
+    try {
+      const view = await renderPage();
+      await waitFor(async () =>
+        expect(await usageSection()).toHaveTextContent("summed over 1 pod")
+      );
+      vi.mocked(commands.listJobs).mockRejectedValueOnce(
+        new Error("jobs.batch is forbidden: cannot list jobs")
+      );
+      await act(() =>
+        view.client.invalidateQueries({
+          queryKey: cronJobRunsKey("ops", "nightly-backup"),
+        })
+      );
+      await screen.findByText("Could not read this CronJob's runs.");
+      expect(await usageSection()).toHaveTextContent("pods not read");
+      expect(await usageSection()).not.toHaveTextContent(
+        /summed over|nothing running/
+      );
+    } finally {
+      vi.mocked(commands.listPods).mockResolvedValue([]);
+    }
+  });
+
   /**
    * Dana's cron-demo Usage read "still reading" for more than ten seconds
    * between runs: the pods are asked for only while a run is in flight, and
@@ -460,6 +692,7 @@ describe("CronJobDetail", () => {
       run("nightly-backup-29863555", "Complete"),
     ]);
     await renderPage();
+    await screen.findByText(/job kept/);
     const usage = await usageSection();
     expect(usage).toHaveTextContent("nothing running");
     expect(usage).toHaveTextContent("No run of this CronJob is in flight.");
@@ -679,6 +912,135 @@ describe("Run now and the access review", () => {
     await userEvent.keyboard("{Enter}");
     await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
     expect(commands.triggerCronjob).not.toHaveBeenCalled();
+  });
+
+  /**
+   * The dialog used to close on the click, so a refused run was a toast over
+   * a screen that had already moved on. Fails if a run that failed closes the
+   * dialog or says nothing inside it.
+   */
+  it("stays open and says why when the run is refused", async () => {
+    mockDetail(buildCronJob({ namespace: "team-checkout" }));
+    vi.mocked(commands.checkAccess).mockImplementation(marcoReview);
+    vi.mocked(commands.triggerCronjob).mockRejectedValueOnce(
+      new Error("jobs.batch is forbidden")
+    );
+    await renderPage();
+    fireEvent.click(runNow());
+    const dialog = await screen.findByRole("alertdialog");
+    fireEvent.click(within(dialog).getByRole("button", { name: "Run now" }));
+    expect(
+      await within(dialog).findByText(/jobs.batch is forbidden/)
+    ).toBeInTheDocument();
+    expect(screen.getByRole("alertdialog")).toBeInTheDocument();
+  });
+
+  /** The prefilled Job name does not authorise copying the template from a replacement CronJob. */
+  it("drops a pending Run now when the CronJob UID changes", async () => {
+    mockDetail(buildCronJob({ namespace: "team-checkout" }));
+    vi.mocked(commands.checkAccess).mockImplementation(marcoReview);
+    vi.mocked(commands.triggerCronjob).mockClear();
+    const view = await renderPage();
+    fireEvent.click(runNow());
+    await screen.findByRole("alertdialog");
+    mockDetail(
+      buildCronJob({ namespace: "team-checkout", uid: "replacement" })
+    );
+    await view.rerender(<CronJobDetail />);
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    expect(commands.triggerCronjob).not.toHaveBeenCalled();
+  });
+
+  /** Fails if the dialog closes before the write has answered, or never closes after it did. */
+  it("holds the dialog pending until the run is created, then closes it", async () => {
+    mockDetail(buildCronJob({ namespace: "team-checkout" }));
+    vi.mocked(commands.checkAccess).mockImplementation(marcoReview);
+    let created: (name: string) => void = () => {};
+    vi.mocked(commands.triggerCronjob).mockImplementationOnce(
+      () => new Promise<string>((resolve) => (created = resolve))
+    );
+    await renderPage();
+    fireEvent.click(runNow());
+    const dialog = await screen.findByRole("alertdialog");
+    const confirm = within(dialog).getByRole("button", { name: "Run now" });
+    fireEvent.click(confirm);
+    await waitFor(() => expect(confirm).toHaveAttribute("aria-busy", "true"));
+    expect(screen.getByRole("alertdialog")).toBeInTheDocument();
+    expect(commands.triggerCronjob).toHaveBeenCalledWith(
+      "nightly-backup",
+      expect.any(String),
+      "team-checkout",
+      "cronjob-uid"
+    );
+    await act(async () => created("nightly-backup-2"));
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+  });
+
+  /** Delivery discovery can finish after Run now was clicked; losing its dialog loses the name and the click. */
+  it("keeps the Job name and one confirmation while delivery discovery finishes", async () => {
+    let finish!: () => void;
+    vi.mocked(commands.detectInClusterExtensions).mockReturnValueOnce(
+      new Promise((resolve) => {
+        finish = () => resolve([]);
+      })
+    );
+    vi.mocked(commands.triggerCronjob).mockClear();
+    mockDetail(buildCronJob({ namespace: "team-checkout" }));
+    vi.mocked(commands.checkAccess).mockImplementation(marcoReview);
+    await renderPage();
+    fireEvent.click(runNow());
+    const dialog = await screen.findByRole("alertdialog");
+    expect(
+      within(dialog).getByText(/Checking whether a delivery controller/)
+    ).toBeVisible();
+    const input = within(dialog).getByRole("textbox");
+    fireEvent.change(input, { target: { value: "a-new-run" } });
+    await act(async () => finish());
+    expect(
+      await within(dialog).findByRole("button", { name: "Run now" })
+    ).toBeEnabled();
+    expect(input).toHaveValue("a-new-run");
+    expect(commands.triggerCronjob).not.toHaveBeenCalled();
+    fireEvent.click(within(dialog).getByRole("button", { name: "Run now" }));
+    await waitFor(() =>
+      expect(commands.triggerCronjob).toHaveBeenCalledExactlyOnceWith(
+        "nightly-backup",
+        "a-new-run",
+        "team-checkout",
+        "cronjob-uid"
+      )
+    );
+  });
+
+  /** No delivery controller is needed for the critical cluster to require its typed name. */
+  it("asks for the critical context once in the same Job confirmation", async () => {
+    const { useClusterIdentityStore } =
+      await import("@/stores/clusterIdentityStore");
+    useClusterIdentityStore.getState().setCritical("prod", true);
+    vi.mocked(commands.triggerCronjob).mockClear();
+    try {
+      mockDetail(buildCronJob({ namespace: "team-checkout" }));
+      vi.mocked(commands.checkAccess).mockImplementation(marcoReview);
+      await renderPage();
+      fireEvent.click(runNow());
+      const dialog = await screen.findByRole("alertdialog");
+      expect(within(dialog).getByRole("alert")).toHaveTextContent("prod");
+      const confirm = await within(dialog).findByRole("button", {
+        name: "Run now",
+      });
+      expect(confirm).toBeDisabled();
+      fireEvent.change(within(dialog).getByPlaceholderText("prod"), {
+        target: { value: "prod" },
+      });
+      expect(confirm).toBeEnabled();
+      expect(commands.triggerCronjob).not.toHaveBeenCalled();
+      fireEvent.click(confirm);
+      await waitFor(() =>
+        expect(commands.triggerCronjob).toHaveBeenCalledOnce()
+      );
+    } finally {
+      useClusterIdentityStore.setState({ marks: {} });
+    }
   });
 
   /** Marco's Role grants create on jobs in team-checkout. Fails if the guard shuts it. */

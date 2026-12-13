@@ -7,6 +7,7 @@ import { nodeReadyWord } from "@/lib/node-reporting";
 import type { ColumnDef } from "@/components/ui/table-features";
 import { useNavigate } from "@tanstack/react-router";
 import { useQuery } from "@tanstack/react-query";
+import { KindAbout } from "@/components/object/KindAbout";
 import { NodeUtilisation } from "./NodeUtilisation";
 import type { UsageRange } from "@/integrations";
 import { Eye, Shield, ShieldOff, AlertTriangle } from "lucide-react";
@@ -18,13 +19,14 @@ import { MetricValue } from "@/components/ui/metric-value";
 import { CopyableAddress, IPV4_CELL_PX } from "@/components/ui/copyable-value";
 import { widestText } from "@/lib/text-width";
 import { useCallback, useMemo } from "react";
+import { SegmentedControl } from "@/components/ui/states";
+import { StaleRows } from "@/components/ui/stale-rows";
 import { commands } from "@/lib/commands";
 import { whole } from "@/lib/namespace-scope";
 import { useMetrics } from "@/hooks/useMetrics";
 import { errorToShow } from "@/lib/error-utils";
 import { formatUsage, notMeasured } from "@/lib/metric-format";
 import { parseCPU, parseMemory } from "@/lib/k8s-quantity";
-import { MetricsStatusBanner } from "../../../-metrics";
 import { ResourceList } from "../../../-list/ResourceList";
 import { ResourceListHeader } from "../../../-list/ResourceListHeader";
 import { ShareScreenAction } from "@/components/share/ShareAction";
@@ -39,6 +41,7 @@ import { SpotMark } from "../../../-object/spot-mark";
 import type { RowGrouping } from "@/components/ui/row-grouping";
 import { describePool, poolFacts, poolOf, spotMark } from "@/lib/node-pool";
 import type { NodeInfo, NodeMetrics } from "@/generated/types";
+import { mergeNodesWithMetrics } from "@/lib/metrics";
 import { STALE_TIMES } from "@/lib/refresh";
 import { queryKeys } from "@/lib/query-keys";
 import { getResourceRowId } from "@/lib/table-utils";
@@ -76,19 +79,19 @@ function InternalIpCell({ address }: { address: string | undefined }) {
   return <CopyableAddress value={address} label={t("columns", "internalIp")} />;
 }
 
+type NodeRow = NodeInfo & Partial<NodeMetrics>;
+
 // Exported for `column-widths.test.ts`, at the cost of this file's fast
 // refresh: a save remounts the page instead of hot-swapping it.
 // oxlint-disable-next-line react-refresh/only-export-components
-export const columns = (
-  /** Keyed by node name; a node the metrics API missed gets an empty reading. */
-  nodeMetricsByName: Map<string, NodeMetrics>
-): ColumnDef<NodeInfo>[] => [
+export const columns: ColumnDef<NodeRow>[] = [
   createNameColumn<NodeInfo>(ResourceType.Node),
   {
     size: 110,
     id: "status",
     header: columnHeader("columns", "status"),
     meta: {
+      sort: (row: NodeInfo) => (nodeReadyWord(row) === "Ready" ? 0 : 1),
       floor: () => badgeCellPx(["NotReady"]),
       share: (row: NodeInfo) => nodeReadyWord(row),
     },
@@ -105,7 +108,10 @@ export const columns = (
     size: 170,
     accessorKey: "roles",
     header: columnHeader("columns", "roles"),
-    meta: { floor: () => widestText(["control-plane"], "sans", 6.6) + 20 },
+    meta: {
+      sort: (row: NodeInfo) => row.roles.join(" "),
+      floor: () => widestText(["control-plane"], "sans", 6.6) + 20,
+    },
     cell: ({ row }) => (
       <span className="flex flex-wrap items-baseline gap-x-2 text-fg-mut">
         {row.original.roles.length === 0 ? (
@@ -138,6 +144,8 @@ export const columns = (
     header: columnHeader("columns", "internalIp"),
     meta: {
       yields: 1,
+      sort: (row: NodeInfo) =>
+        row.status.addresses.find((a) => a.type === "InternalIP")?.address,
       floor: IPV4_CELL_PX,
       share: (row: NodeInfo, t) => ({
         text:
@@ -158,26 +166,25 @@ export const columns = (
   {
     size: 120,
     id: "cpu",
-    header: columnHeader("columns", "cpuUsage"),
+    header: columnHeader("columns", "cpu"),
     meta: {
       yields: 3,
-      floor: metricCellFloor(
-        (row: NodeInfo) => nodeMetricsByName.get(row.name)?.cpuMillicores
-      ),
-      share: (row: NodeInfo, t) => {
-        const used = nodeMetricsByName.get(row.name)?.cpuMillicores;
+      sort: (row: NodeRow) => row.cpuMillicores,
+      floor: metricCellFloor((row: NodeRow) => row.cpuMillicores),
+      share: (row: NodeRow, t) => {
+        const used = row.cpuMillicores;
         return typeof used === "number"
           ? formatUsage(used, "cpu")
           : notMeasured(t);
       },
     },
     cell: ({ row }) => {
-      const metrics = nodeMetricsByName.get(row.original.name);
       const capacity = row.original.capacity ? row.original.capacity.cpu : null;
       return (
         <MetricValue
-          used={metrics?.cpuMillicores ?? null}
+          used={row.original.cpuMillicores}
           limit={capacity ? parseCPU(capacity) : null}
+          of="capacity"
           type="cpu"
         />
       );
@@ -186,28 +193,27 @@ export const columns = (
   {
     size: 140,
     id: "memory",
-    header: columnHeader("columns", "memoryUsage"),
+    header: columnHeader("columns", "memory"),
     meta: {
       yields: 2,
-      floor: metricCellFloor(
-        (row: NodeInfo) => nodeMetricsByName.get(row.name)?.memoryBytes
-      ),
-      share: (row: NodeInfo, t) => {
-        const used = nodeMetricsByName.get(row.name)?.memoryBytes;
+      sort: (row: NodeRow) => row.memoryBytes,
+      floor: metricCellFloor((row: NodeRow) => row.memoryBytes),
+      share: (row: NodeRow, t) => {
+        const used = row.memoryBytes;
         return typeof used === "number"
           ? formatUsage(used, "memory")
           : notMeasured(t);
       },
     },
     cell: ({ row }) => {
-      const metrics = nodeMetricsByName.get(row.original.name);
       const capacity = row.original.capacity
         ? row.original.capacity.memory
         : null;
       return (
         <MetricValue
-          used={metrics?.memoryBytes ?? null}
+          used={row.original.memoryBytes}
           limit={capacity ? parseMemory(capacity) : null}
+          of="capacity"
           type="memory"
         />
       );
@@ -219,6 +225,10 @@ export const columns = (
     header: columnHeader("columns", "podCap"),
     meta: {
       yields: 4,
+      sort: (row: NodeInfo) => {
+        const pods = Number(row.capacity?.pods);
+        return Number.isNaN(pods) ? undefined : pods;
+      },
       share: (row: NodeInfo, t) =>
         row.capacity?.pods || {
           text: t("empty", "unknownLower"),
@@ -264,7 +274,6 @@ export function NodeList() {
     subscribe: subscribeNodes,
     queryKey,
     detail: NODE_DETAIL,
-    reportFailure: toPlural(ResourceType.Node),
   });
 
   // In the URL, so a deep link can open the view and a reload keeps it.
@@ -282,13 +291,10 @@ export function NodeList() {
     enabled: isConnected && view === "table",
   });
 
-  const nodeMetricsByName = useMemo(() => {
-    const metricsMap = new Map<string, (typeof nodeMetrics)[number]>();
-    for (const metric of nodeMetrics) {
-      metricsMap.set(metric.name, metric);
-    }
-    return metricsMap;
-  }, [nodeMetrics]);
+  const withMetrics = useCallback(
+    (rows: NodeInfo[]) => mergeNodesWithMetrics(rows, nodeMetrics),
+    [nodeMetrics]
+  );
 
   const actions = useNodeActions(null);
 
@@ -308,33 +314,15 @@ export function NodeList() {
   });
 
   const viewToggle = (
-    <span
-      role="tablist"
-      aria-label={t("columns", "view")}
-      className="flex items-center gap-0.5"
-    >
-      {(["table", "utilisation"] as const).map((candidate) => (
-        <button
-          key={candidate}
-          type="button"
-          role="tab"
-          aria-selected={view === candidate}
-          onClick={() => setView(candidate)}
-          className={
-            view === candidate
-              ? "rounded bg-sel px-1.5 py-0.5 text-[11px] text-fg"
-              : "rounded px-1.5 py-0.5 text-[11px] text-fg-mut hover:bg-hover hover:text-fg"
-          }
-        >
-          {t("columns", candidate === "table" ? "tableView" : "utilisation")}
-        </button>
-      ))}
-    </span>
-  );
-
-  const nodeColumns = useMemo(
-    () => columns(nodeMetricsByName),
-    [nodeMetricsByName]
+    <SegmentedControl
+      label={t("columns", "view")}
+      value={view}
+      onChange={setView}
+      segments={[
+        { value: "table", label: t("columns", "tableView") },
+        { value: "utilisation", label: t("columns", "utilisation") },
+      ]}
+    />
   );
 
   const quickActions = useMemo<QuickAction<NodeInfo>[]>(
@@ -348,12 +336,16 @@ export function NodeList() {
         icon: ShieldOff,
         label: t("action", "cordon"),
         onClick: (item) => actions.cordon(item.name),
+        hidden: (item) => item.unschedulable,
+        pending: (item) => actions.pending(item.name),
         reason: (item) => actions.denied(item.name),
       },
       {
         icon: Shield,
         label: t("action", "uncordon"),
         onClick: (item) => actions.uncordon(item.name),
+        hidden: (item) => !item.unschedulable,
+        pending: (item) => actions.pending(item.name),
         reason: (item) => actions.denied(item.name),
       },
       {
@@ -388,7 +380,12 @@ export function NodeList() {
         <div className="flex h-full min-h-0 flex-col gap-4">
           <ResourceListHeader
             title={NODES_TITLE}
-            count={nodesForTrends.data?.rows.length}
+            description={<KindAbout kind={ResourceType.Node} />}
+            count={
+              nodesForTrends.isError
+                ? undefined
+                : nodesForTrends.data?.rows.length
+            }
             actions={
               <>
                 {viewToggle}
@@ -397,14 +394,24 @@ export function NodeList() {
             }
             dataUpdatedAt={nodesForTrends.dataUpdatedAt}
             live={live && !resyncing}
+            stale={nodesForTrends.isError && nodesForTrends.data !== undefined}
           />
           <div className="min-h-0 flex-1 overflow-y-auto scrollbar-lane">
+            {nodesForTrends.isError && nodesForTrends.data !== undefined && (
+              <StaleRows
+                label={toPlural(ResourceType.Node)}
+                since={nodesForTrends.dataUpdatedAt}
+                error={nodesForTrends.error}
+                onRetry={() => void nodesForTrends.refetch()}
+              />
+            )}
             <NodeUtilisation
               nodes={nodesForTrends.data?.rows ?? []}
               nodesKnown={nodesForTrends.data !== undefined}
               nodesReason={
                 nodesForTrends.error ? errorToShow(nodesForTrends.error) : null
               }
+              onRetryNodes={() => void nodesForTrends.refetch()}
               range={range}
               onRange={setRange}
             />
@@ -417,13 +424,14 @@ export function NodeList() {
 
   return (
     <MetricsAbsenceContext.Provider value={absenceOf(nodeStatus)}>
-      <ResourceList<NodeInfo>
+      <ResourceList<NodeRow>
         title={NODES_TITLE}
         kind={ResourceType.Node}
         queryKey={queryKeys.resources(ResourceType.Node, null)}
         getRowId={getResourceRowId}
         queryFn={() => commands.listNodes(null).then(whole)}
-        columns={nodeColumns}
+        transformRows={withMetrics}
+        columns={columns}
         quickActions={quickActions}
         grouping={grouping}
         emptyStateLabel={toPlural(ResourceType.Node)}
@@ -432,10 +440,10 @@ export function NodeList() {
         live={live}
         resyncing={resyncing}
         headerActions={viewToggle}
-        headerContent={
-          nodeStatus?.status !== "available" ? (
-            <MetricsStatusBanner status={nodeStatus} />
-          ) : null
+        metricsNotice={
+          nodeStatus?.status !== "available"
+            ? { status: nodeStatus }
+            : undefined
         }
         getRowHref={(row) => hrefOf(linkOf(row))}
       />

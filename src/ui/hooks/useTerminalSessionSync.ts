@@ -1,8 +1,8 @@
 import { useEffect } from "react";
 
-import { commands } from "@/lib/commands";
+import { useClusterStore } from "@/stores/clusterStore";
+import { listenAll, listenEvent } from "@/lib/events";
 import { errorToShow } from "@/lib/error-utils";
-import { listenEvent } from "@/lib/events";
 import { useTerminalSessionStore } from "@/stores/terminalSessionStore";
 
 /**
@@ -10,41 +10,44 @@ import { useTerminalSessionStore } from "@/stores/terminalSessionStore";
  * list, and the first read covers whatever opened before the window did.
  */
 export function useTerminalSessionSync(): void {
+  const client = useClusterStore((state) => state.connectionAttemptId);
+  const attempt = useTerminalSessionStore((state) => state.subscriptionAttempt);
   useEffect(() => {
-    let live = true;
+    const { replace, refresh } = useTerminalSessionStore.getState();
+    const controller = new AbortController();
+    const { signal } = controller;
     let heard = false;
-    const { replace, fail } = useTerminalSessionStore.getState();
-    const off = listenEvent("terminal-sessions", (event) => {
-      heard = true;
-      replace(event.payload.sessions);
-    });
-    // The list that went with the dropped events may have been the last one.
-    const lagged = listenEvent("event-bridge-lagged", () => {
-      void commands.listTerminalSessions().then(
-        (sessions) => {
-          if (live) replace(sessions);
-        },
+    const off = listenAll([
+      listenEvent("terminal-sessions", ({ payload }) => {
+        if (signal.aborted) return;
+        heard = true;
+        replace(payload.sessions);
+      }),
+      listenEvent("event-bridge-lagged", () => {
+        if (!signal.aborted) void refresh(signal);
+      }),
+    ]);
+    void off.then(
+      async () => {
+        if (signal.aborted) return;
+        if (!heard) await refresh(signal);
+        if (!signal.aborted)
+          useTerminalSessionStore.setState({ subscriptionFailed: null });
+      },
+      (error: unknown) => {
+        if (signal.aborted) return;
+        useTerminalSessionStore.setState({
+          subscriptionFailed: errorToShow(error),
+        });
+        void refresh(signal);
+      }
+    );
+    return () => {
+      controller.abort();
+      void off.then(
+        (unlisten) => unlisten(),
         () => undefined
       );
-    });
-    void off
-      .catch(() => undefined)
-      .then(() => commands.listTerminalSessions())
-      .then(
-        (sessions) => {
-          if (live && !heard) replace(sessions);
-        },
-        (error: unknown) => {
-          if (live && !heard) fail(errorToShow(error));
-        }
-      );
-    return () => {
-      live = false;
-      for (const each of [off, lagged])
-        void each.then(
-          (unlisten) => unlisten(),
-          () => undefined
-        );
     };
-  }, []);
+  }, [client, attempt]);
 }

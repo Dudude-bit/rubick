@@ -31,10 +31,10 @@ export function SourceRail({
   const t = useT();
   return (
     <aside
-      className="flex w-60 shrink-0 flex-col gap-3 overflow-x-hidden overflow-y-auto scrollbar-lane rounded-lg border border-hair p-2 text-[12px]"
+      className="flex w-60 shrink-0 flex-col gap-3 overflow-x-hidden overflow-y-auto scrollbar-lane rounded-lg border border-hair p-2 text-xs"
       aria-label={t("traffic", "sources")}
     >
-      <p className="text-[11px] font-medium uppercase tracking-wide text-fg-fnt">
+      <p className="text-caption font-medium uppercase tracking-wide text-fg-fnt">
         {t("traffic", "sources")}
       </p>
       {sources.map((source) => {
@@ -54,7 +54,7 @@ export function SourceRail({
             <p className="flex items-baseline justify-between gap-2">
               <span className="font-medium text-fg">{source.name}</span>
               <span
-                className={cn("text-[11px]", STATE_TONE[source.state.says])}
+                className={cn("text-caption", STATE_TONE[source.state.says])}
               >
                 {t("traffic", SOURCE_STATE_WORD[source.state.says], {
                   said: source.state.says === "failed" ? source.state.said : "",
@@ -62,12 +62,12 @@ export function SourceRail({
               </span>
             </p>
             {source.state.says === "present" && (
-              <p className="select-text break-all font-mono text-[11px] text-fg-mut">
+              <p className="select-text break-all font-mono text-caption text-fg-mut">
                 {source.found.join(", ")}
               </p>
             )}
             {failed.map((read) => (
-              <p key={read.measure} className="text-[11px] text-err">
+              <p key={read.measure} className="text-caption text-err">
                 {t("traffic", "measureFailed", {
                   measure: t("traffic", MEASURE_WORD[read.measure]),
                   said: read.state.says === "failed" ? read.state.message : "",
@@ -75,19 +75,19 @@ export function SourceRail({
               </p>
             ))}
             {coverage && (
-              <p className="text-[11px] text-fg-mut">
+              <p className="text-caption text-fg-mut">
                 {coverageWords(coverage, source.name, t)}
               </p>
             )}
             {source.state.says === "present" && source.nodeAgent && (
-              <p className="text-[11px] text-fg-fnt">
+              <p className="text-caption text-fg-fnt">
                 {t("traffic", "nodeAgent", { source: source.name })}
               </p>
             )}
             {source.state.says !== "present" && (
               // A labelsContext list has no space to break at, and is copied whole.
               <p
-                className="select-text wrap-anywhere text-[11px] text-fg-fnt"
+                className="select-text wrap-anywhere text-caption text-fg-fnt"
                 data-testid="source-need"
               >
                 {t("traffic", source.need)}

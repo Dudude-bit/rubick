@@ -1,10 +1,21 @@
-import { fireEvent, screen, waitFor, within } from "@testing-library/react";
+import {
+  act,
+  fireEvent,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import { invoke } from "@tauri-apps/api/core";
 import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
 vi.mock("@/hooks", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/hooks")>()),
   useResourceDetail: vi.fn(),
+}));
+
+const shell = vi.hoisted(() => ({ items: null as unknown[] | null }));
+vi.mock("@/hooks/useAttention", () => ({
+  useAttention: () => shell.items && { items: shell.items },
 }));
 
 import { useResourceDetail } from "@/hooks";
@@ -50,6 +61,7 @@ const replicaSets = vi.hoisted(() => ({
 }));
 
 beforeEach(() => {
+  shell.items = null;
   forgetRefusals();
   useClusterStore.setState({ isConnected: true, currentContext: "prod" });
   vi.mocked(useResourceDetail).mockReturnValue({
@@ -67,6 +79,7 @@ beforeEach(() => {
     deleteMutation: { mutate: vi.fn(), isPending: false },
   } as unknown as ReturnType<typeof useResourceDetail>);
   vi.mocked(invoke).mockImplementation(async (command: string, args) => {
+    if (command === "detect_in_cluster_extensions") return [];
     if (command === "get_deployment_replicasets") return replicaSets.answer();
     if (command === "check_access")
       return (args as { queries: AccessQuery[] }).queries.map((query) => ({
@@ -614,6 +627,86 @@ describe("the Pods tab", () => {
 });
 
 describe("the Revisions tab", () => {
+  /** No rows exist to check after the fact when a newly created Deployment has not rolled out yet. */
+  it("asks for the selected UID even when the history is empty", async () => {
+    vi.mocked(invoke).mockClear();
+    replicaSets.answer = () => Promise.resolve([]);
+    await open();
+    await waitFor(() =>
+      expect(invoke).toHaveBeenCalledWith(
+        "get_deployment_replicasets",
+        expect.objectContaining({
+          name: ledger.name,
+          namespace: ledger.namespace,
+          expectedUid: ledger.uid,
+        })
+      )
+    );
+  });
+
+  const recorded = (uid: string) => ({
+    name: `ledger-${uid}`,
+    namespace: ledger.namespace,
+    uid: `rs-${uid}`,
+    ownerReferences: [
+      { uid, controller: true, kind: "Deployment", name: ledger.name },
+    ],
+    revision: "1",
+    currentRevision: "2",
+    replicas: { desired: 0, ready: 0 },
+    createdAt: new Date().toISOString(),
+    containers: [],
+    initContainers: [],
+    annotations: {},
+    templateAnnotations: {},
+    template: { spec: { containers: [{ name: "app", image: `app:${uid}` }] } },
+  });
+  /** History for a replaced Deployment must disappear while its new request is pending, even if that request fails. */
+  it("keeps the previous Deployment's nonempty history out of a pending or refused Revisions tab", async () => {
+    let reject!: (error: Error) => void;
+    replicaSets.answer = () => Promise.resolve([recorded(ledger.uid)]);
+    const view = await open();
+    const old = await screen.findByRole("button", {
+      name: /Roll back to this/,
+    });
+    replicaSets.answer = () =>
+      new Promise((_, fail) => {
+        reject = fail;
+      });
+    const previous = vi.mocked(useResourceDetail)({} as never);
+    vi.mocked(useResourceDetail).mockReturnValue({
+      ...previous,
+      resource: { ...ledger, uid: "next" },
+    });
+    await view.rerender(<DeploymentDetail />);
+    expect(
+      screen.queryByRole("button", { name: /Roll back to this/ })
+    ).toBeNull();
+    expect(screen.getByText("reading…")).toBeVisible();
+    fireEvent.click(old);
+    expect(screen.queryByRole("dialog")).toBeNull();
+    await act(async () => reject(new Error("new history refused")));
+    expect(await screen.findByText(/new history refused/)).toBeVisible();
+    expect(
+      screen.queryByRole("button", { name: /Roll back to this/ })
+    ).toBeNull();
+  });
+
+  /** A server that has already seen the new Deployment may answer the old page with an identically numbered revision. */
+  it("refuses ReplicaSets whose controller UID differs from the Deployment until a matching retry", async () => {
+    replicaSets.answer = () => Promise.resolve([recorded("other")]);
+    await open();
+    expect(await screen.findByText(/This object was replaced/)).toBeVisible();
+    expect(
+      screen.queryByRole("button", { name: /Roll back to this/ })
+    ).toBeNull();
+    replicaSets.answer = () => Promise.resolve([recorded(ledger.uid)]);
+    fireEvent.click(screen.getByRole("button", { name: "Try the read again" }));
+    expect(
+      await screen.findByRole("button", { name: /Roll back to this/ })
+    ).toBeVisible();
+  });
+
   /**
    * A refused ReplicaSet list was answered with none: "Revisions 0" over
    * "This Deployment has no ReplicaSets". Fails if either the tab or its
@@ -736,6 +829,154 @@ describe("a Deployment page before its read has answered", () => {
   });
 });
 
+describe("changing the image of a Deployment", () => {
+  const showTemplate = (uid: string) => {
+    const current = vi.mocked(useResourceDetail)({} as never);
+    vi.mocked(useResourceDetail).mockReturnValue({
+      ...current,
+      activeTab: "container-template",
+      resource: {
+        ...ledger,
+        uid,
+        containers: [
+          {
+            name: "app",
+            image: "nginx:1.27",
+            phase: "app",
+            ports: [80],
+            resources: { requests: {}, limits: {} },
+            probes: { liveness: null, readiness: null, startup: null },
+            env: [],
+            envFrom: [],
+            command: [],
+            args: [],
+          },
+        ],
+      },
+    });
+  };
+  /** A self-healing owner reverts an image patch just as it reverts manual scaling. */
+  it("rechecks an unread owner and warns before changing a managed image without losing the draft", async () => {
+    const read = vi.mocked(invoke).getMockImplementation()!;
+    let refused = true;
+    vi.mocked(invoke).mockImplementation(async (command, args) => {
+      if (command === "detect_in_cluster_extensions")
+        return [{ id: "argocd", installed: true, version: null }];
+      if (command === "list_custom_resources") {
+        if (refused)
+          throw { code: "PERMISSION_DENIED", message: "inventory forbidden" };
+        return [
+          {
+            name: "store",
+            namespace: "argocd",
+            uid: "application-uid",
+            kind: "Application",
+            apiVersion: "argoproj.io/v1alpha1",
+            labels: {},
+            annotations: {},
+            ownerReferences: [],
+            spec: {
+              source: {
+                repoURL: "https://example.test/infra",
+                path: "prod/manifests",
+              },
+              syncPolicy: { automated: { selfHeal: true } },
+            },
+            status: {
+              sync: { status: "Synced", revision: "abc" },
+              resources: [
+                {
+                  group: "apps",
+                  kind: "Deployment",
+                  namespace: ledger.namespace,
+                  name: ledger.name,
+                },
+              ],
+            },
+          },
+        ];
+      }
+      return read(command, args);
+    });
+    showTemplate("first-uid");
+    const current = vi.mocked(useResourceDetail)({} as never);
+    vi.mocked(useResourceDetail).mockReturnValue({
+      ...current,
+      resource: {
+        ...(current.resource as DeploymentInfo),
+        labels: { "argocd.argoproj.io/instance": "store" },
+      },
+    });
+    await open();
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Update image" })
+    );
+    const dialog = within(
+      screen
+        .getByLabelText("New Image")
+        .closest('[role="dialog"]')! as HTMLElement
+    );
+    fireEvent.change(dialog.getByLabelText("New Image"), {
+      target: { value: "nginx:1.28" },
+    });
+    expect(await dialog.findByText(/inventory forbidden/)).toBeVisible();
+    refused = false;
+    fireEvent.click(dialog.getByRole("button", { name: "Try the read again" }));
+    expect(await dialog.findByText(/Argo CD will undo this/)).toBeVisible();
+    expect(dialog.getByText(/prod\/manifests/)).toBeVisible();
+    expect(dialog.getByLabelText("New Image")).toHaveValue("nginx:1.28");
+    expect(invoke).not.toHaveBeenCalledWith(
+      "update_deployment_image",
+      expect.anything()
+    );
+    fireEvent.click(dialog.getByRole("button", { name: "Update anyway" }));
+    await waitFor(() =>
+      expect(invoke).toHaveBeenCalledWith(
+        "update_deployment_image",
+        expect.objectContaining({
+          expectedUid: "first-uid",
+          image: "nginx:1.28",
+        })
+      )
+    );
+  });
+
+  /** Update image uses a dialog outside the header's keyed actions. */
+  it("forgets the image chosen for a Deployment after replacement", async () => {
+    showTemplate("first-uid");
+    const view = await open();
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Update image" })
+    );
+    await screen.findByLabelText("New Image");
+    showTemplate("next-uid");
+    await view.rerender(<DeploymentDetail />);
+    expect(screen.queryByLabelText("New Image")).toBeNull();
+  });
+
+  /** The root Deployment UID belongs on the write, not the pod-template's metadata. */
+  it("sends the UID of the Deployment whose image was edited", async () => {
+    showTemplate("first-uid");
+    await open();
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Update image" })
+    );
+    fireEvent.change(await screen.findByLabelText("New Image"), {
+      target: { value: "nginx:1.28" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Update" }));
+    await waitFor(() =>
+      expect(invoke).toHaveBeenCalledWith("update_deployment_image", {
+        name: "ledger",
+        containerName: "app",
+        image: "nginx:1.28",
+        namespace: "team-blind",
+        expectedUid: "first-uid",
+      })
+    );
+  });
+});
+
 describe("Delete on a Deployment's page", () => {
   /**
    * Restart takes the same two arguments, so a Delete wired to it compiles
@@ -761,9 +1002,43 @@ describe("Delete on a Deployment's page", () => {
 
     await waitFor(() =>
       expect(invoke).toHaveBeenCalledWith("delete_deployment", {
+        expectedUid: ledger.uid,
         name: "ledger",
         namespace: "team-blind",
       })
+    );
+  });
+});
+
+/**
+ * argocd-repo-server's page said a green "Ready 2/2" with nothing above its
+ * tabs while both its pods failed their liveness probe. Fails if the page's
+ * chip or its line above the tabs stops carrying its pods' rows.
+ */
+describe("a Deployment whose pods fail", () => {
+  it("counts its pods' rows on its chip and names them above the tabs", async () => {
+    shell.items = ["ledger-6d9f7-a", "ledger-6d9f7-b"].map((name) => ({
+      key: name,
+      tone: "warn",
+      kind: "Pod",
+      name,
+      namespace: "team-blind",
+      reason: "Unhealthy",
+      detail: null,
+      foldedPods: null,
+      workload: { kind: "Deployment", name: "ledger" },
+      opens: { kind: "Pod", name, namespace: "team-blind" },
+    }));
+    await open();
+
+    expect(
+      await screen.findByText("2 of its pods are Unhealthy")
+    ).toBeInTheDocument();
+    const chip = document.querySelector('[data-problem="warn"]');
+    expect(chip).toHaveTextContent("2 problems");
+    expect(screen.getByText("ledger-6d9f7-b").closest("a")).toHaveAttribute(
+      "href",
+      "/c/prod/pods/team-blind/ledger-6d9f7-b"
     );
   });
 });

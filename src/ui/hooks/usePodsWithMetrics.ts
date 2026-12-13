@@ -15,7 +15,7 @@ import { withKubeletWarned } from "@/lib/share/pod-status";
 import { useWarnedPods } from "@/hooks/useClusterOverview";
 import { queryKeys } from "@/lib/query-keys";
 import { useWatchedList } from "@/hooks/useWatchedList";
-import { ResourceType, toPlural } from "@/lib/resource-registry";
+import { ResourceType } from "@/lib/resource-registry";
 import { listPodRows, type PodRow } from "@/lib/pod-rows";
 import type { UnreadNamespace } from "@/generated/types";
 
@@ -60,7 +60,6 @@ export function usePodsWithMetrics(options?: UsePodsWithMetricsOptions) {
     subscribe: subscribePods,
     queryKey,
     detail: POD_DETAIL,
-    reportFailure: toPlural(ResourceType.Pod),
   });
 
   const queryClient = useQueryClient();
@@ -94,7 +93,7 @@ export function usePodsWithMetrics(options?: UsePodsWithMetricsOptions) {
     refresh,
   });
 
-  const pods = answer?.rows ?? EMPTY_PODS;
+  const rawPods = answer?.rows ?? EMPTY_PODS;
   // The last scope's answer stands in while this one is read, and its unread
   // namespaces are not this scope's.
   const unread = isPlaceholderData
@@ -114,13 +113,18 @@ export function usePodsWithMetrics(options?: UsePodsWithMetricsOptions) {
   const silent = useSilentNodes(enabled);
   const warned = useWarnedPods();
 
+  // Status and rollout readers need the warning, but not every new CPU sample.
+  const pods = useMemo(
+    () => withKubeletWarned(rawPods, warned),
+    [rawPods, warned]
+  );
   const mergedPods = useMemo(
     () => mergePodsWithMetrics(pods, podMetrics),
     [pods, podMetrics]
   );
   const podsWithMetrics = useMemo(
-    () => withKubeletWarned(withNodeSilence(mergedPods, silent), warned),
-    [mergedPods, silent, warned]
+    () => withNodeSilence(mergedPods, silent),
+    [mergedPods, silent]
   );
 
   return {
@@ -142,8 +146,9 @@ export function usePodsWithMetrics(options?: UsePodsWithMetricsOptions) {
     unread,
     /** The pods are the last scope's, standing in while this one is read. */
     isPlaceholderData,
-    /** This scope's pods answered, whatever came after; `unread` names the namespaces that did not. */
-    read: answer !== undefined && !isPlaceholderData,
+    /** The current list answered. `unread` names the namespaces it could not read. */
+    read:
+      answer !== undefined && !isPlaceholderData && !podsError && !resyncing,
     dataUpdatedAt,
     /** The pod watch is subscribed and has not fallen back to polling. */
     watchLive: live,

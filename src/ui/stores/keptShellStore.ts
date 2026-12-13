@@ -66,7 +66,13 @@ export function scrollbackOf(id: string | null): string {
   return id ? (scrollbacks.get(id) ?? "") : "";
 }
 
-/** End a shell on purpose: let go of it at once, and have the backend hang it up. */
+/** A failed manual close leaves the live shell and scrollback on their tab. */
+export async function closeShell(id: string): Promise<void> {
+  await commands.closeTerminal(id);
+  useKeptShellStore.getState().forget(id);
+}
+
+/** The orphan sweep must release ownership synchronously before looking for its next shell. */
 export function endShell(id: string): Promise<void> {
   useKeptShellStore.getState().forget(id);
   return commands.closeTerminal(id).catch(() => undefined);

@@ -45,10 +45,11 @@ export function SecretDetail() {
     goBack,
     deleteMutation,
     freshness,
+    refetch,
   } = useResourceDetail<SecretInfo>({
     resourceKind: ResourceType.Secret,
     fetchResource: (name, ns) => commands.getSecret(name, ns),
-    deleteResource: (name, ns) => commands.deleteSecret(name, ns),
+    deleteResource: (name, ns, uid) => commands.deleteSecret(name, ns, uid),
     defaultTab: "data",
   });
 
@@ -62,7 +63,12 @@ export function SecretDetail() {
     namespace
   );
 
-  const { data: secretData, isLoading: isDataLoading } = useQuery({
+  const {
+    data: secretData,
+    error: secretDataError,
+    isLoading: isDataLoading,
+    refetch: refetchData,
+  } = useQuery({
     queryKey: queryKeys.secretData(namespace, name),
     queryFn: () => commands.getSecretData(name!, namespace ?? null),
     enabled: !!name && !!namespace,
@@ -119,6 +125,9 @@ export function SecretDetail() {
             keys={dataKeys}
             sensitive
             isLoading={isDataLoading}
+            error={secretDataError}
+            onRetry={refetchData}
+            kind="Secret"
             emptyMessage={t("empty", "kindHoldsNoKeys", { kind: "Secret" })}
           />
         </>
@@ -176,6 +185,7 @@ export function SecretDetail() {
       delivery={deliveryQuery}
       isLoading={isLoading}
       error={error}
+      onRetry={refetch}
       resourceKind={ResourceType.Secret}
       title={secret?.name || name || ""}
       namespace={secret?.namespace || namespace}
@@ -188,7 +198,7 @@ export function SecretDetail() {
         )
       }
       badges={
-        <span className="text-[11px] text-fg-fnt">
+        <span className="text-caption text-fg-fnt">
           {t("count", "keys", { n: dataKeys.length })}
         </span>
       }

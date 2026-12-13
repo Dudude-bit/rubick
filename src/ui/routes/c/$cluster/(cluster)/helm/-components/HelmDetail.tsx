@@ -30,7 +30,7 @@ import { useAppSearch, useSetSearch } from "@/hooks/useSearchParam";
 import { ConnectClusterEmptyState } from "@/components/ui/connect-cluster-empty-state";
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import { DangerousConfirmDialog } from "@/components/ui/dangerous-confirm-dialog";
-import type { HelmRevision } from "@/generated/types";
+import type { HelmReleaseDetail, HelmRevision } from "@/generated/types";
 import { Unknown } from "@/components/ui/unknown";
 import { Section, SectionHeader } from "@/components/ui/section";
 import { StatusBadge } from "@/components/ui/status-badge";
@@ -65,7 +65,8 @@ import { useDependenciesStore } from "@/stores/dependenciesStore";
 import { installedObjects } from "@/lib/helm-manifest";
 import { T } from "@/i18n/T";
 import { useT } from "@/i18n/useT";
-import { toastError } from "@/lib/toast-error";
+import { toastWriteError } from "@/lib/toast-error";
+import { Reading } from "@/components/ui/states";
 import { None } from "@/components/ui/none";
 import { NotRead } from "./NotRead";
 import {
@@ -103,6 +104,7 @@ function valuesAsYaml(values: unknown, empty: string): string {
   }
 }
 
+const HELM_RELEASE_KIND = "Helm release";
 const NO_HISTORY: HelmRevision[] = [];
 const NOTHING_SAID: string[] = [];
 
@@ -116,8 +118,11 @@ export function HelmDetail() {
   const { isConnected } = useClusterStore();
   const { helm } = useDependenciesStore();
 
-  const [rollbackTarget, setRollbackTarget] = useState<number | null>(null);
-  const [showUninstall, setShowUninstall] = useState(false);
+  const [confirmation, setConfirmation] = useState<{
+    release: HelmReleaseDetail;
+    rollbackTo: number | null;
+  } | null>(null);
+  const rollbackTarget = confirmation?.rollbackTo ?? null;
   const search = useAppSearch();
   const setSearch = useSetSearch();
   const [activeTab, setActiveTab] = useState(() => search.tab ?? "overview");
@@ -128,6 +133,7 @@ export function HelmDetail() {
 
   const isNative = source === "native";
   const helmCliAvailable = helm?.available ?? false;
+  const helmCliMissing = helm !== null && !helm.available;
   const goBack = () => navigate(pageLink("helm"));
 
   // Nothing watches a release by name, and this page has no timer: one
@@ -138,6 +144,7 @@ export function HelmDetail() {
     isFetching,
     refetch,
     error,
+    freshness,
   } = useLiveQuery({
     queryKey: queryKeys.helm.release(namespace, name),
     queryFn: async () => {
@@ -181,10 +188,10 @@ export function HelmDetail() {
       queryClient.invalidateQueries({
         queryKey: queryKeys.helm.everyRelease(),
       });
-      setRollbackTarget(null);
+      setConfirmation(null);
     },
     onError: (error) => {
-      toastError(t("action", "rollbackFailed"), error);
+      toastWriteError(t("action", "rollbackFailed"), error);
     },
   });
 
@@ -201,9 +208,26 @@ export function HelmDetail() {
       goBack();
     },
     onError: (error) => {
-      toastError(t("action", "uninstallFailed"), error);
+      toastWriteError(t("action", "uninstallFailed"), error);
     },
   });
+
+  const readOnly = !release || freshness.stale;
+  const confirm = (rollbackTo: number | null) => {
+    if (release && !readOnly) setConfirmation({ release, rollbackTo });
+  };
+  if (
+    confirmation &&
+    !uninstallMutation.isPending &&
+    !rollbackMutation.isPending &&
+    (readOnly ||
+      confirmation.release.name !== release.name ||
+      confirmation.release.namespace !== release.namespace ||
+      confirmation.release.revision !== release.revision ||
+      confirmation.release.firstDeployed !== release.firstDeployed ||
+      confirmation.release.lastDeployed !== release.lastDeployed)
+  )
+    setConfirmation(null);
 
   const values = useMemo(
     () => valuesAsYaml(release?.values, t("empty", "noValuesSet")),
@@ -318,8 +342,8 @@ export function HelmDetail() {
             items={facts}
             className="max-w-lg"
           />
-          {!helmCliAvailable && (
-            <p className="text-[11px] text-warn">
+          {helmCliMissing && (
+            <p className="text-caption text-warn">
               {t("empty", "helmCliMissing")}
             </p>
           )}
@@ -331,7 +355,7 @@ export function HelmDetail() {
       label: t("action", "history"),
       glyph: viewGlyph(History),
       mark: historyError
-        ? readCountMark(null, t("empty", "helmHistoryUnread"))
+        ? readCountMark(null, t("empty", "helmHistoryUnread"), historyError)
         : readCountMark(historyRead ? historyRead.length : null, null),
       content: (
         <Section>
@@ -353,9 +377,7 @@ export function HelmDetail() {
               onRetry={() => void refetchHistory()}
             />
           ) : historyLoading ? (
-            <p className="text-xs text-fg-fnt">
-              {t("empty", "readingHistory")}
-            </p>
+            <Reading>{t("empty", "readingHistory")}</Reading>
           ) : history.length === 0 ? (
             <p className="text-xs text-fg-fnt">
               <T section="empty" k="noHelmHistory" />
@@ -385,7 +407,7 @@ export function HelmDetail() {
                       <TableCell className="font-mono text-fg">
                         {rev.revision}
                         {current && (
-                          <span className="ml-1.5 text-[11px] text-fg-fnt">
+                          <span className="ml-1.5 text-caption text-fg-fnt">
                             {t("empty", "revisionCurrentWord")}
                           </span>
                         )}
@@ -410,11 +432,11 @@ export function HelmDetail() {
                         {rev.description || <None />}
                       </TableCell>
                       <TableActionCell>
-                        {!current && helmCliAvailable && (
+                        {!current && helmCliAvailable && !readOnly && (
                           <DetailAction
                             label={t("action", "rollBack")}
                             icon={RotateCcw}
-                            onClick={() => setRollbackTarget(rev.revision)}
+                            onClick={() => confirm(rev.revision)}
                           />
                         )}
                       </TableActionCell>
@@ -475,7 +497,7 @@ export function HelmDetail() {
                       header already says which namespace the release is in,
                       and printing it on every row also claimed a namespace
                       for the cluster-scoped kinds, which have none. */}
-                  <span className="truncate text-[11px] text-fg-fnt">
+                  <span className="truncate text-caption text-fg-fnt">
                     {object.namespace === release?.namespace
                       ? ""
                       : object.namespace}
@@ -559,8 +581,9 @@ export function HelmDetail() {
         resource={release}
         share={share}
         isLoading={isLoading}
-        error={error}
-        resourceKind={t("readings", "helmRelease")}
+        error={release ? null : error}
+        freshness={freshness}
+        resourceKind={HELM_RELEASE_KIND}
         listLink={pageLink("helm")}
         listLabel="Helm"
         // The Helm list filters by a namespace of its own that this scope does
@@ -574,10 +597,10 @@ export function HelmDetail() {
         badges={
           release && (
             <>
-              <span className="font-mono text-[11px] text-fg-mut">
+              <span className="font-mono text-caption text-fg-mut">
                 {release.chart}:{release.chartVersion}
               </span>
-              <span className="text-[11px] text-fg-fnt">
+              <span className="text-caption text-fg-fnt">
                 {t("columns", "revisionInline", { n: release.revision })}
               </span>
             </>
@@ -597,14 +620,14 @@ export function HelmDetail() {
                 <DetailAction
                   label={t("action", "rollBack")}
                   icon={RotateCcw}
-                  onClick={() => setRollbackTarget(release.revision - 1)}
-                  disabled={release.revision <= 1}
+                  onClick={() => confirm(release.revision - 1)}
+                  disabled={readOnly || release.revision <= 1}
                 />
                 <DetailAction
                   label={t("action", "uninstall")}
                   icon={Trash2}
-                  onClick={() => setShowUninstall(true)}
-                  danger
+                  onClick={() => confirm(null)}
+                  disabled={readOnly}
                 />
               </>
             )}
@@ -618,7 +641,7 @@ export function HelmDetail() {
       <ConfirmDialog
         open={rollbackTarget !== null}
         onOpenChange={(open) => {
-          if (!open) setRollbackTarget(null);
+          if (!open) setConfirmation(null);
         }}
         title={t("action", "rollBackReleaseQuestion")}
         description={t("action", "rollBackReleaseDetail", {
@@ -627,17 +650,15 @@ export function HelmDetail() {
         })}
         confirmLabel={t("action", "rollBack")}
         confirmVariant="default"
-        confirmDisabled={rollbackMutation.isPending}
-        onConfirm={() => {
-          if (rollbackTarget !== null) {
-            rollbackMutation.mutate(rollbackTarget);
-          }
-        }}
+        onConfirm={() =>
+          rollbackTarget !== null &&
+          rollbackMutation.mutateAsync(rollbackTarget)
+        }
       />
 
       <DangerousConfirmDialog
-        open={showUninstall}
-        onOpenChange={setShowUninstall}
+        open={confirmation?.rollbackTo === null}
+        onOpenChange={(open) => !open && setConfirmation(null)}
         title={t("action", "uninstallRelease")}
         description={t("action", "uninstallReleaseDetail", {
           name: release?.name ?? "",
@@ -646,7 +667,7 @@ export function HelmDetail() {
         confirmationText={release?.name ?? ""}
         confirmLabel={t("action", "uninstall")}
         isLoading={uninstallMutation.isPending}
-        onConfirm={() => uninstallMutation.mutate()}
+        onConfirm={() => uninstallMutation.mutateAsync()}
       />
     </>
   );

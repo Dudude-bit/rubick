@@ -1,4 +1,4 @@
-import { Copy, ExternalLink, MoreHorizontal } from "lucide-react";
+import { ExternalLink, MoreHorizontal } from "lucide-react";
 
 import {
   DropdownMenu,
@@ -7,7 +7,6 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { Kbd } from "@/components/ui/kbd";
-import { useCopyToClipboard } from "@/hooks/useCopyToClipboard";
 import { cn } from "@/lib/utils";
 import { builtInKindOf } from "@/lib/links";
 import type { PeekTarget } from "@/hooks/usePeek";
@@ -16,7 +15,10 @@ import {
   ReasonedAction,
 } from "@/components/object/detail-blocks";
 import type { PeekAction, PeekActionId } from "./peek-actions";
-import { useObjectActions } from "../-object/useObjectActions";
+import {
+  useObjectActions,
+  type ObjectActionsOptions,
+} from "../-object/useObjectActions";
 import { useT } from "@/i18n/useT";
 
 /**
@@ -35,6 +37,8 @@ export interface PeekActionsProps {
   target: PeekTarget;
   /** The object the panel's own query fetched; undefined until it lands. */
   detail: unknown;
+  expectedUid?: string;
+  detailRead?: ObjectActionsOptions["detailRead"];
   /** The object is no longer there, so there is nothing to act on. */
   gone?: boolean;
   /** Absent for a kind with no page of its own. */
@@ -46,23 +50,26 @@ export interface PeekActionsProps {
 export function PeekActions({
   target,
   detail,
+  expectedUid,
+  detailRead,
   gone = false,
   onOpenFullPage,
   onClose,
 }: PeekActionsProps) {
   const t = useT();
-  const copy = useCopyToClipboard();
   const { plan, busy, run, dialogs } = useObjectActions({
     kind: builtInKindOf(target),
-    name: target.name,
+    name: gone ? "" : target.name,
     namespace: target.namespace ?? null,
-    detail,
+    detail: gone ? undefined : detail,
+    expectedUid,
+    detailRead,
     onGone: onClose,
   });
 
   return (
     <>
-      <div className="mt-2 flex flex-wrap items-center gap-1">
+      <div className="mt-2 flex min-w-0 flex-wrap items-center gap-1">
         {onOpenFullPage && (
           <>
             <DetailAction
@@ -73,13 +80,6 @@ export function PeekActions({
             <Kbd shortcut="enter" />
           </>
         )}
-        <DetailAction
-          label={t("action", "copyName")}
-          icon={Copy}
-          onClick={() =>
-            copy(target.name, t("action", "nameCopied", { name: target.name }))
-          }
-        />
         {!gone &&
           plan.inline.map((action) => (
             <PeekActionButton
@@ -143,6 +143,7 @@ function PeekActionMenu({
           label={t("action", "more")}
           icon={MoreHorizontal}
           onClick={() => {}}
+          busy={Object.values(busy).some(Boolean)}
           aria-label={t("action", "moreActions")}
         />
       </DropdownMenuTrigger>
@@ -161,7 +162,9 @@ function PeekActionMenu({
             <span className="flex min-w-0 flex-col">
               {action.label}
               {action.reason && (
-                <span className="text-[11px] text-fg-fnt">{action.reason}</span>
+                <span className="text-caption text-fg-fnt">
+                  {action.reason}
+                </span>
               )}
             </span>
           </DropdownMenuItem>

@@ -22,12 +22,17 @@ import {
 } from "lucide-react";
 
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
+import { Input } from "@/components/ui/input";
+import { Spinner } from "@/components/ui/spinner";
+import { Reading as ReadingLine } from "@/components/ui/states";
+import { Unknown } from "@/components/ui/unknown";
 import { TableSkeleton } from "@/components/ui/skeleton";
 import { ReasonTip } from "@/components/object/detail-blocks";
 import { useToast } from "@/components/ui/use-toast";
 import { useCopyToClipboard } from "@/hooks/useCopyToClipboard";
 import { useNow, useNowTenths } from "@/hooks/useNow";
 import { commands } from "@/lib/commands";
+import { currentConnection } from "@/lib/refusals";
 import { queryKeys } from "@/lib/query-keys";
 import {
   DOWNLOAD_CONFIRM_BYTES,
@@ -47,7 +52,6 @@ import {
   type SortKey,
   volumeSources,
 } from "@/lib/container-files";
-import { errorToShow } from "@/lib/error-utils";
 import { formatBytes } from "@/lib/k8s-quantity";
 import { formatShortcut } from "@/lib/platform";
 import { cn, formatDecimal, formatSince, formatWhen } from "@/lib/utils";
@@ -236,10 +240,9 @@ export function FilesTab({
   // Holding ArrowDown down a directory opened one session per keypress, all
   // but the last of them for a row nobody looked at.
   const previewed = useDebounced(selected, 200);
+  const selectedEntry = rows.find((r) => r.name === selected) ?? null;
   const previewEntry =
-    previewed === null
-      ? null
-      : (rows.find((r) => r.name === previewed) ?? null);
+    previewed === selected && !restartedSinceRead ? selectedEntry : null;
 
   const open = useCallback(
     (entry: FileEntry) => {
@@ -262,11 +265,31 @@ export function FilesTab({
   }, [path, setPath]);
 
   const { toast } = useToast();
-  const selectedEntry = rows.find((r) => r.name === selected) ?? null;
-  const [bigDownload, setBigDownload] = useState(false);
+  const downloadKey =
+    selectedEntry && selectedEntry.kind !== "dir" && !restartedSinceRead
+      ? JSON.stringify([
+          life,
+          via,
+          path,
+          selectedEntry.name,
+          selectedEntry.size,
+        ])
+      : null;
+  const [bigDownload, setBigDownload] = useState<string | null>(null);
+  if (bigDownload !== null && bigDownload !== downloadKey) setBigDownload(null);
+  const activeDownload = useRef<string | null>(null);
+  useEffect(() => {
+    activeDownload.current = downloadKey;
+    return () => {
+      activeDownload.current = null;
+    };
+  }, [downloadKey]);
+  const [downloading, setDownloading] = useState<string | null>(null);
+  const downloadingRef = useRef(false);
   const download = useCallback(
     async (confirmed = false) => {
-      if (!selectedEntry || !container || path === null) return;
+      if (!selectedEntry || !container || path === null || !downloadKey) return;
+      if (downloadingRef.current) return;
       // The button is disabled past the cap; ⌘S reached the same command with
       // nothing in its way, and the reader got a refusal from the backend
       // instead of the sentence the button's tooltip had been showing.
@@ -281,14 +304,22 @@ export function FilesTab({
         return;
       }
       if (selectedEntry.size > DOWNLOAD_CONFIRM_BYTES && !confirmed) {
-        setBigDownload(true);
+        setBigDownload(downloadKey);
         return;
       }
-      const destination = await pickSavePath({
-        defaultPath: selectedEntry.name,
-      });
-      if (!destination) return;
+      downloadingRef.current = true;
+      setDownloading(downloadKey);
+      const connection = currentConnection();
       try {
+        const destination = await pickSavePath({
+          defaultPath: selectedEntry.name,
+        });
+        if (
+          !destination ||
+          activeDownload.current !== downloadKey ||
+          connection !== currentConnection()
+        )
+          return;
         const result = await commands.downloadContainerFile(
           pod.name,
           pod.namespace,
@@ -320,9 +351,22 @@ export function FilesTab({
           t("files", "downloadFailed", { name: selectedEntry.name }),
           error
         );
+      } finally {
+        downloadingRef.current = false;
+        setDownloading(null);
       }
     },
-    [selectedEntry, container, pod.name, pod.namespace, path, via, toast, t]
+    [
+      selectedEntry,
+      downloadKey,
+      container,
+      pod.name,
+      pod.namespace,
+      path,
+      via,
+      toast,
+      t,
+    ]
   );
 
   const onKey = (event: KeyboardEvent<HTMLDivElement>) => {
@@ -357,8 +401,10 @@ export function FilesTab({
   return (
     <div className="flex h-full min-h-0 flex-col">
       <ConfirmDialog
-        open={bigDownload}
-        onOpenChange={setBigDownload}
+        open={bigDownload !== null && bigDownload === downloadKey}
+        onOpenChange={(open) => {
+          if (!open) setBigDownload(null);
+        }}
         title={t("files", "bigDownloadTitle", {
           name: selectedEntry?.name ?? "",
           size: formatBytes(selectedEntry?.size ?? 0),
@@ -367,7 +413,7 @@ export function FilesTab({
         confirmLabel={t("action", "download")}
         onConfirm={() => void download(true)}
       />
-      <div className="flex flex-wrap items-center gap-x-3 gap-y-1 border-b border-hair px-3 py-2 text-[11px]">
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-1 border-b border-hair px-3 py-2 text-caption">
         <span
           className="flex items-center gap-0.5"
           role="tablist"
@@ -454,7 +500,7 @@ export function FilesTab({
       )}
 
       {target !== null && !beforeAnswer && (
-        <div className="flex flex-wrap items-center gap-1 border-b border-hair px-3 py-1.5 font-mono text-[11px]">
+        <div className="flex flex-wrap items-center gap-1 border-b border-hair px-3 py-1.5 font-mono text-caption">
           {crumbs(target.path).map((crumb, i) => (
             <span
               key={crumb.path}
@@ -490,17 +536,13 @@ export function FilesTab({
             }}
           />
           {(entries.length > 0 || state.phase === "reading") && (
-            <input
+            <Input
               ref={filterRef}
-              autoComplete="off"
-              autoCorrect="off"
-              autoCapitalize="off"
-              spellCheck={false}
               value={filter}
               onChange={(e) => setFilter(e.target.value)}
               aria-label={filterLabel}
               placeholder={filterLabel}
-              className="ml-auto w-48 rounded border border-hair bg-canvas px-1.5 py-0.5 text-[11px] focus-visible:outline-hidden focus-visible:ring-1 focus-visible:ring-info"
+              className="ml-auto w-48"
             />
           )}
         </div>
@@ -521,9 +563,9 @@ export function FilesTab({
           onBack={() => setMountsOnly(false)}
         />
       ) : path === null ? (
-        <Sentence>
+        <ReadingLine className="px-3 py-6">
           {t("files", "findingWorkingDir", { container: container.name })}
-        </Sentence>
+        </ReadingLine>
       ) : beforeAnswer ? (
         <div
           data-testid="files-loading"
@@ -561,7 +603,7 @@ export function FilesTab({
             role="grid"
             aria-label={t("files", "listingOf", { path })}
           >
-            <div className="grid grid-cols-[minmax(0,1fr)_100px_80px_90px] gap-x-3 border-b border-hair px-3 py-1 text-[11px] text-fg-fnt">
+            <div className="grid grid-cols-[minmax(0,1fr)_100px_80px_90px] gap-x-3 border-b border-hair px-3 py-1 text-caption text-fg-fnt">
               <SortHead
                 k="name"
                 sort={sort}
@@ -626,7 +668,7 @@ export function FilesTab({
                 }
               />
             )}
-            <p className="border-t border-hair px-3 py-1 text-[10px] text-fg-fnt">
+            <p className="border-t border-hair px-3 py-1 text-micro text-fg-fnt">
               {t("files", "keys", { download: formatShortcut("mod+s") })}
             </p>
           </div>
@@ -639,6 +681,13 @@ export function FilesTab({
               life={life}
               via={via}
               onDownload={() => void download()}
+              downloadState={
+                downloading === null
+                  ? "idle"
+                  : downloading === downloadKey
+                    ? "saving"
+                    : "other"
+              }
             />
           )}
         </div>
@@ -705,7 +754,7 @@ function Notice({
     <p
       role="status"
       className={cn(
-        "border-b border-hair px-3 py-1.5 text-[11px]",
+        "border-b border-hair px-3 py-1.5 text-caption",
         TONE_TEXT[tone]
       )}
     >
@@ -952,7 +1001,7 @@ function Rows({
                 )}
                 {tag && (
                   <span
-                    className="ml-1 truncate rounded border border-hair px-1 text-[10px] text-fg-mut"
+                    className="ml-1 truncate rounded border border-hair px-1 text-micro text-fg-mut"
                     // Every source, because with more than one the badge
                     // deliberately names none of them.
                     title={`${tag.sources
@@ -1034,7 +1083,7 @@ function Failure({
             {t("files", "readMountsInstead")}
           </button>
         </p>
-        <p className="mt-2 text-[11px] text-fg-fnt">
+        <p className="mt-2 text-caption text-fg-fnt">
           {t("files", "debugExplained")}
         </p>
       </div>
@@ -1068,16 +1117,27 @@ function Failure({
       </div>
     );
   }
+  if (state.reason === "refused") {
+    return (
+      <div className="px-3 py-6">
+        <Unknown
+          question={t("files", "execRefused", { container })}
+          error={state.stderr.trim() || state.message}
+          onRetry={onRetry}
+        />
+      </div>
+    );
+  }
   const title =
-    state.reason === "refused"
-      ? t("files", "refused")
-      : state.reason === "notRunning"
-        ? t("files", "notRunningNow", { container })
-        : t("files", "listFailed", { code: state.exitCode ?? "?" });
+    state.reason === "notRunning"
+      ? t("files", "notRunningNow", { container })
+      : state.exitCode === null
+        ? t("files", "listFailedNoCode")
+        : t("files", "listFailed", { code: state.exitCode });
   return (
     <div className="px-3 py-6 text-xs">
       <p className="font-medium text-err">{title}</p>
-      <pre className="mt-1 whitespace-pre-wrap font-mono text-[11px] text-fg-mut">
+      <pre className="mt-1 whitespace-pre-wrap font-mono text-caption text-fg-mut">
         {state.stderr.trim() || state.message}
       </pre>
       <button type="button" onClick={onRetry} className={cn("mt-3", link)}>
@@ -1241,6 +1301,7 @@ function Preview({
   life,
   via,
   onDownload,
+  downloadState,
 }: {
   pod: PodInfo;
   container: string;
@@ -1250,6 +1311,7 @@ function Preview({
   life: string;
   via: Via | null;
   onDownload: () => void;
+  downloadState: "idle" | "saving" | "other";
 }) {
   const t = useT();
   const copy = useCopyToClipboard();
@@ -1284,7 +1346,7 @@ function Preview({
 
   return (
     <div className="flex w-[46%] min-w-0 flex-col border-l border-hair">
-      <div className="border-b border-hair px-3 py-2 text-[11px]">
+      <div className="border-b border-hair px-3 py-2 text-caption">
         <p className="truncate font-mono text-xs text-fg">{path}</p>
         <p className="mt-0.5 text-fg-fnt">
           {formatBytes(entry.size)}
@@ -1328,26 +1390,37 @@ function Preview({
           <button
             type="button"
             onClick={onDownload}
-            disabled={tooBig}
+            disabled={tooBig || downloadState !== "idle"}
+            aria-busy={downloadState === "saving" || undefined}
             className="flex items-center gap-1 text-info hover:underline disabled:cursor-not-allowed disabled:opacity-50"
             title={
               tooBig
                 ? t("files", "tooBigToDownload", {
                     cap: formatBytes(DOWNLOAD_MAX_BYTES, { decimals: 0 }),
                   })
-                : undefined
+                : downloadState === "other"
+                  ? t("files", "otherDownload")
+                  : undefined
             }
           >
-            <Download className="h-3 w-3" />
+            {downloadState === "saving" ? (
+              <Spinner size="xs" aria-hidden="true" />
+            ) : (
+              <Download className="h-3 w-3" />
+            )}
             {t("action", "download")}
           </button>
         </p>
       </div>
-      <div className="min-h-0 flex-1 overflow-auto scrollbar-lane px-3 py-2 font-mono text-[11px]">
+      <div className="min-h-0 flex-1 overflow-auto scrollbar-lane px-3 py-2 font-mono text-caption">
         {query.isPending ? (
-          <span className="text-fg-fnt">{t("action", "readingInline")}</span>
+          <ReadingLine>{t("action", "readingInline")}</ReadingLine>
         ) : query.error ? (
-          <span className="text-err">{errorToShow(query.error)}</span>
+          <Unknown
+            question={t("files", "previewNotRead", { name: entry.name })}
+            error={query.error}
+            onRetry={() => query.refetch()}
+          />
         ) : read?.state === "noTools" ? (
           <span className="text-fg-mut">{t("files", "noHeadInImage")}</span>
         ) : read?.state === "failed" ? (

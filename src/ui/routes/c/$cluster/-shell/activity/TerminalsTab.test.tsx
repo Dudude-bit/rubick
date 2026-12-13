@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
-import { fireEvent, screen } from "@testing-library/react";
+import { act, fireEvent, screen, waitFor } from "@testing-library/react";
 import { invoke } from "@tauri-apps/api/core";
 
 import type { TerminalSessionInfo } from "@/generated/types";
@@ -170,6 +170,65 @@ describe("Activity's shells", () => {
     expect(router.state.location.search).not.toHaveProperty("peek");
   });
 
+  /** A rejected end leaves the shell available in its original tab. */
+  it("still returns to the shell after Activity cannot close it", async () => {
+    await keptByOwner();
+    vi.mocked(invoke).mockImplementation(async (command) => {
+      if (command === "close_terminal") throw new Error("bridge offline");
+    });
+    await act(async () => {
+      fireEvent.click(
+        screen.getByRole("button", { name: "End the shell in cart-4f68h" })
+      );
+    });
+    fireEvent.click(screen.getByRole("link", { name: /app ·/ }));
+    backOnShellTab();
+  });
+
+  /** A reader retry and a bridge refresh obey the same ordering as the initial read. */
+  it("keeps the newer sessions event over a slow manual retry", async () => {
+    useTerminalSessionStore.setState({ sessions: null, failed: "offline" });
+    let finish!: () => void;
+    vi.mocked(invoke).mockImplementation(async (command) =>
+      command === "list_terminal_sessions"
+        ? new Promise((resolve) => {
+            finish = () => resolve([]);
+          })
+        : undefined
+    );
+    await renderWithRouter(<TerminalsTab />);
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Try the read again" })
+    );
+    await waitFor(() => expect(finish).toBeDefined());
+    act(() => useTerminalSessionStore.getState().replace([shell("new-shell")]));
+    await act(async () => finish());
+    expect(screen.getByRole("link", { name: /new-shell/ })).toBeVisible();
+    expect(screen.queryByText("No shells are open")).toBeNull();
+  });
+
+  /** A stale empty result is not evidence that no shells are currently open. */
+  it.each([true, false])(
+    "surfaces a refresh failure with a retained list (empty %s)",
+    async (empty) => {
+      useTerminalSessionStore.setState({
+        sessions: empty ? [] : [shell("last-known")],
+        failed: "bridge offline",
+      });
+      await renderWithRouter(<TerminalsTab />);
+      expect(
+        screen.getByText(/Could not refresh the open shells/)
+      ).toBeVisible();
+      expect(screen.getByText(/bridge offline/)).toBeVisible();
+      expect(
+        screen.getByRole("button", { name: "Try the read again" })
+      ).toBeVisible();
+      expect(screen.queryByText("No shells are open")).toBeNull();
+      if (!empty)
+        expect(screen.getByRole("link", { name: /last-known/ })).toBeVisible();
+    }
+  );
+
   /** A shell with no page left needs ending from here. */
   it("ends a shell from its row", async () => {
     useClusterStore.setState({ currentContext: "acme-staging" });
@@ -196,7 +255,29 @@ describe("Activity's shells", () => {
     expect(
       await screen.findByText("Could not read the open shells")
     ).toBeInTheDocument();
-    expect(screen.getByText("the bridge is down")).toBeInTheDocument();
+    expect(screen.getByText(/the bridge is down/)).toBeInTheDocument();
+  });
+
+  /**
+   * A list that failed once stayed a bare sentence with no way to ask again.
+   * Fails if the unread list has no retry, or the retry does not replace it.
+   */
+  it("reads the list again from the unread state", async () => {
+    useClusterStore.setState({ currentContext: "acme-staging" });
+    useTerminalSessionStore.setState({ failed: "the bridge is down" });
+    vi.mocked(invoke).mockImplementation(async (command) =>
+      command === "list_terminal_sessions" ? [shell("cart-4f68h")] : undefined
+    );
+    await renderWithRouter(<TerminalsTab />);
+
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Try the read again" })
+    );
+
+    expect(
+      await screen.findByRole("link", { name: /app ·/ })
+    ).toBeInTheDocument();
+    expect(screen.queryByText("Could not read the open shells")).toBeNull();
   });
 
   /**

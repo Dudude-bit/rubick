@@ -61,6 +61,19 @@ describe("what the CronJob page adds to Share", () => {
     expect(section.unread).toBe("empty.couldNotReadCronJobRuns");
   });
 
+  /** The report must distinguish a pending run list from a confirmed empty schedule. */
+  it("counts zero runs only after the list answered", () => {
+    const time = "2026-09-25T12:00:00Z";
+    expect(jobsSection(undefined, null, time, t)).toMatchObject({
+      unread: "share.stillReading",
+      count: null,
+    });
+    expect(jobsSection([], null, time, t)).toMatchObject({
+      unread: null,
+      count: 0,
+    });
+  });
+
   /** Each run's own outcome, not the CronJob's, so a run list with one failure is legible at a glance. */
   it("lists a run with its own status and completion count", () => {
     const section = jobsSection(jobs, null, "2026-09-25T12:00:00Z", t);

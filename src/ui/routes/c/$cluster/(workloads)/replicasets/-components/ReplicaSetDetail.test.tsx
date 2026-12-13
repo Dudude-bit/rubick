@@ -1,5 +1,5 @@
 import { describe, it, expect, vi } from "vite-plus/test";
-import { screen, waitFor } from "@testing-library/react";
+import { fireEvent, screen, waitFor } from "@testing-library/react";
 import type { ReplicaSetInfo } from "@/generated/types";
 
 vi.mock("@/hooks", async (importOriginal) => ({
@@ -10,6 +10,7 @@ vi.mock("@/hooks", async (importOriginal) => ({
 vi.mock("@/lib/commands", () => ({
   commands: {
     getReplicaset: vi.fn(),
+    forgetDiscovery: async () => undefined,
     getReplicasetPods: vi.fn(async () => []),
     getDeploymentReplicasets: vi.fn(async () => []),
     listPods: vi.fn(async () => []),
@@ -19,6 +20,19 @@ vi.mock("@/lib/commands", () => ({
     getLokiConnection: vi.fn(async () => null),
     getPodSetupWarnings: vi.fn(async () => []),
   },
+}));
+
+const shell = vi.hoisted(() => ({ items: [] as unknown[] }));
+vi.mock("@/hooks/useAttention", () => ({
+  useAttention: () => ({
+    items: shell.items,
+    total: shell.items.length,
+    checks: [],
+    complete: true,
+    worst: null,
+    byNamespace: new Map(),
+    unconfirmed: [],
+  }),
 }));
 
 import { useResourceDetail } from "@/hooks";
@@ -112,6 +126,84 @@ describe("ReplicaSetDetail", () => {
    * under a mark saying they could not be read. Fails if a pod list that
    * did not answer reads as a revision with no pods.
    */
+  /**
+   * RS api-794978b95b drew a green "current revision" over its one failing
+   * pod, where its Deployment's header said "1 problem". Fails if a
+   * revision does not carry the problems of the pods it runs.
+   */
+  it("carries the problems of the pods it runs in its header", async () => {
+    const pod = {
+      name: "web-6d67bcbdbc-x7k2p",
+      namespace: "shop",
+      uid: "pod-uid",
+      status: {
+        phase: "Pending",
+        display: "Init:CrashLoopBackOff",
+        ready: false,
+        conditions: [],
+        message: null,
+        reason: null,
+      },
+      nodeName: null,
+      podIp: null,
+      hostIp: null,
+      containers: [
+        {
+          name: "api",
+          image: "api:1",
+          ready: false,
+          state: { running: null, waiting: null, terminated: null },
+          lastTerminated: null,
+          restartCount: 0,
+          ports: [],
+          env: [],
+          envFrom: [],
+        },
+      ],
+      labels: {},
+      annotations: {},
+      createdAt: "2026-01-01T00:00:00Z",
+      restartCount: 74,
+      lastRestartAt: null,
+      ownerReferences: [],
+      start: { state: "failing" },
+    };
+    vi.mocked(commands.getReplicasetPods).mockResolvedValue([pod] as never);
+    shell.items = [
+      {
+        key: "pod/shop/web-6d67bcbdbc-x7k2p",
+        tone: "err",
+        kind: "Pod",
+        name: pod.name,
+        namespace: "shop",
+        reason: "Init:CrashLoopBackOff",
+        detail: null,
+        since: null,
+        restarts: 74,
+        foldedPods: null,
+        replaced: false,
+        opens: { kind: "Pod", name: pod.name, namespace: "shop" },
+      },
+    ];
+    try {
+      mockDetail(
+        buildReplicaSet({
+          replicas: { desired: 1, current: 1, ready: 0, available: 0 },
+        })
+      );
+      await renderPage();
+      await waitFor(() =>
+        expect(document.querySelector('[data-problem="err"]')).not.toBeNull()
+      );
+      expect(document.querySelector('[data-problem="err"]')).toHaveTextContent(
+        /1 problem/
+      );
+    } finally {
+      shell.items = [];
+      vi.mocked(commands.getReplicasetPods).mockResolvedValue([]);
+    }
+  });
+
   it("says its pods could not be listed, not that the revision has none", async () => {
     vi.mocked(commands.getReplicasetPods).mockRejectedValue({
       code: "PERMISSION_DENIED",
@@ -129,4 +221,94 @@ describe("ReplicaSetDetail", () => {
     ).toBeVisible();
     expect(screen.queryByText(/has no pods/)).toBeNull();
   });
+});
+
+const owner = {
+  kind: "Deployment",
+  name: "web",
+  uid: "deploy-old",
+  controller: true,
+  api_version: "apps/v1",
+};
+
+/** A same-name Deployment's retired ReplicaSets are not siblings of this revision. */
+it("rejects a foreign sibling list and only credits a matching owner on retry", async () => {
+  mockDetail(buildReplicaSet({ ownerReferences: [owner] }));
+  const child = buildReplicaSet({
+    name: "web-old",
+    uid: "retired-rs",
+    replicas: { current: 0, ready: 0, available: 0, desired: 0 },
+  });
+  const list = vi.mocked(commands.getDeploymentReplicasets);
+  list.mockResolvedValue([
+    { ...child, ownerReferences: [{ ...owner, uid: "other" }] },
+  ]);
+  await renderPage();
+  expect(await screen.findByText(/This object was replaced/)).toBeVisible();
+  expect(screen.queryByText(/other revision.*scaled to zero/i)).toBeNull();
+  expect(list).toHaveBeenCalledWith("web", "shop", "deploy-old");
+  list.mockResolvedValue([{ ...child, ownerReferences: [owner] }]);
+  fireEvent.click(screen.getByRole("button", { name: "Try the read again" }));
+  expect(
+    await screen.findByText(/other revision.*scaled to zero/i)
+  ).toBeVisible();
+});
+
+/** A failed owner lookup is neither a current-revision verdict nor an empty history. */
+it.each([
+  ["NOT_FOUND", "gone"],
+  ["PERMISSION_DENIED", "not read"],
+])(
+  "reports %s for a Deployment instead of claiming an empty set of siblings",
+  async (code, word) => {
+    mockDetail(buildReplicaSet({ ownerReferences: [owner] }));
+    vi.mocked(commands.getDeploymentReplicasets).mockRejectedValue(
+      Object.assign(new Error("revision request rejected"), { code })
+    );
+    await renderPage();
+    expect(
+      await screen.findByText(new RegExp("Deployment web .*" + word))
+    ).toBeVisible();
+    expect(screen.queryByText("current revision")).toBeNull();
+  }
+);
+
+/** An unread controller revision does not establish why its ReplicaSet has no Pods. */
+it.each(["overview", "pods", "logs"])(
+  "keeps an unknown owner revision neutral in %s",
+  async (tab) => {
+    vi.mocked(commands.getReplicasetPods).mockResolvedValue([]);
+    vi.mocked(commands.getDeploymentReplicasets).mockRejectedValue(
+      Object.assign(new Error("history refused"), { code: "PERMISSION_DENIED" })
+    );
+    mockDetail(
+      buildReplicaSet({
+        ownerReferences: [owner],
+        revision: "1",
+        currentRevision: "2",
+        replicas: { desired: 0, current: 0, ready: 0, available: 0 },
+      }),
+      tab
+    );
+    await renderPage();
+    expect(
+      await screen.findByText("This revision has no pods right now")
+    ).toBeVisible();
+    expect(screen.queryByText(/Deployment is scaled to zero/)).toBeNull();
+  }
+);
+
+/** A known rollout still explains why the old revision is at zero. */
+it("keeps the explanation for a confirmed superseded revision", async () => {
+  vi.mocked(commands.getDeploymentReplicasets).mockResolvedValue([]);
+  mockDetail(
+    buildReplicaSet({
+      ownerReferences: [owner],
+      revision: "1",
+      currentRevision: "2",
+      replicas: { desired: 0, current: 0, ready: 0, available: 0 },
+    })
+  );
+  await renderPage();
+  expect(await screen.findByText(/Superseded by revision 2/)).toBeVisible();
 });

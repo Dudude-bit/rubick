@@ -54,6 +54,7 @@ const blind: ResourceConnections = {
         existence: "present",
         facts: {
           kind: "autoscaler",
+          uid: "hpa-uid",
           minReplicas: 2,
           maxReplicas: 5,
           currentReplicas: 2,

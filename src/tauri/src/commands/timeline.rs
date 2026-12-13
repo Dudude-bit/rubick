@@ -41,38 +41,87 @@ pub struct Following {
 #[tauri::command]
 pub async fn timeline_follow(
     scope: Option<Vec<String>>,
+    retry: bool,
     state: State<'_, AppState>,
 ) -> Result<Following> {
+    follow(&state, scope, retry).await
+}
+
+async fn follow(state: &AppState, scope: Option<Vec<String>>, retry: bool) -> Result<Following> {
     let scope = crate::commands::helpers::scope_of(scope)?;
     let timelines = state.timeline.clone();
     timelines.start_writer();
-    // Reconnected while kube-system was read, perhaps to another cluster under
-    // the name: what the old client read says nothing of the cluster held
-    // now, so it is read again through the new one. A client that keeps
-    // changing leaves the cluster unchecked rather than misnamed.
-    let mut tries = 0;
-    let (here, another_cluster) = loop {
-        let here = state.here()?;
-        let cluster = cluster_of(&timelines, &here.context).await?;
-        let read = kube::Api::<k8s_openapi::api::core::v1::Namespace>::all((*here.client).clone())
-            .get("kube-system")
-            .await;
-        tries += 1;
-        if let Some(another) = identify(&state, &here.context, &here.client, &cluster, read) {
-            break (here, another);
-        }
-        if tries == 3 {
-            cluster.unsettled();
-            break (state.here()?, false);
-        }
+    let unchanged = Following {
+        another_cluster: false,
     };
-    let context = here.context.clone();
-    if timelines.tell(&context, Control::Rescope(scope.clone())) {
+    let (context, request) = {
+        let _lifecycle = state.cluster_lifecycle.lock();
+        let context = state.here()?.context;
+        if retry && timelines.tell(&context, Control::Retry) {
+            return Ok(unchanged);
+        }
+        (context, timelines.begin_follow())
+    };
+    let current = || {
+        timelines.latest_follow(request)
+            && state.get_current_context().as_deref() == Some(context.as_str())
+    };
+    let cluster = cluster_of(&timelines, &context).await?;
+    // A replaced client may point at another cluster under the same
+    // name. After three changes prefer an unchecked identity to a guess.
+    for attempt in 0..=3 {
+        let here = {
+            let _lifecycle = state.cluster_lifecycle.lock();
+            if !current() {
+                return Ok(unchanged);
+            }
+            state.here()?
+        };
+        let read = if attempt < 3 {
+            Some(
+                kube::Api::<k8s_openapi::api::core::v1::Namespace>::all((*here.client).clone())
+                    .get("kube-system")
+                    .await,
+            )
+        } else {
+            None
+        };
+        if !current() {
+            return Ok(unchanged);
+        }
+        let prepared = if timelines.follows(&context) {
+            None
+        } else {
+            Some(state.feeds.prepare(&here, ask(scope.clone())).await)
+        };
+        let _lifecycle = state.cluster_lifecycle.lock();
+        if !current() {
+            return Ok(unchanged);
+        }
+        let another_cluster = if let Some(read) = read {
+            let Some(another) = identify(state, &context, &here.client, &cluster, read) else {
+                continue;
+            };
+            another
+        } else {
+            if !state.still_holds(&context, &here.client) {
+                continue;
+            }
+            cluster.unsettled();
+            false
+        };
+        if let Some(prepared) = prepared {
+            timelines.follow(context, prepared?());
+        } else if !timelines.tell(&context, Control::Rescope(scope.clone())) {
+            continue;
+        }
         return Ok(Following { another_cluster });
     }
-    let subscription = state.feeds.subscribe(&here, ask(scope)).await?;
-    timelines.follow(context, subscription);
-    Ok(Following { another_cluster })
+    let _lifecycle = state.cluster_lifecycle.lock();
+    if current() {
+        cluster.unsettled();
+    }
+    Ok(unchanged)
 }
 
 async fn cluster_of(
@@ -85,9 +134,8 @@ async fn cluster_of(
 }
 
 /// What `read` says of which cluster `cluster` is, applied only while
-/// `client` is still the one held for `context`: checked and applied under
-/// the lock a connect installs its client under, with nothing awaited
-/// between, so a reconnect cannot land in the gap. `None` where it was
+/// `client` is still the one held for `context`. The caller holds
+/// `cluster_lifecycle` through publication. `None` where it was
 /// replaced: the read says nothing of the cluster held now. A reader who may
 /// not read kube-system cannot tell, and nothing is dropped.
 pub(crate) fn identify(
@@ -97,7 +145,6 @@ pub(crate) fn identify(
     cluster: &crate::timeline::ClusterTimeline,
     read: kube::Result<k8s_openapi::api::core::v1::Namespace>,
 ) -> Option<bool> {
-    let _lifecycle = state.cluster_lifecycle.lock();
     if !state.still_holds(context, client) {
         return None;
     }
@@ -158,4 +205,190 @@ pub async fn timeline_clear(state: State<'_, AppState>) -> Result<()> {
             .map_err(|error| Error::Internal(format!("Could not clear the timeline: {error}")))
     })
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ownership::{slots::SlotHost, KindKey, SlotKey};
+    use http::{Request, Response};
+    use kube::client::Body;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+    use tokio::sync::{Notify, Semaphore};
+
+    const IDENTITY: &str = "/api/v1/namespaces/kube-system";
+
+    #[derive(Default)]
+    struct Gate {
+        entered: Notify,
+        resume: Notify,
+        used: AtomicBool,
+    }
+
+    fn client(delay: &'static str, gate: Arc<Gate>) -> kube::Client {
+        let service = tower::service_fn(move |request: Request<Body>| {
+            let gate = gate.clone();
+            async move {
+                let path = request.uri().path();
+                if path == delay && !gate.used.swap(true, Ordering::SeqCst) {
+                    gate.entered.notify_one();
+                    gate.resume.notified().await;
+                }
+                let body = match path {
+                    IDENTITY => {
+                        r#"{"kind":"Namespace","apiVersion":"v1","metadata":{"name":"kube-system","uid":"the-cluster"}}"#
+                    }
+                    "/apis" => r#"{"kind":"APIGroupList","apiVersion":"v1","groups":[]}"#,
+                    _ => panic!("unexpected read {path}"),
+                };
+                Ok::<_, std::convert::Infallible>(Response::new(Body::from(
+                    body.as_bytes().to_vec(),
+                )))
+            }
+        });
+        kube::Client::new(service, "default")
+    }
+
+    fn two_tabs(delay: &'static str) -> (AppState, Arc<Gate>) {
+        let mut state = AppState::new().unwrap();
+        state.feeds = Arc::new(crate::feeds::Feeds::new((
+            Arc::new(Semaphore::new(0)),
+            Arc::new(Semaphore::new(0)),
+        )));
+        let gate = Arc::new(Gate::default());
+        state
+            .client_manager
+            .install("first", Arc::new(client(delay, gate.clone())), None);
+        state
+            .client_manager
+            .install("second", Arc::new(client("", Arc::default())), None);
+        state.set_current_context(Some("first".into()));
+        (state, gate)
+    }
+
+    async fn switch_during(delay: &'static str, start_second: bool) {
+        let (state, gate) = two_tabs(delay);
+        let first = follow(&state, None, false);
+        let switch = async {
+            gate.entered.notified().await;
+            state.set_current_context(Some("second".into()));
+            if start_second {
+                follow(&state, None, false).await.expect("the active tab");
+            }
+            gate.resume.notify_one();
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(4), async {
+            tokio::join!(first, switch)
+        })
+        .await
+        .expect("delayed request completes");
+        assert!(!result.unwrap().another_cluster);
+        assert!(
+            state.feeds.context("first").is_none(),
+            "the hidden tab started watches"
+        );
+        assert!(
+            !state.timeline.tell("first", Control::Retry),
+            "the hidden tab took over"
+        );
+        assert_eq!(state.timeline.tell("second", Control::Retry), start_second);
+    }
+
+    /// The preceding connection stays open when the user selects another tab.
+    #[tokio::test]
+    async fn a_late_identity_read_cannot_replace_the_active_timeline() {
+        switch_during(IDENTITY, true).await;
+    }
+
+    /// Discovery is another await after both the identity check and the first rescope.
+    #[tokio::test]
+    async fn a_late_discovery_cannot_replace_the_active_timeline() {
+        switch_during("/apis", true).await;
+    }
+
+    /// The active context can change before its follow command has even been sent.
+    #[tokio::test]
+    async fn a_hidden_tab_cannot_publish_while_the_new_tab_has_no_follower() {
+        switch_during(IDENTITY, false).await;
+    }
+
+    /// Two scopes on the same client can finish in the opposite order.
+    #[tokio::test]
+    async fn a_late_namespace_choice_cannot_rescope_the_current_follower() {
+        let (state, gate) = two_tabs(IDENTITY);
+        let first = follow(&state, Some(vec!["old".into()]), false);
+        let latest = async {
+            gate.entered.notified().await;
+            follow(&state, Some(vec!["shop".into()]), false)
+                .await
+                .expect("current scope");
+            gate.resume.notify_one();
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(4), async {
+            tokio::join!(first, latest)
+        })
+        .await
+        .expect("both scopes settle");
+        assert!(!result.unwrap().another_cluster);
+        assert_shop_only(&state).await;
+    }
+
+    /// A retry while a new scope waits for identity must wake the same
+    /// subscription without superseding the namespace change.
+    #[tokio::test]
+    async fn watch_again_does_not_displace_a_scope_that_is_still_being_read() {
+        let (state, gate) = two_tabs(IDENTITY);
+        gate.used.store(true, Ordering::SeqCst);
+        follow(&state, Some(vec!["old".into()]), false)
+            .await
+            .unwrap();
+        let original = state.feeds.context("first").unwrap().serving();
+        gate.used.store(false, Ordering::SeqCst);
+        let next = follow(&state, Some(vec!["shop".into()]), false);
+        let retry = async {
+            gate.entered.notified().await;
+            let woken = original.retry();
+            follow(&state, Some(vec!["old".into()]), true)
+                .await
+                .unwrap();
+            woken.await;
+            gate.resume.notify_one();
+        };
+        let (result, ()) =
+            tokio::time::timeout(Duration::from_secs(4), async { tokio::join!(next, retry) })
+                .await
+                .expect("the running recorder handled Retry");
+        result.unwrap();
+        assert!(Arc::ptr_eq(
+            &original,
+            &state.feeds.context("first").unwrap().serving()
+        ));
+        assert_shop_only(&state).await;
+    }
+
+    async fn assert_shop_only(state: &AppState) {
+        let generation = state.feeds.context("first").unwrap().serving();
+        let after_rescope = generation.retry();
+        follow(state, Some(vec!["shop".into()]), true)
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), after_rescope)
+            .await
+            .expect("earlier controls delivered");
+        let slot = |namespace: Option<&str>| SlotKey {
+            kind: KindKey {
+                group: "apps".into(),
+                plural: "deployments".into(),
+            },
+            namespace: namespace.map(str::to_string),
+        };
+        generation.refused(&slot(None), "forbidden".into(), None);
+        assert!(
+            generation.holds(&slot(Some("shop"))),
+            "the new scope was lost"
+        );
+        assert!(!generation.holds(&slot(Some("old"))));
+    }
 }

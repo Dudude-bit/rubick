@@ -1,3 +1,4 @@
+import { withoutCredentials } from "@/lib/redact";
 import {
   Bell,
   Boxes,
@@ -11,6 +12,8 @@ import type { CompositionSegment } from "@/components/object/detail-blocks";
 import { groupNamed } from "@/lib/event-incarnation";
 import { drawnCrd } from "@/lib/links";
 import { iconSvg } from "@/lib/icon-svg";
+import { ERROR_CODES } from "@/lib/error-utils";
+import { probeFailureHeadline } from "@/lib/probe-failure";
 import { allocatedPercent } from "@/lib/node-amount";
 import type { ReportEventRow, ReportFinding, ReportValue } from "@/lib/report";
 import {
@@ -33,6 +36,8 @@ import {
   checkSaid,
   eventsChecks,
   foldedWords,
+  itemIsStale,
+  notRecheckedWords,
   reasonWord,
   shuttingPolicy,
   unreadWhere,
@@ -59,11 +64,11 @@ import type {
 } from "@/generated/types";
 import type { T } from "@/i18n/useT";
 import { momentWords } from "@/i18n/say";
-import { translate, type Locale } from "@/i18n";
+import type { Locale } from "@/i18n";
 import { currentLocale } from "@/stores/localeStore";
-import { byteScale, formatBytes } from "@/lib/k8s-quantity";
+import { byteScale, formatBytes, formatCPU } from "@/lib/k8s-quantity";
 import { splitUnit } from "@/lib/metric-format";
-import { formatAge, formatDecimal } from "@/lib/utils";
+import { formatAge } from "@/lib/utils";
 import { formatCount } from "@/lib/count";
 import { withRestartsBy } from "@/lib/pod-status";
 import { causeText, podsShare } from "@/lib/pod-cause";
@@ -111,6 +116,8 @@ export function composedDetail(
         .join(" · ");
     case "podsRefused":
       return refusalText(detail.said, t);
+    case "probe":
+      return `${probeFailureHeadline(detail.failure, t)}: ${withoutCredentials(detail.failure.said)}`;
   }
 }
 
@@ -150,30 +157,12 @@ export function detailWords(
 /** Reserved share past which the scheduler is the binding constraint. */
 export const PRESSURE_WARN = 0.85;
 
-/** A pair of quantities sharing one unit: `3.2/4.5 cores`, `27.4/31.2Gi`. */
+/** A pair of quantities sharing one unit: `820/4500m`, `27.4/31.2Gi`. */
 export type Ratio = { used: string; total: string; unit: string };
 
-export function cpuRatio(
-  pressure: ResourcePressure,
-  locale: Locale = currentLocale()
-): Ratio {
-  // The unit is chosen from the denominator so both halves stay comparable:
-  // "250m/4.5 cores" makes the reader do the conversion.
-  if (pressure.allocatable >= 1000) {
-    const cores = (millicores: number) =>
-      formatDecimal(millicores / 1000, 1, locale);
-    const { value, unit } = splitUnit(
-      translate(locale, "cluster", "cpuCores", {
-        cores: cores(pressure.allocatable),
-      })
-    );
-    return { used: cores(pressure.requested), total: value, unit };
-  }
-  return {
-    used: String(Math.round(pressure.requested)),
-    total: String(Math.round(pressure.allocatable)),
-    unit: "m",
-  };
+export function cpuRatio(pressure: ResourcePressure): Ratio {
+  const { value: total, unit } = splitUnit(formatCPU(pressure.allocatable));
+  return { used: splitUnit(formatCPU(pressure.requested)).value, total, unit };
 }
 
 export function memoryRatio(
@@ -193,7 +182,13 @@ export function memoryRatio(
  * the words its header says when it found none. What it could not check is
  * {@link uncheckedShare}'s, as the panel draws it apart under Not checked.
  */
-export function attentionShare(attention: Attention, t: T): PlacedSection {
+export function attentionShare(
+  attention: Attention,
+  t: T,
+  refreshFailing = false,
+  answeredAt?: number
+): PlacedSection {
+  const complete = attention.complete && !refreshFailing;
   const items = attentionLines(attention.items).map((line): ReportFinding => {
     if (line.at === "unserved")
       return {
@@ -221,8 +216,14 @@ export function attentionShare(attention: Attention, t: T): PlacedSection {
     const marked = line.under === "class" ? item.unservedClass : undefined;
     const shut = line.under === "policy" ? item.shutBy : undefined;
     const tag = marked?.name ?? shut?.policies.join(", ");
+    const said = tag ? `${reasonWord(item, t)} · ${tag}` : reasonWord(item, t);
+    const at = item.lastKnown?.at ?? (refreshFailing ? answeredAt : undefined);
     return {
-      title: tag ? `${reasonWord(item, t)} · ${tag}` : reasonWord(item, t),
+      // Kept over a read that no longer answers: last known, as the screen says.
+      title:
+        refreshFailing || itemIsStale(attention, item)
+          ? `${said} · ${notRecheckedWords(t, at, utcMoment)}`
+          : said,
       detail:
         [
           foldedWords(item, t),
@@ -256,7 +257,7 @@ export function attentionShare(attention: Attention, t: T): PlacedSection {
     icon: iconSvg(TriangleAlert),
     count: attention.total,
     caption:
-      items.length > 0 && !attention.complete
+      items.length > 0 && !complete
         ? t("count", "worstFirstPartial", { n: formatCount(attention.total) })
         : null,
     body:
@@ -266,7 +267,7 @@ export function attentionShare(attention: Attention, t: T): PlacedSection {
             type: "text",
             text: t(
               "cluster",
-              attention.complete ? "attentionNothing" : "attentionNoneFound"
+              complete ? "attentionNothing" : "attentionNoneFound"
             ),
           },
   };
@@ -360,12 +361,19 @@ export function readyBetweenCrashes(pods: PodComposition): number {
  * while they serve nothing, or drain. A pod held in an error that waiting will not clear is carved out
  * of Pending under that error, the word the Pods list prints for it. One
  * still inside its wait stays Pending, as its row says, and is qualified as
- * starting in blue, which its workload says too.
+ * starting in blue, which its workload says too. One serving that a row of
+ * Needs attention names all the same is Running with a problem, in amber.
  */
 export function podSegments(pods: PodComposition, t: T): Segment[] {
   const stuck = pods.stuck.reduce((n, held) => n + held.count, 0);
   return [
-    { label: "Running", count: podsServing(pods), tone: "ok" },
+    { label: "Running", count: podsServing(pods) - pods.troubled, tone: "ok" },
+    {
+      label: "Running",
+      qualifier: t("statusWords", "troubledCounted", { n: pods.troubled }),
+      count: pods.troubled,
+      tone: "warn",
+    },
     { label: "NotReady", count: pods.notReady, tone: "warn" },
     { label: "Terminating", count: pods.terminating, tone: "warn" },
     {
@@ -452,7 +460,9 @@ const rolloutCounted =
  */
 export function deploymentSegments(
   deployments: RolloutCount[] | null,
-  t: T
+  t: T,
+  /** The pod read behind the unread words was refused, not failed: they wear the lock. */
+  podsRefused = false
 ): Segment[] {
   const read = (deployments ?? []).filter((entry) => !entry.podsUnread);
   const unread = (deployments ?? [])
@@ -463,9 +473,24 @@ export function deploymentSegments(
       count,
       tone: "neutral",
       unread: true,
+      refused: podsRefused,
+    }));
+  // Apart, amber where the word itself is not an error: "Ready" alone said nothing of its pods failing a probe, and an Unavailable one is red as its row in Needs attention is.
+  const troubled = read
+    .filter((entry) => entry.troubled > 0)
+    .map(({ reason, troubled: count }): Segment => ({
+      label: rolloutCounted(t)(reason, count) ?? reason,
+      qualifier: t("statusWords", "troubledCounted", { n: count }),
+      count,
+      tone: statusRole(reason) === "err" ? "err" : "warn",
     }));
   return [
-    ...wordSegments(read, DEPLOYMENT_ORDER, rolloutCounted(t)),
+    ...wordSegments(
+      read.map((entry) => ({ ...entry, count: entry.count - entry.troubled })),
+      DEPLOYMENT_ORDER,
+      rolloutCounted(t)
+    ),
+    ...troubled,
     ...unread,
   ];
 }
@@ -544,14 +569,18 @@ export function workloadCards(overview: ClusterOverview, t: T): WorkloadCard[] {
     {
       kind: "Deployment",
       total: deployments && sum(deployments.read),
-      segments: deploymentSegments(deployments?.read ?? null, t),
+      segments: deploymentSegments(
+        deployments?.read ?? null,
+        t,
+        missed("Pod").some((entry) => entry.code === ERROR_CODES.PERMISSION)
+      ),
       unread: missed("Deployment"),
     },
     {
       kind: "Node",
       total: counts.nodes,
       segments: nodeSegments(nodes),
-      unread: [],
+      unread: missed("Node"),
     },
     {
       kind: "Job",
@@ -697,9 +726,11 @@ export function nodesShare(
           { text: node.roles.join(", "), quiet: true },
           {
             text:
-              node.podCapacity != null
-                ? `${node.podCount}/${node.podCapacity}`
-                : String(node.podCount),
+              node.podCount === null
+                ? t("empty", "podsNotReadLower")
+                : node.podCapacity != null
+                  ? `${node.podCount}/${node.podCapacity}`
+                  : String(node.podCount),
           },
         ],
       })),
@@ -718,7 +749,7 @@ const PAST_WORD: Record<Incarnation, "earlierObject" | "goneObject" | null> = {
 /** The sample, said to be about an object that no longer holds its name where that is so. */
 function warningSaid(warning: WarningGroup, t: T): string {
   const word = PAST_WORD[warning.incarnation];
-  const sample = warning.sample ?? "";
+  const sample = withoutCredentials(warning.sample ?? "");
   return word ? `${t("readings", word)}: ${sample}` : sample;
 }
 

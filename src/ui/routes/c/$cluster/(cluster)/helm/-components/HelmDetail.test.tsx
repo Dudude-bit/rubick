@@ -1,4 +1,8 @@
-import { act, screen } from "@testing-library/react";
+import { act, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { queryKeys } from "@/lib/query-keys";
+import { useWriteLog } from "@/stores/writeLogStore";
+import { useDependenciesStore } from "@/stores/dependenciesStore";
 import { invoke } from "@tauri-apps/api/core";
 import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
@@ -41,13 +45,18 @@ vi.mock("../../../-yaml", () => ({
 
 beforeEach(() => {
   useClusterStore.setState({ isConnected: true, currentContext: "prod" });
+  useDependenciesStore.setState({ helm: null });
   detail.answer = web;
   history.answer = () => Promise.resolve([]);
   vi.mocked(invoke).mockImplementation(async (command: string) => {
     if (command === "get_helm_release_detail") return detail.answer;
     if (command === "get_helm_history") return history.answer();
-    if (command.startsWith("list_")) return [];
-    return undefined;
+    if (
+      command === "detect_in_cluster_extensions" ||
+      command.startsWith("list_")
+    )
+      return [];
+    return null;
   });
 });
 
@@ -56,6 +65,96 @@ const open = (tab = "history") =>
     at: `/c/prod/helm/native/team-a/web?tab=${tab}`,
     route: "/c/$cluster/helm/$source/$namespace/$name",
   });
+
+describe("changes to a Helm release", () => {
+  beforeEach(() => {
+    useDependenciesStore.setState({
+      helm: {
+        available: true,
+        version: "3",
+        path: "/usr/bin/helm",
+        error: null,
+        searchedPaths: [],
+      },
+    });
+  });
+
+  /** A rejected promise was caught too early, so the confirmation disappeared without its answer. */
+  it("keeps the uninstall answer in the dialog and protects against an Enter retry", async () => {
+    useWriteLog.setState({ records: [] });
+    const { router } = await open("overview");
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole("button", { name: "Uninstall" }));
+    const dialog = within(await screen.findByRole("alertdialog"));
+    const invokeCommand = vi.mocked(invoke);
+    invokeCommand.mockClear();
+    const current = invokeCommand.getMockImplementation()!;
+    invokeCommand.mockImplementation(async (command, ...args) => {
+      if (command === "helm_uninstall")
+        throw { code: "NO_ANSWER", message: "reply lost" };
+      return current(command, ...args);
+    });
+    await user.type(dialog.getByRole("textbox"), "web{Enter}");
+    expect(await dialog.findByText(/reply lost/)).toBeVisible();
+    expect(useWriteLog.getState().records.map((row) => row.outcome)).toEqual([
+      "unanswered",
+    ]);
+    await user.keyboard("{Enter}");
+    expect(
+      invokeCommand.mock.calls.filter(([name]) => name === "helm_uninstall")
+    ).toHaveLength(1);
+    expect(router.state.location.pathname).toBe(
+      "/c/prod/helm/native/team-a/web"
+    );
+  });
+
+  /** A second installation can reuse even the old revision number. Its deployment time differs. */
+  it("withdraws a typed uninstall if the release is installed again under its name", async () => {
+    const { client } = await open("overview");
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole("button", { name: "Uninstall" }));
+    const dialog = within(await screen.findByRole("alertdialog"));
+    await user.type(dialog.getByRole("textbox"), "web");
+    detail.answer = {
+      ...web,
+      firstDeployed: "2026-11-21T10:00:00Z",
+      lastDeployed: "2026-11-21T10:00:00Z",
+    };
+    await act(() =>
+      client.refetchQueries({
+        queryKey: queryKeys.helm.release(web.namespace, web.name),
+        exact: true,
+      })
+    );
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+    expect(screen.getByRole("button", { name: "Uninstall" })).toBeEnabled();
+  });
+
+  /** The same name can refer to a fresh installation after a read has failed. */
+  it("withdraws a rollback and keeps cached release details read-only", async () => {
+    const { client } = await open("overview");
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole("button", { name: "Roll back" }));
+    await screen.findByRole("alertdialog");
+    vi.mocked(invoke).mockImplementation(async (command: string) => {
+      if (command === "get_helm_release_detail")
+        throw { code: "NO_ANSWER", message: "release unread" };
+      if (command === "get_helm_history" || command.startsWith("list_"))
+        return [];
+      return undefined;
+    });
+    await act(() =>
+      client.refetchQueries({
+        queryKey: queryKeys.helm.release(web.namespace, web.name),
+        exact: true,
+      })
+    );
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+    expect(screen.getByRole("heading", { level: 1 })).toHaveTextContent("web");
+    expect(screen.getByRole("button", { name: "Roll back" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Uninstall" })).toBeDisabled();
+  });
+});
 
 describe("a release its page found gone", () => {
   /**
@@ -77,15 +176,18 @@ describe("a release its page found gone", () => {
     detail.answer = null;
     await open("overview");
     await screen.findByRole("button", { name: "Go back" });
-    expect(screen.queryByRole("heading", { level: 1 })).toBeNull();
+    expect(
+      screen.getByText("This Helm release does not exist.")
+    ).toBeInTheDocument();
 
     detail.answer = web;
     act(() => useWindowActivity.setState({ focused: false }));
     act(() => useWindowActivity.setState({ focused: true }));
 
-    expect(await screen.findByRole("heading", { level: 1 })).toHaveTextContent(
-      "web"
+    await waitFor(() =>
+      expect(screen.queryByText("This Helm release does not exist.")).toBeNull()
     );
+    expect(screen.getByRole("heading", { level: 1 })).toHaveTextContent("web");
   });
 });
 

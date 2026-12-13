@@ -18,8 +18,11 @@ import {
 } from "@/components/ui/dropdown-menu";
 import type { DensityStripMode } from "@/stores/displaySettingsStore";
 import { Spinner } from "@/components/ui/spinner";
+import { Button } from "@/components/ui/button";
+import { SegmentedControl } from "@/components/ui/states";
 import {
   ArrowDown,
+  ChevronsDown,
   Copy,
   Download,
   History,
@@ -129,6 +132,7 @@ const STOPPED_FOLLOW_HINT: Record<StoppedFollow, keyof typeof en.action> = {
   resumes: "followResumeHint",
   previousRun: "followPreviousRunHint",
   ended: "followEndedHint",
+  refused: "followRefusedHint",
 };
 
 /**
@@ -181,6 +185,7 @@ export function LogToolbar({
   // The chip and the status read one state: nothing is followed while no line can arrive.
   const live = isStreaming || isConnecting;
   const following = autoScroll && live;
+  const FollowIcon = !isAtBottom && !autoScroll ? ChevronsDown : ArrowDown;
   const partly = isStreaming && followed.followed < followed.total;
 
   return (
@@ -205,24 +210,17 @@ export function LogToolbar({
         fields={fields}
       />
 
-      <div className="flex h-6 items-center gap-px rounded-md border border-hair p-px">
-        {VIEW_MODES.map(({ mode, label, hint }) => (
-          <button
-            key={mode}
-            type="button"
-            title={t("action", hint)}
-            aria-pressed={viewMode === mode}
-            onClick={() => onViewModeChange(mode)}
-            className={`flex h-full items-center rounded px-2 text-xs ${
-              viewMode === mode
-                ? "bg-sel text-fg"
-                : "text-fg-mut hover:bg-hover hover:text-fg"
-            }`}
-          >
-            {t("action", label)}
-          </button>
-        ))}
-      </div>
+      <SegmentedControl
+        label={t("columns", "view")}
+        value={viewMode}
+        onChange={onViewModeChange}
+        segments={VIEW_MODES.map(({ mode, label, hint }) => ({
+          value: mode,
+          label: t("action", label),
+          title: t("action", hint),
+        }))}
+        className="h-6 rounded-md border border-hair p-px"
+      />
 
       <ToolbarToggle
         on={collapseRepeats}
@@ -258,10 +256,7 @@ export function LogToolbar({
               : t("action", STOPPED_FOLLOW_HINT[stoppedFollow])
         }
       >
-        <ArrowDown
-          aria-hidden="true"
-          className={`h-3 w-3 ${!isAtBottom && !autoScroll ? "animate-bounce" : ""}`}
-        />
+        <FollowIcon aria-hidden="true" className="h-3 w-3" />
         {t("action", "follow")}
       </ToolbarToggle>
 
@@ -292,22 +287,27 @@ export function LogToolbar({
       </Select>
 
       <div className="ml-auto flex items-center gap-1.5">
-        <button
+        <Button
           type="button"
+          variant="secondary"
+          size="sm"
           onClick={onToggleStreaming}
-          disabled={isConnecting}
           title={
-            partly
-              ? t("action", "streamLivePartlyHint", { ...followed })
-              : isStreaming
-                ? t("action", "stopStreamHint")
-                : t("action", "startStreamHint")
+            isConnecting
+              ? t("action", "stopStreamHint")
+              : partly
+                ? t("action", "streamLivePartlyHint", { ...followed })
+                : isStreaming
+                  ? t("action", "stopStreamHint")
+                  : stoppedFollow === "resumes"
+                    ? t("action", "startStreamHint")
+                    : t("action", STOPPED_FOLLOW_HINT[stoppedFollow])
           }
-          className="flex h-6 items-center gap-1.5 rounded bg-sel px-2 text-xs text-fg hover:bg-hover disabled:opacity-60"
+          className="gap-1.5"
         >
           {isConnecting ? (
             <>
-              <Spinner size="sm" />
+              <Spinner size="xs" />
               {t("action", "connecting")}
             </>
           ) : (
@@ -334,15 +334,19 @@ export function LogToolbar({
                     : t("action", "streamStopped")}
             </>
           )}
-        </button>
+        </Button>
 
         <DropdownMenu>
-          <DropdownMenuTrigger
-            title={t("action", "moreLogActions")}
-            aria-label={t("action", "moreLogActions")}
-            className="flex h-6 w-6 items-center justify-center rounded text-fg-mut hover:bg-hover hover:text-fg"
-          >
-            <MoreHorizontal aria-hidden="true" className="h-4 w-4" />
+          <DropdownMenuTrigger asChild>
+            <Button
+              variant="ghost"
+              size="sm"
+              title={t("action", "moreLogActions")}
+              aria-label={t("action", "moreLogActions")}
+              className="w-6 px-0"
+            >
+              <MoreHorizontal aria-hidden="true" className="h-4 w-4" />
+            </Button>
           </DropdownMenuTrigger>
           <DropdownMenuContent align="end">
             {/* Copy is a menu item rather than ctrl+A because the list is
@@ -401,19 +405,16 @@ function ToolbarToggle({
   children: ReactNode;
 }) {
   return (
-    <button
+    <Button
       type="button"
+      variant="ghost"
+      size="sm"
       onClick={onClick}
       title={title}
       aria-pressed={on}
-      className={`flex h-6 items-center gap-1 rounded px-2 text-xs ${
-        on ? "bg-sel text-fg" : "text-fg-mut hover:bg-hover hover:text-fg"
-      }`}
+      className="gap-1 aria-pressed:bg-sel aria-pressed:text-fg"
     >
       {children}
-      <span aria-hidden="true" className={on ? "text-fg-mut" : "opacity-0"}>
-        ✓
-      </span>
-    </button>
+    </Button>
   );
 }

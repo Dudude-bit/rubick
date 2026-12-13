@@ -9,11 +9,11 @@
 
 use std::future::Future;
 
-use kube::api::{Api, DeleteParams, DynamicObject, TypeMeta};
+use kube::api::{Api, DynamicObject, TypeMeta};
 use kube::discovery::ApiResource;
 use tauri::State;
 
-use crate::commands::helpers::{across, build_list_params, ResourceContext, Scoped};
+use crate::commands::helpers::{across, build_list_params, deletion_for, ResourceContext, Scoped};
 use crate::error::{Error, Result};
 use crate::resources::{
     BackendTlsPolicyInfo, GatewayApiDetection, GatewayClassInfo, GatewayInfo, ListenerSetInfo,
@@ -217,10 +217,15 @@ pub async fn get_gateway_class(
 }
 
 #[tauri::command]
-pub async fn delete_gateway_class(name: String, state: State<'_, AppState>) -> Result<()> {
+pub async fn delete_gateway_class(
+    name: String,
+    expected_uid: String,
+    state: State<'_, AppState>,
+) -> Result<()> {
     crate::validation::validate_dns_subdomain(&name)?;
+    let params = deletion_for(expected_uid, None)?;
     on_served(&state, "GatewayClass", None, false, |api| async move {
-        api.delete(&name, &DeleteParams::default()).await
+        api.delete(&name, &params).await
     })
     .await?;
     Ok(())
@@ -388,11 +393,13 @@ pub async fn get_gateway(
 pub async fn delete_gateway(
     name: String,
     namespace: Option<String>,
+    expected_uid: String,
     state: State<'_, AppState>,
 ) -> Result<()> {
     crate::validation::validate_dns_subdomain(&name)?;
+    let params = deletion_for(expected_uid, None)?;
     on_served(&state, "Gateway", namespace, false, |api| async move {
-        api.delete(&name, &DeleteParams::default()).await
+        api.delete(&name, &params).await
     })
     .await?;
     Ok(())
@@ -474,12 +481,14 @@ pub async fn delete_gateway_route(
     kind: String,
     name: String,
     namespace: Option<String>,
+    expected_uid: String,
     state: State<'_, AppState>,
 ) -> Result<()> {
     require_route_kind(&kind)?;
     crate::validation::validate_dns_subdomain(&name)?;
+    let params = deletion_for(expected_uid, None)?;
     on_served(&state, &kind, namespace, false, |api| async move {
-        api.delete(&name, &DeleteParams::default()).await
+        api.delete(&name, &params).await
     })
     .await?;
     Ok(())

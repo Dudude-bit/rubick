@@ -149,7 +149,8 @@ describe("the DaemonSet page's Restart and Delete", () => {
     await waitFor(() =>
       expect(commands.restartDaemonset).toHaveBeenCalledWith(
         "node-agent",
-        "k8s-gui-test"
+        "k8s-gui-test",
+        "ds-uid"
       )
     );
     expect(commands.deleteDaemonset).not.toHaveBeenCalled();
@@ -176,7 +177,8 @@ describe("the DaemonSet page's Restart and Delete", () => {
     await waitFor(() =>
       expect(commands.deleteDaemonset).toHaveBeenCalledWith(
         "node-agent",
-        "k8s-gui-test"
+        "k8s-gui-test",
+        "ds-uid"
       )
     );
     expect(commands.restartDaemonset).not.toHaveBeenCalled();

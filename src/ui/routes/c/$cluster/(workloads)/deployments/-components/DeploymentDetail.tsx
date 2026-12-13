@@ -1,9 +1,11 @@
+import { requiredUid } from "@/hooks/useReadUid";
 import { useMemo, useState } from "react";
 import { DeleteAction } from "../../../-object/DeleteAction";
+import { DeliveryInterceptBody } from "../../../-delivery/delivery-intercept";
 import { WorkloadPodsCause } from "../../../-object/CauseLine";
 import { keepPreviousData } from "@tanstack/react-query";
 import { useLiveQuery } from "@/hooks/useLiveQuery";
-import { AlignLeft, BadgeCheck, Info, Layers2, Scale } from "lucide-react";
+import { AlignLeft, BadgeCheck, Info, Layers2 } from "lucide-react";
 
 import { Unknown } from "@/components/ui/unknown";
 import { Section, SectionHeader } from "@/components/ui/section";
@@ -43,7 +45,11 @@ import { TrafficChain } from "../../../-object/TrafficChain";
 import { ChainWatches } from "../../../-object/ChainWatches";
 import { connectionsTab } from "../../../-object/connections-tab";
 import { PodListCard } from "../../../-object/PodListCard";
+import { useGovernanceFindings } from "../../-components/use-governance-findings";
+import { PodsTroubleLines } from "../../../-object/PodsTrouble";
+import { usePodsTrouble, withPodsTrouble } from "../../../-object/pods-trouble";
 import { ResourceDetailLayout } from "../../../-object/ResourceDetailLayout";
+import { unreadOf } from "../../../-object/problem";
 import {
   conditionsMark,
   readCountMark,
@@ -55,8 +61,8 @@ import {
 import { RevisionRows } from "../../../-object/child-rows";
 import { changesTab } from "../../../-changes/changes-tab";
 import { useRollback } from "../../../-object/useRollback";
-import { revisionOfReplicaSet } from "@/lib/changes";
-import { ScaleDialog } from "../../../-object/ScaleDialog";
+import { revisionOfReplicaSet, revisionsOfOwner } from "@/lib/changes";
+import { ScaleControl, type ScaleRequest } from "../../../-object/ScaleControl";
 import { ContainerRows } from "../../../-object/container-rows";
 import { deliveryOfKind } from "@/lib/delivery";
 import { scaleWarnings } from "@/lib/governance";
@@ -75,7 +81,6 @@ import { useDeliveryIntercept } from "../../../-delivery/useDelivery";
 import {
   Composition,
   ConditionRows,
-  ReasonedAction,
   ReasonTip,
 } from "@/components/object/detail-blocks";
 import { WorkloadUsage } from "../../-components/workload-usage";
@@ -91,6 +96,7 @@ import { useHeldRead, useReadBehind } from "@/hooks/useHeldRead";
 import { useMetrics } from "@/hooks/useMetrics";
 import { useOwnedPodsWatch } from "@/hooks/usePodWatch";
 import { commands } from "@/lib/commands";
+import { readDeploymentReplicaSets } from "@/lib/deployment-revisions";
 import { queryKeys } from "@/lib/query-keys";
 import { normalizeTauriError } from "@/lib/error-utils";
 import { STALE_TIMES } from "@/lib/refresh";
@@ -105,7 +111,7 @@ function PodsAhead({ text, role }: { text: string; role: StatusRole }) {
   return (
     <span
       className={cn(
-        "inline-flex items-center gap-1 text-[11px]",
+        "inline-flex items-center gap-1 text-caption",
         ROLE_TEXT[role]
       )}
       data-testid="pods-ahead"
@@ -120,8 +126,8 @@ function PodsAhead({ text, role }: { text: string; role: StatusRole }) {
 
 export function DeploymentDetail() {
   const t = useT();
-  const [scaleDialogOpen, setScaleDialogOpen] = useState(false);
-  const [imageDialogOpen, setImageDialogOpen] = useState(false);
+  const [imageUid, setImageUid] = useState<string | null>(null);
+  const imageDialogOpen = imageUid !== null;
   const [newImage, setNewImage] = useState("");
   const [selectedContainer, setSelectedContainer] = useState("");
   // Updating a container image rolls out new code — a change to the cluster,
@@ -144,7 +150,7 @@ export function DeploymentDetail() {
   } = useResourceDetail<DeploymentInfo>({
     resourceKind: ResourceType.Deployment,
     fetchResource: (name, ns) => commands.getDeployment(name, ns),
-    deleteResource: (name, ns) => commands.deleteDeployment(name, ns),
+    deleteResource: (name, ns, uid) => commands.deleteDeployment(name, ns, uid),
     defaultTab: "overview",
   });
   const patchDenied = useDenied(
@@ -153,6 +159,8 @@ export function DeploymentDetail() {
 
   const chain = useChainAnswer(ResourceType.Deployment, name, namespace);
   const connections = chain.read;
+  const findings = useGovernanceFindings(connections);
+  const podsTrouble = usePodsTrouble(ResourceType.Deployment, namespace, name);
 
   const podsKey = queryKeys.ownedPods(ResourceType.Deployment, namespace, name);
   const podsQuery = useLiveQuery({
@@ -208,12 +216,16 @@ export function DeploymentDetail() {
     !!deployment
   );
 
-  const revisionsKey = queryKeys.deploymentReplicaSets(namespace, name);
+  const revisionsKey = queryKeys.deploymentReplicaSets(
+    namespace,
+    name,
+    deployment?.uid
+  );
   const revisionsQuery = useLiveQuery({
     queryKey: revisionsKey,
-    queryFn: () => commands.getDeploymentReplicasets(name!, namespace || null),
-    enabled: !!namespace && !!name,
-    placeholderData: keepPreviousData,
+    queryFn: () =>
+      readDeploymentReplicaSets(name!, namespace || null, deployment?.uid),
+    enabled: !!namespace && !!name && !!deployment,
     staleTime: STALE_TIMES.resourceList,
     refresh: "resourceList",
   });
@@ -241,8 +253,20 @@ export function DeploymentDetail() {
     },
     revisionsKey
   );
-  const revisionsRead = revisionsBehind ? undefined : revisionsHeld.data;
-  const revisionsError = revisionsHeld.error;
+  const verified = useMemo(
+    () =>
+      revisionsHeld.data &&
+      revisionsOfOwner(revisionsHeld.data, deployment?.uid),
+    [revisionsHeld.data, deployment?.uid]
+  );
+  const revisionsRead = revisionsBehind ? undefined : (verified ?? undefined);
+  const revisionsError =
+    revisionsHeld.error ??
+    (verified === null
+      ? new Error(
+          t("action", deployment?.uid ? "writeReplaced" : "writeNeedsUid")
+        )
+      : null);
   const revisionsPending = revisionsHeld.isPending || revisionsBehind;
   const refetchRevisions = revisionsHeld.refetch;
   const revisions = revisionsRead ?? [];
@@ -269,16 +293,21 @@ export function DeploymentDetail() {
   };
 
   const scaleMutation = useResourceMutation(
-    async (replicas: number) => {
+    async ({ replicas, expectedUid }: ScaleRequest) => {
       if (!name) return;
-      await commands.scaleDeployment(name, replicas, namespace || null);
+      await commands.scaleDeployment(
+        name,
+        replicas,
+        namespace || null,
+        requiredUid(expectedUid, t)
+      );
     },
     {
       toast: {
         successTitle: t("action", "kindScaled", {
           kind: ResourceType.Deployment,
         }),
-        successDescription: (_data, replicas) =>
+        successDescription: (_data, { replicas }) =>
           t("action", "kindScaledDetail", {
             kind: ResourceType.Deployment,
             name: name ?? "",
@@ -292,7 +321,6 @@ export function DeploymentDetail() {
         namespace && name
           ? [queryKeys.detail(ResourceType.Deployment, namespace, name)]
           : [],
-      onSuccess: () => setScaleDialogOpen(false),
     }
   );
 
@@ -303,9 +331,9 @@ export function DeploymentDetail() {
     t
   );
   const restartMutation = useResourceMutation(
-    async () => {
+    async (uid: string | undefined) => {
       if (!name || !namespace) return;
-      await commands.restartDeployment(name, namespace);
+      await commands.restartDeployment(name, namespace, requiredUid(uid, t));
     },
     {
       toast: {
@@ -328,14 +356,16 @@ export function DeploymentDetail() {
     }
   );
 
+  if (imageUid !== null && imageUid !== deployment?.uid) setImageUid(null);
   const updateImageMutation = useResourceMutation(
-    async () => {
+    async (uid: string) => {
       if (!name || !namespace) return;
       await commands.updateDeploymentImage(
         name,
         selectedContainer,
         newImage,
-        namespace
+        namespace,
+        requiredUid(uid, t)
       );
     },
     {
@@ -346,13 +376,18 @@ export function DeploymentDetail() {
           image: newImage,
         }),
         errorPrefix: t("action", "updateImageFailed"),
+        actionTitle: [
+          t("action", "updateContainerImage"),
+          `${namespace}/${name}`,
+          selectedContainer,
+        ].join(" · "),
       },
       invalidateQueryKeys:
         name && namespace
           ? [queryKeys.detail(ResourceType.Deployment, namespace, name)]
           : [],
       onSuccess: () => {
-        setImageDialogOpen(false);
+        setImageUid(null);
         follow({
           action: "image",
           replicas: null,
@@ -362,22 +397,22 @@ export function DeploymentDetail() {
     }
   );
 
-  const openScaleDialog = () => {
-    if (deployment) setScaleDialogOpen(true);
-  };
-
   const openImageDialog = (containerName: string, currentImage: string) => {
     setSelectedContainer(containerName);
     setNewImage(currentImage);
-    setImageDialogOpen(true);
+    setImageUid(deployment?.uid ?? null);
   };
 
   const deliveryQuery = deliveryOfKind(ResourceType.Deployment, deployment);
   const intercept = useDeliveryIntercept(deliveryQuery);
+  const imageWarning = imageDialogOpen
+    ? intercept(t("action", "update"))
+    : null;
 
   const rollback = useRollback({
     subject: {
       kind: "Deployment",
+      uid: deployment?.uid,
       name: name ?? "",
       namespace: namespace ?? "",
     },
@@ -386,6 +421,7 @@ export function DeploymentDetail() {
   });
 
   const events = useObjectEvents(ResourceType.Deployment, name, namespace, {
+    uid: deployment?.uid,
     refresh: "slow",
   });
 
@@ -502,6 +538,7 @@ export function DeploymentDetail() {
                 pods={pods}
                 podsError={podsError}
                 podsPending={podsPending}
+                onRetryPods={() => void refetchPods()}
                 idle={
                   desired === 0
                     ? t("empty", "kindScaledToZero", {
@@ -568,6 +605,7 @@ export function DeploymentDetail() {
       id: toPlural(ResourceType.Pod),
       label: t("columns", "pods"),
       glyph: kindGlyph(ResourceType.Pod),
+      reading: podsPending,
       mark: podsMark(pods, t, { error: podsError, pending: podsPending }),
       content: (
         <PodListCard
@@ -585,7 +623,7 @@ export function DeploymentDetail() {
       // A count rather than a severity: an old revision at zero is what a
       // rollout leaves behind, not a fault.
       mark: revisionsError
-        ? readCountMark(null, t("empty", "revisionsUnread"))
+        ? readCountMark(null, t("empty", "revisionsUnread"), revisionsError)
         : readCountMark(revisionsRead ? revisionsRead.length : null, null),
       content: revisionsError ? (
         <Unknown
@@ -606,6 +644,7 @@ export function DeploymentDetail() {
       deployment
         ? {
             kind: "Deployment",
+            uid: deployment.uid,
             name: deployment.name,
             namespace: deployment.namespace,
             labels: deployment.labels,
@@ -686,12 +725,20 @@ export function DeploymentDetail() {
         title={deployment?.name || ""}
         namespace={deployment?.namespace}
         createdAt={deployment?.createdAt}
+        findings={findings}
+        trouble={withPodsTrouble(findings, podsTrouble)}
+        statusRole={rollout && workloadRole(rollout)}
+        unread={unreadOf([
+          [t("columns", "events"), events.error],
+          [t("columns", "pods"), podsError],
+          [t("nav", "revisions"), revisionsError],
+        ])}
         statusBadge={rollout && <RolloutBadge rollout={rollout} />}
         badges={
           rollout &&
           replicas && (
             <>
-              <span className="text-[11px] text-fg-mut">
+              <span className="text-caption text-fg-mut">
                 {readyBesideBadge(replicas.ready, replicas.desired, rollout, t)}
               </span>
               {ahead && <PodsAhead {...ahead} />}
@@ -702,13 +749,20 @@ export function DeploymentDetail() {
         actions={
           <>
             <PinAction kind="Deployment" namespace={namespace} name={name} />
-            <ReasonedAction
-              label={t("action", "scale")}
+            <ScaleControl
+              expectedUid={deployment?.uid}
+              kind={ResourceType.Deployment}
+              name={name ?? ""}
+              namespace={namespace || null}
+              current={deployment?.replicas.desired}
+              ready={!!deployment}
               reason={patchDenied}
-              icon={Scale}
-              onClick={openScaleDialog}
+              warnings={scaleWarnings(connections, intercept("Scale"), t)}
+              reading={connections.isPending}
+              mutation={scaleMutation}
             />
             <RestartAction
+              expectedUid={deployment?.uid}
               kind={ResourceType.Deployment}
               name={name ?? ""}
               namespace={namespace || null}
@@ -746,6 +800,7 @@ export function DeploymentDetail() {
                 refused={deployment?.podsRefused ?? null}
                 className="mb-1"
               />
+              <PodsTroubleLines pods={podsTrouble} />
               <RolloutSummary
                 rollout={rollout}
                 subject={{ kind: ResourceType.Deployment, name, namespace }}
@@ -762,24 +817,19 @@ export function DeploymentDetail() {
       {/* Both are opened from the strip's row, and so from whichever tab the
           reader is on. Inside the Overview's panel they would be unmounted the
           moment that tab was not the open one. */}
-      <ScaleDialog
-        warnings={scaleWarnings(connections, intercept("Scale"), t)}
-        open={scaleDialogOpen}
-        onOpenChange={setScaleDialogOpen}
-        kind={ResourceType.Deployment}
-        name={name ?? ""}
-        namespace={namespace || null}
-        current={deployment?.replicas.desired}
-        busy={scaleMutation.isPending}
-        onSubmit={(replicas) => scaleMutation.mutate(replicas)}
-      />
 
-      <Dialog open={imageDialogOpen} onOpenChange={setImageDialogOpen}>
+      <Dialog
+        open={imageDialogOpen}
+        onOpenChange={(open) => {
+          if (!open) setImageUid(null);
+        }}
+      >
         <DialogContent>
           <DialogHeader>
             <DialogTitle>{t("action", "updateContainerImage")}</DialogTitle>
             {imageGate.notice}
           </DialogHeader>
+          {imageWarning && <DeliveryInterceptBody intercept={imageWarning} />}
           <div className="space-y-4">
             <div className="space-y-2">
               <Label>{t("columns", "container")}</Label>
@@ -797,22 +847,27 @@ export function DeploymentDetail() {
             {imageGate.input}
           </div>
           <DialogFooter>
-            <Button variant="outline" onClick={() => setImageDialogOpen(false)}>
+            <Button
+              variant="outline"
+              onClick={() => setImageUid(null)}
+              disabled={updateImageMutation.isPending}
+            >
               {t("action", "cancel")}
             </Button>
             <ReasonTip reason={patchDenied}>
               <Button
-                onClick={() => !patchDenied && updateImageMutation.mutate()}
-                disabled={
+                onClick={() =>
                   !patchDenied &&
-                  (updateImageMutation.isPending ||
-                    !newImage ||
-                    imageGate.blocked)
+                  !imageGate.blocked &&
+                  imageUid !== null &&
+                  updateImageMutation.mutate(imageUid)
                 }
+                pending={updateImageMutation.isPending}
+                disabled={!patchDenied && (!newImage || imageGate.blocked)}
                 aria-disabled={patchDenied ? true : undefined}
                 className={cn(patchDenied && "cursor-default opacity-40")}
               >
-                {t("action", "update")}
+                {imageWarning?.confirmLabel ?? t("action", "update")}
               </Button>
             </ReasonTip>
           </DialogFooter>

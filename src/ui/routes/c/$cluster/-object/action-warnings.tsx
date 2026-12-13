@@ -22,6 +22,7 @@ import type { en } from "@/i18n/catalogue";
 import { Link } from "@tanstack/react-router";
 
 import type { ActionWarning } from "@/lib/governance";
+import { Unknown } from "@/components/ui/unknown";
 import { useT } from "@/i18n/useT";
 
 /** A small count in a sentence is a word. Past three there is no sentence. */
@@ -46,12 +47,33 @@ export interface ActionWarningsProps {
 /** The catalogue key for it, so a caller that supplies none still speaks. */
 const DEFAULT_HEADING = "warnUndoThis" as const;
 
+export function DeliveryRetry({ check }: Pick<ActionWarning, "check">) {
+  const t = useT();
+  return check?.error ? (
+    <Unknown
+      compact
+      question={t("columns", "delivery")}
+      error={check.error}
+      onRetry={check.retry}
+    />
+  ) : null;
+}
+
 export function ActionWarnings({
   warnings,
   headingFor = DEFAULT_HEADING,
 }: ActionWarningsProps) {
   const t = useT();
   if (warnings.length === 0) return null;
+  // An unchecked controller is not a second confirmed cause of a revert.
+  if (warnings.length > 1 && warnings.some((warning) => warning.check))
+    return (
+      <>
+        {warnings.map((warning) => (
+          <ActionWarnings key={warning.key} warnings={[warning]} />
+        ))}
+      </>
+    );
 
   if (warnings.length === 1) {
     const only = warnings[0];
@@ -60,19 +82,22 @@ export function ActionWarnings({
       // item defaults to `min-width: auto`, so one wide sibling — the apply
       // dialog's diff — stretches the whole column past the panel and takes
       // this sentence off the right of the screen with it.
-      <p className="min-w-0 wrap-break-word text-xs text-fg-mut">
-        <span className="font-medium text-warn">{only.lead}</span>{" "}
-        {only.description}
-        {only.to && (
-          <>
-            {" "}
-            <Link {...only.to} className="text-info hover:underline">
-              {only.linkLabel ?? t("action", "openWhatDeliversIt")}
-            </Link>
-            .
-          </>
-        )}
-      </p>
+      <>
+        <p className="min-w-0 wrap-break-word text-xs text-fg-mut">
+          <span className="font-medium text-warn">{only.lead}</span>{" "}
+          {only.description}
+          {only.to && (
+            <>
+              {" "}
+              <Link {...only.to} className="text-info hover:underline">
+                {only.linkLabel ?? t("action", "openWhatDeliversIt")}
+              </Link>
+              .
+            </>
+          )}
+        </p>
+        <DeliveryRetry check={only.check} />
+      </>
     );
   }
 

@@ -5,15 +5,15 @@ use std::collections::BTreeMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use k8s_openapi::api::core::v1::{
-    Capabilities, Container, HostPathVolumeSource, Pod, PodSpec, SecurityContext, Toleration,
+    Capabilities, Container, HostPathVolumeSource, Node, Pod, PodSpec, SecurityContext, Toleration,
     Volume, VolumeMount,
 };
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
-use kube::api::{Api, Patch, PatchParams, PostParams};
+use kube::api::{Api, DeleteParams, Patch, PatchParams};
 use tauri::State;
 
-use crate::commands::helpers::ResourceContext;
-use crate::error::{Error, Result};
+use crate::commands::helpers::{check_uid, ResourceContext, TemporaryPod};
+use crate::error::Result;
 use crate::state::AppState;
 use crate::utils::require_namespace;
 
@@ -70,21 +70,60 @@ fn debugger_container(name: &str, config: &DebugConfig) -> Container {
     }
 }
 
-/// Create a pod this app makes for a debug session. A create nobody
-/// answered may have been stored all the same, and the operation that would
-/// remember its name is never recorded: it is asked to go at once.
-async fn create_made(api: &Api<Pod>, pod: &Pod) -> Result<()> {
-    let Err(err) = api.create(&PostParams::default(), pod).await else {
-        return Ok(());
-    };
-    let err = Error::from(err);
-    if err.is_unanswered() {
-        let (api, name) = (api.clone(), pod.metadata.name.clone().unwrap_or_default());
-        tokio::spawn(async move {
-            let _ = api.delete(&name, &kube::api::DeleteParams::default()).await;
-        });
-    }
-    Err(err)
+// The context and session must belong to the client that sends the POST,
+// even if another tab becomes active before the response arrives.
+fn debug_context(
+    state: &AppState,
+    namespace: Option<String>,
+) -> Result<(ResourceContext, String, Option<String>)> {
+    let _lifecycle = state.cluster_lifecycle.lock();
+    let here = state.here()?;
+    let session_id = state
+        .sessions
+        .get(&here.context)
+        .map(|session| session.id.clone());
+    let ctx = ResourceContext::held(&here.client, namespace, true)?;
+    Ok((ctx, here.context, session_id))
+}
+
+async fn create_made(api: &Api<Pod>, pod: Pod) -> Result<String> {
+    let (guard, uid) = TemporaryPod::create(api, pod, DeleteParams::default()).await?;
+    guard.keep();
+    Ok(uid)
+}
+
+async fn selected_pod(api: &Api<Pod>, name: &str, expected_uid: &str) -> Result<Pod> {
+    let pod = api.get(name).await?;
+    check_uid("Pod", &pod.metadata, expected_uid)?;
+    Ok(pod)
+}
+
+fn ephemeral_patch(container_name: &str, config: &DebugConfig, uid: &str) -> serde_json::Value {
+    serde_json::json!({
+        "metadata": { "uid": uid },
+        "spec": {
+            "ephemeralContainers": [ephemeral_container(container_name, config)]
+        }
+    })
+}
+
+async fn attach_ephemeral(
+    api: &Api<Pod>,
+    pod_name: &str,
+    container_name: &str,
+    config: &DebugConfig,
+    pod_uid: &str,
+) -> Result<()> {
+    let patch = ephemeral_patch(container_name, config, pod_uid);
+
+    api.patch_subresource(
+        "ephemeralcontainers",
+        pod_name,
+        &PatchParams::default(),
+        &Patch::Strategic(&patch),
+    )
+    .await?;
+    Ok(())
 }
 
 /// Add an ephemeral debug container to an existing pod
@@ -93,50 +132,21 @@ pub async fn debug_pod_ephemeral(
     pod_name: String,
     namespace: Option<String>,
     config: DebugConfig,
+    expected_uid: String,
     state: State<'_, AppState>,
 ) -> Result<DebugOperation> {
     crate::validation::validate_name::<Pod>(&pod_name)?;
 
-    let ctx = ResourceContext::for_command(&state, namespace)?;
+    let (ctx, context, session_id) = debug_context(&state, namespace)?;
     let api: Api<Pod> = ctx.namespaced_api();
     let ns = require_namespace(ctx.namespace.clone(), "default".to_string())?;
 
-    // Verify pod exists
-    let _pod = api.get(&pod_name).await?;
+    selected_pod(&api, &pod_name, &expected_uid).await?;
+    let pod_uid = expected_uid;
 
     let container_name = generate_debugger_name();
 
-    // Create the patch
-    let patch = serde_json::json!({
-        "spec": {
-            "ephemeralContainers": [ephemeral_container(&container_name, &config)]
-        }
-    });
-
-    // Apply the patch using the ephemeralcontainers subresource
-    let patch_params = PatchParams::default();
-    api.patch_subresource(
-        "ephemeralcontainers",
-        &pod_name,
-        &patch_params,
-        &Patch::Strategic(&patch),
-    )
-    .await
-    .map_err(|e| {
-        // Provide helpful error message for unsupported clusters
-        if e.to_string().contains("not found")
-            || e.to_string().contains("ephemeralContainers")
-            || e.to_string().contains("404")
-        {
-            Error::InvalidInput(
-                "Ephemeral containers are not supported on this cluster. \
-                 Requires Kubernetes 1.25+. Try using 'Copy Pod' mode instead."
-                    .to_string(),
-            )
-        } else {
-            Error::from(e)
-        }
-    })?;
+    attach_ephemeral(&api, &pod_name, &container_name, &config, &pod_uid).await?;
 
     // Create and store the debug operation
     let operation_id = crate::utils::generate_id("debug");
@@ -148,8 +158,11 @@ pub async fn debug_pod_ephemeral(
 
     let operation = DebugOperation {
         id: operation_id.clone(),
+        context,
+        session_id,
         operation_type: DebugOperationType::Ephemeral,
         pod_name,
+        pod_uid,
         container_name,
         namespace: ns,
         created_at,
@@ -169,15 +182,16 @@ pub async fn debug_pod_copy(
     pod_name: String,
     namespace: Option<String>,
     config: DebugConfig,
+    expected_uid: String,
     state: State<'_, AppState>,
 ) -> Result<DebugOperation> {
     crate::validation::validate_name::<Pod>(&pod_name)?;
 
-    let ctx = ResourceContext::for_command(&state, namespace)?;
+    let (ctx, context, session_id) = debug_context(&state, namespace)?;
     let api: Api<Pod> = ctx.namespaced_api();
     let ns = require_namespace(ctx.namespace.clone(), "default".to_string())?;
 
-    let original_pod = api.get(&pod_name).await?;
+    let original_pod = selected_pod(&api, &pod_name, &expected_uid).await?;
 
     let debug_pod_name = generate_debug_pod_name(&pod_name);
     let container_name = generate_debugger_name();
@@ -233,7 +247,7 @@ pub async fn debug_pod_copy(
         ..Default::default()
     };
 
-    create_made(&api, &debug_pod).await?;
+    let pod_uid = create_made(&api, debug_pod).await?;
 
     // Create and store the debug operation
     let operation_id = crate::utils::generate_id("debug");
@@ -241,8 +255,11 @@ pub async fn debug_pod_copy(
 
     let operation = DebugOperation {
         id: operation_id.clone(),
+        context,
+        session_id,
         operation_type: DebugOperationType::CopyPod,
         pod_name: debug_pod_name,
+        pod_uid,
         container_name,
         namespace: ns,
         created_at,
@@ -262,13 +279,27 @@ pub async fn debug_node(
     node_name: String,
     namespace: Option<String>,
     config: DebugConfig,
+    expected_uid: String,
     state: State<'_, AppState>,
 ) -> Result<DebugOperation> {
-    crate::validation::validate_name::<k8s_openapi::api::core::v1::Node>(&node_name)?;
+    debug_on_node(&state, node_name, namespace, config, &expected_uid).await
+}
 
-    let ctx = ResourceContext::for_command(&state, namespace)?;
+async fn debug_on_node(
+    state: &AppState,
+    node_name: String,
+    namespace: Option<String>,
+    config: DebugConfig,
+    expected_uid: &str,
+) -> Result<DebugOperation> {
+    crate::validation::validate_name::<Node>(&node_name)?;
+
+    let (ctx, context, session_id) = debug_context(state, namespace)?;
     let api: Api<Pod> = ctx.namespaced_api();
     let ns = require_namespace(ctx.namespace.clone(), "default".to_string())?;
+
+    let node = ctx.cluster_api::<Node>().get_metadata(&node_name).await?;
+    check_uid("Node", &node.metadata, expected_uid)?;
 
     let debug_pod_name = generate_debug_pod_name(&format!("node-{node_name}"));
     let container_name = "debugger".to_string();
@@ -344,7 +375,7 @@ pub async fn debug_node(
         ..Default::default()
     };
 
-    create_made(&api, &debug_pod).await?;
+    let pod_uid = create_made(&api, debug_pod).await?;
 
     // Create and store the debug operation
     let operation_id = crate::utils::generate_id("debug");
@@ -352,8 +383,11 @@ pub async fn debug_node(
 
     let operation = DebugOperation {
         id: operation_id.clone(),
+        context,
+        session_id,
         operation_type: DebugOperationType::NodeDebug,
         pod_name: debug_pod_name,
+        pod_uid,
         container_name,
         namespace: ns,
         created_at,
@@ -370,6 +404,128 @@ pub async fn debug_node(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A refusal or a replacement often mentions the subresource in its message.
+    /// It must not be reported as a cluster that cannot run a debugger.
+    #[tokio::test]
+    async fn a_debugger_keeps_the_actual_reason_for_a_refused_patch() {
+        use http::{Request, Response};
+        use kube::client::Body;
+        for (code, reason, expected) in [
+            (403, "Forbidden", "PERMISSION_DENIED"),
+            (404, "NotFound", "NOT_FOUND"),
+            (409, "Conflict", "KUBE_API_ERROR"),
+            (422, "Invalid", "KUBE_API_ERROR"),
+            (503, "ServiceUnavailable", "NO_ANSWER"),
+        ] {
+            let service = tower::service_fn(move |_: Request<Body>| async move {
+                let status = serde_json::json!({
+                    "apiVersion": "v1", "kind": "Status", "status": "Failure",
+                    "code": code, "reason": reason, "message": "ephemeralContainers: request rejected"
+                });
+                Ok::<_, std::convert::Infallible>(
+                    Response::builder()
+                        .status(code)
+                        .body(Body::from(status.to_string().into_bytes()))
+                        .unwrap(),
+                )
+            });
+            let api = Api::namespaced(kube::Client::new(service, "shop"), "shop");
+            let err = attach_ephemeral(&api, "api", "debugger", &config(false), "chosen")
+                .await
+                .expect_err("the write was not confirmed");
+            assert_eq!(err.code(), expected, "{code}: {err}");
+        }
+    }
+
+    /// A node with the same name may now be a different machine. No Pod may be created there.
+    #[tokio::test]
+    async fn node_debug_checks_the_selected_node_before_creating_any_pod() {
+        use crate::client::served::{test_server, ServedIndex};
+        let (state, hits) = test_server::connected(ServedIndex::default(), |path, _| match path {
+            "/api/v1/nodes/node01" => (
+                200,
+                r#"{"kind":"Node","apiVersion":"v1","metadata":{"name":"node01","uid":"new"}}"#
+                    .to_string(),
+            ),
+            _ => test_server::failure(403, "Forbidden"),
+        })
+        .await;
+        let run = |uid| {
+            debug_on_node(
+                &state,
+                "node01".into(),
+                Some("shop".into()),
+                config(false),
+                uid,
+            )
+        };
+        let replaced = run("old").await;
+        assert!(matches!(
+            replaced,
+            Err(crate::error::Error::NotFound { .. })
+        ));
+        assert!(run("").await.is_err());
+        let creates = || {
+            hits.lock()
+                .unwrap()
+                .get("/api/v1/namespaces/shop/pods")
+                .copied()
+                .unwrap_or(0)
+        };
+        assert_eq!(creates(), 0);
+        assert!(run("new").await.unwrap_err().is_refusal());
+        assert_eq!(creates(), 1);
+    }
+
+    /// A failed read cannot authorise a debug pod on an unverified node.
+    #[tokio::test]
+    async fn node_debug_keeps_a_refused_node_read_without_trying_to_create_a_pod() {
+        use crate::client::served::{test_server, ServedIndex};
+        let (state, hits) = test_server::connected(ServedIndex::default(), |_, _| {
+            test_server::failure(403, "Forbidden")
+        })
+        .await;
+        let failed = debug_on_node(
+            &state,
+            "node01".into(),
+            Some("shop".into()),
+            config(false),
+            "old",
+        )
+        .await;
+        assert!(failed.unwrap_err().is_refusal());
+        let asked = hits.lock().unwrap();
+        assert_eq!(asked.get("/api/v1/nodes/node01"), Some(&1));
+        assert!(!asked.contains_key("/api/v1/namespaces/shop/pods"));
+    }
+
+    /// The initial GET must not hand a new pod to either debug mode.
+    #[tokio::test]
+    async fn debugging_a_pod_rejects_a_replacement() {
+        use crate::client::served::test_server::answering;
+        let (client, _) = answering(|_, _| {
+            (
+                200,
+                r#"{"metadata":{"name":"api","namespace":"shop","uid":"replacement"}}"#.to_string(),
+            )
+        })
+        .await;
+        let api = Api::namespaced(client, "shop");
+        assert!(matches!(
+            selected_pod(&api, "api", "previous").await,
+            Err(crate::error::Error::NotFound { .. })
+        ));
+        assert!(selected_pod(&api, "api", "replacement").await.is_ok());
+    }
+
+    /// Pin the original UID on the pod, never on the ephemeral container.
+    #[test]
+    fn an_ephemeral_debugger_is_added_only_to_the_selected_pod() {
+        let patch = ephemeral_patch("debugger", &config(false), "chosen");
+        assert_eq!(patch["metadata"]["uid"], "chosen");
+        assert_eq!(patch["spec"]["ephemeralContainers"][0]["name"], "debugger");
+    }
 
     fn config(trace_processes: bool) -> DebugConfig {
         DebugConfig {
@@ -396,33 +552,78 @@ mod tests {
         );
     }
 
-    /// The answer to a create can be lost after the pod was stored, and the
-    /// operation that would remember the pod is recorded only after it: a
-    /// copy of the workload then ran its hour with nothing knowing its name.
-    #[tokio::test]
-    async fn a_pod_whose_create_nobody_answered_is_asked_to_go() {
-        use crate::client::served::test_server::answering;
-        const MADE: &str = "/api/v1/namespaces/shop/pods/orders-debug-1";
-        let (client, hits) = answering(|path, _| match path {
-            "/api/v1/namespaces/shop/pods" => (500, "{}".into()),
-            _ => (200, "{}".into()),
-        })
-        .await;
-        let api: Api<Pod> = Api::namespaced(client, "shop");
+    async fn cleanup_after_lost_create(ours: bool) -> Vec<(http::Method, serde_json::Value)> {
+        use http::{Method, Request, Response};
+        use kube::client::Body;
+
+        let (sent, mut requests) = tokio::sync::mpsc::unbounded_channel();
+        let stored = std::sync::Arc::new(std::sync::Mutex::new(serde_json::Value::Null));
+        let service = tower::service_fn(move |request: Request<Body>| {
+            let stored = stored.clone();
+            let sent = sent.clone();
+            async move {
+                let method = request.method().clone();
+                let bytes = request.into_body().collect_bytes().await.unwrap();
+                let body = if bytes.is_empty() {
+                    serde_json::Value::Null
+                } else {
+                    serde_json::from_slice(&bytes).unwrap()
+                };
+                sent.send((method.clone(), body.clone())).unwrap();
+                let (code, reply) = if method == Method::POST {
+                    let mut pod = body;
+                    if !ours {
+                        pod["metadata"]["annotations"] =
+                            serde_json::json!({"k8s-gui/creation": "other"});
+                    }
+                    pod["metadata"]["uid"] = serde_json::json!("stored-uid");
+                    *stored.lock().unwrap() = pod;
+                    (500, "{}".to_owned())
+                } else {
+                    (200, stored.lock().unwrap().to_string())
+                };
+                Ok::<_, std::convert::Infallible>(
+                    Response::builder()
+                        .status(code)
+                        .body(Body::from(reply.into_bytes()))
+                        .unwrap(),
+                )
+            }
+        });
+        let api: Api<Pod> = Api::namespaced(kube::Client::new(service, "shop"), "shop");
         let mut pod = Pod::default();
         pod.metadata.name = Some("orders-debug-1".into());
-
-        let err = create_made(&api, &pod).await.expect_err("nobody answered");
-
+        let err = create_made(&api, pod).await.expect_err("nobody answered");
         assert!(err.is_unanswered(), "{err}");
-        let asked = || hits.lock().unwrap().get(MADE).copied().unwrap_or(0);
-        for _ in 0..40 {
-            if asked() > 0 {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        drop(api);
+        let mut log = Vec::new();
+        while let Some(request) =
+            tokio::time::timeout(std::time::Duration::from_secs(2), requests.recv())
+                .await
+                .unwrap()
+        {
+            log.push(request);
         }
-        assert_eq!(asked(), 1, "the delete was never sent");
+        log
+    }
+
+    /// A lost create response leaves no UID. Only the matching creation can be removed.
+    #[tokio::test]
+    async fn a_pod_whose_create_nobody_answered_is_asked_to_go() {
+        use http::Method;
+        let log = cleanup_after_lost_create(true).await;
+        let methods: Vec<_> = log.iter().map(|(method, _)| method.clone()).collect();
+        assert_eq!(methods, [Method::POST, Method::GET, Method::DELETE]);
+        assert_eq!(log[2].1["preconditions"]["uid"], "stored-uid");
+    }
+
+    /// A 5xx does not tell us whether the name already belonged to someone else.
+    #[tokio::test]
+    async fn a_lost_create_does_not_remove_another_operations_pod() {
+        use http::Method;
+        let log = cleanup_after_lost_create(false).await;
+        let methods: Vec<_> = log.into_iter().map(|(method, _)| method).collect();
+        assert_eq!(methods, [Method::POST, Method::GET]);
     }
 
     /// A refusal is the cluster's own no: nothing was stored, nothing to remove.
@@ -438,7 +639,7 @@ mod tests {
         let mut pod = Pod::default();
         pod.metadata.name = Some("orders-debug-1".into());
 
-        let err = create_made(&api, &pod).await.expect_err("refused");
+        let err = create_made(&api, pod).await.expect_err("refused");
 
         assert!(err.is_refusal(), "{err}");
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;

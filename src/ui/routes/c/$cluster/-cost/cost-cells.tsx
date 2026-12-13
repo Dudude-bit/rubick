@@ -75,7 +75,7 @@ export function EfficiencyCell({
       : t("cost", "effYoung", { age });
   };
   return (
-    <span className="flex flex-col text-[11px] leading-tight">
+    <span className="flex flex-col text-caption leading-tight">
       {(["cpu", "memory"] as const).map((resource) => {
         const e = efficiency[resource];
         return (
@@ -110,7 +110,7 @@ export function UsedCell({
 }) {
   const t = useT();
   return (
-    <span className="flex flex-col text-[11px] leading-tight">
+    <span className="flex flex-col text-caption leading-tight">
       {usedLines(efficiency, kind, t).map((line, i, lines) => (
         <span
           key={line}

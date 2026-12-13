@@ -7,7 +7,7 @@ import {
   it,
   vi,
 } from "vite-plus/test";
-import { renderHook, waitFor } from "@testing-library/react";
+import { act, renderHook, waitFor } from "@testing-library/react";
 
 // ----- Mocks -----
 
@@ -123,7 +123,7 @@ describe("useGenericTerminalSession deferred-start handshake", () => {
     // that case is misleading; the listeners are fine.
     const { commands } = await import("@/lib/commands");
     vi.mocked(commands.terminalSubscribed).mockRejectedValueOnce(
-      new Error("Session not found")
+      Object.assign(new Error("Session not found"), { code: "TERMINAL_ERROR" })
     );
 
     const { result } = renderHook(() =>
@@ -309,11 +309,61 @@ describe("a terminal pane when the event bridge drops events", () => {
     return { ...rendered, onClose };
   };
 
+  /** A failed first acknowledgement is no more proof of a live connection than a failed lag probe. */
+  it("marks an unanswered first acknowledgement unknown until live output arrives", async () => {
+    vi.mocked(commands.terminalSubscribed).mockRejectedValueOnce(
+      Object.assign(new Error("no reply"), { code: "NO_ANSWER" })
+    );
+    const onClose = vi.fn();
+    const { result } = renderHook(() =>
+      useGenericTerminalSession({ sessionId: "term-1", onClose })
+    );
+    await waitFor(() => expect(result.current.error).toBe("no reply"));
+    expect(result.current.status).toBe("connected");
+    act(() =>
+      handlers["terminal-output"]({
+        payload: { session_id: "another", data: "x" },
+      })
+    );
+    expect(result.current.error).toBe("no reply");
+    act(() =>
+      handlers["terminal-output"]({
+        payload: { session_id: "term-1", data: "live" },
+      })
+    );
+    expect(result.current.error).toBeNull();
+    expect(onClose).not.toHaveBeenCalled();
+  });
+
+  /** A slow initial error must not undo fresher output from the same session. */
+  it("keeps live output over a late first acknowledgement failure", async () => {
+    let reject!: (reason: Error) => void;
+    vi.mocked(commands.terminalSubscribed).mockReturnValueOnce(
+      new Promise((_, fail) => {
+        reject = fail;
+      })
+    );
+    const { result } = renderHook(() =>
+      useGenericTerminalSession({ sessionId: "term-1" })
+    );
+    await waitFor(() => expect(reject).toBeDefined());
+    act(() =>
+      handlers["terminal-output"]({
+        payload: { session_id: "term-1", data: "live" },
+      })
+    );
+    await act(async () =>
+      reject(Object.assign(new Error("no reply"), { code: "NO_ANSWER" }))
+    );
+    expect(result.current.error).toBeNull();
+    expect(result.current.status).toBe("connected");
+  });
+
   /** The pane read "Connected" over a session that had ended. Fails if a session the backend no longer has stays connected. */
   it("closes over a session the backend no longer has", async () => {
     const { result, onClose } = await pane();
     vi.mocked(commands.terminalSubscribed).mockRejectedValue({
-      code: "TERMINAL",
+      code: "TERMINAL_ERROR",
       message: "Session term-1 not found",
     });
 
@@ -321,6 +371,24 @@ describe("a terminal pane when the event bridge drops events", () => {
 
     await waitFor(() => expect(result.current.status).toBe("closed"));
     expect(onClose).toHaveBeenCalledOnce();
+  });
+
+  /** An unanswered status probe cannot prove that a shell has ended. */
+  it("keeps an unverified shell attached after a failed lag probe", async () => {
+    const { result, onClose } = await pane();
+    vi.mocked(commands.terminalSubscribed).mockRejectedValueOnce({
+      code: "NO_ANSWER",
+      message: "bridge timeout",
+    });
+    lagged();
+    await waitFor(() =>
+      expect(result.current.error).toContain("bridge timeout")
+    );
+    expect(result.current.status).not.toBe("closed");
+    expect(onClose).not.toHaveBeenCalled();
+    lagged();
+    await waitFor(() => expect(result.current.error).toBeNull());
+    expect(result.current.status).toBe("connected");
   });
 
   /** Fails if dropped events alone end a session that is still there. */

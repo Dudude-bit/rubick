@@ -8,12 +8,14 @@ import {
   podRestartAction,
   warned,
 } from "../-peek/peek-actions";
+import { DeliveryRetry } from "./action-warnings";
 import { CascadePreview } from "./CascadePreview";
 import type { ServedResource } from "./served";
 import { ReasonedAction } from "@/components/object/detail-blocks";
 import { DangerousConfirmDialog } from "@/components/ui/dangerous-confirm-dialog";
 import type { DeliveryIntercept } from "@/lib/delivery";
 import type { PodInfo } from "@/generated/types";
+import { uidIn } from "@/hooks/useReadUid";
 import { useT } from "@/i18n/useT";
 import { guardedOf, noteDenied, useDenied, type Guarded } from "@/lib/access";
 
@@ -45,7 +47,8 @@ export function DeletionDialog({
   served?: ServedResource | null;
   restart?: boolean;
   busy?: boolean;
-  onConfirm: () => void;
+  /** Returns the write's promise, which holds the dialog open until it answers. */
+  onConfirm: () => unknown;
 }) {
   const t = useT();
   const copy = restart
@@ -60,15 +63,19 @@ export function DeletionDialog({
       description={warned(copy.description, intercept)}
       details={
         open ? (
-          <CascadePreview
-            kind={kind}
-            name={name}
-            namespace={namespace}
-            served={served}
-          />
+          <>
+            <DeliveryRetry check={intercept?.check} />
+            <CascadePreview
+              kind={kind}
+              name={name}
+              namespace={namespace}
+              served={served}
+            />
+          </>
         ) : null
       }
       confirmationText={name}
+      confirmationPlaceholder={t("action", "typeNamePlaceholder")}
       confirmLabel={t("action", restart ? "restart" : "delete")}
       isLoading={busy}
       onConfirm={onConfirm}
@@ -96,7 +103,7 @@ export function DeleteAction({
   namespace?: string | null;
   detail?: unknown;
   intercept: DeliveryIntercept | null;
-  mutation: UseMutationResult<void, Error, void> | null;
+  mutation: UseMutationResult<void, Error, string | undefined> | null;
   served?: ServedResource | null;
   disabled?: boolean;
   restart?: boolean;
@@ -115,7 +122,7 @@ export function DeleteAction({
   if (!mutation) return null;
   const action = restart
     ? podRestartAction(detail as PodInfo | undefined, t)
-    : { label: t("action", "delete"), icon: Trash2, danger: true };
+    : { label: t("action", "delete"), icon: Trash2 };
 
   return (
     <>
@@ -125,7 +132,6 @@ export function DeleteAction({
         onClick={() => setOpen(true)}
         disabled={disabled}
         busy={mutation.isPending}
-        danger={action.danger}
         reason={denied}
       />
       <DeletionDialog
@@ -140,9 +146,9 @@ export function DeleteAction({
         restart={restart}
         busy={mutation.isPending}
         onConfirm={() =>
-          mutation.mutate(undefined, {
-            onSettled: () => setOpen(false),
-            onError: (error) => noteDenied("delete", guarded, error),
+          mutation.mutateAsync(uidIn(detail)).catch((error: unknown) => {
+            noteDenied("delete", guarded, error);
+            throw error;
           })
         }
       />

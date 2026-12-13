@@ -4,6 +4,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { useResourceMutation } from "@/hooks";
+import { requiredUid } from "@/hooks/useReadUid";
 import { useT } from "@/i18n/useT";
 import { commands } from "@/lib/commands";
 import { boundsProblem, type ActionWarning } from "@/lib/governance";
@@ -40,15 +41,18 @@ export function AutoscalerBounds({
     autoscaler.namespace,
     autoscaler.name
   );
-  const denied = useDenied(guarded).patch;
+  const denied =
+    useDenied(guarded).patch ??
+    (!autoscaler.uid?.trim() ? t("action", "writeNeedsUid") : undefined);
 
   const save = useResourceMutation(
-    () =>
+    (uid: string) =>
       commands.setAutoscalerBounds(
         autoscaler.name,
         autoscaler.namespace,
         bounds.min,
-        bounds.max
+        bounds.max,
+        requiredUid(uid, t)
       ),
     {
       toast: {
@@ -58,6 +62,13 @@ export function AutoscalerBounds({
           ...bounds,
         }),
         errorPrefix: t("action", "hpaBoundsFailed"),
+        actionTitle: [
+          t("action", "hpaBoundsChange"),
+          "HorizontalPodAutoscaler",
+          autoscaler.namespace
+            ? `${autoscaler.namespace}/${autoscaler.name}`
+            : autoscaler.name,
+        ].join(" · "),
       },
       invalidateQueryKeys: [
         ["connections"],
@@ -91,8 +102,8 @@ export function AutoscalerBounds({
           </Button>
           <Button
             type="button"
-            disabled={save.isPending || blocked}
-            onClick={() => save.mutate()}
+            disabled={save.isPending || blocked || !!denied}
+            onClick={() => save.mutate(autoscaler.uid)}
           >
             {t("action", "apply")}
           </Button>
@@ -109,7 +120,7 @@ export function AutoscalerBounds({
             }}
           >
             <div className="space-y-1">
-              <Label htmlFor={`${id}-min`} className="font-mono text-[11px]">
+              <Label htmlFor={`${id}-min`} className="font-mono text-caption">
                 minReplicas
               </Label>
               <Input
@@ -126,7 +137,7 @@ export function AutoscalerBounds({
               />
             </div>
             <div className="space-y-1">
-              <Label htmlFor={`${id}-max`} className="font-mono text-[11px]">
+              <Label htmlFor={`${id}-max`} className="font-mono text-caption">
                 maxReplicas
               </Label>
               <Input
@@ -155,13 +166,13 @@ export function AutoscalerBounds({
             </ReasonTip>
           </form>
           {problem ? (
-            <p className="text-[11px] text-err" role="alert">
+            <p className="text-caption text-err" role="alert">
               {t("action", problem)}
             </p>
           ) : (
             tried &&
             unchanged && (
-              <p className="text-[11px] text-fg-mut" role="status">
+              <p className="text-caption text-fg-mut" role="status">
                 {t("action", "hpaBoundsUnchanged", {
                   name: autoscaler.name,
                   ...bounds,

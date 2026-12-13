@@ -200,7 +200,7 @@ function Pager({
 }) {
   if (!page || (offset === 0 && page.next === null)) return null;
   return (
-    <div className="flex items-center justify-end gap-1 pt-1 text-[11px] text-fg-mut">
+    <div className="flex items-center justify-end gap-1 pt-1 text-caption text-fg-mut">
       <span className="tabular-nums">
         {offset + 1}-{offset + page.rows.length} / {page.total}
       </span>
@@ -507,7 +507,7 @@ export function Audit() {
                     })
                   }
                   className={cn(
-                    "h-6 whitespace-nowrap rounded px-1.5 text-[11px] transition-colors hover:bg-hover",
+                    "h-6 whitespace-nowrap rounded px-1.5 text-caption transition-colors hover:bg-hover",
                     view === candidate ? "bg-sel text-fg" : "text-fg-mut"
                   )}
                 >

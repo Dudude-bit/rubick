@@ -87,11 +87,12 @@ export interface PeekActionContext {
   denied?: Partial<Record<PeekActionId, string>>;
 }
 
-/** Open full page and Copy name; the panel shows them for every kind. */
-const ALWAYS_SHOWN = 2;
-/** Past this the row stops being scannable, so the secondary ones fold away. */
-const INLINE_LIMIT = 5;
-const SECONDARY = new Set<PeekActionId>(["debug", "restart", "delete"]);
+/** Beside Open full page, what a 440px row carries without clipping a label: three, the bell included. */
+const INLINE_LIMIT = 3;
+const SECONDARY = new Set<PeekActionId>(["debug", "delete"]);
+/** A pod's restart is its delete under another name; a workload's is a rolling restart worth a button. */
+const isSecondary = (kind: string, id: PeekActionId) =>
+  SECONDARY.has(id) || (kind === "Pod" && id === "restart");
 
 export function planPeekActions(
   kind: string,
@@ -106,16 +107,20 @@ export function planPeekActions(
     const denied = context.denied?.[action.id];
     return denied ? { ...action, reason: denied } : action;
   });
-  // The bell is asked about a lot less than it is glanced at, so it does not
-  // count towards the fold: a row stays whole with it, and folds without it.
   const tell = tellAction(kind, t, context);
+  const everything = [...actions, ...tell];
 
-  if (ALWAYS_SHOWN + actions.length <= INLINE_LIMIT) {
-    return { inline: [...actions, ...tell], menu: [] };
+  if (everything.length <= INLINE_LIMIT) {
+    return { inline: everything, menu: [] };
   }
+  const primary = actions.filter((action) => !isSecondary(kind, action.id));
   return {
-    inline: actions.filter((action) => !SECONDARY.has(action.id)),
-    menu: [...actions.filter((action) => SECONDARY.has(action.id)), ...tell],
+    inline: primary.slice(0, INLINE_LIMIT),
+    menu: [
+      ...primary.slice(INLINE_LIMIT),
+      ...actions.filter((action) => isSecondary(kind, action.id)),
+      ...tell,
+    ],
   };
 }
 
@@ -180,7 +185,8 @@ function tellAction(
 type ScaleCommand = (
   name: string,
   replicas: number,
-  namespace: string | null
+  namespace: string | null,
+  expectedUid: string
 ) => Promise<unknown>;
 
 /**
@@ -199,10 +205,10 @@ type ScaleCommand = (
  * really set.
  */
 const SCALE_COMMANDS: Record<ScalableKind, ScaleCommand> = {
-  Deployment: (name, replicas, namespace) =>
-    commands.scaleDeployment(name, replicas, namespace),
-  StatefulSet: (name, replicas, namespace) =>
-    commands.scaleStatefulset(name, replicas, namespace),
+  Deployment: (name, replicas, namespace, expectedUid) =>
+    commands.scaleDeployment(name, replicas, namespace, expectedUid),
+  StatefulSet: (name, replicas, namespace, expectedUid) =>
+    commands.scaleStatefulset(name, replicas, namespace, expectedUid),
 };
 
 export function scaleCommandFor(kind: string): ScaleCommand | null {
@@ -365,7 +371,8 @@ function serviceForwardAction(
 
 type DeleteCommand = (
   name: string,
-  namespace: string | null
+  namespace: string | null,
+  expectedUid: string
 ) => Promise<unknown>;
 
 /**
@@ -373,37 +380,53 @@ type DeleteCommand = (
  * Delete rather than a button that reports "no such command" on click.
  */
 const DELETE_COMMANDS: Partial<Record<ResourceKind, DeleteCommand>> = {
-  Pod: (name, namespace) => commands.deletePod(name, namespace, false),
-  Deployment: (name, namespace) => commands.deleteDeployment(name, namespace),
-  StatefulSet: (name, namespace) => commands.deleteStatefulset(name, namespace),
-  DaemonSet: (name, namespace) => commands.deleteDaemonset(name, namespace),
-  Job: (name, namespace) => commands.deleteJob(name, namespace),
-  CronJob: (name, namespace) => commands.deleteCronjob(name, namespace),
-  ConfigMap: (name, namespace) => commands.deleteConfigmap(name, namespace),
-  Secret: (name, namespace) => commands.deleteSecret(name, namespace),
-  Service: (name, namespace) => commands.deleteService(name, namespace),
-  Ingress: (name, namespace) => commands.deleteIngress(name, namespace),
-  NetworkPolicy: (name, namespace) =>
-    commands.deleteNetworkPolicy(name, namespace),
-  Gateway: (name, namespace) => commands.deleteGateway(name, namespace),
-  GatewayClass: (name) => commands.deleteGatewayClass(name),
+  Pod: (name, namespace, expectedUid) =>
+    commands.deletePod(name, namespace, false, expectedUid),
+  Deployment: (name, namespace, expectedUid) =>
+    commands.deleteDeployment(name, namespace, expectedUid),
+  StatefulSet: (name, namespace, expectedUid) =>
+    commands.deleteStatefulset(name, namespace, expectedUid),
+  DaemonSet: (name, namespace, expectedUid) =>
+    commands.deleteDaemonset(name, namespace, expectedUid),
+  Job: (name, namespace, expectedUid) =>
+    commands.deleteJob(name, namespace, expectedUid),
+  CronJob: (name, namespace, expectedUid) =>
+    commands.deleteCronjob(name, namespace, expectedUid),
+  ConfigMap: (name, namespace, expectedUid) =>
+    commands.deleteConfigmap(name, namespace, expectedUid),
+  Secret: (name, namespace, expectedUid) =>
+    commands.deleteSecret(name, namespace, expectedUid),
+  Service: (name, namespace, expectedUid) =>
+    commands.deleteService(name, namespace, expectedUid),
+  Ingress: (name, namespace, expectedUid) =>
+    commands.deleteIngress(name, namespace, expectedUid),
+  NetworkPolicy: (name, namespace, expectedUid) =>
+    commands.deleteNetworkPolicy(name, namespace, expectedUid),
+  Gateway: (name, namespace, expectedUid) =>
+    commands.deleteGateway(name, namespace, expectedUid),
+  GatewayClass: (name, _namespace, expectedUid) =>
+    commands.deleteGatewayClass(name, expectedUid),
   // The five route kinds share one command and tell it which they are.
-  HTTPRoute: (name, namespace) =>
-    commands.deleteGatewayRoute("HTTPRoute", name, namespace),
-  GRPCRoute: (name, namespace) =>
-    commands.deleteGatewayRoute("GRPCRoute", name, namespace),
-  TLSRoute: (name, namespace) =>
-    commands.deleteGatewayRoute("TLSRoute", name, namespace),
-  TCPRoute: (name, namespace) =>
-    commands.deleteGatewayRoute("TCPRoute", name, namespace),
-  UDPRoute: (name, namespace) =>
-    commands.deleteGatewayRoute("UDPRoute", name, namespace),
-  Endpoints: (name, namespace) => commands.deleteEndpoints(name, namespace),
-  PersistentVolumeClaim: (name, namespace) =>
-    commands.deletePersistentVolumeClaim(name, namespace),
-  PersistentVolume: (name) => commands.deletePersistentVolume(name),
-  StorageClass: (name) => commands.deleteStorageClass(name),
-  CustomResourceDefinition: (name) => commands.deleteCrd(name),
+  HTTPRoute: (name, namespace, expectedUid) =>
+    commands.deleteGatewayRoute("HTTPRoute", name, namespace, expectedUid),
+  GRPCRoute: (name, namespace, expectedUid) =>
+    commands.deleteGatewayRoute("GRPCRoute", name, namespace, expectedUid),
+  TLSRoute: (name, namespace, expectedUid) =>
+    commands.deleteGatewayRoute("TLSRoute", name, namespace, expectedUid),
+  TCPRoute: (name, namespace, expectedUid) =>
+    commands.deleteGatewayRoute("TCPRoute", name, namespace, expectedUid),
+  UDPRoute: (name, namespace, expectedUid) =>
+    commands.deleteGatewayRoute("UDPRoute", name, namespace, expectedUid),
+  Endpoints: (name, namespace, expectedUid) =>
+    commands.deleteEndpoints(name, namespace, expectedUid),
+  PersistentVolumeClaim: (name, namespace, expectedUid) =>
+    commands.deletePersistentVolumeClaim(name, namespace, expectedUid),
+  PersistentVolume: (name, _namespace, expectedUid) =>
+    commands.deletePersistentVolume(name, expectedUid),
+  StorageClass: (name, _namespace, expectedUid) =>
+    commands.deleteStorageClass(name, expectedUid),
+  CustomResourceDefinition: (name, _namespace, expectedUid) =>
+    commands.deleteCrd(name, expectedUid),
 };
 
 export function deleteCommandFor(kind: string): DeleteCommand | null {
@@ -417,14 +440,21 @@ export function deleteCommandFor(kind: string): DeleteCommand | null {
  * which for anything but a pod is a delete — the same word for the opposite
  * outcome. So the offer and the command come from this one table.
  */
-type RestartCommand = (name: string, namespace: string | null) => Promise<void>;
+type RestartCommand = (
+  name: string,
+  namespace: string | null,
+  expectedUid: string
+) => Promise<void>;
 
 const RESTART_COMMANDS: Partial<Record<ResourceKind, RestartCommand>> = {
-  Pod: (name, namespace) => commands.restartPod(name, namespace),
-  Deployment: (name, namespace) => commands.restartDeployment(name, namespace),
-  StatefulSet: (name, namespace) =>
-    commands.restartStatefulset(name, namespace),
-  DaemonSet: (name, namespace) => commands.restartDaemonset(name, namespace),
+  Pod: (name, namespace, expectedUid) =>
+    commands.restartPod(name, namespace, expectedUid),
+  Deployment: (name, namespace, expectedUid) =>
+    commands.restartDeployment(name, namespace, expectedUid),
+  StatefulSet: (name, namespace, expectedUid) =>
+    commands.restartStatefulset(name, namespace, expectedUid),
+  DaemonSet: (name, namespace, expectedUid) =>
+    commands.restartDaemonset(name, namespace, expectedUid),
 };
 
 /**

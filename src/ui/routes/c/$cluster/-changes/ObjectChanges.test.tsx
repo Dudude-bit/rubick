@@ -1,4 +1,4 @@
-import { screen, waitFor } from "@testing-library/react";
+import { act, screen, waitFor } from "@testing-library/react";
 import { invoke } from "@tauri-apps/api/core";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 
@@ -16,6 +16,7 @@ import { layOutVirtualLists } from "@/test/virtual-layout";
 import { ObjectChanges } from "./ObjectChanges";
 
 const LEDGER = {
+  uid: "ledger-uid",
   kind: "Deployment" as const,
   name: "ledger",
   namespace: "team-blind",
@@ -31,6 +32,7 @@ function page(over: Partial<TimelinePage> = {}): TimelinePage {
     more: false,
     newest: 0,
     spans: { followed: [], meta: [] },
+    down: null,
     letGo: { changes: null, warnings: null, normal: null },
     keeping: { says: "kept" },
     unreadable: 0,
@@ -61,6 +63,7 @@ function answering(
   vi.mocked(invoke).mockImplementation(async (command: string) => {
     const said = also?.(command);
     if (said !== undefined) return said;
+    if (command === "detect_in_cluster_extensions") return [];
     if (command === "timeline_read") return timeline;
     return command.startsWith("list_") || command.startsWith("get_")
       ? []
@@ -266,6 +269,90 @@ it("says of a row no read placed that it may be another cluster's", async () => 
   ).toHaveLength(1);
 });
 
+const history = (kind: string, uid: string) => [
+  {
+    name: `ledger-${uid}`,
+    uid: `record-${uid}`,
+    ...(kind === "Deployment"
+      ? {
+          ownerReferences: [{ uid, controller: true, kind, name: LEDGER.name }],
+        }
+      : { ownerUid: uid }),
+    revision: kind === "Deployment" ? "1" : 1,
+    currentRevision: "2",
+    current: false,
+    createdAt: new Date(Date.now() - 60_000).toISOString(),
+    annotations: {},
+    containers: [],
+    initContainers: [],
+    templateAnnotations: {},
+    templateRead: true,
+    template: { spec: { containers: [{ name: "app", image: `app:${uid}` }] } },
+  },
+];
+
+/** A delayed reply for A cannot replace B's revision 1, which records a different image. */
+it.each(["Deployment", "StatefulSet", "DaemonSet"])(
+  "ignores the late history of an earlier %s after replacement",
+  async (kind) => {
+    let release!: (rows: unknown[]) => void;
+    let requests = 0;
+    answering(page(), (command) => {
+      if (
+        command !==
+        (kind === "Deployment"
+          ? "get_deployment_replicasets"
+          : "get_controller_revisions")
+      )
+        return;
+      requests++;
+      return requests === 1
+        ? new Promise((resolve) => {
+            release = resolve;
+          })
+        : history(kind, "second");
+    });
+    const show = (uid: string) => (
+      <ObjectChanges subject={{ ...LEDGER, kind, uid }} />
+    );
+    const view = await renderWithRouter(show("first"), { at: "/c/prod" });
+    await waitFor(() => expect(requests).toBe(1));
+    await view.rerender(show("second"));
+    await act(async () => release(history(kind, "first")));
+    expect(await screen.findByText("ledger-second")).toBeVisible();
+    expect(screen.queryByText("ledger-first")).toBeNull();
+    expect(
+      screen.getByRole("button", { name: /Roll back to this/ })
+    ).toBeVisible();
+  }
+);
+
+/** A new request can race a second replacement at the API server as well as the cache. */
+it.each(["Deployment", "StatefulSet", "DaemonSet"])(
+  "never offers a rollback for another %s owner's history",
+  async (kind) => {
+    answering(page(), (command) => {
+      if (
+        command ===
+        (kind === "Deployment"
+          ? "get_deployment_replicasets"
+          : "get_controller_revisions")
+      )
+        return history(kind, "other");
+    });
+    await renderWithRouter(<ObjectChanges subject={{ ...LEDGER, kind }} />, {
+      at: "/c/prod",
+    });
+    expect(
+      await screen.findByText(/The revisions could not be read/)
+    ).toHaveTextContent(/This object was replaced/);
+    expect(screen.queryByText("ledger-other")).toBeNull();
+    expect(
+      screen.queryByRole("button", { name: /Roll back to this/ })
+    ).toBeNull();
+  }
+);
+
 /**
  * A change to a Deployment's template names the revision it replaced.
  * Fails if "Roll back to before this" is not offered on it, or is offered
@@ -274,6 +361,7 @@ it("says of a row no read placed that it may be another cluster's", async () => 
 it("offers to roll back to the revision before a template change", async () => {
   const replicaSet = (revision: string, current: boolean) => ({
     uid: `rs-${revision}`,
+    ownerReferences: [{ controller: true, uid: LEDGER.uid }],
     name: `ledger-${revision}`,
     revision,
     currentRevision: current ? revision : "4",
@@ -358,6 +446,7 @@ it("draws no stretch as watched or unwatched from a timeline it could not read",
     await screen.findByText(/^The timeline could not be read: /)
   ).toBeInTheDocument();
   expect(screen.queryByText(/^Not observed /)).toBeNull();
+  expect(screen.queryByText("Nothing on this clock in the window.")).toBeNull();
 });
 
 /**
@@ -438,4 +527,21 @@ it("says nothing of the moment it was opened from when a read after the first fa
     await screen.findByText(/^The timeline could not be read: /)
   ).toBeInTheDocument();
   expect(screen.queryByText(/^Nothing on this clock since/)).toBeNull();
+});
+
+/** A successful empty response cannot identify its owner unless the server checked the requested UID. */
+it("asks the controller for the selected Deployment's UID before showing empty history", async () => {
+  vi.mocked(invoke).mockClear();
+  answering(page());
+  await renderWithRouter(<ObjectChanges subject={LEDGER} />, { at: "/c/prod" });
+  await waitFor(() =>
+    expect(invoke).toHaveBeenCalledWith(
+      "get_deployment_replicasets",
+      expect.objectContaining({
+        name: LEDGER.name,
+        namespace: LEDGER.namespace,
+        expectedUid: LEDGER.uid,
+      })
+    )
+  );
 });

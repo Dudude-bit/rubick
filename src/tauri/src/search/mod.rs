@@ -25,8 +25,9 @@ pub use types::{
 
 use crate::client::K8sClientManager;
 use crate::error::{Error, Result};
-use crate::ownership::{ClusterIndex, KindKey, Reading};
-use crate::state::streams::Streams;
+use crate::ownership::{ClusterIndex, KindKey, Reading, SearchName};
+use crate::state::perf::{chunks_within, IPC_TARGET_BYTES};
+use crate::state::streams::{Opened, Streams};
 use crate::state::AppEvent;
 use crate::utils::generate_id;
 use futures::future::{BoxFuture, Shared};
@@ -117,7 +118,7 @@ impl Wanted {
 
 #[derive(Debug)]
 struct Listed {
-    names: Vec<(String, Option<String>)>,
+    names: Vec<SearchName>,
     /// The cluster had more of this kind than one page holds.
     truncated: bool,
 }
@@ -163,13 +164,14 @@ struct Sources {
     everything: bool,
     /// How long to wait for the index's kinds still listing.
     index_wait: Duration,
+    may_connect: bool,
 }
 
 /// Owns every in-flight search.
 pub struct SearchManager {
     event_tx: broadcast::Sender<AppEvent>,
     client_manager: Arc<K8sClientManager>,
-    streams: Streams,
+    streams: Mutex<Streams>,
     session: Mutex<Option<(String, Arc<SessionLists>)>>,
 }
 
@@ -182,7 +184,7 @@ impl SearchManager {
         Self {
             event_tx,
             client_manager,
-            streams: Streams::default(),
+            streams: Mutex::default(),
             session: Mutex::new(None),
         }
     }
@@ -201,16 +203,36 @@ impl SearchManager {
         }
     }
 
+    pub(crate) fn forget(&self, context: &str) {
+        let mut session = self.session.lock();
+        let Some((_, lists)) = session.as_mut() else {
+            return;
+        };
+        // A search still running on the old client can populate its own cache
+        // after this call. The next keystroke must use a different one.
+        let kept = lists
+            .lists
+            .lock()
+            .iter()
+            .filter(|((name, ..), _)| name != context)
+            .map(|(key, read)| (key.clone(), read.clone()))
+            .collect();
+        *lists = Arc::new(SessionLists {
+            lists: Mutex::new(kept),
+        });
+    }
+
     #[must_use]
     pub fn active_searches(&self) -> usize {
-        self.streams.len()
+        self.streams.lock().len()
     }
 
     /// Release the gate once the frontend's listener is installed.
     /// Erroring on unknown ids keeps a caller from poking at searches
     /// it does not own. Idempotent.
     pub fn mark_subscribed(&self, search_id: &str) -> Result<()> {
-        if self.streams.subscribed(search_id) || self.streams.contains(search_id) {
+        let streams = self.streams.lock();
+        if streams.subscribed(search_id) || streams.contains(search_id) {
             Ok(())
         } else {
             Err(Error::Internal(format!("Search {search_id} not found")))
@@ -219,12 +241,19 @@ impl SearchManager {
 
     /// Stop a search. Idempotent, and safe to race with completion.
     pub fn cancel(&self, search_id: &str) {
-        let _ = self.streams.stop(search_id);
+        let _ = self.streams.lock().stop(search_id);
     }
 
     /// Stop every in-flight search.
     pub fn cancel_all(&self) {
-        self.streams.stop_all();
+        self.streams.lock().stop_all();
+    }
+
+    // Reserve the listener before discovery can yield to a newer query.
+    fn begin(&self) -> Opened {
+        let streams = self.streams.lock();
+        streams.stop_all();
+        streams.open(generate_id("search"))
     }
 
     /// Plan a search from a frontend request and start it.
@@ -238,6 +267,9 @@ impl SearchManager {
     ) -> Result<SearchHandle> {
         let query = plan::normalize_query(&request.query)?;
         let kinds = plan::resolve_kinds(request.kinds.as_deref())?;
+        let opened = state.search_manager.begin();
+        let current = state.get_current_context();
+        let lists = state.search_manager.lists_for(request.session.as_deref());
 
         let known: BTreeSet<String> = state
             .client_manager
@@ -246,7 +278,6 @@ impl SearchManager {
             .into_iter()
             .map(|c| c.name)
             .collect();
-        let current = state.get_current_context();
         let names = plan::resolve_context_names(&request, &known, current.as_deref())?;
         let live: BTreeSet<String> = state
             .client_manager
@@ -254,16 +285,22 @@ impl SearchManager {
             .into_iter()
             .collect();
 
-        let targets = plan::plan_targets(&names, &known, &live, request.connect);
+        let targets = plan::plan_targets(&names, &known, &live, &request.connect_contexts);
         let limit = plan::clamp_limit(request.limit_per_context);
         let scope = crate::commands::helpers::scope_of(request.scope.clone())?;
 
         let index = match current.as_deref() {
             Some(context) if request.everything && names.iter().any(|name| name == context) => {
-                Some((
-                    context.to_string(),
-                    state.ownership.ensure(state, scope.clone()).await?,
-                ))
+                let here = state.here()?;
+                if here.context != context {
+                    return Err(Error::NotConnected(context.to_string()));
+                }
+                let index = tokio::select! {
+                    biased;
+                    () = opened.cancel.cancelled() => return Err(Error::Internal("Search superseded".into())),
+                    index = state.ownership.ensure_on(&here, scope.clone()) => index?,
+                };
+                Some((context.to_string(), index))
             }
             Some(context) => state
                 .ownership
@@ -272,14 +309,15 @@ impl SearchManager {
             None => None,
         };
         let sources = Sources {
-            lists: state.search_manager.lists_for(request.session.as_deref()),
+            lists,
+            may_connect: false,
             index,
             everything: request.everything,
             index_wait: INDEX_WAIT,
         };
         let search_id = state
             .search_manager
-            .start(&targets, query, scope, kinds, limit, sources);
+            .start(opened, &targets, query, scope, kinds, limit, sources);
 
         Ok(SearchHandle { search_id, targets })
     }
@@ -287,14 +325,10 @@ impl SearchManager {
     /// Spawn the fan-out. Returns the id immediately; every result
     /// arrives as an event.
     ///
-    /// Starting a search cancels any other in-flight search: the
-    /// palette is the only consumer and it only ever shows one query's
-    /// results, so an older fan-out is pure cost against the reader's
-    /// laptop and the API servers. This is what makes "superseded"
-    /// mean stopped rather than ignored, even if the frontend forgets
-    /// to cancel.
+    #[allow(clippy::too_many_arguments)]
     fn start(
         &self,
+        mut opened: Opened,
         targets: &[SearchTarget],
         query: String,
         scope: Option<Vec<String>>,
@@ -302,15 +336,16 @@ impl SearchManager {
         limit_per_context: u32,
         sources: Sources,
     ) -> String {
-        self.cancel_all();
-
-        let search_id = generate_id("search");
-        let mut opened = self.streams.open(search_id.clone());
-
-        let active: Vec<String> = targets
+        let search_id = opened.id.clone();
+        let active: Vec<_> = targets
             .iter()
             .filter(|t| t.is_active())
-            .map(|t| t.context.clone())
+            .map(|t| {
+                (
+                    t.context.clone(),
+                    t.status == SearchContextStatus::Connecting,
+                )
+            })
             .collect();
         let event_tx = self.event_tx.clone();
         let client_manager = self.client_manager.clone();
@@ -330,7 +365,7 @@ impl SearchManager {
             let permits = Arc::new(tokio::sync::Semaphore::new(plan::MAX_CONTEXT_CONCURRENCY));
             let mut tasks = tokio::task::JoinSet::new();
 
-            for context in active {
+            for (context, may_connect) in active {
                 let event_tx = event_tx.clone();
                 let client_manager = client_manager.clone();
                 let id = id.clone();
@@ -338,7 +373,10 @@ impl SearchManager {
                 let scope = scope.clone();
                 let kinds = kinds.clone();
                 let permits = permits.clone();
-                let sources = sources.clone();
+                let sources = Sources {
+                    may_connect,
+                    ..sources.clone()
+                };
 
                 tasks.spawn(async move {
                     let Ok(_permit) = permits.acquire().await else {
@@ -399,114 +437,123 @@ struct Answer {
     searched: Vec<SearchedKind>,
     unreadable: Vec<UnreadKind>,
     loading: Vec<SearchedKind>,
+    best: BTreeSet<(u8, usize, SearchHit)>,
+}
+
+#[derive(Default)]
+struct Batch {
+    hits: Vec<SearchHit>,
+    replace: bool,
 }
 
 impl Answer {
-    /// Files one kind's read; the hits it adds, once the cap allows them.
     fn absorb(
         &mut self,
         kind: &Wanted,
-        (read, refused): (Read, Refused),
-        query: &str,
+        found: ScopeRead,
+        query: &plan::Query,
         context: &str,
         limit: u32,
-    ) -> Vec<SearchHit> {
-        let named = refused.is_some();
-        if let Some((error, namespaces)) = refused {
-            self.unread(kind, &error, namespaces);
-        }
-        match read {
-            Ok(Found::NotServed) => Vec::new(),
-            Ok(Found::Loading) => {
-                self.loading.push(kind.named());
-                Vec::new()
-            }
-            Ok(Found::Listed(listed)) => {
-                self.truncated |= listed.truncated;
-                let named = kind.named();
-                let remaining = limit.saturating_sub(self.matched) as usize;
-                let mut hits: Vec<SearchHit> = listed
-                    .names
-                    .iter()
-                    .filter(|(name, namespace)| plan::matches(query, name, namespace.as_deref()))
-                    .map(|(name, namespace)| SearchHit {
-                        context: context.to_string(),
-                        kind: named.kind.clone(),
-                        group: named.group.clone(),
-                        plural: named.plural.clone(),
-                        name: name.clone(),
-                        namespace: namespace.clone(),
-                    })
-                    .collect();
-                self.searched.push(named);
-                if hits.len() > remaining {
-                    hits.truncate(remaining);
-                    self.truncated = true;
-                }
-                self.matched += hits.len() as u32;
-                hits
-            }
-            Err(error) => {
-                if !named {
-                    self.unread(kind, &error, Vec::new());
-                }
-                Vec::new()
-            }
-        }
-    }
-
-    fn unread(&mut self, kind: &Wanted, error: &Error, namespaces: Vec<String>) {
-        let (reason, message) = describe_failure(error);
+    ) -> Batch {
         let named = kind.named();
-        self.unreadable.push(UnreadKind {
-            kind: named.kind,
-            group: named.group,
-            plural: named.plural,
-            reason,
-            message,
-            namespaces,
-        });
+        for (namespace, error) in found.failures {
+            let (reason, message) = describe_failure(&error);
+            if let Some(old) = self.unreadable.iter_mut().find(|old| {
+                old.group == named.group
+                    && old.plural == named.plural
+                    && old.reason == reason
+                    && old.message == message
+            }) {
+                old.namespaces.extend(namespace);
+            } else {
+                self.unreadable.push(UnreadKind {
+                    kind: named.kind.clone(),
+                    group: named.group.clone(),
+                    plural: named.plural.clone(),
+                    reason,
+                    message,
+                    namespaces: namespace.into_iter().collect(),
+                });
+            }
+        }
+        if found.lists.is_empty() {
+            return Batch::default();
+        }
+
+        let kind_order = crate::resources::every_kind()
+            .iter()
+            .position(|entry| entry.kind == named.kind)
+            .unwrap_or(usize::MAX);
+        self.searched.push(named.clone());
+        let mut replace = false;
+        for list in found.lists {
+            self.truncated |= list.truncated;
+            for object in &list.names {
+                let Some(rank) = query.rank(&object.name, object.namespace.as_deref()) else {
+                    continue;
+                };
+                if self.best.len() >= limit as usize {
+                    self.truncated = true;
+                    if self
+                        .best
+                        .last()
+                        .is_some_and(|(tier, order, _)| (rank, kind_order) > (*tier, *order))
+                    {
+                        continue;
+                    }
+                }
+                let hit = SearchHit {
+                    context: context.to_string(),
+                    kind: named.kind.clone(),
+                    group: named.group.clone(),
+                    plural: named.plural.clone(),
+                    name: object.name.clone(),
+                    namespace: object.namespace.clone(),
+                    uid: object.uid.clone(),
+                };
+                self.best.insert((rank, kind_order, hit));
+                if self.best.len() > limit as usize {
+                    if let Some((_, _, removed)) = self.best.pop_last() {
+                        replace |= removed.group != named.group || removed.plural != named.plural;
+                    }
+                }
+            }
+        }
+        self.matched = self.best.len() as u32;
+        // Only an eviction of an earlier kind invalidates hits already on screen.
+        let hits = self
+            .best
+            .iter()
+            .map(|(_, _, hit)| hit)
+            .filter(|hit| replace || (hit.group == named.group && hit.plural == named.plural))
+            .cloned()
+            .collect();
+        Batch { hits, replace }
     }
 }
 
-/// A failure beside an answer, with the namespaces whose read it was.
-type Refused = Option<(Arc<Error>, Vec<String>)>;
+#[derive(Default)]
+struct ScopeRead {
+    lists: Vec<Arc<Listed>>,
+    failures: Vec<(Option<String>, Arc<Error>)>,
+    loading: bool,
+}
 
-/// One kind's reads, one per namespace of the scope, as one answer: the names
-/// of every namespace that answered, beside the first failure of one that did
-/// not. A kind no namespace answered fails whole; one refused in a namespace
-/// is still searched in the others.
-async fn across_scope(reads: Vec<(Option<String>, BoxFuture<'static, Read>)>) -> (Read, Refused) {
+async fn across_scope(reads: Vec<(Option<String>, BoxFuture<'static, Read>)>) -> ScopeRead {
     let (reaches, reads): (Vec<_>, Vec<_>) = reads.into_iter().unzip();
-    let mut names = Vec::new();
-    let mut truncated = false;
-    let mut listed = false;
-    let mut failed = None;
-    let mut failed_in = Vec::new();
+    let mut found = ScopeRead::default();
     for (namespace, read) in reaches
         .into_iter()
         .zip(futures::future::join_all(reads).await)
     {
         match read {
-            Ok(Found::Listed(part)) => {
-                listed = true;
-                truncated |= part.truncated;
-                names.extend(part.names.iter().cloned());
-            }
-            Ok(other) => return (Ok(other), None),
-            Err(error) => {
-                failed.get_or_insert(error);
-                failed_in.extend(namespace);
-            }
+            Ok(Found::Listed(part)) => found.lists.push(part),
+            Ok(Found::NotServed) => {}
+            Ok(Found::Loading) => found.loading = true,
+            Err(error) => found.failures.push((namespace, error)),
         }
     }
-    match failed {
-        Some(error) if !listed => (Err(error.clone()), Some((error, failed_in))),
-        failed => (
-            Ok(Found::Listed(Arc::new(Listed { names, truncated }))),
-            failed.map(|error| (error, failed_in)),
-        ),
-    }
+    found
 }
 
 /// The kinds one cluster is asked about: the table's, and with `everything`
@@ -555,7 +602,15 @@ async fn search_context(
     let context = context.as_str();
     let wait_until = tokio::time::Instant::now() + sources.index_wait;
 
-    let Some(client) = resolve_client(event_tx, &client_manager, search_id, context).await else {
+    let Some(client) = resolve_client(
+        event_tx,
+        &client_manager,
+        search_id,
+        context,
+        sources.may_connect,
+    )
+    .await
+    else {
         return;
     };
     let index = sources
@@ -586,11 +641,16 @@ async fn search_context(
             .collect();
         across_scope(reads)
     };
-    let send = |hits: Vec<SearchHit>| {
-        if !hits.is_empty() {
+    let query = plan::Query::new(&query);
+    let send = |batch: Batch| {
+        for (index, hits) in chunks_within(batch.hits, IPC_TARGET_BYTES)
+            .into_iter()
+            .enumerate()
+        {
             let _ = event_tx.send(AppEvent::SearchHits {
                 search_id: search_id.to_string(),
                 context: context.to_string(),
+                replace: batch.replace && index == 0,
                 hits,
             });
         }
@@ -612,11 +672,11 @@ async fn search_context(
     let mut answer = Answer::default();
     let mut waiting: Vec<Wanted> = Vec::new();
     while let Some((kind, found)) = stream.next().await {
-        if matches!(found, (Ok(Found::Loading), _)) {
+        if found.loading {
             waiting.push(kind);
             continue;
         }
-        if let (Err(error), _) | (_, Some((error, _))) = &found {
+        if let Some((_, error)) = found.failures.first() {
             tracing::debug!(
                 "Search {search_id}: {context}/{} failed: {error}",
                 kind.label()
@@ -646,7 +706,7 @@ async fn search_context(
         let mut still = Vec::new();
         for kind in waiting {
             match read(kind.clone(), index.clone()).await {
-                (Ok(Found::Loading), _) => still.push(kind),
+                found if found.loading => still.push(kind),
                 found => send(answer.absorb(&kind, found, &query, context, limit)),
             }
         }
@@ -739,12 +799,25 @@ async fn resolve_client(
     client_manager: &K8sClientManager,
     search_id: &str,
     context: &str,
+    may_connect: bool,
 ) -> Option<Client> {
     if let Some(client) = client_manager.get_client(context) {
         return Some((*client).clone());
     }
 
-    match tokio::time::timeout(CONNECT_TIMEOUT, client_manager.connect(context)).await {
+    if !may_connect {
+        emit_status(
+            event_tx,
+            search_id,
+            context,
+            SearchContextStatus::Skipped,
+            Some(SearchFailureKind::NotConnected),
+            None,
+            Answer::default(),
+        );
+        return None;
+    }
+    match tokio::time::timeout(CONNECT_TIMEOUT, client_manager.temporary_client(context)).await {
         Ok(Ok(client)) => {
             emit_status(
                 event_tx,
@@ -755,7 +828,7 @@ async fn resolve_client(
                 None,
                 Answer::default(),
             );
-            Some((*client).clone())
+            Some(client)
         }
         Ok(Err(error)) => {
             let (reason, message) = describe_failure(&error);
@@ -843,7 +916,11 @@ async fn list_kind(
         names: list
             .items
             .iter()
-            .map(|item| (item.name_any(), item.namespace()))
+            .map(|item| SearchName {
+                name: item.name_any(),
+                namespace: item.namespace(),
+                uid: item.uid().unwrap_or_default(),
+            })
             .collect(),
         truncated,
     })))
@@ -1030,7 +1107,16 @@ mod tests {
         let mut last = None;
         while let Ok(event) = rx.try_recv() {
             match event {
-                AppEvent::SearchHits { hits: more, .. } => hits.extend(more),
+                AppEvent::SearchHits {
+                    hits: more,
+                    replace,
+                    ..
+                } => {
+                    if replace {
+                        hits.clear();
+                    }
+                    hits.extend(more);
+                }
                 AppEvent::SearchStatus {
                     status,
                     searched,
@@ -1160,12 +1246,126 @@ mod tests {
         assert_eq!(asked(), Some(2), "the list's 404 sent discovery back");
     }
 
+    async fn search_window() -> crate::state::AppState {
+        use crate::client::served::{test_server::reconnectable, ServedIndex};
+
+        let (mut state, _, config) = reconnectable(ServedIndex::default(), |path, n| match path {
+            "/apis" => (200, r#"{"kind":"APIGroupList","groups":[]}"#.into()),
+            "/api/v1" => (
+                200,
+                r#"{"kind":"APIResourceList","groupVersion":"v1","resources":[]}"#.into(),
+            ),
+            _ => pods_and_accounts(path, n),
+        })
+        .await;
+        let file = tempfile::NamedTempFile::new().unwrap();
+        serde_yaml::to_writer(file.as_file(), &config).unwrap();
+        state
+            .client_manager
+            .load_kubeconfig_from_path(file.path().into())
+            .await
+            .unwrap();
+        state.search_manager = Arc::new(SearchManager::new(
+            state.event_tx.clone(),
+            state.client_manager.clone(),
+        ));
+        state
+    }
+
+    fn search_request(everything: bool) -> SearchRequest {
+        serde_json::from_value(serde_json::json!({
+            "query": "marco", "kinds": ["Pod"], "everything": everything
+        }))
+        .unwrap()
+    }
+
+    /// Discovery for the first query can finish after a later query already has its handle.
+    #[tokio::test]
+    async fn an_old_search_finishing_discovery_cannot_cancel_the_new_listener() {
+        let state = search_window().await;
+        let slow = SearchManager::start_from_request(&state, search_request(true));
+        tokio::pin!(slow);
+        assert!(futures::poll!(&mut slow).is_pending());
+        let current = SearchManager::start_from_request(&state, search_request(false))
+            .await
+            .unwrap();
+        let _ = slow.await;
+        assert!(state
+            .search_manager
+            .mark_subscribed(&current.search_id)
+            .is_ok());
+        state.search_manager.cancel_all();
+        state.ownership.forget_all();
+    }
+
+    /// The cluster went away between planning and subscription. Typing cannot open it again.
+    #[tokio::test]
+    async fn a_disconnected_target_stays_cold_without_an_explicit_request() {
+        let state = search_window().await;
+        let handle = SearchManager::start_from_request(&state, search_request(false))
+            .await
+            .unwrap();
+        assert_eq!(handle.targets[0].status, SearchContextStatus::Searching);
+        state.client_manager.disconnect("fake");
+        let mut events = state.event_tx.subscribe();
+        state
+            .search_manager
+            .mark_subscribed(&handle.search_id)
+            .unwrap();
+        let status = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if let AppEvent::SearchStatus { status, .. } = events.recv().await.unwrap() {
+                    return status;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(status, SearchContextStatus::Skipped);
+        assert!(state.client_manager.get_client("fake").is_none());
+    }
+
+    /// A deliberate one-off search is not a session and must not make future fan-outs connect.
+    #[tokio::test]
+    async fn asking_to_search_a_cold_cluster_does_not_leave_an_unmanaged_connection() {
+        let state = search_window().await;
+        state.client_manager.disconnect("fake");
+        let mut request = search_request(false);
+        request.connect_contexts = vec!["fake".into()];
+        let handle = SearchManager::start_from_request(&state, request)
+            .await
+            .unwrap();
+        assert_eq!(handle.targets[0].status, SearchContextStatus::Connecting);
+        let mut events = state.event_tx.subscribe();
+        state
+            .search_manager
+            .mark_subscribed(&handle.search_id)
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if let AppEvent::SearchStatus {
+                    status: SearchContextStatus::Done,
+                    matched,
+                    ..
+                } = events.recv().await.unwrap()
+                {
+                    assert_eq!(matched, 1);
+                    return;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert!(state.client_manager.get_client("fake").is_none());
+    }
+
     #[tokio::test]
     async fn starting_a_search_cancels_the_previous_one() {
         let (manager, _rx) = manager();
         let kinds = plan::resolve_kinds(None).unwrap();
 
         let first = manager.start(
+            manager.begin(),
             &[target("a")],
             "api".to_string(),
             None,
@@ -1176,6 +1376,7 @@ mod tests {
         assert_eq!(manager.active_searches(), 1);
 
         let second = manager.start(
+            manager.begin(),
             &[target("a")],
             "api".to_string(),
             None,
@@ -1198,6 +1399,7 @@ mod tests {
         let (manager, _rx) = manager();
         let kinds = plan::resolve_kinds(None).unwrap();
         let id = manager.start(
+            manager.begin(),
             &[target("a")],
             "api".to_string(),
             None,
@@ -1229,6 +1431,7 @@ mod tests {
             SearchTarget::skipped("prod".to_string(), SearchFailureKind::NotConnected, "cold");
 
         let id = manager.start(
+            manager.begin(),
             &[skipped],
             "api".to_string(),
             None,
@@ -1245,6 +1448,134 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         panic!("search session never cleaned itself up");
+    }
+
+    /// A full page of prefixes used to hide an exact match that arrived later.
+    #[tokio::test]
+    async fn a_late_exact_hit_survives_the_cap_within_and_across_kinds() {
+        use crate::client::served::{test_server::connected, ServedIndex};
+        use serde_json::json;
+
+        for together in [false, true] {
+            let (state, _) = connected(ServedIndex::default(), move |path, _| {
+                let mut items = Vec::new();
+                if path == "/api/v1/pods" {
+                    for n in 0..50 {
+                        items.push(json!({"metadata": {
+                            "name": format!("api-{n}"), "namespace": "lab", "uid": format!("p{n}")
+                        }}));
+                    }
+                }
+                if together == (path == "/api/v1/pods") {
+                    items.push(
+                        json!({"metadata": {"name": "api", "namespace": "lab", "uid": "exact"}}),
+                    );
+                }
+                (
+                    200,
+                    json!({"kind":"PartialObjectMetadataList","apiVersion":"meta.k8s.io/v1",
+                    "metadata":{},"items":items})
+                    .to_string(),
+                )
+            })
+            .await;
+            for kinds in [["Pod", "Service"], ["Service", "Pod"]] {
+                let (hits, answer) = statuses(
+                    &state,
+                    "lab api",
+                    kinds.map(gateway_kind).to_vec(),
+                    Sources::default(),
+                )
+                .await;
+                assert!(answer.truncated);
+                assert_eq!((answer.matched, hits.len()), (50, 50));
+                let exact = hits
+                    .iter()
+                    .find(|hit| hit.name == "api")
+                    .expect("exact match");
+                assert_eq!(exact.kind, if together { "Pod" } else { "Service" });
+                assert_eq!(exact.uid, "exact");
+            }
+        }
+    }
+
+    /// The first failed namespace cannot speak for the others in the same scope.
+    #[tokio::test]
+    async fn a_refusal_and_a_server_error_keep_their_own_namespaces() {
+        use crate::client::served::{test_server::connected, ServedIndex};
+        use serde_json::json;
+
+        let (state, _) =
+            connected(ServedIndex::default(), |path, _| {
+                let (code, reason) = match path {
+                "/api/v1/namespaces/lab/pods" => (403, "Forbidden"),
+                "/api/v1/namespaces/prod/pods" => (503, "ServiceUnavailable"),
+                "/api/v1/namespaces/shop/pods" => return (200, json!({
+                    "kind": "PartialObjectMetadataList",
+                    "apiVersion": "meta.k8s.io/v1",
+                    "metadata": {},
+                    "items": [{"metadata": {"name":"api", "namespace":"shop", "uid":"api-1"}}]
+                }).to_string()),
+                _ => return (404, "{}".into()),
+            };
+                (
+                    code,
+                    json!({
+                        "kind": "Status", "apiVersion": "v1", "status": "Failure",
+                        "code":code, "message":reason, "reason":reason
+                    })
+                    .to_string(),
+                )
+            })
+            .await;
+        for scope in [
+            vec!["shop", "lab", "prod"],
+            vec!["prod", "lab", "shop"],
+            vec!["lab", "prod"],
+        ] {
+            let partial = scope.contains(&"shop");
+            let (event_tx, mut rx) = broadcast::channel(16);
+            search_context(
+                event_tx,
+                state.client_manager.clone(),
+                "s".into(),
+                "fake".into(),
+                "api".into(),
+                Some(scope.into_iter().map(String::from).collect()),
+                Arc::new(vec![gateway_kind("Pod")]),
+                50,
+                Sources::default(),
+            )
+            .await;
+            let mut terminal = None;
+            while let Ok(event) = rx.try_recv() {
+                if let AppEvent::SearchStatus {
+                    status,
+                    matched,
+                    unreadable,
+                    ..
+                } = event
+                {
+                    terminal = Some((status, matched, unreadable));
+                }
+            }
+            let (status, matched, failures) = terminal.expect("status");
+            assert_eq!(
+                (status, matched),
+                if partial {
+                    (SearchContextStatus::Done, 1)
+                } else {
+                    (SearchContextStatus::Failed, 0)
+                }
+            );
+            assert_eq!(failures.len(), 2);
+            assert!(failures
+                .iter()
+                .any(|f| f.namespaces == ["lab"] && f.reason == SearchFailureKind::Forbidden));
+            assert!(failures.iter().any(|f| f.namespaces == ["prod"]
+                && f.reason != SearchFailureKind::Forbidden
+                && f.message.contains("ServiceUnavailable")));
+        }
     }
 
     fn pods_and_accounts(path: &str, _: usize) -> (u16, String) {
@@ -1287,7 +1618,16 @@ mod tests {
         let mut answer = Answer::default();
         while let Ok(event) = rx.try_recv() {
             match event {
-                AppEvent::SearchHits { hits: more, .. } => hits.extend(more),
+                AppEvent::SearchHits {
+                    hits: more,
+                    replace,
+                    ..
+                } => {
+                    if replace {
+                        hits.clear();
+                    }
+                    hits.extend(more);
+                }
                 AppEvent::SearchStatus {
                     status,
                     matched,
@@ -1303,6 +1643,7 @@ mod tests {
                         searched,
                         unreadable,
                         loading,
+                        ..Answer::default()
                     };
                 }
                 _ => {}
@@ -1369,6 +1710,28 @@ mod tests {
         assert_eq!(lists(), 2);
     }
 
+    /// An open cross-cluster palette can outlive the client that listed one context.
+    #[tokio::test]
+    async fn a_replaced_client_cannot_supply_a_previous_sessions_search_hits() {
+        use crate::client::served::{test_server::connected, ServedIndex};
+
+        let (state, asked) = connected(ServedIndex::default(), pods_and_accounts).await;
+        for expected in 1..=3 {
+            let sources = Sources {
+                lists: state.search_manager.lists_for(Some("same-opening")),
+                ..Sources::default()
+            };
+            let (hits, _) = statuses(&state, "marco", vec![gateway_kind("Pod")], sources).await;
+            assert_eq!(hits.len(), 1);
+            assert_eq!(asked.lock().unwrap()["/api/v1/pods"], expected);
+            match expected {
+                1 => state.client_renewed("fake"),
+                2 => state.client_replaced("fake"),
+                _ => {}
+            }
+        }
+    }
+
     /// The ownership index already holds every name of the kinds it reads;
     /// asking the cluster again for them is the request this saves. A kind
     /// it is still listing is asked of the cluster, not waited on.
@@ -1402,6 +1765,9 @@ mod tests {
         .await;
 
         assert_eq!(hits.len(), 2);
+        assert!(hits
+            .iter()
+            .any(|hit| hit.name == "marco" && hit.uid == "serviceaccounts/0"));
         assert_eq!(answer.searched.len(), 2);
         let asked = asked.lock().unwrap();
         assert!(!asked.contains_key("/api/v1/serviceaccounts"));

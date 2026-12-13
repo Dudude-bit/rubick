@@ -8,10 +8,13 @@ import {
   EXTENSION_NAMES,
   useIntegrations,
   type IntegrationStatus,
+  type ConnectionState,
   type VendorFact,
 } from "@/integrations";
 import { cn } from "@/lib/utils";
-import { errorToShow } from "@/lib/error-utils";
+import { Reading } from "@/components/ui/states";
+import { Unknown } from "@/components/ui/unknown";
+import { StaleRows } from "@/components/ui/stale-rows";
 import { sayWords } from "@/i18n/say";
 import { useT } from "@/i18n/useT";
 import type { en } from "@/i18n/catalogue";
@@ -45,23 +48,30 @@ import { ConnectIntegration } from "./ConnectIntegration";
  */
 export function IntegrationsCatalog({ active = true }: { active?: boolean }) {
   const t = useT();
-  const { statuses, isPending, error } = useIntegrations({ facts: active });
+  const { statuses, isPending, error, hasScan, scannedAt, rescan } =
+    useIntegrations({ facts: active });
   // The sidebar sends an extension that owns no screen here rather than
   // nowhere, and a pane of fourteen rows is not an answer to "show me
   // Prometheus" unless it says which row that is.
   const { vendor: asked } = useAppSearch();
 
-  if (error) {
+  if (error && !hasScan) {
     return (
-      <div className="max-w-[64ch] py-8">
-        <h3 className="text-xs font-medium text-fg">
-          {t("empty", "couldNotReadCrds")}
-        </h3>
-        <p className="mt-1.5 text-xs text-fg-mut">
-          {t("empty", "crdDetectionFailed")}
-        </p>
-        <p className="mt-2 text-[11px] text-fg-fnt">{errorToShow(error)}</p>
-      </div>
+      <Unknown
+        className="max-w-[64ch]"
+        question={
+          <>
+            <span className="block font-medium">
+              {t("empty", "couldNotReadCrds")}
+            </span>
+            <span className="block text-fg-mut">
+              {t("empty", "crdDetectionFailed")}
+            </span>
+          </>
+        }
+        error={error}
+        onRetry={rescan}
+      />
     );
   }
 
@@ -87,6 +97,16 @@ export function IntegrationsCatalog({ active = true }: { active?: boolean }) {
 
   return (
     <div className="flex flex-col gap-6">
+      {error && (
+        <StaleRows
+          label={t("empty", "crdScanLabel")}
+          object
+          since={scannedAt}
+          error={error}
+          onRetry={rescan}
+          className=""
+        />
+      )}
       {configured.length > 0 && (
         <SettingsGroup title={t("cluster", "configuredGroup")}>
           {configured.map((status) => (
@@ -154,7 +174,7 @@ function NothingInstalled({ couldNotLook }: { couldNotLook: boolean }) {
         )}
       </p>
       {!couldNotLook && (
-        <p className="mt-2 text-[11px] text-fg-fnt">
+        <p className="mt-2 text-caption text-fg-fnt">
           {t("empty", "lookedForExtensions", {
             list: sentenceList(EXTENSION_NAMES, t("empty", "listAnd")),
           })}
@@ -202,7 +222,8 @@ function ExtensionRow({
   // A configured vendor is never "looking…": nothing is being detected, and
   // its own state says whether the address has been read yet.
   const configured =
-    connection !== null && connection.state !== "notConfigured";
+    connection?.state === "connected" || connection?.state === "unreachable";
+  const unread = connection?.state === "unread";
   const pending = connection ? connection.state === "reading" : isPending;
   // The facts belong under a configured row even when it is not answering —
   // that is where its address and its refusal are printed.
@@ -215,7 +236,7 @@ function ExtensionRow({
         "grid grid-cols-[16px_minmax(0,1fr)_auto] items-start gap-x-3 border-b border-hair py-2.5",
         // Dimmed rather than hidden: the absent ones are the list of what
         // this cluster could gain, and that is worth reading once.
-        !installed && !configured && !pending && "opacity-55",
+        !installed && !configured && !pending && !unread && "opacity-55",
         // A ring rather than a fill, and it stays: the reader came here for
         // this row and may sit on it for a while, so a flash that has already
         // faded by the time the pane settles would have said nothing.
@@ -227,23 +248,32 @@ function ExtensionRow({
         <div className="text-xs text-fg-mid">
           {vendor.name}
           {version && (
-            <span className="ml-2 font-mono text-[11px] text-fg-fnt">
+            <span className="ml-2 font-mono text-caption text-fg-fnt">
               {version}
             </span>
           )}
         </div>
-        <div className="mt-0.5 text-[11px] text-fg-fnt">
+        <div className="mt-0.5 text-caption text-fg-fnt">
           {installed || configured
             ? t("empty", "gives")
             : t("empty", "wouldGive")}{" "}
           <span className="text-fg-mut">{t("vendor", extension.gives)}</span>
         </div>
         {showFacts && <Facts facts={facts} />}
+        {unread && (
+          <Unknown
+            compact
+            question={t("settings", "couldNotReadSavedConnection")}
+            error={connection.error}
+            onRetry={connection.retry}
+            className="mt-1"
+          />
+        )}
       </div>
       <div className="flex items-center gap-2.5">
         <span
           className={cn(
-            "whitespace-nowrap text-[11px]",
+            "whitespace-nowrap text-caption",
             pending
               ? "text-fg-fnt"
               : connection
@@ -269,23 +299,27 @@ function ExtensionRow({
                   ? t("empty", "couldNotTell")
                   : t("empty", "notInstalled")}
         </span>
-        {connection && !pending && (
+        {connection && (
           <>
-            <Button
-              variant="outline"
-              size="sm"
-              className="h-6 px-2 text-[11px]"
-              onClick={() => setEditing(true)}
-            >
-              {configured ? t("action", "edit") : t("action", "connect")}
-            </Button>
-            <ConnectIntegration
-              vendorId={vendor.id}
-              vendorName={vendor.name}
-              gives={t("vendor", extension.gives)}
-              open={editing}
-              onOpenChange={setEditing}
-            />
+            {!unread && !pending && (
+              <Button
+                variant="outline"
+                size="sm"
+                className="h-6 px-2 text-caption"
+                onClick={() => setEditing(true)}
+              >
+                {configured ? t("action", "edit") : t("action", "connect")}
+              </Button>
+            )}
+            {editing && (
+              <ConnectIntegration
+                vendorId={vendor.id}
+                vendorName={vendor.name}
+                gives={t("vendor", extension.gives)}
+                open={editing}
+                onOpenChange={setEditing}
+              />
+            )}
           </>
         )}
       </div>
@@ -294,17 +328,19 @@ function ExtensionRow({
 }
 
 /**
- * The word for each state, and there are four because there are four.
+ * The word for each saved-connection state.
  *
  * "not configured" is not "not installed": the app has no idea whether the
  * thing exists, only that nobody has given it an address.
  */
-const CONNECTION_WORD: Record<string, keyof typeof en.empty> = {
-  reading: "asking",
-  notConfigured: "notConfigured",
-  connected: "connected",
-  unreachable: "noAnswer",
-};
+const CONNECTION_WORD: Record<ConnectionState["state"], keyof typeof en.empty> =
+  {
+    reading: "asking",
+    unread: "couldNotTell",
+    notConfigured: "notConfigured",
+    connected: "connected",
+    unreachable: "noAnswer",
+  };
 
 /**
  * What it is doing for you, as the second half of the sentence "gives"
@@ -318,21 +354,17 @@ function Facts({ facts }: { facts: IntegrationStatus["facts"] }) {
   const t = useT();
   if (facts.state === "none") return null;
   if (facts.state === "loading") {
-    return (
-      <p className="mt-1.5 text-[11px] text-fg-fnt">
-        {t("action", "readingInline")}
-      </p>
-    );
+    return <Reading className="mt-1.5">{t("action", "readingInline")}</Reading>;
   }
   if (facts.state === "failed") {
     return (
-      <p className="mt-1.5 text-[11px] text-warn">
+      <p className="mt-1.5 text-caption text-warn">
         {t("empty", "installedButUnreadable", { reason: facts.reason })}
       </p>
     );
   }
   return (
-    <div className="mt-1.5 flex flex-wrap gap-x-4 gap-y-0.5 text-[11px]">
+    <div className="mt-1.5 flex flex-wrap gap-x-4 gap-y-0.5 text-caption">
       {facts.facts.map((fact) => (
         <Fact key={factKey(fact)} fact={fact} />
       ))}

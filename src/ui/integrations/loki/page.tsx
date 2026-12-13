@@ -15,6 +15,8 @@
  * Loki nobody pointed this at.
  */
 
+import { failedWithNothing } from "../kit";
+import { Reading } from "@/components/ui/states";
 import { useQuery } from "@tanstack/react-query";
 import { Database } from "lucide-react";
 
@@ -22,7 +24,14 @@ import { Section, SectionHeader } from "@/components/ui/section";
 import { useNamespaceScope } from "@/hooks/useNamespaceScope";
 import { useClusterStore } from "@/stores/clusterStore";
 import { useClusterSummary } from "@/hooks/useClusterSummary";
-import { Cell, Chain, Column, Finding, VendorReadFailure } from "../page-kit";
+import {
+  Cell,
+  Chain,
+  Column,
+  Finding,
+  VendorReadFailure,
+  StaleRead,
+} from "../page-kit";
 import { ShareScreenAction } from "@/components/share/ShareAction";
 import { useShareSection } from "@/components/share/screen-share";
 import { iconSvg } from "@/lib/icon-svg";
@@ -45,7 +54,7 @@ export default function LokiPage() {
   const context = useClusterStore((state) => state.currentContext);
   const t = useT();
   const scope = useNamespaceScope();
-  const { namespaces } = useClusterSummary();
+  const { namespaces, namespaceList, isLoading } = useClusterSummary();
 
   const asked = [
     ...new Set([...scope.scope, ...namespaces.map((entry) => entry.name)]),
@@ -97,7 +106,7 @@ export default function LokiPage() {
     };
   });
 
-  if (found.error) {
+  if (failedWithNothing(found)) {
     return (
       <VendorReadFailure
         title={t("empty", "lokiCouldNotAsk")}
@@ -127,13 +136,18 @@ export default function LokiPage() {
           />
         }
       />
+      <StaleRead read={found} label="Loki" />
 
-      {asked.length === 0 ? (
-        <p className="max-w-[68ch] text-[11.5px] text-fg-mut">
+      {asked.length === 0 && (isLoading || namespaceList === "pending") ? (
+        <Reading>{t("empty", "lokiReadingNamespaces")}</Reading>
+      ) : asked.length === 0 && namespaceList !== "listed" ? (
+        <Finding tone="warn" title={t("empty", "lokiCouldNotListNamespaces")} />
+      ) : asked.length === 0 ? (
+        <p className="max-w-[64ch] text-xs text-fg-mut">
           {t("empty", "lokiNoNamespaces")}
         </p>
       ) : found.isPending ? (
-        <p className="text-xs text-fg-fnt">{t("empty", "lokiAsking")}</p>
+        <Reading>{t("empty", "lokiAsking")}</Reading>
       ) : !found.data ? null : (
         <Section>
           <SectionHeader
@@ -169,7 +183,7 @@ export default function LokiPage() {
           </div>
 
           {skipped > 0 && (
-            <p className="mt-3 text-[11px] text-fg-fnt">
+            <p className="mt-3 text-caption text-fg-fnt">
               {t("count", "namespacesNotAsked", { n: skipped })}
             </p>
           )}

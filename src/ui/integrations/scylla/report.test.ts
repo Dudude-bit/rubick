@@ -129,3 +129,26 @@ describe("what an object of another vendor's kind gets", () => {
     expect(sections).toBeNull();
   });
 });
+
+/** The report must not colour a rack green when no size was declared. */
+it("reports an unread rack size as unknown even with a ready count", () => {
+  const sections = reportOf(
+    {
+      group: "scylla.scylladb.com",
+      kind: "ScyllaCluster",
+      namespace: "data",
+      name: "events",
+      spec: { datacenter: { racks: [{ name: "a" }] } },
+      status: { racks: { a: { readyMembers: 0 } } },
+    },
+    t
+  );
+  const racks = sections?.find(
+    (section) => section.id === "scylla-cluster-racks"
+  );
+  if (racks?.body.type !== "table") throw new Error("expected a table");
+  expect(racks.body.rows[0]?.cells[1]).toMatchObject({
+    text: "0/?",
+    role: "neutral",
+  });
+});

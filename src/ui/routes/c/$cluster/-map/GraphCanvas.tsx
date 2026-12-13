@@ -548,7 +548,7 @@ function Canvas({
           {placement.failed !== null && (
             <p
               role="alert"
-              className="absolute right-3 bottom-3 left-3 rounded-md bg-raise/90 px-2 py-1 text-[11.5px] text-err"
+              className="absolute right-3 bottom-3 left-3 rounded-md bg-raise/90 px-2 py-1 text-xs text-err"
             >
               {t("topology", "layoutFailed", { said: placement.failed })}
             </p>
@@ -595,7 +595,7 @@ function LitWords({
   return (
     <ul
       aria-label={t("topology", "litEdges", { name: node.label })}
-      className="pointer-events-none absolute z-10 flex flex-col gap-0.5 rounded-md border border-hair bg-raise px-2 py-1 text-[10.5px] text-fg-mut shadow-sm"
+      className="pointer-events-none absolute z-10 flex flex-col gap-0.5 rounded-md border border-hair bg-raise px-2 py-1 text-caption text-fg-mut shadow-sm"
       style={{
         left: Math.max(4, left),
         top: Math.max(4, at.y * zoom + y),

@@ -18,20 +18,19 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { Alert, AlertDescription } from "@/components/ui/alert";
-import { AlertTriangle, Server, Clock, Loader2 } from "lucide-react";
+import { AlertTriangle, Server } from "lucide-react";
 import type {
   DebugConfig,
   DebugOperation,
   DebugResult,
   MadePod,
 } from "@/generated/types";
-import { commands } from "@/lib/commands";
-import { formatTimeUnit } from "@/lib/utils";
+import { errorToShow } from "@/lib/error-utils";
 import { useToast } from "@/components/ui/use-toast";
 import { DEBUG_IMAGES } from "./constants";
+import { DebugNotReady, DebugPolling } from "./DebugWaiting";
 import { useDebugOperation } from "@/hooks";
-import { debugFailureWords } from "@/hooks/useDebugOperation";
-import { Progress } from "@/components/ui/progress";
+import { debugFailureWords, debugLocation } from "@/hooks/useDebugOperation";
 import { useT } from "@/i18n/useT";
 import { toastError, toastWriteError } from "@/lib/toast-error";
 import { ReasonTip } from "@/components/object/detail-blocks";
@@ -44,6 +43,7 @@ export interface DebugNodeDialogProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   nodeName: string;
+  expectedUid: string | undefined;
   onDebugStart: (result: DebugResult) => void;
 }
 
@@ -51,6 +51,7 @@ export function DebugNodeDialog({
   open,
   onOpenChange,
   nodeName,
+  expectedUid,
   onDebugStart,
 }: DebugNodeDialogProps) {
   const t = useT();
@@ -66,14 +67,17 @@ export function DebugNodeDialog({
     const timer = setTimeout(() => setSettled(namespace), 400);
     return () => clearTimeout(timer);
   }, [namespace]);
-  const startDenied = useNodeDebugDenied(
+  const denied = useNodeDebugDenied(
     settled === namespace && isNamespaceName(namespace) ? namespace : null
   );
 
+  const startDenied =
+    denied ?? (expectedUid?.trim() ? undefined : t("action", "writeNeedsUid"));
   const image = selectedImage === "custom" ? customImage : selectedImage;
   const isImageValid = image.trim().length > 0;
 
   const [showTimeoutDialog, setShowTimeoutDialog] = useState(false);
+  const [deleting, setDeleting] = useState(false);
   const [timeoutOperation, setTimeoutOperation] =
     useState<DebugOperation | null>(null);
 
@@ -93,8 +97,19 @@ export function DebugNodeDialog({
   );
 
   const handleError = useCallback(
-    (error: string, pod?: MadePod | null) => {
-      toastError(t("action", "debugFailed"), debugFailureWords(error, pod, t));
+    (error: unknown, pod?: MadePod | null, op?: DebugOperation) => {
+      if (!op) {
+        toastWriteError(
+          t("action", "debugFailed"),
+          error,
+          t("action", "startDebug")
+        );
+        return;
+      }
+      toastError(
+        t("action", "debugFailed"),
+        debugFailureWords(errorToShow(error), pod, t, op)
+      );
     },
     [t]
   );
@@ -111,6 +126,7 @@ export function DebugNodeDialog({
     elapsedSeconds,
     startNodeDebug,
     cancel,
+    leave,
     continueWaiting,
   } = useDebugOperation({
     onReady: handleReady,
@@ -144,7 +160,7 @@ export function DebugNodeDialog({
       timeoutSeconds: 120,
     };
 
-    await startNodeDebug(nodeName, namespace, config);
+    await startNodeDebug(nodeName, namespace, config, expectedUid);
   };
 
   const handleCancel = async () => {
@@ -169,20 +185,14 @@ export function DebugNodeDialog({
 
   const handleDeletePod = async () => {
     if (timeoutOperation) {
-      try {
-        await commands.deleteDebugPod(
-          timeoutOperation.podName,
-          timeoutOperation.namespace
-        );
+      setDeleting(true);
+      if (await cancel(timeoutOperation)) {
         toast({
-          title: t("action", "debugPodDeleted"),
-          description: t("action", "podDeletedDetail", {
-            pod: timeoutOperation.podName,
-          }),
+          title: t("action", "debugPodDeletionRequested"),
+          description: timeoutOperation.podName,
         });
-      } catch (err) {
-        toastWriteError(t("action", "failedToDeletePod"), err);
       }
+      setDeleting(false);
     }
     setShowTimeoutDialog(false);
     setTimeoutOperation(null);
@@ -190,108 +200,63 @@ export function DebugNodeDialog({
   };
 
   const handleLeave = () => {
+    if (timeoutOperation) void leave(timeoutOperation);
     setShowTimeoutDialog(false);
     setTimeoutOperation(null);
     onOpenChange(false);
   };
 
   if (showTimeoutDialog && timeoutOperation) {
+    const unread = state === "unread";
     return (
-      <Dialog open={open} onOpenChange={() => {}}>
-        <DialogContent className="max-w-md">
-          <DialogHeader>
-            <DialogTitle className="flex items-center gap-2">
-              <AlertTriangle className="h-4 w-4 text-warn" />
-              {t("action", "debugPodNotReady")}
-            </DialogTitle>
-            <DialogDescription>
+      <DebugNotReady
+        open={open}
+        title={t("action", unread ? "debugStatusUnread" : "debugPodNotReady")}
+        retry={unread}
+        description={
+          unread ? (
+            debugLocation(timeoutOperation, t)
+          ) : (
+            <>
               {t("action", "theDebugPod")}{" "}
               <span className="font-medium">{timeoutOperation.podName}</span>{" "}
               {t("action", "onNode")}{" "}
               <span className="font-medium">{nodeName}</span>{" "}
               {t("action", "didNotBecomeReady")}
-            </DialogDescription>
-          </DialogHeader>
-
-          <div className="py-4">
-            {statusReason && (
-              <div className="rounded-md border border-hair p-3">
-                <div className="flex items-center gap-2 text-sm">
-                  <Clock className="h-3.5 w-3.5 text-fg-fnt" />
-                  <span className="text-fg-mut">
-                    {t("action", "lastStatus")}:
-                  </span>
-                  <span className="font-medium">{statusReason}</span>
-                </div>
-              </div>
-            )}
-          </div>
-
-          <DialogFooter className="flex-col sm:flex-row gap-2">
-            <Button variant="outline" onClick={handleLeave}>
-              {t("action", "leave")}
-            </Button>
-            <Button variant="destructive" onClick={handleDeletePod}>
-              {t("action", "deletePod")}
-            </Button>
-            <Button onClick={handleKeepWaiting}>
-              {t("action", "keepWaiting")}
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+            </>
+          )
+        }
+        statusReason={statusReason}
+        deleting={deleting}
+        onLeave={handleLeave}
+        onDelete={handleDeletePod}
+        onKeepWaiting={handleKeepWaiting}
+      />
     );
   }
 
-  // Render polling UI
   if (isPolling) {
     return (
-      <Dialog open={open} onOpenChange={handleDialogOpenChange}>
-        <DialogContent className="max-w-md">
-          <DialogHeader>
-            <DialogTitle className="flex items-center gap-2">
-              <Loader2 className="h-5 w-5 animate-spin" />
-              {state === "creating"
-                ? t("action", "creatingDebugPod")
-                : t("action", "waitingForPod")}
-            </DialogTitle>
-            <DialogDescription>
-              {t("action", "debugPodPrefix")} {t("action", "onNode")}{" "}
-              <span className="font-medium">{nodeName}</span>
-            </DialogDescription>
-          </DialogHeader>
-
-          <div className="space-y-4 py-4">
-            {/* Status */}
-            <div className="rounded-md border border-hair p-3">
-              <div className="flex items-center justify-between text-sm">
-                <span className="text-fg-mut">{t("columns", "status")}</span>
-                <span className="font-medium">
-                  {statusReason || t("action", "initializing")}
-                </span>
-              </div>
-            </div>
-
-            {/* Progress */}
-            <div className="space-y-2">
-              <div className="flex items-center justify-between text-sm">
-                <span className="text-fg-mut">{t("action", "elapsed")}</span>
-                <span className="font-medium">
-                  {formatTimeUnit(elapsedSeconds, "second")} /{" "}
-                  {formatTimeUnit(timeoutSeconds, "second")}
-                </span>
-              </div>
-              <Progress value={progressPercent} className="h-2" />
-            </div>
-          </div>
-
-          <DialogFooter>
-            <Button variant="outline" onClick={handleCancel}>
-              {t("action", "cancel")}
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+      <DebugPolling
+        open={open}
+        onOpenChange={handleDialogOpenChange}
+        title={
+          state === "creating"
+            ? t("action", "creatingDebugPod")
+            : t("action", "waitingForPod")
+        }
+        description={
+          <>
+            {t("action", "debugPodPrefix")} {t("action", "onNode")}{" "}
+            <span className="font-medium">{nodeName}</span>
+          </>
+        }
+        statusReason={statusReason}
+        elapsedSeconds={elapsedSeconds}
+        timeoutSeconds={timeoutSeconds}
+        progressPercent={progressPercent}
+        onCancel={handleCancel}
+      />
     );
   }
 
@@ -313,7 +278,7 @@ export function DebugNodeDialog({
         <div className="space-y-4 py-4">
           {/* Node Info */}
           <div className="rounded-md border border-hair p-3">
-            <div className="flex items-center justify-between text-sm">
+            <div className="flex items-center justify-between text-xs">
               <span className="text-fg-mut">{t("action", "targetNode")}</span>
               <span className="font-medium">{nodeName}</span>
             </div>

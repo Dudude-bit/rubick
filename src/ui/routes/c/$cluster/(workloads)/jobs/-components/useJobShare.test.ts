@@ -80,6 +80,19 @@ describe("what the Job page adds to Share", () => {
     expect(status.role).toBe("ok");
   });
 
+  /** A Job still being read had a confident zero pods in the exported table. */
+  it("marks its pod list as pending in Share instead of counting it empty", () => {
+    const { result } = renderHook(() => useJobShare(job, undefined, null));
+    const contribution = result.current({
+      silent: new Map(),
+      capturedAt: "2026-09-25T12:00:00Z",
+    });
+    expect(contribution.sections?.find((s) => s.id === "pods")).toMatchObject({
+      unread: "Still being read when the report was made.",
+      count: null,
+    });
+  });
+
   /** The wiring itself: dropping the pods table from the hook's return must fail this. */
   it("puts the completions stat and a pods table in what the hook hands to Share", () => {
     const pods = [

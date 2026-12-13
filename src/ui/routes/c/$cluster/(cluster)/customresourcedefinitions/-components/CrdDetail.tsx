@@ -4,7 +4,14 @@ import { useNavigate, useParams } from "@tanstack/react-router";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { useLiveQuery } from "@/hooks/useLiveQuery";
 import { useRereadWith } from "@/hooks/useRereadWith";
-import { BadgeCheck, GitBranch, Info, ListTree, Tag } from "lucide-react";
+import {
+  BadgeCheck,
+  GitBranch,
+  Info,
+  ListTree,
+  RefreshCw,
+  Tag,
+} from "lucide-react";
 
 import type { ShareContribution } from "@/components/share/contribution";
 import {
@@ -34,7 +41,8 @@ import {
   viewGlyph,
   type DetailTab,
 } from "@/components/object/detail-tab";
-import { ConditionRows } from "@/components/object/detail-blocks";
+import { ConditionRows, DetailAction } from "@/components/object/detail-blocks";
+import { SegmentedControl } from "@/components/ui/states";
 import { KindIcon } from "@/components/object/KindIcon";
 import { KeyValueSection, type KeyValue } from "../../../-object/detail-kv";
 import { recordToKeyValues } from "@/components/object/key-values";
@@ -48,14 +56,13 @@ import { normalizeTauriError } from "@/lib/error-utils";
 import { ResourceType } from "@/lib/resource-registry";
 import { listLink } from "@/lib/links";
 import { useAppSearch, useSetSearch } from "@/hooks/useSearchParam";
-import { cn } from "@/lib/utils";
 import { useT } from "@/i18n/useT";
 import { scopeKey } from "./crd-scope";
 import { toastWriteError } from "@/lib/toast-error";
 import { None } from "@/components/ui/none";
 import { eventsTab } from "../../../-object/events-tab";
 import { useObjectEvents } from "@/hooks/useObjectEvents";
-import { useReadUidAt } from "@/hooks/useReadUid";
+import { requiredUid, useReadUidAt } from "@/hooks/useReadUid";
 
 export function CrdDetail() {
   const t = useT();
@@ -93,7 +100,10 @@ export function CrdDetail() {
   const {
     data: crd,
     isLoading,
+    isFetching,
     error,
+    freshness,
+    refetch,
   } = useLiveQuery({
     queryKey: queryKeys.crd(name),
     queryFn: async () => {
@@ -110,7 +120,11 @@ export function CrdDetail() {
   });
   useRereadWith(queryKeys.crd(name), ["crd-yaml", name]);
 
-  const { data: yaml } = useQuery({
+  const {
+    data: yaml,
+    error: yamlError,
+    refetch: refetchYaml,
+  } = useQuery({
     queryKey: ["crd-yaml", name],
     queryFn: async () => {
       if (!name) throw new Error("CRD name is required");
@@ -124,27 +138,28 @@ export function CrdDetail() {
   });
 
   const deleteMutation = useMutation({
-    mutationFn: async () => {
+    mutationFn: async (uid: string | undefined) => {
       if (!name) return;
       try {
-        await commands.deleteCrd(name);
+        await commands.deleteCrd(name, requiredUid(uid, t));
       } catch (err) {
         throw new Error(normalizeTauriError(err), { cause: err });
       }
     },
     onSuccess: () => {
       toast({
-        title: t("action", "kindDeleted", { kind: "CRD" }),
-        description: t("action", "kindDeletedDetail", {
-          kind: "CRD",
-          name: name ?? "",
-        }),
+        title: t("action", "kindDeletionRequested", { kind: "CRD" }),
+        description: name ?? "",
       });
       queryClient.invalidateQueries({ queryKey: queryKeys.crds() });
       goBack();
     },
     onError: (err: Error) => {
-      toastWriteError(t("action", "deleteKindFailed", { kind: "CRD" }), err);
+      toastWriteError(
+        t("action", "deleteKindFailed", { kind: "CRD" }),
+        err,
+        [t("action", "delete"), "CRD", name].join(" · ")
+      );
     },
   });
 
@@ -305,24 +320,16 @@ export function CrdDetail() {
             actions={
               crd &&
               crd.versions.length > 1 && (
-                <div className="flex items-center gap-0.5">
-                  {crd.versions.map((v) => (
-                    <button
-                      key={v.name}
-                      type="button"
-                      onClick={() => setSelectedVersion(v.name)}
-                      aria-pressed={activeVersionName === v.name}
-                      className={cn(
-                        "h-6 rounded px-1.5 font-mono text-[11px] transition-colors hover:bg-hover",
-                        activeVersionName === v.name
-                          ? "bg-sel text-fg"
-                          : "text-fg-mut hover:text-fg"
-                      )}
-                    >
-                      {v.name}
-                    </button>
-                  ))}
-                </div>
+                <SegmentedControl
+                  label={t("nav", "versions")}
+                  value={activeVersionName}
+                  onChange={setSelectedVersion}
+                  mono
+                  segments={crd.versions.map((v) => ({
+                    value: v.name,
+                    label: v.name,
+                  }))}
+                />
               )
             }
           />
@@ -416,6 +423,8 @@ export function CrdDetail() {
     yamlTab({
       title: t("action", "kindYaml", { kind: "CustomResourceDefinition" }),
       yaml,
+      error: yamlError,
+      onRetry: () => refetchYaml(),
       onCopy: () => yaml && copyToClipboard(yaml),
       resourceKind: ResourceType.CustomResourceDefinition,
       resourceName: name,
@@ -429,7 +438,8 @@ export function CrdDetail() {
         share={share}
         delivery={deliveryQuery}
         isLoading={isLoading}
-        error={error}
+        error={crd ? null : error}
+        freshness={freshness}
         resourceKind={ResourceType.CustomResourceDefinition}
         title={crd?.name || name || ""}
         createdAt={crd?.createdAt}
@@ -448,11 +458,11 @@ export function CrdDetail() {
         badges={
           crd && (
             <>
-              <span className="flex min-w-0 items-center gap-1 text-[11px] text-fg-mut">
+              <span className="flex min-w-0 items-center gap-1 text-caption text-fg-mut">
                 <KindIcon kind={crd.kind} crd={crd.name} className="h-3 w-3" />
                 <span className="truncate">{crd.kind}</span>
               </span>
-              <span className="text-[11px] text-fg-fnt">
+              <span className="text-caption text-fg-fnt">
                 {t("apiResources", scopeKey(crd.scope))}
               </span>
             </>
@@ -460,12 +470,21 @@ export function CrdDetail() {
         }
         onBack={goBack}
         actions={
-          <DeleteAction
-            kind={ResourceType.CustomResourceDefinition}
-            name={name ?? ""}
-            intercept={intercept("Delete")}
-            mutation={name ? deleteMutation : null}
-          />
+          <>
+            <DetailAction
+              label={t("action", "refresh")}
+              icon={RefreshCw}
+              onClick={() => void refetch()}
+              busy={isFetching}
+            />
+            <DeleteAction
+              kind={ResourceType.CustomResourceDefinition}
+              name={name ?? ""}
+              detail={crd}
+              intercept={intercept("Delete")}
+              mutation={name ? deleteMutation : null}
+            />
+          </>
         }
         tabs={tabs}
         activeTab={activeTab}

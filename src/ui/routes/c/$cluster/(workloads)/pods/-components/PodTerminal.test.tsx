@@ -1,4 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from "vite-plus/test";
+import { listen } from "@tauri-apps/api/event";
 import { act, render, screen, waitFor } from "@testing-library/react";
 
 // ----- Mocks -----
@@ -23,6 +24,7 @@ vi.mock("@/lib/commands", () => ({
   commands: {
     openPodShell: vi.fn(async () => "term-1"),
     closeTerminal: vi.fn(async () => undefined),
+    forgetDiscovery: vi.fn(async () => undefined),
     getPod: vi.fn(async () => ({
       containers: [{ name: "app", state: { type: "running" } }],
       status: { phase: "Running" },
@@ -36,6 +38,7 @@ const pane = vi.hoisted(() => ({
   measure: null as null | (() => void),
   holdSize: false,
   close: undefined as undefined | (() => void),
+  ended: undefined as undefined | ((id: string) => void),
 }));
 vi.mock("@/components/terminal/Terminal", async () => {
   const { useEffect } = await import("react");
@@ -45,15 +48,20 @@ vi.mock("@/components/terminal/Terminal", async () => {
       onSize,
       replay,
       onClose,
+      onSessionEnd,
       closeLabel,
+      connecting,
     }: {
       sessionId: string | null;
       onSize?: (cols: number, rows: number) => void;
       replay?: () => string;
       onClose?: () => void;
+      onSessionEnd?: (id: string) => void;
       closeLabel?: string;
+      connecting?: boolean;
     }) => {
       pane.close = onClose;
+      pane.ended = onSessionEnd;
       useEffect(() => {
         pane.measure = () => onSize?.(132, 41);
         if (!pane.holdSize) pane.measure();
@@ -64,12 +72,16 @@ vi.mock("@/components/terminal/Terminal", async () => {
           data-session-id={sessionId ?? ""}
           data-replay={sessionId ? (replay?.() ?? "") : ""}
           data-close-label={closeLabel ?? ""}
+          data-connecting={String(connecting ?? false)}
         />
       );
     },
   };
 });
 
+vi.mock("@/lib/toast-error", () => ({ toastWriteError: vi.fn() }));
+
+import { toastWriteError } from "@/lib/toast-error";
 import { commands } from "@/lib/commands";
 import { heard, useKeptShellStore } from "@/stores/keptShellStore";
 import { useScopeTabStore } from "@/stores/scopeTabStore";
@@ -88,7 +100,7 @@ const props = {
   claim: () => true,
 };
 
-function fireFailure(kind: "gone" | "broken", message: string) {
+function fireFailure(kind: "gone" | "broken" | "refused", message: string) {
   listeners["stream-failed"]!({
     payload: { stream_id: "term-1", kind, message },
   });
@@ -162,6 +174,42 @@ describe("PodTerminal when the session dies after openPodShell returned", () => 
       screen.queryByRole("button", { name: /Reconnect/ }),
       "a container that is gone cannot be reconnected to"
     ).not.toBeInTheDocument();
+  });
+
+  /** A refused exec was headlined "No shell" with Reconnect and the error twice. Fails if a refusal reads as a broken connection. */
+  it("leads with the refusal, once, and asks again only when told to", async () => {
+    await renderConnected();
+
+    act(() =>
+      fireFailure(
+        "refused",
+        "failed to upgrade to a WebSocket connection: failed to switch protocol: 403 Forbidden"
+      )
+    );
+
+    expect(
+      await screen.findByText(
+        "This user may not open a shell in log-demo-7f9/app: pods/exec is forbidden."
+      )
+    ).toBeInTheDocument();
+    expect(screen.queryByText(/^No shell/)).not.toBeInTheDocument();
+    expect(screen.getAllByText(/refused/i)).toHaveLength(1);
+    expect(screen.getAllByText(/403 Forbidden/)).toHaveLength(1);
+    expect(screen.queryByText(/No shell on/)).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: /Reconnect/ })
+    ).not.toBeInTheDocument();
+    expect(screen.queryByTestId("terminal-stub")).not.toBeInTheDocument();
+    expect(commands.openPodShell).toHaveBeenCalledTimes(1);
+
+    act(() =>
+      screen.getByRole("button", { name: /Try the read again/ }).click()
+    );
+    await waitFor(() => expect(commands.openPodShell).toHaveBeenCalledTimes(2));
+    expect(await screen.findByTestId("terminal-stub")).toHaveAttribute(
+      "data-session-id",
+      "term-1"
+    );
   });
 
   it("ignores a failure belonging to another session", async () => {
@@ -257,7 +305,9 @@ describe("a shell the reader exited", () => {
     render(<PodTerminal {...props} />);
 
     const pane = screen.getByTestId("terminal-stub");
-    expect(pane).toHaveAttribute("data-session-id", "term-kept");
+    await waitFor(() =>
+      expect(pane).toHaveAttribute("data-session-id", "term-kept")
+    );
     expect(pane).toHaveAttribute(
       "data-replay",
       "/srv/app # ls\r\nindex.html\r\n/srv/app # "
@@ -371,7 +421,9 @@ describe("a pane with no ask left to spend", () => {
     });
 
     expect(commands.closeTerminal).toHaveBeenCalledWith("term-1");
-    expect(useKeptShellStore.getState().shells).toEqual([]);
+    await waitFor(() =>
+      expect(useKeptShellStore.getState().shells).toEqual([])
+    );
   });
 });
 
@@ -423,5 +475,205 @@ describe("a shell opened at the pane's size", () => {
     await act(async () => answer("term-late"));
 
     expect(commands.closeTerminal).toHaveBeenCalledWith("term-late");
+  });
+});
+
+describe("PodTerminal while the shell opens and after it ends", () => {
+  beforeEach(() => {
+    for (const k of Object.keys(listeners)) delete listeners[k];
+    vi.clearAllMocks();
+  });
+
+  /** The old id must not hide either type of failure from a replacement. */
+  it.each(["PERMISSION_DENIED", "NO_ANSWER"])(
+    "keeps one new shell attempt and shows %s with the transcript",
+    async (code) => {
+      await renderConnected();
+      closed("term-1");
+      let fail!: (error: unknown) => void;
+      vi.mocked(commands.openPodShell).mockImplementationOnce(
+        () =>
+          new Promise((_, reject) => {
+            fail = reject;
+          })
+      );
+      const start = screen.getByRole("button", { name: "Start a new shell" });
+      act(() => {
+        start.click();
+        start.click();
+      });
+      expect(commands.openPodShell).toHaveBeenCalledTimes(2);
+      expect(screen.getByTestId("terminal-stub")).toHaveAttribute(
+        "data-session-id",
+        ""
+      );
+      expect(screen.getByTestId("terminal-stub")).toHaveAttribute(
+        "data-connecting",
+        "true"
+      );
+      expect(
+        screen.queryByRole("button", { name: "Start a new shell" })
+      ).toBeNull();
+      await act(async () =>
+        fail({ code, message: "replacement refused by cluster" })
+      );
+      expect(
+        await screen.findByText(/replacement refused by cluster/)
+      ).toBeVisible();
+      expect(screen.getByTestId("terminal-stub")).toBeVisible();
+      expect(
+        screen.getByRole("button", {
+          name:
+            code === "PERMISSION_DENIED" ? "Try the read again" : "Reconnect",
+        })
+      ).toBeVisible();
+    }
+  );
+
+  /** An old pod read must never disconnect a newer shell, even after a successful GET. */
+  it.each(["gone", "terminated"])(
+    "ignores an earlier session's delayed %s result",
+    async (outcome) => {
+      let settle!: () => void;
+      vi.mocked(commands.getPod).mockImplementationOnce(
+        () =>
+          new Promise((resolve, reject) => {
+            settle = () =>
+              outcome === "gone"
+                ? reject({ code: "NOT_FOUND", message: "gone" })
+                : resolve({
+                    containers: [],
+                    status: { phase: "Failed", display: "Error" },
+                  } as unknown as Awaited<ReturnType<typeof commands.getPod>>);
+          })
+      );
+      await renderConnected();
+      await waitFor(() => expect(commands.getPod).toHaveBeenCalled());
+      closed("term-1");
+      vi.mocked(commands.openPodShell).mockResolvedValueOnce("term-2");
+      act(() =>
+        screen.getByRole("button", { name: "Start a new shell" }).click()
+      );
+      await waitFor(() =>
+        expect(screen.getByTestId("terminal-stub")).toHaveAttribute(
+          "data-session-id",
+          "term-2"
+        )
+      );
+      await act(async () => settle());
+      expect(commands.closeTerminal).not.toHaveBeenCalledWith("term-2");
+      expect(screen.getByTestId("terminal-stub")).toHaveAttribute(
+        "data-session-id",
+        "term-2"
+      );
+      expect(screen.queryByRole("alert")).toBeNull();
+    }
+  );
+
+  /** A missed close is confirmed by the terminal child for its own session. */
+  it("offers a fresh shell after the child confirms a missed close", async () => {
+    await renderConnected();
+    act(() => pane.ended?.("old"));
+    expect(screen.queryByText("Start a new shell")).toBeNull();
+    act(() => pane.ended?.("term-1"));
+    expect(screen.getByText("Start a new shell")).toBeVisible();
+    expect(screen.getByTestId("terminal-stub")).toHaveAttribute(
+      "data-session-id",
+      "term-1"
+    );
+  });
+
+  /** A fast exec error must not be emitted before the failure listener is installed. */
+  it("waits for the stream failure listener before opening the shell", async () => {
+    let ready!: () => void;
+    const installed = new Promise<void>((resolve) => {
+      ready = resolve;
+    });
+    const original = vi.mocked(listen).getMockImplementation()!;
+    vi.mocked(listen).mockImplementation(async (channel, handler) => {
+      if (channel === "stream-failed") await installed;
+      return original(channel, handler);
+    });
+    try {
+      render(<PodTerminal {...props} />);
+      await act(async () => {});
+      expect(commands.openPodShell).not.toHaveBeenCalled();
+      await act(async () => ready());
+      await waitFor(() =>
+        expect(commands.openPodShell).toHaveBeenCalledTimes(1)
+      );
+    } finally {
+      ready();
+      vi.mocked(listen).mockImplementation(original);
+    }
+  });
+
+  /** A manual close rejected before IPC leaves the live session on the same tab. */
+  it("keeps the live pane and reports a failed explicit close", async () => {
+    const onClose = vi.fn();
+    render(<PodTerminal {...props} onClose={onClose} />);
+    await waitFor(() =>
+      expect(screen.getByTestId("terminal-stub")).toHaveAttribute(
+        "data-session-id",
+        "term-1"
+      )
+    );
+    const failure = new Error("bridge unavailable");
+    vi.mocked(commands.closeTerminal).mockRejectedValueOnce(failure);
+    await act(async () => {
+      closePane();
+    });
+    expect(onClose).not.toHaveBeenCalled();
+    expect(toastWriteError).toHaveBeenCalledWith(
+      "Could not end the shell",
+      failure
+    );
+    expect(useKeptShellStore.getState().shells[0]?.id).toBe("term-1");
+    expect(screen.getByTestId("terminal-stub")).toHaveAttribute(
+      "data-session-id",
+      "term-1"
+    );
+  });
+
+  /**
+   * With no session id the badge said "Idle" over a blank body for the whole
+   * handshake. Fails if the pane stops telling the terminal it is connecting.
+   */
+  it("tells the terminal it is connecting until the shell answers", async () => {
+    let answer!: (id: string) => void;
+    vi.mocked(commands.openPodShell).mockImplementationOnce(
+      () => new Promise<string>((resolve) => (answer = resolve))
+    );
+    render(<PodTerminal {...props} />);
+    await waitFor(() => expect(commands.openPodShell).toHaveBeenCalledOnce());
+    expect(screen.getByTestId("terminal-stub")).toHaveAttribute(
+      "data-connecting",
+      "true"
+    );
+    await act(async () => answer("term-1"));
+    await waitFor(() =>
+      expect(screen.getByTestId("terminal-stub")).toHaveAttribute(
+        "data-connecting",
+        "false"
+      )
+    );
+  });
+
+  /**
+   * Typing `exit` left a neutral "Ended" badge and nowhere to go but the
+   * small cross. Fails if the pane stops offering a new shell in place.
+   */
+  it("offers a new shell when the shell exits on its own", async () => {
+    await renderConnected();
+    await waitFor(() => expect(listeners["terminal-closed"]).toBeDefined());
+    act(() =>
+      listeners["terminal-closed"]!({ payload: { session_id: "term-1" } })
+    );
+    expect(
+      await screen.findByText(/The shell on log-demo-7f9\/app ended/)
+    ).toBeInTheDocument();
+    vi.mocked(commands.openPodShell).mockClear();
+    screen.getByRole("button", { name: /Start a new shell/ }).click();
+    await waitFor(() => expect(commands.openPodShell).toHaveBeenCalledTimes(1));
   });
 });

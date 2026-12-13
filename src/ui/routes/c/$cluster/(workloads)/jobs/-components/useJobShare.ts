@@ -59,7 +59,7 @@ export function jobStatsOf(
  */
 export function useJobShare(
   job: JobDetailInfo | undefined,
-  pods: readonly PodInfo[],
+  pods: readonly PodInfo[] | undefined,
   podsError: unknown,
   /** The Audit tab's answer, which the file carries as the tab shows it. */
   audit?: AuditRead
@@ -70,7 +70,7 @@ export function useJobShare(
       if (!job) return {};
       const pods_ = podsSection(
         {
-          pods,
+          pods: pods ?? [],
           error: podsError,
           silent: frame.silent,
           capturedAt: frame.capturedAt,
@@ -82,7 +82,9 @@ export function useJobShare(
         stats: jobStatsOf(job, frame.capturedAt, t),
         sections: [
           templateContainersSection(job, t),
-          pods_,
+          pods === undefined
+            ? { ...pods_, count: null, unread: t("share", "stillReading") }
+            : pods_,
           ...auditSections(audit, t),
         ],
       };

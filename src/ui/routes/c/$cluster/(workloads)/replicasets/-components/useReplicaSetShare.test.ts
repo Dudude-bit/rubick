@@ -96,3 +96,17 @@ describe("what the ReplicaSet page adds to Share", () => {
     expect(podsSection?.count).toBe(1);
   });
 });
+
+/** A stale owner link in a saved report would open a new Deployment as this ReplicaSet's owner. */
+it("names a gone Deployment without linking its replacement in the report", () => {
+  const stats = replicaSetStatsOf(
+    replicaSet,
+    owner,
+    null,
+    t,
+    "Deployment payments (gone)"
+  );
+  const owning = stats.find((stat) => stat.label === "columns.ownedBy");
+  expect(owning?.value).toBe("Deployment payments (gone)");
+  expect(owning?.ref).toBeUndefined();
+});

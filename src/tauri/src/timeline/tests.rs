@@ -444,6 +444,7 @@ fn event(uid: &str, type_: &str, count: i32, last: i64) -> EventInfo {
         message: Some("Back-off restarting failed container".into()),
         source: Some("kubelet".into()),
         involved_object: crate::resources::InvolvedObjectInfo {
+            field_path: None,
             api_version: Some("v1".into()),
             kind: "Pod".into(),
             name: "api-7c9".into(),
@@ -2280,6 +2281,234 @@ mod following {
         (timelines, cluster, recorder)
     }
 
+    /// The old namespace stops before the clean cluster list. A second
+    /// refusal must not mark shop watched again until a real list answers.
+    #[tokio::test]
+    async fn cutover_closes_the_namespace_span_until_the_next_list_answers() {
+        paused_namespace(true, false).await;
+        paused_namespace(false, false).await;
+    }
+
+    /// An immediately refused cluster list also ends the former client's
+    /// namespace coverage, even without a successful cluster list first.
+    #[tokio::test]
+    async fn cutover_closes_the_previous_clients_namespace_on_an_immediate_refusal() {
+        paused_namespace(true, true).await;
+    }
+
+    async fn paused_namespace(refusal: bool, renew: bool) {
+        use crate::client::served::test_server::{answering, failure};
+        use crate::feeds::Feeds;
+        use crate::ownership::slots::{AfterEvent, SlotHost};
+        use tokio::sync::Semaphore;
+        use tokio_util::sync::CancellationToken;
+
+        let (_t, cluster, mut recorder) = setup();
+        let feeds = Feeds::new((Arc::new(Semaphore::new(0)), Arc::new(Semaphore::new(0))));
+        let client = answering(|_, _| failure(500, "unexpected")).await.0;
+        let wide = slot("apps", "deployments");
+        let shop = SlotKey {
+            kind: wide.kind.clone(),
+            namespace: Some("shop".into()),
+        };
+        let mut ask = crate::timeline::follow::ask(Some(vec!["shop".into()]));
+        ask.kinds = vec![wide.kind.clone()];
+        let mut sub = feeds.joined("kind", client, &ask);
+        let generation = feeds.context("kind").unwrap().serving();
+        let resource =
+            kube::discovery::ApiResource::erase::<k8s_openapi::api::apps::v1::Deployment>(&());
+        let token = CancellationToken::new();
+        let send = |key, event| generation.saw(key, &resource, event, &token);
+        let read = |key| {
+            send(key, kube::runtime::watcher::Event::Init);
+            send(key, kube::runtime::watcher::Event::InitDone)
+        };
+        let mut receive = || {
+            while let Ok(update) = sub.updates.try_recv() {
+                feed(&mut recorder, update);
+            }
+        };
+        generation.refused(&wide, "forbidden".into(), None);
+        assert_eq!(read(&shop), AfterEvent::Continue);
+        receive();
+        let open = cluster.page(&query(Show::All));
+        assert_eq!(open.spans.followed.last().unwrap().scope, ["shop"]);
+        assert_eq!(open.spans.followed.last().unwrap().to, None);
+        let replacement = if renew {
+            let client = answering(|_, _| failure(500, "unexpected")).await.0;
+            feeds.client_replaced("kind", Some(client));
+            let new = feeds.context("kind").unwrap().newest();
+            new.refused(&wide, "new refusal".into(), None);
+            Some(new)
+        } else {
+            sub.lease.retry_failed();
+            send(&wide, kube::runtime::watcher::Event::Init);
+            assert_eq!(read(&shop), AfterEvent::Continue);
+            assert_eq!(
+                send(&wide, kube::runtime::watcher::Event::InitDone),
+                AfterEvent::Relist
+            );
+            send(&wide, kube::runtime::watcher::Event::Init);
+            if refusal {
+                generation.refused(&wide, "forbidden".into(), None);
+            }
+            None
+        };
+        receive();
+        let waiting = cluster.page(&query(Show::All));
+        assert!(
+            waiting.spans.followed.last().unwrap().to.is_some(),
+            "the paused shop watch cannot cover the gap"
+        );
+        assert_eq!(waiting.down.expect("paused namespace").kind, "Deployment");
+        if let Some(new) = replacement {
+            new.saw(
+                &shop,
+                &resource,
+                kube::runtime::watcher::Event::Init,
+                &token,
+            );
+            assert_eq!(
+                new.saw(
+                    &shop,
+                    &resource,
+                    kube::runtime::watcher::Event::InitDone,
+                    &token
+                ),
+                AfterEvent::Continue
+            );
+        } else if refusal {
+            assert_eq!(read(&shop), AfterEvent::Continue);
+        } else {
+            assert_eq!(
+                send(&wide, kube::runtime::watcher::Event::InitDone),
+                AfterEvent::Continue
+            );
+        }
+        receive();
+        let resumed = cluster.page(&query(Show::All));
+        assert!(resumed.down.is_none());
+        let span = resumed.spans.followed.last().unwrap();
+        assert_eq!(span.to, None);
+        if refusal {
+            assert_eq!(span.scope, ["shop"]);
+        } else {
+            assert!(span.scope.is_empty());
+        }
+        feeds.client_replaced("kind", None);
+    }
+
+    /// A successful cluster list replaces narrower access. Compare shop
+    /// with its last list, without inventing creations in newly visible ops.
+    #[test]
+    fn watch_again_expands_coverage_without_losing_the_namespaced_history() {
+        let (_t, cluster, mut recorder) = setup();
+        let ns = |name: &str| SlotKey {
+            namespace: Some(name.into()),
+            ..slot("apps", "deployments")
+        };
+        let denied = || FeedState::Refused {
+            message: "forbidden".into(),
+        };
+        feed(&mut recorder, state("apps", "deployments", denied()));
+        feed(
+            &mut recorder,
+            Update::State {
+                slot: ns("ops"),
+                state: denied(),
+            },
+        );
+        feed(
+            &mut recorder,
+            Update::State {
+                slot: ns("shop"),
+                state: FeedState::Synced,
+            },
+        );
+        feed(
+            &mut recorder,
+            Update::Whole {
+                slot: ns("shop"),
+                why: Whole::Fresh,
+                objects: vec![api("nginx:1")],
+            },
+        );
+        let before = cluster.page(&query(Show::All));
+        assert_eq!(before.spans.followed.last().unwrap().scope, ["shop"]);
+        feed(
+            &mut recorder,
+            state("apps", "deployments", FeedState::Syncing),
+        );
+        feed(
+            &mut recorder,
+            state("apps", "deployments", FeedState::Synced),
+        );
+        let mut ops = api("nginx:1");
+        Arc::make_mut(&mut ops).metadata.namespace = Some("ops".into());
+        feed(
+            &mut recorder,
+            whole(Whole::Fresh, vec![api("nginx:2"), ops]),
+        );
+        let page = cluster.page(&query(Show::All));
+        let span = page.spans.followed.last().unwrap();
+        assert_eq!(span.to, None);
+        assert!(span.scope.is_empty());
+        assert!(span.unwatched_in.is_empty());
+        assert_eq!(page.rows.len(), 1);
+        assert_eq!(page.rows[0].namespace.as_deref(), Some("shop"));
+        assert!(page.rows[0].at_relist);
+    }
+
+    /// The retry marker is not a successful read. A second failure keeps
+    /// its own reason when the first watch is back.
+    #[test]
+    fn a_failed_watch_keeps_its_reason_until_its_relist_answers() {
+        let (_t, cluster, mut recorder) = setup();
+        let down =
+            || serde_json::to_value(cluster.page(&query(Show::All))).unwrap()["down"].clone();
+        let failed = |message: &str| FeedState::Failed {
+            message: message.into(),
+        };
+        feed(
+            &mut recorder,
+            state("apps", "deployments", FeedState::Synced),
+        );
+        feed(
+            &mut recorder,
+            state("apps", "deployments", failed("server returned 500")),
+        );
+        let stopped = down();
+        assert_eq!(stopped["kind"], "Deployment");
+        assert_eq!(stopped["message"], "server returned 500");
+        assert!(stopped["at"].as_i64().is_some_and(|at| at > 0));
+        feed(
+            &mut recorder,
+            state("apps", "deployments", FeedState::Syncing),
+        );
+        assert_eq!(down(), stopped);
+        feed(
+            &mut recorder,
+            state("", "events", failed("events unavailable")),
+        );
+        feed(
+            &mut recorder,
+            state("apps", "deployments", FeedState::Synced),
+        );
+        assert_eq!(down()["message"], "events unavailable");
+        feed(&mut recorder, state("", "events", FeedState::Synced));
+        assert_eq!(down(), Value::Null);
+        assert_eq!(
+            cluster
+                .page(&query(Show::All))
+                .spans
+                .followed
+                .last()
+                .unwrap()
+                .to,
+            None
+        );
+    }
+
     /// A watch that broke and listed again: the span ends where the layer
     /// says it last saw, the next opens on the list, and what moved in
     /// between is said to have been noticed. Fails if the blind stretch is
@@ -2305,9 +2534,13 @@ mod following {
                 "deployments",
                 FeedState::Blind {
                     since: blind.clone(),
+                    message: Some("server unavailable".into()),
                 },
             ),
         );
+        let down = cluster.page(&query(Show::All)).down.expect("broken watch");
+        assert_eq!(down.at, blind_at);
+        assert_eq!(down.message.as_deref(), Some("server unavailable"));
         feed(
             &mut recorder,
             state("apps", "deployments", FeedState::Synced),
@@ -2379,7 +2612,7 @@ mod following {
             "metadata": {"name": format!("api.{uid}"), "namespace": "shop", "uid": uid},
             "type": "Warning", "reason": "BackOff", "message": "Back-off restarting",
             "involvedObject": {"kind": "Pod", "name": "api-1", "namespace": "shop"},
-            "count": count, "lastTimestamp": "2026-11-14T10:00:00Z",
+            "count": count, "lastTimestamp": chrono::Utc::now().to_rfc3339(),
         }))
     }
 

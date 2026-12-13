@@ -15,8 +15,7 @@ use std::collections::BTreeSet;
 /// to the same number.
 pub const MIN_QUERY_LEN: usize = 2;
 
-/// Hits kept per cluster before the search stops early. Past this the
-/// list is unreadable anyway, and the cluster stops paying for it.
+/// Best matches retained per cluster, across all kinds.
 pub const DEFAULT_LIMIT_PER_CONTEXT: u32 = 50;
 pub const MAX_LIMIT_PER_CONTEXT: u32 = 500;
 
@@ -35,13 +34,46 @@ pub const MAX_KIND_CONCURRENCY: usize = 3;
 /// fan out across a 200-context kubeconfig.
 pub const MAX_CONTEXTS: usize = 16;
 
-/// Case-insensitive substring match on name or namespace — the same
-/// rule the palette applied client-side before the search moved here.
+/// The same tiers as the palette, applied before the context cap.
+pub(super) struct Query(Vec<String>);
+
+impl Query {
+    pub(super) fn new(needle: &str) -> Self {
+        Self(needle.split_whitespace().map(str::to_lowercase).collect())
+    }
+
+    pub(super) fn rank(&self, name: &str, namespace: Option<&str>) -> Option<u8> {
+        if self.0.is_empty() {
+            return None;
+        }
+        let name = name.to_lowercase();
+        let namespace = namespace.unwrap_or_default().to_lowercase();
+        let mut exact = false;
+        let mut exact_possible = true;
+        let mut tier = 3;
+        for word in &self.0 {
+            let in_namespace = namespace.contains(word);
+            if name == *word {
+                exact = true;
+            } else if !in_namespace {
+                exact_possible = false;
+            }
+            if name.starts_with(word) {
+                tier = 1;
+            } else if name.contains(word) {
+                tier = tier.min(2);
+            } else if !in_namespace {
+                return None;
+            }
+        }
+        Some(if exact && exact_possible { 0 } else { tier })
+    }
+}
+
+/// Every word must occur in the name or the namespace, in any order.
 #[must_use]
 pub fn matches(needle: &str, name: &str, namespace: Option<&str>) -> bool {
-    let needle = needle.to_lowercase();
-    name.to_lowercase().contains(&needle)
-        || namespace.is_some_and(|ns| ns.to_lowercase().contains(&needle))
+    Query::new(needle).rank(name, namespace).is_some()
 }
 
 /// Validate and normalise the query text.
@@ -114,14 +146,14 @@ pub fn resolve_context_names(
 ///
 /// The connect-on-demand policy lives here: a context with no live
 /// client is only promoted to `Connecting` when the caller explicitly
-/// asked for it (`connect`). Otherwise it comes back `Skipped` with
+/// asked for that context. Otherwise it comes back `Skipped` with
 /// `NotConnected` — visible and offerable, never silently dropped.
 #[must_use]
 pub fn plan_targets(
     names: &[String],
     known: &BTreeSet<String>,
     live: &BTreeSet<String>,
-    connect: bool,
+    connect_contexts: &[String],
 ) -> Vec<SearchTarget> {
     names
         .iter()
@@ -136,7 +168,7 @@ pub fn plan_targets(
             if live.contains(name) {
                 return SearchTarget::searching(name.clone());
             }
-            if connect {
+            if connect_contexts.contains(name) {
                 SearchTarget::connecting(name.clone())
             } else {
                 SearchTarget::skipped(
@@ -175,8 +207,27 @@ mod tests {
             kinds: None,
             session: None,
             everything: false,
-            connect: false,
+            connect_contexts: vec![],
             limit_per_context: None,
+        }
+    }
+
+    /// The cap must keep the hits the palette will put first.
+    #[test]
+    fn the_context_cap_uses_the_palettes_name_ranking() {
+        let corpus: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../contracts/search-rank-conformance.json"
+        ))
+        .unwrap();
+        for item in corpus["cases"].as_array().unwrap() {
+            let query = Query::new(item["query"].as_str().unwrap());
+            assert_eq!(
+                query
+                    .rank(item["name"].as_str().unwrap(), item["namespace"].as_str())
+                    .map(u64::from),
+                item["rank"].as_u64(),
+                "{item}"
+            );
         }
     }
 
@@ -185,6 +236,15 @@ mod tests {
         assert!(matches("API", "api-server-0", None));
         assert!(matches("prod", "web", Some("prod-eu")));
         assert!(!matches("api", "web", Some("staging")));
+    }
+
+    #[test]
+    fn two_words_may_name_the_namespace_and_the_object() {
+        assert!(matches("lab api", "api", Some("lab")));
+        assert!(matches("api lab", "api", Some("lab")));
+        assert!(!matches("lab api", "web", Some("lab")));
+        assert!(!matches("lab api", "api", Some("prod")));
+        assert!(!matches("lab api", "api", None));
     }
 
     #[test]
@@ -237,7 +297,7 @@ mod tests {
         let known = set(&["prod"]);
         let live = BTreeSet::new();
 
-        let skipped = plan_targets(&names, &known, &live, false);
+        let skipped = plan_targets(&names, &known, &live, &[]);
         assert_eq!(skipped[0].status, SearchContextStatus::Skipped);
         assert_eq!(skipped[0].reason, Some(SearchFailureKind::NotConnected));
         assert!(
@@ -250,20 +310,39 @@ mod tests {
         );
         assert!(!skipped[0].is_active());
 
-        let connecting = plan_targets(&names, &known, &live, true);
+        let connecting = plan_targets(&names, &known, &live, &names);
         assert_eq!(connecting[0].status, SearchContextStatus::Connecting);
         assert!(connecting[0].is_active());
     }
 
+    /// A cluster that lost its tab while another was woken is no longer live.
     #[test]
-    fn a_live_context_searches_immediately_even_without_the_connect_flag() {
-        let targets = plan_targets(&["dev".to_string()], &set(&["dev"]), &set(&["dev"]), false);
+    fn only_the_cluster_the_reader_chose_can_open_a_connection() {
+        let targets = plan_targets(
+            &["dev".into(), "prod".into()],
+            &set(&["dev", "prod"]),
+            &set(&[]),
+            &["dev".into()],
+        );
+        assert_eq!(targets[0].status, SearchContextStatus::Connecting);
+        assert_eq!(targets[1].status, SearchContextStatus::Skipped);
+        assert_eq!(targets[1].reason, Some(SearchFailureKind::NotConnected));
+    }
+
+    #[test]
+    fn a_live_context_searches_immediately_without_connecting() {
+        let targets = plan_targets(&["dev".to_string()], &set(&["dev"]), &set(&["dev"]), &[]);
         assert_eq!(targets[0].status, SearchContextStatus::Searching);
     }
 
     #[test]
     fn a_context_missing_from_the_kubeconfig_says_so() {
-        let targets = plan_targets(&["typo".to_string()], &set(&["dev"]), &set(&["dev"]), true);
+        let targets = plan_targets(
+            &["typo".to_string()],
+            &set(&["dev"]),
+            &set(&["dev"]),
+            &["typo".into()],
+        );
         assert_eq!(targets[0].status, SearchContextStatus::Skipped);
         assert_eq!(targets[0].reason, Some(SearchFailureKind::UnknownContext));
     }

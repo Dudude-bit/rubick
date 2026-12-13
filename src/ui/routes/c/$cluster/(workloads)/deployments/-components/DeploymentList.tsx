@@ -33,6 +33,7 @@ export const columns = (): ColumnDef<DeploymentInfoWithMetrics>[] => [
     id: "strategy",
     header: columnHeader("columns", "strategy"),
     meta: {
+      sort: (row: DeploymentInfoWithMetrics) => row.strategy || "RollingUpdate",
       yields: 3,
       floor: () => widestText(["RollingUpdate", "Recreate"], "sans", 6.6) + 20,
       share: (row: DeploymentInfoWithMetrics) =>
@@ -55,6 +56,7 @@ export const DeploymentList = createWorkloadListPage<DeploymentInfo>({
   matchPods: matchDeploymentPods,
   watch: ({ scope }) => commands.subscribeDeploymentWatch(scope),
   rolloutFromPods: true,
-  deleter: (item) => commands.deleteDeployment(item.name, item.namespace),
+  deleter: (item) =>
+    commands.deleteDeployment(item.name, item.namespace, item.uid),
   columns,
 });

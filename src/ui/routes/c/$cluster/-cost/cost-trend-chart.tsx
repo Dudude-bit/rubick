@@ -113,7 +113,7 @@ function Tip({
   if (!active || !row) return null;
   return (
     <div
-      className="pointer-events-none w-max rounded-md border border-hair bg-raise px-2 py-1.5 font-mono text-[11px] tabular-nums text-fg-mid shadow-pop"
+      className="pointer-events-none w-max rounded-md border border-hair bg-raise px-2 py-1.5 font-mono text-caption tabular-nums text-fg-mid shadow-pop"
       role="status"
     >
       {clockOf(row.t)} ·{" "}

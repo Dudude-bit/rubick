@@ -370,6 +370,9 @@ export function LogViewer({
     onWiped: useCallback(() => setFrozen(null), []),
   });
 
+  const [attempted, setAttempted] = useState(false);
+  if (!attempted && (isConnecting || isStreaming)) setAttempted(true);
+
   // Not `dropped > 0`: with an interval frozen, eviction steps over it and
   // takes what is around it, so the missing lines are a hole beside the
   // kept block and not a head the log starts after.
@@ -924,7 +927,9 @@ export function LogViewer({
       ? "previousRun"
       : resumable.length > 0
         ? "resumes"
-        : "ended";
+        : failures.some((f) => f.kind === "refused")
+          ? "refused"
+          : "ended";
   const handleAutoScrollToggle = useCallback(() => {
     // Turning it back on is the same act as jumping to the foot: the list
     // pins itself the moment `follow` flips true.
@@ -1147,7 +1152,7 @@ export function LogViewer({
         onClearLogs={clearLogs}
         onCopyLogs={handleCopyLogs}
         onDownloadLogs={handleDownloadLogs}
-        onToggleStreaming={togglePause}
+        onToggleStreaming={streamUp ? togglePause : handleAutoScrollToggle}
         stripMode={stripMode}
         onStripModeChange={setStripMode}
       />
@@ -1294,8 +1299,12 @@ export function LogViewer({
         <EmptyState
           failed={bannered.length > 0}
           connecting={
-            // A previous run is still arriving until its read says it ended.
-            isConnecting || (previousRun && !isPaused && previousRead === null)
+            // A previous run is still arriving until its read says it ended;
+            // and before the first attach the pane has not stopped, it has
+            // not started.
+            isConnecting ||
+            (previousRun && !isPaused && previousRead === null) ||
+            (!attempted && !isPaused && !isStreaming)
           }
           streaming={isStreaming}
           retained={retained}

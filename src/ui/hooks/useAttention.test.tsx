@@ -17,6 +17,7 @@ import type {
 } from "@/generated/types";
 
 import { listAccessOf } from "@/test/list-access";
+import { queryKeys } from "@/lib/query-keys";
 
 const commands = vi.hoisted(() => ({
   getClusterOverview: vi.fn(),
@@ -30,6 +31,7 @@ const commands = vi.hoisted(() => ({
   checkListAccess: vi.fn(),
   listGateways: vi.fn(),
   listGatewayClasses: vi.fn(),
+  listListenerSets: vi.fn(),
   listGatewayRoutesIn: vi.fn(),
   listGatewaysIn: vi.fn(),
   listServiceBacking: vi.fn(),
@@ -90,6 +92,8 @@ beforeEach(() => {
   commands.listAutoscalersIn.mockResolvedValue(EMPTY);
   commands.listPersistentVolumeClaimsIn.mockResolvedValue(EMPTY);
   commands.detectGatewayApi.mockResolvedValue(NO_GATEWAY_API);
+  commands.detectInClusterExtensions.mockResolvedValue([]);
+  commands.listListenerSets.mockResolvedValue([]);
   commands.checkListAccess.mockResolvedValue([]);
   useClusterStore.setState({
     isConnected: true,
@@ -274,6 +278,144 @@ describe("the reads behind Needs attention", () => {
       ).toEqual([["Gateway", "bad-gw", "ListenersNotValid"]])
     );
     expect(result.current!.byNamespace.get("shop")).toBe(1);
+  });
+});
+
+/** A partial scope result omits the failed namespace entirely, unlike a failed poll which keeps cached rows. */
+it("keeps the last Service problem in shop while only tools answers, then drops it on a successful empty read", async () => {
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
+  const scope = ["shop", "tools"];
+  const row = (namespace: string, ready: number) => ({
+    namespace,
+    networks: [],
+    unread: [],
+    groups: [
+      {
+        names: ["ledger"],
+        type: "ClusterIP",
+        selectorless: false,
+        ready,
+        draining: 0,
+        notReady: 0,
+        unrouted: 0,
+        targets: [],
+      },
+    ],
+  });
+  const tools = row("tools", 1);
+  commands.listServiceHealthInputs.mockResolvedValue({
+    rows: [row("shop", 0), tools],
+    unread: [],
+  });
+  const { result } = renderHook(() => useAttention({ scope }), {
+    wrapper: wrapper(client),
+  });
+  const key = queryKeys.serviceHealthInputs(scope);
+  const service = () =>
+    result.current?.checks.find((check) => check.kind === "Service");
+  await waitFor(() => expect(result.current?.items).toHaveLength(1));
+  const at = client.getQueryState(key)!.dataUpdatedAt;
+  expect(at).toBeGreaterThan(0);
+  expect(result.current!.items[0]).toMatchObject({
+    name: "ledger",
+    namespace: "shop",
+    kind: "Service",
+  });
+  const partial = async (code: string) => {
+    commands.listServiceHealthInputs.mockResolvedValue({
+      rows: [tools],
+      unread: [{ namespace: "shop", code, message: "list unavailable" }],
+    });
+    await act(() => client.refetchQueries({ queryKey: key }));
+    await waitFor(() => expect(service()?.unread[0]?.code).toBe(code));
+  };
+  await partial("PERMISSION_DENIED");
+  expect(result.current!.complete).toBe(false);
+  expect(result.current!.items).toMatchObject([
+    {
+      name: "ledger",
+      namespace: "shop",
+      stale: true,
+      lastKnown: { at, refused: true },
+    },
+  ]);
+  expect(result.current!.byNamespace.get("shop")).toBe(1);
+  expect(result.current!.byNamespace.get("tools") ?? 0).toBe(0);
+  await partial("NO_ANSWER");
+  expect(result.current!.items).toMatchObject([
+    {
+      name: "ledger",
+      namespace: "shop",
+      stale: true,
+      lastKnown: { at, refused: false },
+    },
+  ]);
+  commands.listServiceHealthInputs.mockResolvedValue({
+    rows: [tools],
+    unread: [],
+  });
+  await act(() => client.refetchQueries({ queryKey: key }));
+  await waitFor(() => expect(service()?.state).toBe("read"));
+  expect(result.current!.items).toEqual([]);
+  expect(result.current!.total).toBe(0);
+  expect(commands.listServiceHealthInputs).toHaveBeenCalledWith(scope);
+});
+
+describe("a pod's problem when the next read of pods is refused", () => {
+  /**
+   * Pods refused, and the row, the peek and the page chip all
+   * fell back to green "Running" because the count dropped the pod's
+   * problem with the read. Fails if the count stops handing on the last
+   * told problem, marked stale, while the Pod check is unread.
+   */
+  it("keeps the pod's last problem, stale, until pods are read again", async () => {
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    commands.getClusterOverview.mockResolvedValue({
+      ...OVERVIEW,
+      problems: [
+        {
+          severity: "warning",
+          kind: "Pod",
+          name: "node-5skbg",
+          namespace: "shop",
+          reason: "Unhealthy",
+          detail: null,
+          since: null,
+          restarts: 1,
+          foldedPods: null,
+          replaced: false,
+        },
+      ],
+    });
+    const { result } = renderHook(() => useAttention(), {
+      wrapper: wrapper(client),
+    });
+    await waitFor(() => expect(result.current?.items).toHaveLength(1));
+    expect(result.current!.items[0].stale).toBeUndefined();
+
+    commands.getClusterOverview.mockResolvedValue({
+      ...OVERVIEW,
+      unread: [
+        {
+          kind: "Pod",
+          namespace: null,
+          code: "PERMISSION_DENIED",
+          message: "pods is forbidden",
+        },
+      ],
+    });
+    await act(() => client.refetchQueries({ queryKey: ["cluster-overview"] }));
+    await waitFor(() => expect(result.current?.items[0]?.stale).toBe(true));
+    expect(result.current!.items[0].lastKnown?.refused).toBe(true);
+    expect(result.current!.complete).toBe(false);
+
+    commands.getClusterOverview.mockResolvedValue(OVERVIEW);
+    await act(() => client.refetchQueries({ queryKey: ["cluster-overview"] }));
+    await waitFor(() => expect(result.current?.items).toEqual([]));
   });
 });
 

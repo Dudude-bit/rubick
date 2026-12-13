@@ -1,5 +1,12 @@
 import type { ReactElement } from "react";
-import { render, screen, waitFor, within } from "@testing-library/react";
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
@@ -43,11 +50,14 @@ vi.mock("@tanstack/react-virtual", () => ({
 
 const readContainerFile = vi.fn();
 const containerWorkingDir = vi.fn();
+const downloadContainerFile = vi.fn();
 vi.mock("@/lib/commands", () => ({
   commands: {
+    forgetDiscovery: () => Promise.resolve(),
     readContainerFile: (...args: unknown[]) => readContainerFile(...args),
     containerWorkingDir: (...args: unknown[]) => containerWorkingDir(...args),
-    downloadContainerFile: vi.fn(),
+    downloadContainerFile: (...args: unknown[]) =>
+      downloadContainerFile(...args),
   },
 }));
 
@@ -409,6 +419,35 @@ describe("FilesTab", () => {
     } finally {
       useLocaleStore.setState({ choice: null });
     }
+  });
+
+  /**
+   * An exec the cluster refused read "The listing did not finish: ?" over the
+   * raw websocket string. Fails if a refusal is drawn as a listing failure
+   * with a placeholder, or loses the sentence about the identity.
+   */
+  it("says this identity may not exec, with no placeholder, when the upgrade was a 403", async () => {
+    listing.mockReturnValue({
+      phase: "failed",
+      entries: [],
+      reason: "refused",
+      message: "WebSocket upgrade failed: HTTP error: 403 Forbidden",
+      exitCode: null,
+      stderr: "",
+      tried: [],
+    });
+    await wrap(
+      <FilesTab
+        pod={pod()}
+        through={null}
+        onDebug={() => {}}
+        onStopVia={() => {}}
+      />
+    );
+    expect(
+      screen.getByText(/This identity may not exec into app/)
+    ).toBeInTheDocument();
+    expect(screen.queryByText(/did not finish: \?/)).toBeNull();
   });
 
   /** A tool that is not there is never an empty folder. */
@@ -919,6 +958,286 @@ describe("FilesTab", () => {
       screen.getAllByRole("button", { name: "Download" }).at(-1)!
     );
     await waitFor(() => expect(save).toHaveBeenCalledTimes(1));
+  });
+
+  const small = () =>
+    done([
+      {
+        name: "app.log",
+        kind: "file",
+        mode: "644",
+        size: 2048,
+        modified: null,
+        owner: "app",
+        group: "app",
+        target: null,
+      },
+    ]);
+  const textPreview = {
+    state: "preview",
+    preview: {
+      bytesRead: 8,
+      truncated: false,
+      binary: false,
+      nonTextShare: 0,
+      lossy: false,
+      text: "hello",
+    },
+  };
+
+  /** The label, limit and click must belong to the same row while a preview waits. */
+  it("does not leave the previous file's Download live during the debounce", async () => {
+    listing.mockReturnValue(done([file("a.conf"), file("b.conf")]));
+    readContainerFile.mockResolvedValue(textPreview);
+    await wrap(
+      <FilesTab
+        pod={pod()}
+        through={null}
+        onDebug={() => {}}
+        onStopVia={() => {}}
+      />
+    );
+    await userEvent.click(screen.getByText("a.conf"));
+    const first = await screen.findByRole("button", { name: "Download" });
+    fireEvent.click(screen.getByText("b.conf"));
+    expect(first.isConnected && !first.hasAttribute("disabled")).toBe(false);
+    await waitFor(() =>
+      expect(readContainerFile.mock.calls.at(-1)?.[3]).toBe("/etc/app/b.conf")
+    );
+    expect(
+      await screen.findByRole("button", { name: "Download" })
+    ).toBeEnabled();
+  });
+
+  /** A folder can be highlighted by the arrows, but cannot be saved as a file. */
+  it("does not open the save picker for a selected directory", async () => {
+    listing.mockReturnValue(done([file("folder", { kind: "dir" })]));
+    const { save } = await import("@tauri-apps/plugin-dialog");
+    vi.mocked(save).mockClear();
+    await wrap(
+      <FilesTab
+        pod={pod()}
+        through={null}
+        onDebug={() => {}}
+        onStopVia={() => {}}
+      />
+    );
+    const list = screen.getByRole("grid");
+    fireEvent.keyDown(list, { key: "ArrowDown" });
+    fireEvent.keyDown(list, { key: "s", metaKey: true });
+    expect(save).not.toHaveBeenCalled();
+  });
+
+  /** A double shortcut while the system dialog is still choosing a name must start just one save. */
+  it("locks Download before the native picker and releases it after cancel", async () => {
+    listing.mockReturnValue(small());
+    readContainerFile.mockResolvedValue(textPreview);
+    const { save } = await import("@tauri-apps/plugin-dialog");
+    let finish!: (path: null) => void;
+    const chosen = new Promise<null>((resolve) => {
+      finish = resolve;
+    });
+    vi.mocked(save).mockReset().mockReturnValue(chosen);
+    await wrap(
+      <FilesTab
+        pod={pod()}
+        through={null}
+        onDebug={() => {}}
+        onStopVia={() => {}}
+      />
+    );
+    await userEvent.click(screen.getByText("app.log"));
+    const button = await screen.findByRole("button", { name: "Download" });
+    fireEvent.click(button);
+    fireEvent.keyDown(screen.getByRole("grid"), { key: "s", ctrlKey: true });
+    await act(async () => finish(null));
+    expect(save).toHaveBeenCalledTimes(1);
+    expect(button).toBeEnabled();
+  });
+
+  /** A system picker can outlive the selected row, run or connection. */
+  it.each(["selection", "restart", "connection"] as const)(
+    "drops the chosen destination after a change of %s during Save",
+    async (change) => {
+      listing.mockReturnValue(done([file("a.log"), file("b.log")]));
+      readContainerFile.mockResolvedValue(textPreview);
+      downloadContainerFile
+        .mockReset()
+        .mockResolvedValue({ state: "written", bytes: 1 });
+      const { save } = await import("@tauri-apps/plugin-dialog");
+      const connection = vi
+        .spyOn(await import("@/lib/refusals"), "currentConnection")
+        .mockReturnValue(1);
+      let finish!: (path: string) => void;
+      vi.mocked(save)
+        .mockReset()
+        .mockReturnValueOnce(
+          new Promise((resolve) => {
+            finish = resolve;
+          })
+        );
+      try {
+        const view = await wrap(tab(pod()));
+        await userEvent.click(screen.getByText("a.log"));
+        fireEvent.click(
+          await screen.findByRole("button", { name: "Download" })
+        );
+        expect(save).toHaveBeenCalledOnce();
+        if (change === "selection") fireEvent.click(screen.getByText("b.log"));
+        if (change === "restart") view.rerender(tab(restarted(4)));
+        if (change === "connection") connection.mockReturnValue(2);
+        await act(async () => finish("/tmp/a.log"));
+        expect(downloadContainerFile).not.toHaveBeenCalled();
+      } finally {
+        connection.mockRestore();
+      }
+    }
+  );
+
+  /** A rejected system dialog used to leave an unhandled promise and no explanation. */
+  it("reports a picker error and permits another download", async () => {
+    listing.mockReturnValue(small());
+    readContainerFile.mockResolvedValue(textPreview);
+    const { save } = await import("@tauri-apps/plugin-dialog");
+    vi.mocked(save)
+      .mockReset()
+      .mockRejectedValueOnce(new Error("picker unavailable"))
+      .mockResolvedValue(null);
+    const failure = vi.spyOn(await import("@/lib/toast-error"), "toastError");
+    try {
+      await wrap(
+        <FilesTab
+          pod={pod()}
+          through={null}
+          onDebug={() => {}}
+          onStopVia={() => {}}
+        />
+      );
+      await userEvent.click(screen.getByText("app.log"));
+      const button = await screen.findByRole("button", { name: "Download" });
+      await userEvent.click(button);
+      await waitFor(() =>
+        expect(failure).toHaveBeenCalledWith(
+          "Could not download app.log",
+          expect.objectContaining({ message: "picker unavailable" })
+        )
+      );
+      await userEvent.click(button);
+      expect(save).toHaveBeenCalledTimes(2);
+    } finally {
+      failure.mockRestore();
+    }
+  });
+
+  /** A path is arbitrary text, including the words of other kinds of failures. */
+  it("does not call a failed listing a refusal because of a filename", async () => {
+    listing.mockReturnValue({
+      phase: "failed",
+      entries: [],
+      reason: "failed",
+      message: "500 at /tmp/forbidden-403",
+      exitCode: null,
+      stderr: "",
+      tried: [],
+    });
+    await wrap(
+      <FilesTab
+        pod={pod()}
+        through={null}
+        onDebug={() => {}}
+        onStopVia={() => {}}
+      />
+    );
+    expect(screen.getByText("The listing did not finish")).toBeVisible();
+    expect(screen.queryByText(/This identity may not exec/)).toBeNull();
+  });
+
+  /**
+   * A multi-MB download showed nothing until its toast, and a second click
+   * started a concurrent write to the same destination. Fails if Download
+   * stays live while one is running, or if it never comes back after.
+   */
+  it("holds Download while a download is running and releases it after", async () => {
+    listing.mockReturnValue(small());
+    readContainerFile.mockResolvedValue(textPreview);
+    const { save } = await import("@tauri-apps/plugin-dialog");
+    vi.mocked(save).mockResolvedValue("/tmp/app.log");
+    let finish: (value: unknown) => void = () => {};
+    downloadContainerFile.mockImplementationOnce(
+      () => new Promise((resolve) => (finish = resolve))
+    );
+    await wrap(
+      <FilesTab
+        pod={pod()}
+        through={null}
+        onDebug={() => {}}
+        onStopVia={() => {}}
+      />
+    );
+    await userEvent.click(screen.getByText("app.log"));
+    const button = await screen.findByRole("button", { name: "Download" });
+    await userEvent.click(button);
+    await waitFor(() => expect(button).toBeDisabled());
+    expect(button).toHaveAttribute("aria-busy", "true");
+    await userEvent.click(button);
+    expect(downloadContainerFile).toHaveBeenCalledTimes(1);
+    await act(async () => finish({ state: "written", bytes: 5 }));
+    await waitFor(() => expect(button).toBeEnabled());
+  });
+
+  /** Saving A blocks a second save but must not mark B as the active download. */
+  it("shows the download in progress only on the file being saved", async () => {
+    listing.mockReturnValue(done([file("a.log"), file("b.log")]));
+    readContainerFile.mockResolvedValue(textPreview);
+    const { save } = await import("@tauri-apps/plugin-dialog");
+    vi.mocked(save).mockReset().mockResolvedValue("/tmp/a.log");
+    let finish!: (value: unknown) => void;
+    downloadContainerFile.mockReset().mockReturnValueOnce(
+      new Promise((resolve) => {
+        finish = resolve;
+      })
+    );
+    await wrap(tab(pod()));
+    const button = () => screen.findByRole("button", { name: "Download" });
+    await userEvent.click(screen.getByText("a.log"));
+    await userEvent.click(await button());
+    await waitFor(() => expect(downloadContainerFile).toHaveBeenCalledOnce());
+    expect(await button()).toHaveAttribute("aria-busy", "true");
+    await userEvent.click(screen.getByText("b.log"));
+    const other = await button();
+    expect(other).toBeDisabled();
+    expect(other).not.toHaveAttribute("aria-busy");
+    expect(other).toHaveAttribute(
+      "title",
+      "Wait for the current download to finish."
+    );
+    fireEvent.keyDown(screen.getByRole("grid"), { key: "s", ctrlKey: true });
+    expect(save).toHaveBeenCalledOnce();
+    await act(async () => finish({ state: "written", bytes: 5 }));
+    expect(other).toBeEnabled();
+  });
+
+  /**
+   * A refused preview was a bare red word with no way to ask again. Fails if
+   * the preview's failure loses the sentence about what could not be read, or
+   * the retry.
+   */
+  it("says the preview could not be read and offers to read it again", async () => {
+    listing.mockReturnValue(small());
+    readContainerFile.mockRejectedValue(new Error("pods/exec is forbidden"));
+    await wrap(
+      <FilesTab
+        pod={pod()}
+        through={null}
+        onDebug={() => {}}
+        onStopVia={() => {}}
+      />
+    );
+    await userEvent.click(screen.getByText("app.log"));
+    expect(
+      await screen.findByText(/Could not read app.log, so there is no preview/)
+    ).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /again/i })).toBeInTheDocument();
   });
 
   /**

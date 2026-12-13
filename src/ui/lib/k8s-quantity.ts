@@ -109,17 +109,12 @@ export function parseMemory(memStr: string | null | undefined): number {
   return parseQuantity(memStr) ?? 0;
 }
 
-/**
- * Millicores below a core, cores above it with one decimal so the unit is
- * unambiguous: "500m", "1.0", "2.5", in the reader's decimal mark.
- */
+/** Whole millicores, kubectl's own spelling: "500m", "1200m". A bare "1.2" has no unit to read it by. */
 export function formatCPU(
   millicores: number,
-  locale: Locale = currentLocale(),
   rounding: Rounding = "nearest"
 ): string {
-  if (millicores < 1000) return `${ROUND[rounding](millicores)}m`;
-  return formatDecimal(millicores / 1000, 1, locale, false, rounding);
+  return `${ROUND[rounding](millicores)}m`;
 }
 
 const ROUND: Record<Rounding, (value: number) => number> = {
@@ -127,14 +122,6 @@ const ROUND: Record<Rounding, (value: number) => number> = {
   up: Math.ceil,
   down: Math.floor,
 };
-
-/** Whole cores to the millicore, so 465m reads 0,465 beside a 1,2 instead of changing unit. */
-export function formatCores(
-  millicores: number,
-  locale: Locale = currentLocale()
-): string {
-  return formatDecimal(millicores / 1000, 3, locale, true);
-}
 
 const SIZE_KEYS = [
   "sizeB",

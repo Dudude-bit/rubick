@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import {
+  useMutation,
   useQuery,
   useQueryClient,
   type QueryClient,
@@ -21,6 +22,8 @@ import { commands } from "@/lib/commands";
 import { useLiveQuery } from "@/hooks/useLiveQuery";
 import { listenEvent } from "@/lib/events";
 import { errorToShow } from "@/lib/error-utils";
+import { toastError } from "@/lib/toast-error";
+import { useT } from "@/i18n/useT";
 import { queryKeys } from "@/lib/query-keys";
 import { nameIsAnotherCluster } from "@/lib/kept-by-name";
 import { builtInGroupOf } from "@/lib/links";
@@ -55,6 +58,7 @@ export interface TimelineRead {
   read: boolean;
   rows: readonly TimelineRow[];
   spans: SpanSets | undefined;
+  down?: TimelinePage["down"];
   letGo: LetGoes | undefined;
   keeping: Keeping | undefined;
   /** Whether this name was checked through the connection held now. */
@@ -67,9 +71,14 @@ export interface TimelineRead {
   /** Where the rows read end while older ones remain unread; `null` when all are read. */
   readFrom: number | null;
   loadOlder: () => void;
+  olderError: Error | null;
   isPending: boolean;
   error: Error | null;
 }
+
+type HeldPage = TimelinePage & {
+  olderFailure?: { tail: number; error: Error };
+};
 
 const NO_ROWS: readonly TimelineRow[] = [];
 
@@ -159,7 +168,7 @@ export function useTimeline(ask: TimelineAsk): TimelineRead {
     [context, subject, scope, ask.windowMs, ask.show]
   );
   const enabled = (ask.enabled ?? true) && context !== null;
-  const query = useQuery({
+  const query = useQuery<HeldPage>({
     queryKey: key,
     queryFn: () => commands.timelineRead(question({})),
     enabled,
@@ -208,7 +217,7 @@ export function useTimeline(ask: TimelineAsk): TimelineRead {
         const from = Date.now() - ask.windowMs;
         // Checked against what is held now, not when it was asked: a reset
         // meanwhile holds another cluster's rows, numbered from the start.
-        client.setQueryData<TimelinePage>(key, (now) =>
+        client.setQueryData<HeldPage>(key, (now) =>
           now && now.epoch === page.epoch
             ? {
                 ...page,
@@ -226,6 +235,7 @@ export function useTimeline(ask: TimelineAsk): TimelineRead {
                 ).filter((row) => row.at >= from),
                 newest: Math.max(now.newest, page.newest),
                 more: now.more,
+                olderFailure: now.olderFailure,
               }
             : now
         );
@@ -272,7 +282,7 @@ export function useTimeline(ask: TimelineAsk): TimelineRead {
           void startOver(client, key, page.epoch);
           return;
         }
-        client.setQueryData<TimelinePage>(key, (now) => {
+        client.setQueryData<HeldPage>(key, (now) => {
           if (
             !now ||
             now.epoch !== page.epoch ||
@@ -283,16 +293,43 @@ export function useTimeline(ask: TimelineAsk): TimelineRead {
           // already, in its later place.
           const held = new Set(now.rows.map((row) => row.id));
           const older = page.rows.filter((row) => !held.has(row.id));
-          return { ...now, rows: [...now.rows, ...older], more: page.more };
+          return {
+            ...now,
+            rows: [...now.rows, ...older],
+            more: page.more,
+            olderFailure: undefined,
+          };
         });
       })
-      .catch(() => {});
+      .catch((error) => {
+        client.setQueryData<HeldPage>(key, (now) =>
+          now?.more &&
+          now.epoch === held.epoch &&
+          now.rows.at(-1)?.seq === last.seq
+            ? {
+                ...now,
+                olderFailure: {
+                  tail: last.seq,
+                  error:
+                    error instanceof Error
+                      ? error
+                      : new Error(errorToShow(error)),
+                },
+              }
+            : now
+        );
+      });
   }, [client, key, question]);
 
+  const olderError =
+    data?.olderFailure && data.olderFailure.tail === data.rows.at(-1)?.seq
+      ? data.olderFailure.error
+      : null;
   return {
     read: data !== undefined,
     rows: data?.rows ?? NO_ROWS,
     spans: data?.spans,
+    down: data?.down,
     letGo: data?.letGo,
     keeping: data?.keeping,
     identity: data?.identity,
@@ -301,8 +338,10 @@ export function useTimeline(ask: TimelineAsk): TimelineRead {
     unreadable: data?.unreadable ?? 0,
     readFrom: data?.more ? (data.rows.at(-1)?.at ?? null) : null,
     loadOlder,
+    olderError,
     isPending: enabled && query.isPending,
-    error: query.error ?? (behind?.key === key ? behind.error : null),
+    error:
+      query.error ?? (behind?.key === key ? behind.error : null) ?? olderError,
   };
 }
 
@@ -351,7 +390,7 @@ export function useTimelineFollow(): void {
     if (!connected || !context) return;
     let active = true;
     commands
-      .timelineFollow(key === null ? null : key.split(","))
+      .timelineFollow(key === null ? null : key.split(","), false)
       .then((answer) => {
         if (active && answer.anotherCluster) nameIsAnotherCluster(context);
       })
@@ -360,4 +399,22 @@ export function useTimelineFollow(): void {
       active = false;
     };
   }, [connected, context, key]);
+}
+
+export function useWatchAgain() {
+  const context = useClusterStore((s) => s.currentContext);
+  const scope = useNamespaceScope();
+  const t = useT();
+  return useMutation({
+    mutationFn: () => commands.timelineFollow(scope.wire, true),
+    onSuccess: (answer) => {
+      if (
+        context &&
+        useClusterStore.getState().currentContext === context &&
+        answer.anotherCluster
+      )
+        nameIsAnotherCluster(context);
+    },
+    onError: (error) => toastError(t("changes", "watchAgain"), error),
+  });
 }

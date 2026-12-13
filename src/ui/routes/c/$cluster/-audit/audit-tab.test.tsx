@@ -102,7 +102,7 @@ describe("the Audit tab with requests weighed against use", () => {
     expect(rows).toHaveLength(2);
     expect(
       document.querySelector('li[data-rule="requests-above-usage"]')
-    ).toHaveTextContent("CPU peaked at 300m of the 2.0 it requests");
+    ).toHaveTextContent("CPU peaked at 300m of the 2000m it requests");
   });
 });
 

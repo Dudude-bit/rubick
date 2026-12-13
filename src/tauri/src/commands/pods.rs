@@ -13,7 +13,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::commands::filters::PodFilters;
 use crate::commands::helpers::{
-    api_in, gathered, get_resource_info, reaches, scope_of, ResourceContext, UnreadNamespace,
+    api_in, delete_resource, gathered, get_resource_info, reaches, scope_of, ResourceContext,
+    UnreadNamespace,
 };
 use crate::error::Result;
 use crate::resources::{PodInfo, PodRow};
@@ -303,6 +304,7 @@ pub async fn delete_pod(
     name: String,
     namespace: Option<String>,
     force: Option<bool>,
+    expected_uid: String,
     state: State<'_, AppState>,
 ) -> Result<()> {
     let delete_params = if force.unwrap_or(false) {
@@ -311,7 +313,7 @@ pub async fn delete_pod(
         None
     };
 
-    crate::commands::helpers::delete_resource::<Pod>(name, namespace, state, delete_params).await
+    delete_resource::<Pod>(name, namespace, state, expected_uid, delete_params).await
 }
 
 /// Restart a pod (delete and let the controller recreate it)
@@ -319,10 +321,11 @@ pub async fn delete_pod(
 pub async fn restart_pod(
     name: String,
     namespace: Option<String>,
+    expected_uid: String,
     state: State<'_, AppState>,
 ) -> Result<()> {
     // A standalone pod is simply gone; only a controller-managed one returns.
-    delete_pod(name, namespace, Some(false), state).await
+    delete_pod(name, namespace, Some(false), expected_uid, state).await
 }
 
 #[cfg(test)]

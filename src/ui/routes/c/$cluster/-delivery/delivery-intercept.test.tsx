@@ -1,80 +1,41 @@
-import {
-  afterEach,
-  beforeEach,
-  describe,
-  expect,
-  it,
-  vi,
-} from "vite-plus/test";
-import { render, screen, within } from "@testing-library/react";
+import { describe, expect, it, vi } from "vite-plus/test";
+import { screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { RefreshCw } from "lucide-react";
+import { renderWithRouter } from "@/test/render";
+import { DeliveryInterceptBody } from "./delivery-intercept";
 
-import { InterceptedAction } from "./delivery-intercept";
-import { useClusterIdentityStore } from "@/stores/clusterIdentityStore";
-import { useClusterStore } from "@/stores/clusterStore";
+const warning = {
+  title: "Delivery",
+  subject: "Controller",
+  lead: "This controller reapplies the object.",
+  description: "The source of the change is tracked in git.",
+  where: null,
+  confirmLabel: "Run anyway",
+};
 
-const PROD = "prod-eu-1";
-
-const trigger = () => screen.getByRole("button", { name: /restart/i });
-
-const action = (onClick: () => void) => (
-  <InterceptedAction
-    intercept={null}
-    icon={RefreshCw}
-    label="Restart"
-    onClick={onClick}
-  />
-);
-
-afterEach(() => {
-  useClusterIdentityStore.setState({ marks: {} });
-  useClusterStore.setState({ currentContext: null, isConnected: false });
-});
-
-describe("an intercepted action with nothing to intercept", () => {
-  /**
-   * On an ordinary cluster with no delivery controller the control is the
-   * plain one it always was — a single click, no dialog interposed.
-   */
-  it("fires straight through on an ordinary cluster", async () => {
-    useClusterStore.setState({ currentContext: "dev", isConnected: true });
-    const onClick = vi.fn();
-    render(action(onClick));
-
-    await userEvent.click(trigger());
-    expect(onClick).toHaveBeenCalledTimes(1);
-    expect(screen.queryByRole("dialog")).toBeNull();
-  });
-});
-
-describe("an intercepted action on critical infrastructure", () => {
-  beforeEach(() => {
-    useClusterStore.setState({ currentContext: PROD, isConnected: true });
-    useClusterIdentityStore.getState().setCritical(PROD, true);
+describe("a delivery warning inside the action's own confirmation", () => {
+  /** Removing a second confirmation must not lose the known reversal. */
+  it("shows the consequence in the confirmation the reader already opened", async () => {
+    await renderWithRouter(<DeliveryInterceptBody intercept={warning} />);
+    expect(screen.getByText(warning.lead)).toBeVisible();
+    expect(screen.getByText(warning.description)).toBeVisible();
   });
 
-  /**
-   * A restart with no delivery controller to warn about was the last change
-   * that still fired on one click; the gate has to reach it too, or "before
-   * any change" has a hole exactly where the reader would not look for one.
-   */
-  it("interposes the gate even with nothing to warn about", async () => {
-    const onClick = vi.fn();
-    render(action(onClick));
-
-    await userEvent.click(trigger());
-    expect(onClick).not.toHaveBeenCalled();
-
-    const dialog = screen.getByRole("dialog");
-    expect(within(dialog).getByRole("alert")).toHaveTextContent(PROD);
-    const confirm = within(dialog).getByRole("button", { name: /restart/i });
-    expect(confirm).toBeDisabled();
-
-    await userEvent.type(screen.getByPlaceholderText(PROD), PROD);
-    expect(confirm).toBeEnabled();
-
-    await userEvent.click(confirm);
-    expect(onClick).toHaveBeenCalledTimes(1);
+  /** A missed provider can be read again without committing the action. */
+  it("keeps the warning and its retry when another controller was unread", async () => {
+    const retry = vi.fn(async () => undefined);
+    await renderWithRouter(
+      <DeliveryInterceptBody
+        intercept={{
+          ...warning,
+          check: { error: new Error("Could not read providers"), retry },
+        }}
+      />
+    );
+    expect(screen.getByText(warning.lead)).toBeVisible();
+    await userEvent.click(
+      screen.getByRole("button", { name: /try the read again/i })
+    );
+    expect(retry).toHaveBeenCalledOnce();
   });
 });

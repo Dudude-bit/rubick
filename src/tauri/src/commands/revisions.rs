@@ -17,7 +17,7 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use tauri::State;
 
-use crate::commands::helpers::ResourceContext;
+use crate::commands::helpers::{check_uid, ResourceContext};
 use crate::error::{Error, Result};
 use crate::resources::{
     deployment_template_of, DeploymentContainerInfo, OptionTimeExt, Selector, TemplateContainers,
@@ -35,6 +35,7 @@ const CHANGE_CAUSE: &str = "kubernetes.io/change-cause";
 #[serde(rename_all = "camelCase")]
 pub struct ControllerRevisionInfo {
     pub name: String,
+    pub owner_uid: String,
     pub revision: i64,
     /// The revision the controller is rolling out or has rolled out.
     pub current: bool,
@@ -79,10 +80,11 @@ async fn controller_revisions(
     crate::validation::validate_dns_subdomain(&name)?;
     let ctx = ResourceContext::for_command(state, namespace)?;
     let History {
+        owner_uid,
         update_revision,
         owned,
         ..
-    } = controller_history(&ctx, &kind, &name).await?;
+    } = controller_history(&ctx, &kind, &name, None).await?;
     let owned: Vec<&ControllerRevision> = owned.iter().collect();
     // A `DaemonSet`'s status names no revision; the newest one is the one it
     // is converging on.
@@ -101,6 +103,7 @@ async fn controller_revisions(
                 .unwrap_or_default();
             ControllerRevisionInfo {
                 name: cr.name_any(),
+                owner_uid: owner_uid.clone(),
                 revision: cr.revision,
                 current: match &update_revision {
                     Some(update) => cr.name_any() == *update,
@@ -129,13 +132,19 @@ async fn controller_revisions(
 /// What a `StatefulSet` or `DaemonSet` is running now and every revision it
 /// owns, by controller reference.
 struct History {
+    owner_uid: String,
     workload: Api<DynamicObject>,
     update_revision: Option<String>,
     template: Option<Value>,
     owned: Vec<ControllerRevision>,
 }
 
-async fn controller_history(ctx: &ResourceContext, kind: &str, name: &str) -> Result<History> {
+async fn controller_history(
+    ctx: &ResourceContext,
+    kind: &str,
+    name: &str,
+    expected_uid: Option<&str>,
+) -> Result<History> {
     let workload = match kind {
         "StatefulSet" => ctx.raw_api::<StatefulSet>(),
         "DaemonSet" => ctx.raw_api::<DaemonSet>(),
@@ -146,6 +155,9 @@ async fn controller_history(ctx: &ResourceContext, kind: &str, name: &str) -> Re
         }
     };
     let read = workload.get(name).await?;
+    if let Some(expected) = expected_uid {
+        check_uid(kind, &read.metadata, expected)?;
+    }
     let uid = read.uid().unwrap_or_default();
     // Only a `StatefulSet`'s status names the revision it is rolling out.
     let update_revision = read
@@ -176,6 +188,7 @@ async fn controller_history(ctx: &ResourceContext, kind: &str, name: &str) -> Re
         })
         .collect();
     Ok(History {
+        owner_uid: uid,
         workload,
         update_revision,
         template,
@@ -200,13 +213,14 @@ pub async fn rollback_workload(
     name: String,
     namespace: Option<String>,
     revision: i64,
+    expected_uid: String,
     state: State<'_, AppState>,
 ) -> Result<RollbackOutcome> {
     crate::validation::validate_dns_subdomain(&name)?;
     let ctx = ResourceContext::for_command(&state, namespace)?;
     match kind.as_str() {
-        "Deployment" => rollback_deployment(&ctx, &name, revision).await,
-        _ => rollback_controller(&ctx, &kind, &name, revision).await,
+        "Deployment" => rollback_deployment(&ctx, &name, revision, &expected_uid).await,
+        _ => rollback_controller(&ctx, &kind, &name, revision, &expected_uid).await,
     }
 }
 
@@ -240,8 +254,10 @@ fn rollback_annotations(
 fn rollback_patch(
     template: &Value,
     annotations: &BTreeMap<String, String>,
+    expected_uid: &str,
 ) -> Result<json_patch::Patch> {
     serde_json::from_value(serde_json::json!([
+        { "op": "test", "path": "/metadata/uid", "value": expected_uid },
         { "op": "replace", "path": "/spec/template", "value": template },
         { "op": "add", "path": "/metadata/annotations", "value": annotations },
     ]))
@@ -283,8 +299,9 @@ async fn rollback_deployment(
     ctx: &ResourceContext,
     name: &str,
     revision: i64,
+    expected_uid: &str,
 ) -> Result<RollbackOutcome> {
-    let Some(patch) = deployment_rollback(ctx, name, revision).await? else {
+    let Some(patch) = deployment_rollback(ctx, name, revision, expected_uid).await? else {
         return Ok(RollbackOutcome::AlreadyThere);
     };
     ctx.raw_api::<Deployment>()
@@ -299,8 +316,10 @@ async fn deployment_rollback(
     ctx: &ResourceContext,
     name: &str,
     revision: i64,
+    expected_uid: &str,
 ) -> Result<Option<json_patch::Patch>> {
     let deployment = ctx.raw_api::<Deployment>().get(name).await?;
+    check_uid("Deployment", &deployment.metadata, expected_uid)?;
     let paused = deployment.data.pointer("/spec/paused");
     if paused.and_then(Value::as_bool).unwrap_or(false) {
         return Err(Error::InvalidInput(format!(
@@ -343,8 +362,16 @@ async fn deployment_rollback(
     rollback_patch(
         &template,
         &rollback_annotations(deployment.annotations(), target.annotations()),
+        expected_uid,
     )
     .map(Some)
+}
+
+fn controller_patch(template: &Value, expected_uid: &str) -> Value {
+    serde_json::json!({
+        "metadata": {"uid": expected_uid},
+        "spec": {"template": template}
+    })
 }
 
 /// A `ControllerRevision`'s `data` is already a strategic merge patch of the
@@ -354,13 +381,14 @@ async fn rollback_controller(
     kind: &str,
     name: &str,
     revision: i64,
+    expected_uid: &str,
 ) -> Result<RollbackOutcome> {
     let History {
         workload,
         template: current,
         owned,
         ..
-    } = controller_history(ctx, kind, name).await?;
+    } = controller_history(ctx, kind, name, Some(expected_uid)).await?;
     let target = owned
         .into_iter()
         .find(|cr| cr.revision == revision)
@@ -369,7 +397,7 @@ async fn rollback_controller(
             name: format!("{name} revision {revision}"),
             namespace: ctx.namespace.clone().unwrap_or_default(),
         })?;
-    let (Some(data), Some(recorded)) = (target.data.as_ref(), recorded_template(&target)) else {
+    let Some(recorded) = recorded_template(&target) else {
         return Err(Error::InvalidInput(format!(
             "revision {revision} of {name} records no template"
         )));
@@ -378,7 +406,11 @@ async fn rollback_controller(
         return Ok(RollbackOutcome::AlreadyThere);
     }
     workload
-        .patch(name, &PatchParams::default(), &Patch::Strategic(&data.0))
+        .patch(
+            name,
+            &PatchParams::default(),
+            &Patch::Strategic(&controller_patch(recorded, expected_uid)),
+        )
         .await?;
     Ok(RollbackOutcome::RolledBack)
 }
@@ -503,6 +535,40 @@ mod tests {
         assert_eq!(after.get("team"), None);
     }
 
+    /// A replacement can arrive between reading the old revision and patching.
+    #[test]
+    fn a_rollback_of_a_deployment_cannot_change_a_namesake() {
+        let template =
+            serde_json::json!({ "spec": { "containers": [{"name":"api", "image":"app:4"}] } });
+        let patch = rollback_patch(&template, &BTreeMap::new(), "original").unwrap();
+        let mut other = serde_json::json!({
+            "metadata":{"uid":"replacement"},
+            "spec":{"template":{"spec":{"containers":[{"name":"api", "image":"app:5"}]}}}
+        });
+        let untouched = other.clone();
+        assert!(json_patch::patch(&mut other, &patch).is_err());
+        assert_eq!(other, untouched);
+    }
+
+    /// A controller can reuse both a workload name and a revision number.
+    #[tokio::test]
+    async fn a_rollback_of_a_set_checks_the_selected_workload_before_comparing_templates() {
+        let same = template("db:1", "main", None);
+        let state = a_set(same.clone(), same).await;
+        let ctx = ResourceContext::for_command(&state, Some("shop".into())).expect("context");
+        let result = rollback_controller(&ctx, "StatefulSet", "db", 1, "previous").await;
+        assert!(matches!(result, Err(Error::NotFound { .. })), "{result:?}");
+    }
+
+    /// A namesake created while reading revisions must not receive this patch.
+    #[test]
+    fn rolling_a_set_back_pins_the_uid_of_the_workload_itself() {
+        let recorded = serde_json::json!({"spec":{"template":{"$patch":"replace","spec":{"hostnameOverride":"api"}}}});
+        let patch = controller_patch(&recorded["spec"]["template"], "original");
+        assert_eq!(patch["metadata"]["uid"], "original");
+        assert_eq!(patch["spec"]["template"], recorded["spec"]["template"]);
+    }
+
     /// The patch replaces the template whole, so a field the old revision
     /// did not have is removed rather than kept by a merge.
     #[test]
@@ -512,14 +578,17 @@ mod tests {
             "spec": {"containers": [{"name": "app", "image": "nginx:1.27-alpine"}]}
         });
         let patch = serde_json::to_value(
-            rollback_patch(&template, &BTreeMap::new()).expect("patch builds"),
+            rollback_patch(&template, &BTreeMap::new(), "api-uid").expect("patch builds"),
         )
         .expect("serialises");
-        assert_eq!(patch[0]["op"], "replace");
-        assert_eq!(patch[0]["path"], "/spec/template");
-        assert_eq!(patch[0]["value"], template);
-        assert_eq!(patch[1]["op"], "add");
-        assert_eq!(patch[1]["path"], "/metadata/annotations");
+        assert_eq!(patch[0]["op"], "test");
+        assert_eq!(patch[0]["path"], "/metadata/uid");
+        assert_eq!(patch[0]["value"], "api-uid");
+        assert_eq!(patch[1]["op"], "replace");
+        assert_eq!(patch[1]["path"], "/spec/template");
+        assert_eq!(patch[1]["value"], template);
+        assert_eq!(patch[2]["op"], "add");
+        assert_eq!(patch[2]["path"], "/metadata/annotations");
     }
 
     /// A pod template with fields Kubernetes 1.34 added, which the bindings
@@ -583,8 +652,10 @@ mod tests {
         })
         .await;
         let ctx = ResourceContext::for_command(&state, Some("shop".into())).expect("context");
-        let patch = deployment_rollback(&ctx, "api", 4).await.expect("answers");
-        patch.map(|patch| serde_json::to_value(patch).expect("serialises")[0]["value"].clone())
+        let patch = deployment_rollback(&ctx, "api", 4, "api-uid")
+            .await
+            .expect("answers");
+        patch.map(|patch| serde_json::to_value(patch).expect("serialises")[1]["value"].clone())
     }
 
     /// The bindings drop what they do not know, and the patch replaces the
@@ -662,7 +733,7 @@ mod tests {
     async fn set_rolled_back(current: Value, first: Value) -> RollbackOutcome {
         let state = a_set(current, first).await;
         let ctx = ResourceContext::for_command(&state, Some("shop".into())).expect("context");
-        rollback_controller(&ctx, "StatefulSet", "db", 1)
+        rollback_controller(&ctx, "StatefulSet", "db", 1, "db-uid")
             .await
             .expect("answers")
     }
@@ -707,6 +778,8 @@ mod tests {
         )
         .await
         .expect("revisions");
+        let wire = serde_json::to_value(&revisions[0]).expect("revision on the wire");
+        assert_eq!(wire["ownerUid"], "db-uid");
         assert!(revisions[0].template_read);
         let shown = revisions[0].template.as_ref().expect("a template");
         assert_eq!(shown["spec"]["hostnameOverride"], "main");

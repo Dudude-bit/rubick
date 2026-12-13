@@ -34,6 +34,7 @@ export const ConfigMapList = createResourceListPage<ConfigMapInfo>({
   // factory switches the poll `refresh` rate off automatically when `watch` is
   // set so we don't double-load.
   watch: ({ scope }) => commands.subscribeConfigmapWatch(scope),
-  deleter: (item) => commands.deleteConfigmap(item.name, item.namespace),
+  deleter: (item) =>
+    commands.deleteConfigmap(item.name, item.namespace, item.uid),
   columns: configMapColumns,
 });

@@ -7,6 +7,7 @@ import { useClusterStore } from "@/stores/clusterStore";
 /** Either owner-reference shape: the generated one spells `api_version`. */
 export type Owner = {
   kind: string;
+  uid?: string;
   name: string;
   controller?: boolean | null;
 } & ({ apiVersion: string } | { api_version: string });

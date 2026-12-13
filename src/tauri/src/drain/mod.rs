@@ -196,6 +196,18 @@ pub enum DrainOutcome {
     /// The drain itself broke — the node could not be listed, say. Not a
     /// pod refusing, which is `refused`.
     Failed,
+    /// The cluster said no to the drain's own cordon or reads: a 403, which
+    /// broke nothing and is answered by access, not by trying again.
+    Refused,
+}
+
+/// A drain that could not go on: refused where the cluster said no.
+fn stopped_by(err: &Error) -> DrainOutcome {
+    if err.is_refusal() {
+        DrainOutcome::Refused
+    } else {
+        DrainOutcome::Failed
+    }
 }
 
 // --- deciding ------------------------------------------------------------
@@ -552,7 +564,7 @@ async fn run(
     if let Err(err) = cordoned {
         let message = crate::state::readable_cause(&err);
         tracing::warn!("Drain {drain_id} could not cordon {node}: {message}");
-        bail!(DrainOutcome::Failed, &empty, Some(message));
+        bail!(stopped_by(&err), &empty, Some(message));
     }
 
     let surveyed = tokio::select! {
@@ -570,7 +582,7 @@ async fn run(
         Err(err) => {
             let message = crate::state::readable_cause(&err);
             tracing::warn!("Drain {drain_id} could not read {node}: {message}");
-            bail!(DrainOutcome::Failed, &empty, Some(message));
+            bail!(stopped_by(&err), &empty, Some(message));
         }
     };
 
@@ -601,7 +613,7 @@ async fn run(
                     let message = crate::state::readable_cause(&err);
                     let report =
                         assemble(&progress, daemonset_pods_left, static_pods_left, &terminal);
-                    bail!(DrainOutcome::Failed, &report, Some(message));
+                    bail!(stopped_by(&err), &report, Some(message));
                 }
             }
         }
@@ -700,9 +712,37 @@ async fn cordon(client: &Client, node: &str) -> Result<()> {
 
 /// Ask one pod to leave.
 async fn evict(client: &Client, target: &Target) -> Evicted {
+    use k8s_openapi::api::policy::v1::Eviction;
+    use k8s_openapi::apimachinery::pkg::apis::meta::v1::{
+        DeleteOptions, ObjectMeta, Preconditions,
+    };
+
+    if target.uid.trim().is_empty() {
+        return Evicted::No(DrainRefusal::Other, None, None);
+    }
+    // kube 4.2's evict serialises `delete_options`, which Kubernetes ignores.
+    let eviction = Eviction {
+        metadata: ObjectMeta {
+            name: Some(target.name.clone()),
+            namespace: Some(target.namespace.clone()),
+            ..Default::default()
+        },
+        delete_options: Some(DeleteOptions {
+            preconditions: Some(Preconditions {
+                uid: Some(target.uid.clone()),
+                resource_version: None,
+            }),
+            ..Default::default()
+        }),
+    };
     let api: Api<Pod> = Api::namespaced(client.clone(), &target.namespace);
     match api
-        .evict(&target.name, &kube::api::EvictParams::default())
+        .create_subresource::<_, kube::core::Status>(
+            "eviction",
+            &target.name,
+            &kube::api::PostParams::default(),
+            &eviction,
+        )
         .await
     {
         Ok(_) => Evicted::Yes,
@@ -1164,6 +1204,103 @@ mod tests {
             0,
             "the session row goes with the task, on every exit path"
         );
+    }
+
+    /// A replacement can arrive after the last list but before the eviction.
+    /// The UID must reach the wire where the apiserver reads it.
+    #[tokio::test]
+    async fn an_eviction_is_conditional_on_the_surveyed_uid() {
+        use http::{Method, Request, Response};
+        use kube::client::Body;
+        let service = tower::service_fn(|request: Request<Body>| async move {
+            assert_eq!(request.method(), Method::POST);
+            assert_eq!(
+                request.uri().path(),
+                "/api/v1/namespaces/shop/pods/web-0/eviction"
+            );
+            let bytes = request.into_body().collect_bytes().await.unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(
+                body["deleteOptions"]["preconditions"]["uid"], "original",
+                "{body}"
+            );
+            assert_eq!(body["metadata"]["name"], "web-0");
+            Ok::<_, std::convert::Infallible>(Response::new(Body::from(
+                br#"{"kind":"Status","apiVersion":"v1","status":"Success","code":201}"#.to_vec(),
+            )))
+        });
+        let client = Client::new(service, "shop");
+        let target = Target {
+            namespace: "shop".into(),
+            name: "web-0".into(),
+            uid: "original".into(),
+        };
+        assert_eq!(evict(&client, &target).await, Evicted::Yes);
+    }
+
+    /// An empty precondition would put every namesake at risk.
+    #[tokio::test]
+    async fn a_drain_cannot_evict_a_pod_it_cannot_identify() {
+        use http::{Request, Response};
+        use kube::client::Body;
+        let service = tower::service_fn(|_: Request<Body>| async move {
+            Err::<Response<Body>, _>(std::io::Error::other("unexpected request"))
+        });
+        let target = Target {
+            namespace: "shop".into(),
+            name: "web-0".into(),
+            uid: String::new(),
+        };
+        assert_eq!(
+            evict(&Client::new(service, "shop"), &target).await,
+            Evicted::No(DrainRefusal::Other, None, None)
+        );
+    }
+
+    /// A refused cordon read "The drain broke", a fault, beside the other
+    /// dialogs' "The cluster refused it". Fails if a 403 from the cluster is
+    /// told as a drain that broke.
+    #[tokio::test]
+    async fn a_drain_the_cluster_refuses_ends_refused_not_failed() {
+        use http::{Request, Response};
+        use kube::client::Body;
+
+        let service = tower::service_fn(|_: Request<Body>| async move {
+            Ok::<_, std::convert::Infallible>(
+                Response::builder()
+                    .status(403)
+                    .body(Body::from(
+                        br#"{"kind":"Status","apiVersion":"v1","metadata":{},"status":"Failure","message":"nodes \"node-a\" is forbidden","reason":"Forbidden","code":403}"#
+                            .to_vec(),
+                    ))
+                    .unwrap(),
+            )
+        });
+        let (manager, mut rx) = manager();
+        let handle = manager.start(
+            Client::new(service, "default"),
+            || None,
+            "node-a".to_string(),
+            safe(),
+        );
+        manager
+            .mark_subscribed(&handle.drain_id)
+            .expect("the drain is there to subscribe to");
+        let outcome = tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                if let AppEvent::DrainFinished {
+                    drain_id, outcome, ..
+                } = rx.recv().await.expect("the channel stays open")
+                {
+                    if drain_id == handle.drain_id {
+                        return outcome;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("a refused drain has to finish");
+        assert_eq!(outcome, DrainOutcome::Refused);
     }
 
     /// A drain waiting on a pod to leave outlives the token it started with.

@@ -37,17 +37,27 @@ use uuid::Uuid;
 pub struct Here<'a> {
     pub context: String,
     pub client: Arc<kube::Client>,
-    index: &'a crate::client::served::ServedIndex,
+    state: &'a AppState,
 }
 
 impl Here<'_> {
+    pub(crate) fn check_client(&self) -> Result<()> {
+        if self.state.still_holds(&self.context, &self.client) {
+            Ok(())
+        } else {
+            Err(crate::error::Error::NotConnected(self.context.clone()))
+        }
+    }
+
     /// See [`AppState::served`].
     pub async fn served(
         &self,
         group: &str,
         plural: &str,
     ) -> Result<Option<crate::client::served::Served>> {
-        self.index
+        self.state
+            .client_manager
+            .served()
             .resource(&self.context, &self.client, group, plural)
             .await
     }
@@ -58,7 +68,9 @@ impl Here<'_> {
         group: &str,
         plural: &str,
     ) -> Result<Option<crate::client::served::ServedKind>> {
-        self.index
+        self.state
+            .client_manager
+            .served()
             .kind(&self.context, &self.client, group, plural)
             .await
     }
@@ -68,7 +80,11 @@ impl Here<'_> {
         &self,
         group: &str,
     ) -> Result<Option<Vec<crate::client::served::ServedKind>>> {
-        self.index.kinds(&self.context, &self.client, group).await
+        self.state
+            .client_manager
+            .served()
+            .kinds(&self.context, &self.client, group)
+            .await
     }
 
     /// See [`AppState::served_recommended`].
@@ -83,14 +99,19 @@ impl Here<'_> {
             )>,
         >,
     > {
-        self.index
+        self.state
+            .client_manager
+            .served()
             .recommended(&self.context, &self.client, group)
             .await
     }
 
     /// See [`AppState::served_answer`].
     pub fn served_answer<T>(&self, group: &str, answer: kube::Result<T>) -> kube::Result<T> {
-        self.index.answered(&self.context, group, answer)
+        self.state
+            .client_manager
+            .served()
+            .answered(&self.context, group, answer)
     }
 }
 
@@ -459,7 +480,7 @@ impl AppState {
         Ok(Here {
             client: self.client_of(&context)?,
             context,
-            index: self.client_manager.served(),
+            state: self,
         })
     }
 
@@ -485,6 +506,7 @@ impl AppState {
     fn let_go_of_client(&self, context: &str) {
         self.overview_cache.forget(context);
         self.ownership.forget(context);
+        self.search_manager.forget(context);
         self.feeds
             .client_replaced(context, self.client_of(context).ok().map(|c| (*c).clone()));
         self.metrics_unserved.forget_refusals(context);

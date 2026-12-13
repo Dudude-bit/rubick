@@ -1,12 +1,25 @@
 import { useState, useRef, useCallback, useEffect } from "react";
 import { useNowSeconds } from "@/hooks/useNow";
 import { commands } from "@/lib/commands";
-import { errorToShow } from "@/lib/error-utils";
-import type { T } from "@/i18n/useT";
+import { askAgain } from "@/lib/refusals";
+import { errorCode, errorToShow, isUnanswered } from "@/lib/error-utils";
+import { commandOrigin, fromCommand, onOrigin } from "@/lib/command-origin";
+import { shownPath } from "@/lib/hide-paths";
+import { withoutCredentials } from "@/lib/redact";
+import {
+  toastError,
+  toastedUnanswered,
+  toastWriteError,
+} from "@/lib/toast-error";
+import { translate } from "@/i18n";
+import { currentLocale } from "@/stores/localeStore";
+import { useT, type T } from "@/i18n/useT";
+import { requiredUid } from "./useReadUid";
 import type {
   DebugConfig,
   DebugOperation,
   DebugResult,
+  DebugStatus,
   MadePod,
 } from "@/generated/types";
 
@@ -17,11 +30,12 @@ import type {
 export function debugFailureWords(
   error: string,
   pod: MadePod | null | undefined,
-  t: T
+  t: T,
+  op?: DebugOperation
 ): string {
   if (!pod) return error;
   const fate = t("action", pod.deleted ? "debugPodRemoved" : "debugPodLeft", {
-    pod: pod.name,
+    pod: op ? debugLocation(op, t) : pod.name,
   });
   return `${error}. ${fate}`;
 }
@@ -32,14 +46,93 @@ export type DebugOperationState =
   | "polling"
   | "ready"
   | "failed"
+  | "unread"
   | "timeout";
 
 interface UseDebugOperationOptions {
   onReady: (result: DebugResult) => void;
   /** `pod` is what the operation made in the cluster, removed or still there. */
-  onError: (error: string, pod?: MadePod | null) => void;
+  onError: (error: unknown, pod?: MadePod | null, op?: DebugOperation) => void;
   onTimeout: (operation: DebugOperation) => void;
   pollInterval?: number;
+}
+
+type Attempt = {
+  origin: ReturnType<typeof commandOrigin>;
+  operation?: DebugOperation;
+  timer?: ReturnType<typeof setTimeout>;
+  paused?: "timeout" | "unread";
+};
+
+type Target = { name: string; namespace: string; ephemeral?: boolean };
+
+function creationError(
+  error: unknown,
+  origin: Attempt["origin"],
+  target: Target
+) {
+  if (!isUnanswered(error)) return error;
+  const location = [origin.context, target.namespace]
+    .filter(Boolean)
+    .join(" · ");
+  const details = translate(
+    currentLocale(),
+    "action",
+    target.ephemeral ? "debugCheckEphemeral" : "debugCheckPods",
+    {
+      location: shownPath(withoutCredentials(location)),
+      target: target.name,
+      reason: errorToShow(error),
+    }
+  );
+  return fromCommand(
+    new Error(details, { cause: { code: errorCode(error) } }),
+    origin
+  );
+}
+
+export function debugLocation(op: DebugOperation, t: T) {
+  return t("action", "debugLocation", {
+    context: shownPath(withoutCredentials(op.context)),
+    pod: `${op.namespace}/${op.podName}`,
+  });
+}
+
+async function release(op: DebugOperation) {
+  try {
+    await commands.releaseDebugOperation(op.id, op.podUid);
+  } catch (error) {
+    toastError(
+      translate(currentLocale(), "action", "debugReleaseFailed"),
+      error
+    );
+  }
+}
+
+async function discard(origin: Attempt["origin"], op: DebugOperation) {
+  if (op.operationType === "ephemeral") {
+    await release(op);
+    return false;
+  }
+  try {
+    await onOrigin(origin, () =>
+      commands.cancelDebugOperation(op.id, op.podUid)
+    );
+    return true;
+  } catch (error) {
+    const locale = currentLocale();
+    const details = translate(locale, "action", "debugCleanupUnconfirmed", {
+      context: shownPath(withoutCredentials(op.context)),
+      pod: `${op.namespace}/${op.podName}`,
+      reason: errorToShow(error),
+    });
+    const failure = fromCommand(
+      new Error(details, { cause: { code: errorCode(error) } }),
+      { ...origin, context: op.context }
+    );
+    toastWriteError(translate(locale, "action", "failedToDeletePod"), failure);
+    return false;
+  }
 }
 
 export function useDebugOperation({
@@ -48,161 +141,232 @@ export function useDebugOperation({
   onTimeout,
   pollInterval = 2000,
 }: UseDebugOperationOptions) {
+  const t = useT();
   const [state, setState] = useState<DebugOperationState>("idle");
   const [operation, setOperation] = useState<DebugOperation | null>(null);
   const [statusReason, setStatusReason] = useState<string | null>(null);
-  // When polling began, not a count of ticks: a hidden window throttles
-  // timers, and a counter that missed them would say less time had passed.
   const [startedAt, setStartedAt] = useState<number | null>(null);
   const now = useNowSeconds(state === "polling");
-  // Both ends in whole seconds: the clock is, and a start kept to the
-  // millisecond left the count one behind for the whole wait.
   const elapsedSeconds =
     startedAt === null
       ? 0
       : Math.max(0, Math.floor(now / 1000) - Math.floor(startedAt / 1000));
 
-  const pollIntervalRef = useRef<NodeJS.Timeout | null>(null);
-  const isCancelledRef = useRef(false);
-  // The operation still waited on. Unmounting then is no choice to keep its
-  // pod: nobody is left to enter it, or to be told its name.
-  const waitingRef = useRef<string | null>(null);
+  // Identity lasts from before POST until the reader's decision, including timeout.
+  const active = useRef<Attempt | null>(null);
+  const detach = useCallback((target?: DebugOperation) => {
+    const current = active.current;
+    if (
+      !current ||
+      (target &&
+        (target.id !== current.operation?.id ||
+          target.podUid !== current.operation.podUid))
+    )
+      return null;
+    active.current = null;
+    clearTimeout(current.timer);
+    return current;
+  }, []);
 
-  const cleanup = useCallback(() => {
-    if (pollIntervalRef.current) {
-      clearInterval(pollIntervalRef.current);
-      pollIntervalRef.current = null;
-    }
+  const clear = useCallback(() => {
+    setState("idle");
+    setOperation(null);
+    setStatusReason(null);
+    setStartedAt(null);
   }, []);
 
   const startPolling = useCallback(
-    (op: DebugOperation) => {
-      cleanup();
-      isCancelledRef.current = false;
-      waitingRef.current = op.id;
+    (attempt: Attempt, op: DebugOperation) => {
+      setState("polling");
       setStartedAt(Date.now());
-
+      setStatusReason(null);
       const poll = async () => {
-        if (isCancelledRef.current) return;
-
+        if (active.current !== attempt) return;
+        let status: DebugStatus;
         try {
-          const status = await commands.getDebugStatus(op.id);
-
-          if (isCancelledRef.current) return;
-
-          if (status.type !== "pending") {
-            cleanup();
-            waitingRef.current = null;
-          }
-          if (status.type === "ready") {
+          status = await onOrigin(attempt.origin, () =>
+            commands.getDebugStatus(op.id)
+          );
+        } catch (error) {
+          if (active.current !== attempt) return;
+          attempt.paused = "unread";
+          setState("unread");
+          setStatusReason(errorToShow(error));
+          onTimeout(op);
+          return;
+        }
+        if (active.current !== attempt) return;
+        switch (status.type) {
+          case "pending":
+            setStatusReason(status.reason);
+            attempt.timer = setTimeout(poll, pollInterval);
+            break;
+          case "ready":
+            detach(op);
+            void release(op);
             setState("ready");
             onReady(status.result);
-          } else if (status.type === "failed") {
+            break;
+          case "failed":
+            detach(op);
             setState("failed");
-            onError(status.error, status.pod);
-          } else if (status.type === "timeout") {
+            onError(status.error, status.pod, op);
+            break;
+          case "timeout":
+            attempt.paused = "timeout";
             setState("timeout");
             onTimeout(op);
-          } else if (status.type === "pending") {
-            setStatusReason(status.reason);
-          }
-        } catch (err) {
-          console.error("Failed to get debug status:", err);
+            break;
         }
       };
-
-      poll();
-      pollIntervalRef.current = setInterval(poll, pollInterval);
+      void poll();
     },
-    [cleanup, pollInterval, onReady, onError, onTimeout]
+    [detach, pollInterval, onReady, onError, onTimeout]
   );
 
   const start = useCallback(
-    async (create: () => Promise<DebugOperation>) => {
+    async (target: Target, create: () => Promise<DebugOperation>) => {
+      if (active.current) return;
+      const attempt: Attempt = { origin: commandOrigin() };
+      active.current = attempt;
       setState("creating");
+      setOperation(null);
+      setStartedAt(null);
       setStatusReason(null);
-      isCancelledRef.current = false;
-
+      let op: DebugOperation;
       try {
-        const op = await create();
-        // Cancelled or unmounted while the create was in flight: nobody
-        // waits for this operation, so what it made goes with it.
-        if (isCancelledRef.current) {
-          void commands.cancelDebugOperation(op.id).catch(() => {});
+        op = await create();
+      } catch (cause) {
+        const error = creationError(cause, attempt.origin, target);
+        if (active.current !== attempt) {
+          toastedUnanswered(
+            error,
+            translate(currentLocale(), "action", "startDebug")
+          );
           return;
         }
-        setOperation(op);
-        setState("polling");
-        startPolling(op);
-      } catch (err) {
+        detach();
         setState("failed");
-        onError(errorToShow(err));
+        onError(error);
+        return;
       }
+      attempt.origin = { ...attempt.origin, context: op.context };
+      if (active.current !== attempt) {
+        await discard(attempt.origin, op);
+        return;
+      }
+      attempt.operation = op;
+      setOperation(op);
+      startPolling(attempt, op);
     },
-    [startPolling, onError]
+    [detach, startPolling, onError]
   );
 
   const startEphemeral = useCallback(
-    (podName: string, namespace: string, config: DebugConfig) =>
-      start(() => commands.debugPodEphemeral(podName, namespace, config)),
-    [start]
+    (
+      podName: string,
+      namespace: string,
+      config: DebugConfig,
+      expectedUid: string
+    ) =>
+      start({ name: podName, namespace, ephemeral: true }, () =>
+        commands.debugPodEphemeral(
+          podName,
+          namespace,
+          config,
+          requiredUid(expectedUid, t)
+        )
+      ),
+    [start, t]
   );
 
   const startCopyPod = useCallback(
-    (podName: string, namespace: string, config: DebugConfig) =>
-      start(() => commands.debugPodCopy(podName, namespace, config)),
-    [start]
+    (
+      podName: string,
+      namespace: string,
+      config: DebugConfig,
+      expectedUid: string
+    ) =>
+      start({ name: podName, namespace }, () =>
+        commands.debugPodCopy(
+          podName,
+          namespace,
+          config,
+          requiredUid(expectedUid, t)
+        )
+      ),
+    [start, t]
   );
 
   const startNodeDebug = useCallback(
-    (nodeName: string, namespace: string, config: DebugConfig) =>
-      start(() => commands.debugNode(nodeName, namespace, config)),
-    [start]
+    (
+      nodeName: string,
+      namespace: string,
+      config: DebugConfig,
+      expectedUid: string | undefined
+    ) =>
+      start({ name: nodeName, namespace }, () =>
+        commands.debugNode(
+          nodeName,
+          namespace,
+          config,
+          requiredUid(expectedUid, t)
+        )
+      ),
+    [start, t]
   );
 
-  const cancel = useCallback(async () => {
-    isCancelledRef.current = true;
-    waitingRef.current = null;
-    cleanup();
+  const cancel = useCallback(
+    async (target?: DebugOperation) => {
+      const attempt = detach(target);
+      if (!attempt) return false;
+      clear();
+      return attempt.operation
+        ? discard(attempt.origin, attempt.operation)
+        : false;
+    },
+    [clear, detach]
+  );
 
-    if (operation) {
-      try {
-        await commands.cancelDebugOperation(operation.id);
-      } catch (err) {
-        console.error("Failed to cancel debug operation:", err);
-      }
-    }
-
-    setOperation(null);
-    setState("idle");
-    setStatusReason(null);
-    setStartedAt(null);
-  }, [operation, cleanup]);
+  const leave = useCallback(
+    async (target?: DebugOperation) => {
+      const attempt = detach(target);
+      if (!attempt) return;
+      clear();
+      if (attempt.operation) await release(attempt.operation);
+    },
+    [clear, detach]
+  );
 
   const continueWaiting = useCallback(async () => {
-    if (operation) {
+    const attempt = active.current;
+    if (!attempt?.operation || !attempt.paused) return;
+    const op = attempt.operation;
+    const extend = attempt.paused === "timeout";
+    attempt.paused = undefined;
+    setState("polling");
+    if (extend) {
       try {
-        // Extend timeout on backend before resuming polling
-        await commands.extendDebugTimeout(operation.id, null);
-        setStartedAt(null);
-        setState("polling");
-        startPolling(operation);
+        await commands.extendDebugTimeout(op.id, null);
       } catch (error) {
-        console.error("Failed to extend timeout:", error);
-        onError(errorToShow(error));
+        if (active.current !== attempt) return;
+        attempt.paused = "timeout";
+        setState("unread");
+        setStatusReason(errorToShow(error));
+        onTimeout(op);
+        return;
       }
     }
-  }, [operation, startPolling, onError]);
+    if (active.current === attempt) askAgain(() => startPolling(attempt, op));
+  }, [startPolling, onTimeout]);
 
-  useEffect(() => {
-    return () => {
-      isCancelledRef.current = true;
-      cleanup();
-      const waited = waitingRef.current;
-      waitingRef.current = null;
-      if (waited) void commands.cancelDebugOperation(waited).catch(() => {});
-    };
-  }, [cleanup]);
+  useEffect(
+    () => () => {
+      const attempt = detach();
+      if (attempt?.operation) void discard(attempt.origin, attempt.operation);
+    },
+    [detach]
+  );
 
   return {
     state,
@@ -213,6 +377,7 @@ export function useDebugOperation({
     startCopyPod,
     startNodeDebug,
     cancel,
+    leave,
     continueWaiting,
   };
 }

@@ -105,7 +105,7 @@ export function flowColumns(t: T): ColumnDef<FlowRow>[] {
       size: 80,
       accessorFn: (row) => row.seenBy.join(", "),
       cell: ({ row }) => (
-        <span className="text-[12px] text-fg-mut">
+        <span className="text-xs text-fg-mut">
           {row.original.seenBy.join(", ")}
         </span>
       ),

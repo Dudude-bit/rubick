@@ -4,7 +4,9 @@ use k8s_openapi::api::core::v1::Service;
 use tauri::State;
 
 use crate::commands::filters::ServiceFilters;
-use crate::commands::helpers::{get_resource_info, list_in_scope, list_resource_infos};
+use crate::commands::helpers::{
+    delete_resource, get_resource_info, list_in_scope, list_resource_infos,
+};
 use crate::error::Result;
 use crate::resources::ServiceInfo;
 use crate::state::AppState;
@@ -53,7 +55,8 @@ pub async fn get_service(
 pub async fn delete_service(
     name: String,
     namespace: Option<String>,
+    expected_uid: String,
     state: State<'_, AppState>,
 ) -> Result<()> {
-    crate::commands::helpers::delete_resource::<Service>(name, namespace, state, None).await
+    delete_resource::<Service>(name, namespace, state, expected_uid, None).await
 }

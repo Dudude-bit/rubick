@@ -8,7 +8,7 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table";
-import { allocatedPercent, inCores, nodeAmount } from "@/lib/node-amount";
+import { allocatedPercent, nodeAmount } from "@/lib/node-amount";
 import { cn } from "@/lib/utils";
 import type { NodeBudget, ResourceBudget } from "@/generated/types";
 import { useT } from "@/i18n/useT";
@@ -57,7 +57,7 @@ export function NodeResources({
         <SectionHeader title={t("columns", "resources")} />
         <div className="rounded-md border border-dashed border-hair px-3 py-2 text-xs">
           <p className="text-fg-mut">{t("empty", "nodeBudgetQuestion")}</p>
-          <p className="mt-1 font-mono text-[11px] text-err">{error}</p>
+          <p className="mt-1 font-mono text-caption text-err">{error}</p>
           <button
             type="button"
             onClick={onRetry}
@@ -125,45 +125,26 @@ export function NodeResources({
         <TableBody>
           {rows.map((row) => {
             const used = usedOf(row, usage);
-            const cores = inCores(row.unit, [
-              row.capacity,
-              row.allocatable,
-              row.requested,
-              row.limited,
-              used,
-            ]);
             return (
               <TableRow key={row.name} data-quiet>
                 <TableCell className="font-mono text-xs">
                   {row.name}
                   {row.extended && (
-                    <span className="ml-2 text-[11px] text-fg-fnt">
+                    <span className="ml-2 text-caption text-fg-fnt">
                       {t("columns", "extendedResource")}
                     </span>
                   )}
                 </TableCell>
+                <Figure unit={row.unit} value={row.capacity} of={null} />
+                <Figure unit={row.unit} value={row.allocatable} of={null} />
                 <Figure
                   unit={row.unit}
-                  cores={cores}
-                  value={row.capacity}
-                  of={null}
-                />
-                <Figure
-                  unit={row.unit}
-                  cores={cores}
-                  value={row.allocatable}
-                  of={null}
-                />
-                <Figure
-                  unit={row.unit}
-                  cores={cores}
                   value={row.requested}
                   of={row.allocatable}
                   unknown={!budget?.known}
                 />
                 <Figure
                   unit={row.unit}
-                  cores={cores}
                   value={row.limited}
                   of={row.allocatable}
                   unknown={!budget?.known && row.name !== "pods"}
@@ -171,7 +152,6 @@ export function NodeResources({
                 />
                 <Figure
                   unit={row.unit}
-                  cores={cores}
                   value={used}
                   of={row.allocatable}
                   unknown={!budget?.known && row.name === "pods"}
@@ -184,7 +164,7 @@ export function NodeResources({
         </TableBody>
       </Table>
       {budget?.known && budget.pods !== null && (
-        <p className="mt-2 text-[11px] text-fg-fnt">
+        <p className="mt-2 text-caption text-fg-fnt">
           {t("empty", "nodeBudgetRule", { n: budget.pods })}
         </p>
       )}
@@ -212,7 +192,6 @@ function usedOf(row: ResourceBudget, usage: NodeUsage | null): number | null {
 
 function Figure({
   unit,
-  cores,
   value,
   of,
   unknown = false,
@@ -221,7 +200,6 @@ function Figure({
   metered = false,
 }: {
   unit: ResourceBudget["unit"];
-  cores: boolean;
   value: number | null;
   of: number | null;
   unknown?: boolean;
@@ -263,11 +241,11 @@ function Figure({
   const pct = share(value, of);
   return (
     <TableCell className="text-right font-mono tabular-nums">
-      {nodeAmount(unit, value, cores)}
+      {nodeAmount(unit, value)}
       {pct && (
         <span
           className={cn(
-            "ml-1.5 text-[11px]",
+            "ml-1.5 text-caption",
             value > (of ?? 0) ? "text-warn" : "text-fg-fnt"
           )}
         >

@@ -168,6 +168,26 @@ impl Recorder {
             .or_default()
     }
 
+    // A restored cluster watch supersedes its namespace watches. Where
+    // both had a baseline the narrower watch has the newer one.
+    fn take_fallbacks(&mut self, followed: &'static Followed) -> BTreeSet<String> {
+        let mut namespaces = BTreeSet::new();
+        let mut seen = HashMap::new();
+        for ((_, _, namespace), objects) in self.objects.extract_if(|(kind, group, ns), _| {
+            *kind == followed.kind && *group == followed.group && ns.is_some()
+        }) {
+            namespaces.extend(namespace);
+            seen.extend(objects.seen);
+        }
+        if !namespaces.is_empty() {
+            let all = self.slot_objects(followed, None);
+            all.seen
+                .retain(|(ns, _), _| !ns.as_ref().is_some_and(|name| namespaces.contains(name)));
+            all.seen.extend(seen);
+        }
+        namespaces
+    }
+
     /// A slot's whole list. The first is a baseline and says nothing; one
     /// after a break, a list turn or a lost update is compared with what
     /// was held, and what moved is said to have been noticed now.
@@ -184,13 +204,21 @@ impl Recorder {
                 fresh.insert(key, snapshot(followed, object));
             }
         }
+        let fallbacks = if slot.is_none() {
+            self.take_fallbacks(followed)
+        } else {
+            BTreeSet::new()
+        };
         let objects = self.slot_objects(followed, slot);
-        if first {
+        if first && fallbacks.is_empty() {
             objects.seen = fresh;
             return;
         }
         let mut rows = Vec::new();
         for (key, next) in &fresh {
+            if first && !key.0.as_ref().is_some_and(|name| fallbacks.contains(name)) {
+                continue;
+            }
             match objects.seen.get(key) {
                 Some(prev) if prev.born == next.born => {
                     if let Some(what) = changed(prev, next) {
@@ -328,6 +356,22 @@ impl Recorder {
         }
     }
 
+    pub(crate) fn interrupted(&self, slot: &Slot, since: Option<i64>, message: Option<&str>) {
+        if !self.held(Source::Followed, slot, SlotState::Blind) {
+            return;
+        }
+        let mut inner = self.timeline.inner.lock();
+        inner
+            .down
+            .entry(slot.clone())
+            .or_insert_with(|| super::WatchInterruption {
+                at: since.unwrap_or_else(now),
+                kind: slot.kind.clone(),
+                message: message.map(crate::resources::shown_text),
+            });
+        inner.told.spans = true;
+    }
+
     /// How one watch stands now. A source's span is open while every one
     /// of its watches is live or refused and one is live; a change in what
     /// was refused ends it and starts the next, which says the new refusal.
@@ -338,6 +382,11 @@ impl Recorder {
     /// to shut the window's span when it lists or goes blind.
     pub fn state(&mut self, source: Source, slot: Slot, state: SlotState, since: Option<i64>) {
         let was = self.cover(source);
+        if source == Source::Followed && slot.namespace.is_none() && state == SlotState::Live {
+            self.slots.retain(|(of, other), _| {
+                *of != source || other.kind != slot.kind || other.namespace.is_none()
+            });
+        }
         if self.held(source, &slot, state) {
             self.slots.insert((source, slot), state);
         } else {
@@ -392,6 +441,19 @@ impl Recorder {
 
     fn settle(&mut self, source: Source, was: Option<&Cover>, since: Option<i64>) {
         let now = self.cover(source);
+        if source == Source::Followed {
+            let mut inner = self.timeline.inner.lock();
+            let before = inner.down.len();
+            inner.down.retain(|slot, _| {
+                matches!(
+                    self.slot_state(source, slot),
+                    Some(SlotState::Blind | SlotState::Listing)
+                )
+            });
+            if before != inner.down.len() {
+                inner.told.spans = true;
+            }
+        }
         if was == now.as_ref() {
             return;
         }
@@ -533,6 +595,7 @@ impl Recorder {
     /// The watches stopped: every span ends now.
     pub fn stop(&mut self) {
         self.slots.clear();
+        self.timeline.inner.lock().down.clear();
         self.timeline.spans(|spans, now| {
             spans.end(Source::Followed, now);
             spans.end(Source::Meta, now);

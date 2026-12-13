@@ -16,7 +16,7 @@ import {
 import { useRenewals } from "@/hooks/useCredentialRenewal";
 import { useT } from "@/i18n/useT";
 import type { Scoped } from "@/generated/types";
-import { watched } from "@/lib/watched-rows";
+import { replacedRows, shareStructure, watched } from "@/lib/watched-rows";
 import { queryKeys } from "@/lib/query-keys";
 import { useWindowActivity } from "@/lib/window-activity";
 
@@ -204,35 +204,44 @@ export function useResourceWatch<
     /** The entry as the watch last wrote it. */
     let wrote: Kept<T> | undefined;
     /** `changes` written into the cached list; whether it grew or shrank. */
+    // Writes only what moved: React Query takes any write as a read that
+    // answered, so rewriting the same rows erased a failed read's error and
+    // restarted its age, and writing changes onto no list at all turned a
+    // read that failed into an empty one.
     const apply = (changes: Array<ResourceChange<T>>): boolean => {
-      let recounted = false;
-      wrote = queryClient.setQueryData<Kept<T>>(queryKey, (prev) => {
-        if (prev?.rows !== indexedList) {
-          held.clear();
-          prev?.rows.forEach((row, at) => held.set(identify(row), { row, at }));
-        }
-        const keep = keepRef.current;
-        const cut = new Set(prev?.cut);
-        const rows = applyChanges(
-          prev?.rows ?? [],
-          changes,
-          held,
-          orderRef.current,
-          keep,
-          cut
-        );
-        if (prev && rows === prev.rows) return prev;
-        recounted = rows.length !== (prev?.rows.length ?? 0);
-        return watched({
+      const prev = queryClient.getQueryData<Kept<T>>(queryKey);
+      if (!prev) return false;
+      if (prev.rows !== indexedList) {
+        held.clear();
+        prev.rows.forEach((row, at) => held.set(identify(row), { row, at }));
+      }
+      const keep = keepRef.current;
+      const cut = new Set(prev.cut);
+      const rows = applyChanges(
+        prev.rows,
+        changes,
+        held,
+        orderRef.current,
+        keep,
+        cut
+      );
+      if (rows === prev.rows) {
+        wrote = prev;
+        indexedList = prev.rows;
+        return false;
+      }
+      wrote = queryClient.setQueryData<Kept<T>>(
+        queryKey,
+        watched({
           rows,
-          unread: prev?.unread ?? [],
+          unread: prev.unread,
           ...(keep && {
-            cut: prev?.cut?.length === cut.size ? prev.cut : [...cut].sort(),
+            cut: prev.cut?.length === cut.size ? prev.cut : [...cut].sort(),
           }),
-        });
-      });
+        })
+      );
       indexedList = wrote?.rows;
-      return recounted;
+      return rows.length !== prev.rows.length;
     };
 
     // A read of the list replaces the cached rows with an answer that may
@@ -312,26 +321,6 @@ export function useResourceWatch<
             return;
           }
           if (payload.changes.length === 0) return;
-          // A `restarted` marker says the watcher is trying again; it is
-          // not the cluster answering. kube emits one before every list
-          // attempt, so a refused watch sends a marker between every pair
-          // of failures — and recovering on it put the list back on
-          // "live", stopped the polling that was standing in for the
-          // watch, and drew a resync that never syncs. The same rule the
-          // other side of the boundary applies in `watch::answered`.
-          const answered = payload.changes.some(
-            (change) => change.op !== "restarted"
-          );
-          // The marker still does its work — it opens the staging map the
-          // resync is collected into, and skipping that left the objects
-          // deleted while the watch was down in the cache for good. What
-          // it must not do is end the failure.
-          if (inFailedState && answered) {
-            inFailedState = false;
-            failedFor.current = null;
-            onRecoveredRef.current?.();
-          }
-
           // Live changes accumulate and land as one cache write, so a
           // batch is one render no matter how many objects moved.
           let live: Array<ResourceChange<T>> = [];
@@ -400,6 +389,14 @@ export function useResourceWatch<
             else live.push(change);
           }
           stageBurst();
+
+          // The staged prefix may still fail on the next page. Until the
+          // list commits, polling is the only source of complete rows.
+          if (inFailedState && !staged) {
+            inFailedState = false;
+            failedFor.current = null;
+            onRecoveredRef.current?.();
+          }
 
           if (live.length > 0) {
             missed?.push(...live);
@@ -738,6 +735,7 @@ export function applyChanges<T extends Row>(
       finals.set(identify(resource), op === "deleted" ? null : resource);
 
   let next: T[] | undefined;
+  const replaced: number[] = [];
   const leaving: number[] = [];
   const arriving: Array<Slot<T>> = [];
   for (const [key, row] of finals) {
@@ -751,7 +749,8 @@ export function applyChanges<T extends Row>(
       } else held.delete(key);
       continue;
     }
-    if (row === slot.row) continue;
+    if (row === slot.row || (row && shareStructure(slot.row, row) === slot.row))
+      continue;
     if (row === null) {
       held.delete(key);
       leaving.push(at);
@@ -765,9 +764,11 @@ export function applyChanges<T extends Row>(
     } else {
       next ??= list.slice();
       next[at] = row;
+      replaced.push(at);
     }
   }
-  if (leaving.length === 0 && arriving.length === 0) return next ?? list;
+  if (leaving.length === 0 && arriving.length === 0)
+    return next ? replacedRows(list, next, replaced) : list;
 
   const from = next ?? list;
   // The batch's own rows are put in order, never the list.

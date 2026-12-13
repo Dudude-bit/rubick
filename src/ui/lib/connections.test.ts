@@ -19,6 +19,7 @@ import {
   describeUsages,
   onlyOptional,
   referencesUnread,
+  rowExistence,
   hopTone,
   stopCause,
   stopUnder,
@@ -2586,6 +2587,45 @@ describe("the groups", () => {
     expect(needsOf(false)?.missingKeys).toEqual(usedByOf(false)?.missingKeys);
     expect(needsOf(null)?.missingKeys).toBeUndefined();
   });
+
+  const absentTls = ref("Secret", "argocd-repo-server-tls", null, "missing");
+  const tlsDrawn = (usages: Usage[]) => {
+    const server = ref("Deployment", "argocd-repo-server");
+    const row = connectionGroups(
+      connections(server, [
+        { from: server, to: absentTls, relation: { verb: "uses", usages } },
+      ]),
+      t
+    ).find((group) => group.key === "needs")?.rows[0];
+    return row && rowExistence(row, t);
+  };
+
+  /** argocd-repo-server, 5/5 Ready, drew its absent argocd-repo-server-tls
+   *  in red under Needs to run: the volume says `optional: true`. Fails if
+   *  an optional mount, unmounted volume or envFrom is drawn broken, or if
+   *  one required use beside them is let off. */
+  it("explains that a pod can start without a missing object only when every use is optional", () => {
+    const optional = { ...mount, optional: true };
+    const notPresent = {
+      existence: describeExistence(absentTls, t),
+      missing: true,
+      optionalNote: "optional, so the pod starts without it",
+    };
+    expect(tlsDrawn([optional])).toEqual(notPresent);
+    expect(
+      tlsDrawn([
+        { how: "unmounted", volume: "tls", projected: false, optional: true },
+        { how: "envFrom", container: "app", optional: true },
+      ])
+    ).toEqual(notPresent);
+    const required = {
+      existence: describeExistence(absentTls, t),
+      missing: true,
+      optionalNote: null,
+    };
+    expect(tlsDrawn([optional, mount])).toEqual(required);
+    expect(tlsDrawn([optional, { how: "imagePullSecret" }])).toEqual(required);
+  });
 });
 
 describe("what a claim is bound to", () => {
@@ -3150,6 +3190,7 @@ describe("where a pod's replica count is really set", () => {
     const deployment = ref("Deployment", "hello-web");
     const hpa = ref("HorizontalPodAutoscaler", "hello-web", {
       kind: "autoscaler",
+      uid: "hpa-uid",
       minReplicas: 1,
       maxReplicas: 2,
       currentReplicas: 1,

@@ -1,10 +1,18 @@
-import type { SearchFailureKind } from "@/generated/types";
+import type {
+  ContextInfo,
+  RecentItem,
+  SearchFailureKind,
+  SearchHit,
+} from "@/generated/types";
 import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
-import { act, fireEvent, screen } from "@testing-library/react";
+import { act, fireEvent, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 
 vi.mock("@/lib/commands", () => ({
   commands: {
+    connectCluster: vi.fn(async (context: string) => ({ context })),
+    focusCluster: vi.fn(async () => null),
+    releaseClusters: vi.fn(async () => []),
     listApiCatalog: vi.fn(async () => ({
       entries: [
         {
@@ -33,7 +41,13 @@ vi.mock("@/lib/commands", () => ({
 }));
 
 const search = vi.hoisted(() => ({
-  options: {} as { everything?: boolean },
+  searching: false,
+  truncated: false,
+  status: "done",
+  options: {} as UseResourceSearchOptions,
+  cold: [] as string[],
+  failed: [] as string[],
+  interruption: null as "retrying" | "failed" | null,
   searched: [] as { kind: string; group: string; plural: string }[],
   loading: [] as { kind: string; group: string; plural: string }[],
   unreadable: [] as {
@@ -44,36 +58,41 @@ const search = vi.hoisted(() => ({
     message: string;
     namespaces: string[];
   }[],
-  hits: [] as {
-    context: string;
-    kind: string;
-    group: string;
-    plural: string;
-    name: string;
-    namespace: string | null;
-  }[],
+  hits: [] as SearchHit[],
 }));
 
 vi.mock("./useResourceSearch", async (importOriginal) => ({
   ...(await importOriginal<typeof import("./useResourceSearch")>()),
-  useResourceSearch: (options: { everything?: boolean }) => {
+  useResourceSearch: (options: UseResourceSearchOptions) => {
     search.options = options;
     return {
+      key: JSON.stringify(options),
+      interruption: search.interruption,
       hits: search.hits,
       clusters: [
-        ...new Set(["k3d-dev", ...search.hits.map((h) => h.context)]),
+        ...new Set([
+          "k3d-dev",
+          ...search.hits.map((h) => h.context),
+          ...search.cold,
+          ...search.failed,
+        ]),
       ].map((context) => ({
         context,
-        status: "done",
-        reason: null,
-        message: null,
+        status: search.cold.includes(context)
+          ? "skipped"
+          : search.failed.includes(context)
+            ? "failed"
+            : search.status,
+        reason: search.cold.includes(context) ? "not-connected" : null,
+        message:
+          search.status === "failed" ? search.unreadable[0]?.message : null,
         matched: search.hits.filter((h) => h.context === context).length,
-        truncated: false,
+        truncated: search.truncated,
         searched: search.searched,
         unreadable: search.unreadable,
         loading: search.loading,
       })),
-      isSearching: false,
+      isSearching: search.searching,
       error: null,
     };
   },
@@ -107,17 +126,25 @@ vi.mock("../-object/useObjectActions", async () => {
   };
 });
 
+const fetchObject = vi.hoisted(() =>
+  vi.fn(async () => ({ uid: "selected", ownerReferences: [] }))
+);
+
 vi.mock("../-peek/peek-sources", () => ({
   peekQueryKey: (target: { kind: string; name: string }) => [
     "detail",
     target.kind,
     target.name,
   ],
-  resolveSource: () => ({ fetch: async () => ({ ownerReferences: [] }) }),
+  resolveSource: () => ({ fetch: fetchObject }),
 }));
 
+import { catalogQuery } from "../-object/served";
+import type { UseResourceSearchOptions } from "./useResourceSearch";
 import { CommandPalette } from "./CommandPalette";
+import { useScopeTabs } from "./useScopeTabs";
 import { commands } from "@/lib/commands";
+import { credentialsRenewed } from "@/lib/credentials";
 import { hrefOf, objectLink } from "@/lib/links";
 import { renderWithRouter } from "@/test/render";
 import { useClusterStore } from "@/stores/clusterStore";
@@ -129,6 +156,7 @@ const hit = (over: Partial<(typeof search.hits)[number]> = {}) => ({
   group: "",
   plural: "pods",
   name: "burst-demo",
+  uid: "selected",
   namespace: "k8s-gui-test",
   ...over,
 });
@@ -152,10 +180,17 @@ async function open(query: string) {
 describe("the command palette's hits", () => {
   beforeEach(() => {
     search.hits = [];
+    search.cold = [];
+    search.failed = [];
+    search.interruption = null;
     search.unreadable = [];
     search.searched = [{ kind: "Pod", group: "", plural: "pods" }];
     search.loading = [];
+    search.searching = false;
+    search.truncated = false;
+    search.status = "done";
     useClusterStore.setState({
+      contexts: [],
       currentContext: "k3d-dev",
       currentNamespace: "",
       namespaceScope: [],
@@ -175,6 +210,333 @@ describe("the command palette's hits", () => {
       pendingHref: null,
     });
   });
+
+  const contexts = (...names: string[]) =>
+    names.map((name) => ({ name }) as ContextInfo);
+
+  /** A retry may repeat a request but never grant permission to log in to another cluster. */
+  it("remembers only explicit connection choices during one all-clusters search", async () => {
+    search.cold = ["stage", "qa"];
+    search.failed = ["prod"];
+    useClusterStore.setState({
+      contexts: contexts("k3d-dev", "stage", "qa", "prod"),
+    });
+    await open("!*{Enter}marco");
+    expect(search.options.connectContexts).toEqual([]);
+    await userEvent.click(
+      screen.getByRole("option", { name: /stage.*to search it/ })
+    );
+    expect(search.options.connectContexts).toEqual(["stage"]);
+    expect(search.options.contexts).toEqual(["k3d-dev", "stage", "qa", "prod"]);
+    await userEvent.click(screen.getByRole("option", { name: /prod.*retry/ }));
+    expect(search.options.connectContexts).toEqual(["stage"]);
+    await userEvent.click(
+      screen.getByRole("option", { name: /qa.*to search it/ })
+    );
+    expect(search.options.connectContexts).toEqual(["stage", "qa"]);
+    await userEvent.keyboard("x");
+    expect(search.options.connectContexts).toEqual(["stage", "qa"]);
+    await userEvent.keyboard("{Escape}");
+    window.dispatchEvent(new Event("command-palette-open"));
+    await userEvent.type(await screen.findByRole("combobox"), "!*{Enter}marco");
+    expect(search.options.connectContexts).toEqual([]);
+  });
+
+  /** More narrows this search, including the decision to connect to that cluster only. */
+  it.each(["stage", "k3d-dev"])(
+    "keeps the same search when showing more on %s",
+    async (context) => {
+      search.cold = ["stage", "qa"];
+      useClusterStore.setState({
+        contexts: contexts("k3d-dev", "stage", "qa"),
+      });
+      await open("!*{Enter}marco");
+      for (const target of ["qa", "stage"]) {
+        await userEvent.click(
+          screen.getByRole("option", {
+            name: new RegExp(target + ".*to search it"),
+          })
+        );
+      }
+      const session = search.options.session;
+      expect(search.options.connectContexts).toEqual(["qa", "stage"]);
+      search.cold = [];
+      search.hits = Array.from({ length: 7 }, (_, index) =>
+        hit({ context, name: "marco-" + index, uid: "uid-" + index })
+      );
+      refreshResults();
+      await userEvent.click(
+        await screen.findByRole("option", { name: /2 more on this cluster/ })
+      );
+      expect(search.options.contexts).toEqual([context]);
+      expect(search.options.connectContexts).toEqual(
+        context === "stage" ? ["stage"] : []
+      );
+      expect(search.options.session).toBe(session);
+      expect(search.options.attempt).toBe(2);
+      expect(
+        await screen.findByRole("option", { name: /marco-6/ })
+      ).toBeVisible();
+    }
+  );
+
+  /** A replacement stream cannot inherit a promise to open a hit from an interrupted stream. */
+  it("cancels a kept Enter on interruption and offers a manual retry after a second loss", async () => {
+    await queueSearch();
+    search.interruption = "retrying";
+    refreshResults(false);
+    expect(screen.queryByText(/Enter is kept/)).toBeNull();
+    expect(screen.getByText(/Reading the results again/)).toBeInTheDocument();
+    search.interruption = "failed";
+    refreshResults();
+    expect(
+      screen.getByText(/Search results were interrupted/)
+    ).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("option", { name: /Retry/ }));
+    expect(search.options.attempt).toBe(1);
+    search.interruption = null;
+    search.hits = [hit({ name: "marco" })];
+    refreshResults();
+    expect(useScopeTabStore.getState().tabs).toHaveLength(1);
+  });
+
+  /** A local API link is ready immediately, before a Service with the same name. */
+  it.each([true, false])(
+    "waits on automatic navigation and restores it without an exact object (exact %s)",
+    async (exact) => {
+      search.status = "searching";
+      search.searching = true;
+      await open("api");
+      const id = screen
+        .getByRole("combobox")
+        .getAttribute("aria-activedescendant")!;
+      expect(id).toContain("nav:");
+      await userEvent.keyboard("{Control>}{Enter}{/Control}");
+      expect(useScopeTabStore.getState().tabs).toHaveLength(1);
+      search.hits = [
+        hit({
+          kind: "Service",
+          plural: "services",
+          name: exact ? "api" : "api-7",
+          namespace: "shop",
+        }),
+      ];
+      refreshResults();
+      await waitFor(() =>
+        expect(useScopeTabStore.getState().tabs).toHaveLength(2)
+      );
+      expect(useScopeTabStore.getState().tabs[1].href).toMatch(
+        exact ? /services.*shop.*api$/ : /audit$/
+      );
+    }
+  );
+
+  /** Arrows have named the destination, so continuing to wait would ignore the reader. */
+  it("keeps explicit navigation available while the cluster searches", async () => {
+    search.status = "searching";
+    search.searching = true;
+    await open("api");
+    await userEvent.keyboard("{ArrowDown}{Control>}{Enter}{/Control}");
+    expect(useScopeTabStore.getState().tabs).toHaveLength(2);
+  });
+
+  /** A whole kind is an immediate destination even when the catalogue also offers shortcuts. */
+  it("opens a whole kind without waiting for the name search", async () => {
+    search.status = "searching";
+    search.searching = true;
+    await open("pods");
+    await userEvent.keyboard("{Control>}{Enter}{/Control}");
+    expect(useScopeTabStore.getState().tabs[1].href).toMatch(/pods$/);
+  });
+
+  /** Whichever namespace answered first, neither cause may be hidden by the cluster summary. */
+  it.each([false, true])(
+    "shows both failures when no namespace could be read (reverse %s)",
+    async (reverse) => {
+      search.status = "failed";
+      search.searched = [];
+      search.unreadable = [
+        {
+          kind: "Pod",
+          group: "",
+          plural: "pods",
+          reason: "forbidden",
+          message: "403",
+          namespaces: ["lab"],
+        },
+        {
+          kind: "Pod",
+          group: "",
+          plural: "pods",
+          reason: "other",
+          message: "503",
+          namespaces: ["prod"],
+        },
+      ];
+      if (reverse) search.unreadable.reverse();
+      await open("marco");
+      const retry = screen.getByRole("option", { name: /retry/ });
+      expect(retry).toHaveAttribute(
+        "title",
+        "Refused in lab: Pod\nPod in prod: 503"
+      );
+      await userEvent.click(retry);
+      expect(search.options.attempt).toBe(1);
+    }
+  );
+
+  /** A pinned summary outside the list cannot cover the last visible option or label another cluster. */
+  it("pins coverage for the selected cluster outside the results scroller", async () => {
+    useClusterStore.setState({ contexts: contexts("k3d-dev", "prod") });
+    search.hits = [
+      hit({ name: "marco" }),
+      hit({ context: "prod", name: "marco-2" }),
+    ];
+    await open("!*{Enter}marco");
+    const pinned = () => document.querySelector("[data-pinned]");
+    expect(pinned()).not.toBeNull();
+    expect(screen.getByRole("listbox")).not.toContainElement(
+      pinned() as HTMLElement
+    );
+    expect(pinned()).toHaveTextContent("k3d-dev");
+    await userEvent.keyboard("{ArrowDown}");
+    expect(pinned()).toHaveTextContent("prod");
+    expect(pinned()).not.toHaveTextContent("k3d-dev");
+  });
+
+  /** Moving the old summary above a hovered hit made a click open its neighbour. */
+  it("keeps every cluster summary out of the hit list as the pointer crosses groups", async () => {
+    useClusterStore.setState({ contexts: contexts("k3d-dev", "prod") });
+    search.hits = [
+      hit({ name: "marco-1" }),
+      hit({ context: "prod", name: "marco-2" }),
+    ];
+    await open("!*{Enter}marco");
+    const first = screen.getByRole("option", { name: /marco-1/ });
+    const second = screen.getByRole("option", { name: /marco-2/ });
+    fireEvent.pointerMove(first, { clientX: 48, clientY: 26 });
+    fireEvent.pointerMove(second, { clientX: 49, clientY: 80 });
+    expect(second).toHaveAttribute("aria-selected", "true");
+    expect(document.querySelector("[data-pinned]")).toHaveTextContent("prod");
+    const summaries = screen.getAllByText(/^Names searched in/);
+    expect(summaries).toHaveLength(2);
+    for (const summary of summaries) {
+      expect(screen.getByRole("listbox")).not.toContainElement(summary);
+    }
+    fireEvent.click(second, { metaKey: true });
+    expect(useScopeTabStore.getState().tabs.at(-1)?.href).toBe(
+      "/c/prod/pods/k8s-gui-test/marco-2"
+    );
+  });
+
+  const recent = (name: string): RecentItem => ({
+    name,
+    kind: "Pod",
+    context: "k3d-dev",
+    namespace: "shop",
+    timestamp: 1,
+  });
+
+  /** The slow read from a previous opening must not replace the new history. */
+  it("keeps only the current opening's recent objects", async () => {
+    let finish!: (items: RecentItem[]) => void;
+    vi.mocked(commands.getRecentItems)
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            finish = resolve;
+          })
+      )
+      .mockResolvedValueOnce([recent("newer")]);
+    await renderWithRouter(<CommandPalette />, {
+      at: "/c/k3d-dev",
+      route: "/c/$cluster/$",
+    });
+    window.dispatchEvent(new Event("command-palette-open"));
+    await screen.findByRole("combobox");
+    await userEvent.keyboard("{Escape}");
+    window.dispatchEvent(new Event("command-palette-open"));
+    await screen.findByRole("link", { name: "Pod newer" });
+    await act(async () => finish([recent("older")]));
+    expect(screen.queryByRole("link", { name: "Pod older" })).toBeNull();
+    expect(screen.getByRole("link", { name: "Pod newer" })).toBeInTheDocument();
+  });
+
+  /** A failed history read is distinct from empty history and cannot leave stale links active. */
+  it("hides old recent objects while reloading and reports a history failure", async () => {
+    let fail!: (error: Error) => void;
+    vi.mocked(commands.getRecentItems)
+      .mockResolvedValueOnce([recent("old")])
+      .mockImplementationOnce(
+        () =>
+          new Promise((_, reject) => {
+            fail = reject;
+          })
+      );
+    await renderWithRouter(<CommandPalette />, {
+      at: "/c/k3d-dev",
+      route: "/c/$cluster/$",
+    });
+    window.dispatchEvent(new Event("command-palette-open"));
+    await screen.findByRole("link", { name: "Pod old" });
+    await userEvent.keyboard("{Escape}");
+    window.dispatchEvent(new Event("command-palette-open"));
+    await screen.findByRole("combobox");
+    expect(screen.queryByRole("link", { name: "Pod old" })).toBeNull();
+    await act(async () => fail(new Error("history unavailable")));
+    expect(
+      await screen.findByText(/Could not read recent objects/)
+    ).toBeInTheDocument();
+  });
+
+  /** Both initial and background catalogue failures must be visible and retire old kind links. */
+  it.each([false, true])(
+    "distinguishes unavailable resource discovery from a successful empty catalogue (cached %s)",
+    async (cached) => {
+      if (!cached)
+        vi.mocked(commands.listApiCatalog).mockRejectedValueOnce(
+          new Error("discovery refused")
+        );
+      const { client } = await renderWithRouter(<CommandPalette />, {
+        at: "/c/k3d-dev",
+        route: "/c/$cluster/$",
+      });
+      window.dispatchEvent(new Event("command-palette-open"));
+      await userEvent.type(
+        await screen.findByRole("combobox"),
+        "priorityclass"
+      );
+      if (cached) {
+        await screen.findByText("PriorityClass");
+        vi.mocked(commands.listApiCatalog).mockRejectedValueOnce(
+          new Error("discovery refused")
+        );
+        await act(async () => {
+          await client.invalidateQueries({ queryKey: catalogQuery().queryKey });
+        });
+      }
+      expect(
+        await screen.findByText(
+          cached
+            ? /Could not refresh resource kinds/
+            : /Could not read resource kinds/
+        )
+      ).toBeInTheDocument();
+      expect(screen.queryByText("PriorityClass")).toBeNull();
+      vi.mocked(commands.listApiCatalog).mockResolvedValueOnce({
+        entries: [],
+        unread: [],
+      });
+      await act(async () => {
+        await client.invalidateQueries({ queryKey: catalogQuery().queryKey });
+      });
+      await waitFor(() =>
+        expect(
+          screen.queryByText(/Could not (read|refresh) resource kinds/)
+        ).toBeNull()
+      );
+    }
+  );
 
   it("points the window at a namespace instead of opening a page for it", async () => {
     search.hits = [
@@ -306,8 +668,9 @@ describe("the command palette's hits", () => {
 
   /**
    * Marco's hover carried one 403 sentence per kind and ran past the bottom
-   * of a 900px screen. Fails if refusals stop sharing one line, or a failure
-   * that is not a refusal loses its own words.
+   * of a 900px screen. Fails if refusals stop sharing one line, a failure
+   * that is not a refusal loses its own words, or a timeout is counted as
+   * refused beside the lock.
    */
   it("says every refusal on one hover line and keeps other failures' words", async () => {
     search.unreadable = [
@@ -330,7 +693,7 @@ describe("the command palette's hits", () => {
     ];
     await open("access");
     const line = await screen.findByText(
-      /5 kinds could not be read wherever asked: DaemonSet/
+      /4 kinds refused wherever asked, 1 kind could not be read wherever asked: DaemonSet/
     );
     expect(line.getAttribute("title")?.split("\n")).toEqual([
       "The cluster refused your account: DaemonSet, Lease, Node, Role",
@@ -388,7 +751,14 @@ describe("the command palette's hits", () => {
     search.loading = [
       { kind: "Widget", group: "demo.example.com", plural: "widgets" },
     ];
+    search.status = "searching";
+    search.searching = true;
     await open("marco");
+    expect(
+      (await screen.findByText("1 kind still loading")).closest("span")
+    ).toHaveClass("text-info");
+    search.loading = [];
+    refreshResults();
     const refused = await screen.findByText(
       /1 kind refused wherever asked: ServiceAccount/
     );
@@ -398,11 +768,19 @@ describe("the command palette's hits", () => {
       "The cluster refused your account: ServiceAccount"
     );
     expect(
-      screen.getByText("1 kind still loading").closest("span")
-    ).toHaveClass("text-info");
-    expect(
       screen.getByText("Names searched in 1 of 2 kinds served")
     ).toBeInTheDocument();
+  });
+
+  /**
+   * The coverage line was cut mid-glyph at the bottom of the results. Fails
+   * if the line that closes the results stops being pinned to the scroller's
+   * bottom edge.
+   */
+  it("pins the coverage line to the bottom of the results", async () => {
+    await open("marco");
+    const line = await screen.findByText(/^Names searched in/);
+    expect(line.closest("[data-pinned]")).toHaveClass("sticky");
   });
 
   /**
@@ -564,6 +942,562 @@ describe("the command palette's hits", () => {
     expect(screen.queryByText("Search all namespaces")).toBeNull();
   });
 
+  function refreshResults(done = true) {
+    search.status = done ? "done" : "searching";
+    search.searching = !done;
+    act(() =>
+      useClusterStore.setState({
+        contexts: [...useClusterStore.getState().contexts],
+      })
+    );
+  }
+
+  async function queueSearch() {
+    search.status = "searching";
+    search.searching = true;
+    await open("marco");
+    await userEvent.keyboard("{Control>}{Enter}{/Control}");
+    await screen.findByText(/Enter is kept/);
+  }
+
+  /** Reading a pasted alert replaces the search and must not navigate behind it. */
+  it("cancels a kept Enter on pasting an alert", async () => {
+    await queueSearch();
+    const input = screen.getByRole("combobox");
+    fireEvent.paste(input, {
+      clipboardData: {
+        getData: () =>
+          "[FIRING:1] KubePodCrashLooping (shop critical)\nLabels:\n - alertname = KubePodCrashLooping\n - namespace = shop\n - pod = web-1",
+      },
+    });
+    expect(input).toHaveAttribute("aria-expanded", "false");
+    search.hits = [hit({ name: "marco" })];
+    refreshResults();
+    expect(useScopeTabStore.getState().tabs).toHaveLength(1);
+    expect(input).toHaveAttribute("aria-expanded", "false");
+  });
+
+  /** A new search after an empty result needs its own confirmation. */
+  it("expires Enter before an explicit search in other namespaces", async () => {
+    useClusterStore.setState({
+      currentNamespace: "shop",
+      namespaceScope: ["shop"],
+    });
+    search.searched = [];
+    await queueSearch();
+    refreshResults();
+    search.hits = [hit({ name: "marco", namespace: "lab" })];
+    await userEvent.click(await screen.findByText("Search all namespaces"));
+    await screen.findByText("lab");
+    expect(useScopeTabStore.getState().tabs).toHaveLength(1);
+  });
+
+  /** The namespace picker can also change outside the palette while the user waits. */
+  it("never transfers a pending Enter to a new scope", async () => {
+    await queueSearch();
+    act(() =>
+      useClusterStore.setState({
+        currentNamespace: "lab",
+        namespaceScope: ["lab"],
+      })
+    );
+    search.hits = [hit({ name: "marco", namespace: "lab" })];
+    refreshResults();
+    expect(
+      screen.getByRole("combobox").getAttribute("aria-activedescendant")
+    ).toContain("/lab/marco");
+    expect(useScopeTabStore.getState().tabs).toHaveLength(1);
+  });
+
+  /** The page action registry can answer after Enter was pressed for an object name. */
+  it("never runs a page action that became available after Enter", async () => {
+    objectActions.asked = [];
+    search.searching = true;
+    search.status = "searching";
+    objectActions.run.mockClear();
+    let finish!: () => void;
+    fetchObject.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finish = () => resolve({ uid: "selected", ownerReferences: [] });
+        })
+    );
+    await renderWithRouter(<CommandPalette />, {
+      at: "/c/k3d-dev/pods/shop/burst-demo",
+      route: "/c/$cluster/pods/$namespace/$name",
+    });
+    window.dispatchEvent(new Event("command-palette-open"));
+    await userEvent.type(await screen.findByRole("combobox"), "restart{Enter}");
+    await screen.findByText(/Enter is kept/);
+    await act(async () => {
+      finish();
+    });
+    await waitFor(() => expect(objectActions.asked.length).toBeGreaterThan(0));
+    refreshResults();
+    expect(objectActions.run).not.toHaveBeenCalled();
+    expect(await screen.findByText("This object")).toBeInTheDocument();
+  });
+
+  /** The first streamed Pod may be displaced by an exact name from a slower kind. */
+  it("waits for the final ranking before opening a queued hit", async () => {
+    await queueSearch();
+    search.hits = [hit({ name: "marco-7" })];
+    refreshResults(false);
+    expect(useScopeTabStore.getState().tabs).toHaveLength(1);
+    search.hits = [
+      ...search.hits,
+      hit({ kind: "Service", plural: "services", name: "marco" }),
+    ];
+    refreshResults();
+    await waitFor(() =>
+      expect(useScopeTabStore.getState().tabs).toHaveLength(2)
+    );
+    expect(useScopeTabStore.getState().tabs[1].href).toMatch(
+      /services.*marco$/
+    );
+  });
+
+  /** Enter during a pending search also has to wait when a prefix is already showing. */
+  it("does not open a provisional prefix while names are still arriving", async () => {
+    search.searching = true;
+    search.status = "searching";
+    search.hits = [hit({ name: "marco-7" })];
+    await open("marco");
+    expect(
+      screen.getByRole("combobox").getAttribute("aria-activedescendant")
+    ).toContain("/marco-7");
+    await userEvent.keyboard("{Control>}{Enter}{/Control}");
+    expect(useScopeTabStore.getState().tabs).toHaveLength(1);
+    search.hits = [hit({ name: "marco" })];
+    refreshResults();
+    await waitFor(() =>
+      expect(useScopeTabStore.getState().tabs[1]?.href).toMatch(/pods.*marco$/)
+    );
+  });
+
+  /** The terminal loading set represents a timeout. No future event can fulfil Enter. */
+  it("stops promising to open a timed out search and lets the reader retry", async () => {
+    await queueSearch();
+    search.loading = [
+      { kind: "Widget", group: "demo.example", plural: "widgets" },
+    ];
+    refreshResults();
+    expect(screen.queryByText(/Enter is kept/)).toBeNull();
+    expect(screen.getByText("1 kind timed out")).toHaveClass("text-warn");
+    expect(screen.getByRole("option", { name: /retry/ })).toBeInTheDocument();
+    expect(search.options).toMatchObject({ attempt: 0 });
+    await userEvent.click(screen.getByRole("option", { name: /retry/ }));
+    expect(search.options).toMatchObject({ attempt: 1 });
+    search.loading = [];
+    search.hits = [hit({ name: "marco" })];
+    refreshResults();
+    expect(useScopeTabStore.getState().tabs).toHaveLength(1);
+  });
+
+  /** A retry is an option, but it must not take Enter away from a known match. */
+  it("keeps the exact object selected beside a retryable timeout", async () => {
+    search.loading = [
+      { kind: "Widget", group: "demo.example", plural: "widgets" },
+    ];
+    search.hits = [hit({ name: "marco" })];
+    await open("marco");
+    expect(screen.getByRole("option", { name: /retry/ })).toBeInTheDocument();
+    await userEvent.keyboard("{Control>}{Enter}{/Control}");
+    expect(useScopeTabStore.getState().tabs[1]?.href).toMatch(/pods.*marco$/);
+  });
+
+  /** A real match with no valid address must not get a reassuring success mark. */
+  it("warns when a match exists but has no usable address", async () => {
+    search.hits = [hit({ name: "marco", namespace: null })];
+    await open("marco");
+    expect(
+      await screen.findByText(/cannot be opened here/)
+    ).toBeInTheDocument();
+    expect(screen.getByText("1 match")).toHaveClass("text-warn");
+  });
+
+  /** A background credential renewal also replaces the client behind a context name. */
+  it("dismisses the selected action on credential renewal", async () => {
+    search.hits = [hit()];
+    await open("burst");
+    await userEvent.keyboard("{Tab}");
+    await screen.findByText("Delete");
+    act(() => credentialsRenewed());
+    expect(screen.queryByRole("combobox")).toBeNull();
+    expect(screen.queryByText("Delete")).toBeNull();
+  });
+
+  /** A user who has started moving through the results is choosing the row themselves. */
+  it("withdraws the automatic open once the reader moves the highlight", async () => {
+    await queueSearch();
+    search.hits = [hit({ name: "marco-a" }), hit({ name: "marco-b" })];
+    refreshResults(false);
+    await userEvent.keyboard("{ArrowDown}");
+    refreshResults();
+    expect(useScopeTabStore.getState().tabs).toHaveLength(1);
+    expect(
+      screen.getByRole("combobox").getAttribute("aria-activedescendant")
+    ).toContain("marco-b");
+  });
+
+  /** Cancelling a kept Enter used to pull the next hit under the pointer. */
+  it("shows the pending Enter outside the list and cancels it on a deliberate hover", async () => {
+    await queueSearch();
+    search.hits = [hit({ name: "marco-a" }), hit({ name: "marco-b" })];
+    refreshResults(false);
+    const message = screen.getByText(/Enter is kept/);
+    expect(screen.getByRole("listbox")).not.toContainElement(message);
+    const [first, second] = screen.getAllByRole("option");
+    fireEvent.pointerMove(first, { clientX: 54, clientY: 41 });
+    fireEvent.pointerMove(second, { clientX: 54, clientY: 68 });
+    expect(message).not.toBeInTheDocument();
+    refreshResults();
+    expect(useScopeTabStore.getState().tabs).toHaveLength(1);
+    expect(second).toHaveAttribute("aria-selected", "true");
+  });
+
+  /** A final exact match can arrive between pointing at a prefix and pressing the mouse. */
+  it("holds hits in place until the pointer leaves and still opens the pointed prefix", async () => {
+    search.searching = true;
+    search.status = "searching";
+    search.hits = [hit({ name: "marco-a" }), hit({ name: "marco-b" })];
+    await open("marco");
+    const [first, second] = screen.getAllByRole("option");
+    fireEvent.pointerMove(first, { clientX: 54, clientY: 41 });
+    fireEvent.pointerMove(second, { clientX: 54, clientY: 68 });
+    search.hits = [hit({ name: "marco" }), ...search.hits];
+    refreshResults();
+    expect(screen.getAllByRole("option")[1]).toBe(second);
+    fireEvent.keyDown(screen.getByRole("combobox"), {
+      key: "Meta",
+      metaKey: true,
+    });
+    expect(screen.getByText(/shown when the pointer leaves/)).toBeVisible();
+    expect(screen.getAllByRole("option")[1]).toBe(second);
+    fireEvent.click(second, { metaKey: true });
+    expect(useScopeTabStore.getState().tabs.at(-1)?.href).toMatch(/marco-b$/);
+    fireEvent.pointerMove(screen.getByRole("combobox"));
+    expect(screen.getAllByRole("option")[0].id).toMatch(/\/marco$/);
+    expect(screen.queryByText(/shown when the pointer leaves/)).toBeNull();
+  });
+
+  /** A name in a held answer may already belong to a different object. */
+  it("does not offer a held hit after its UID changes", async () => {
+    search.hits = [hit({ name: "marco", uid: "first" })];
+    await open("marco");
+    const match = () => screen.getByRole("option", { name: /marco/ });
+    fireEvent.pointerMove(match(), { clientX: 54, clientY: 41 });
+    search.hits = [hit({ name: "marco", uid: "next" })];
+    refreshResults();
+    fireEvent.keyDown(screen.getByRole("combobox"), {
+      key: "Control",
+      ctrlKey: true,
+    });
+    const row = match();
+    expect(row).toHaveAttribute("aria-disabled", "true");
+    expect(row.querySelector("a")).toBeNull();
+    fireEvent.click(row, { metaKey: true });
+    expect(useScopeTabStore.getState().tabs).toHaveLength(1);
+    fireEvent.pointerMove(screen.getByRole("combobox"));
+    expect(match()).not.toHaveAttribute("aria-disabled");
+    fireEvent.click(match(), { metaKey: true });
+    expect(useScopeTabStore.getState().tabs.at(-1)?.href).toMatch(/\/marco$/);
+  });
+
+  /** A capped search can evict the pointed hit while Enter still belongs to that row. */
+  it.each([false, true])(
+    "does not transfer Enter from a withdrawn hit to its neighbour (still searching %s)",
+    async (pending) => {
+      search.status = "searching";
+      search.searching = true;
+      search.hits = [hit({ name: "marco-a" }), hit({ name: "marco-b" })];
+      await open("marco");
+      const [first, second] = screen.getAllByRole("option");
+      fireEvent.pointerMove(first, { clientX: 56, clientY: 30 });
+      fireEvent.pointerMove(second, { clientX: 56, clientY: 57 });
+      expect(second).toHaveAttribute("aria-selected", "true");
+      search.hits = [hit({ name: "marco" }), hit({ name: "marco-a" })];
+      refreshResults(!pending);
+      expect(screen.getByRole("option", { name: /marco-b/ })).toHaveAttribute(
+        "aria-disabled",
+        "true"
+      );
+      await userEvent.keyboard("{Control>}{Enter}{/Control}");
+      if (pending) refreshResults();
+      expect(useScopeTabStore.getState().tabs).toHaveLength(1);
+      expect(screen.queryByText(/Enter is kept/)).toBeNull();
+      await userEvent.keyboard("{ArrowDown}{Control>}{Enter}{/Control}");
+      expect(useScopeTabStore.getState().tabs[1]?.href).toMatch(/marco-a$/);
+    }
+  );
+
+  /** The name can stay put when the resource under a keyboard selection changes. */
+  it.each(["gone", "replaced"])(
+    "requires a new keyboard choice when the selected hit is %s",
+    async (change) => {
+      search.searching = true;
+      search.status = "searching";
+      const first = hit({ name: "marco-a", uid: "a" });
+      const second = hit({ name: "marco-b", uid: "b" });
+      search.hits = [first, second];
+      await open("marco");
+      await userEvent.keyboard("{ArrowDown}");
+      expect(
+        screen.getByRole("combobox").getAttribute("aria-activedescendant")
+      ).toContain("marco-b");
+      search.hits =
+        change === "gone" ? [first] : [first, { ...second, uid: "new" }];
+      refreshResults();
+      await userEvent.keyboard("{Control>}{Enter}{/Control}");
+      expect(useScopeTabStore.getState().tabs).toHaveLength(1);
+      expect(screen.getByRole("status")).toHaveTextContent(
+        /selected result changed/
+      );
+      await userEvent.keyboard("{ArrowDown}{Control>}{Enter}{/Control}");
+      expect(useScopeTabStore.getState().tabs[1]?.href).toMatch(/marco-a$/);
+    }
+  );
+
+  /** A selection can expire within its own search, never in a different scope. */
+  it.each(["cluster", "namespace"])(
+    "starts a fresh selection after the %s scope changes without typing",
+    async (scope) => {
+      useClusterStore.setState({ contexts: contexts("k3d-dev", "prod") });
+      search.hits = [
+        hit({ name: "marco-a" }),
+        hit({
+          name: "marco-b",
+          context: scope === "cluster" ? "prod" : "k3d-dev",
+        }),
+      ];
+      await open(scope === "cluster" ? "!*{Enter}marco" : "marco");
+      const field = screen.getByRole("combobox");
+      await userEvent.keyboard("{ArrowDown}");
+      expect(field.getAttribute("aria-activedescendant")).toContain("marco-b");
+      search.hits = [hit({ name: "marco", namespace: "lab" })];
+      if (scope === "cluster") {
+        await userEvent.click(screen.getByRole("button", { name: /^Drop / }));
+      } else {
+        act(() =>
+          useClusterStore.setState({
+            currentNamespace: "lab",
+            namespaceScope: ["lab"],
+          })
+        );
+      }
+      expect(field).toHaveAttribute(
+        "aria-activedescendant",
+        expect.stringContaining("/lab/marco")
+      );
+      expect(screen.queryByText(/selected result changed/)).toBeNull();
+      await userEvent.keyboard("{Control>}{Enter}{/Control}");
+      expect(useScopeTabStore.getState().tabs[1]?.href).toMatch(
+        /\/lab\/marco$/
+      );
+    }
+  );
+
+  /** A zero at a page cap says nothing about the next page. */
+  it("marks a capped search as incomplete even with zero hits", async () => {
+    search.truncated = true;
+    await open("marco");
+    expect(await screen.findByText("incomplete search")).toHaveClass(
+      "text-warn"
+    );
+    expect(screen.queryByText(/0\+ matches|No object matches/)).toBeNull();
+  });
+
+  /** A mixed failure must not count the Pod twice or hide one of the reasons. */
+  it("names the refused and unavailable namespaces together on a partly read kind", async () => {
+    search.unreadable = [
+      {
+        kind: "Pod",
+        group: "",
+        plural: "pods",
+        reason: "forbidden",
+        message: "403",
+        namespaces: ["lab"],
+      },
+      {
+        kind: "Pod",
+        group: "",
+        plural: "pods",
+        reason: "other",
+        message: "503",
+        namespaces: ["prod"],
+      },
+    ];
+    await open("marco");
+    const labels = await screen.findAllByTitle(
+      /Refused in lab: Pod\s+Pod in prod: 503/
+    );
+    expect(labels).toHaveLength(2);
+    expect(labels[0]).toHaveTextContent(
+      "1 kind could not be read in some namespaces: Pod"
+    );
+    expect(labels[0]).not.toHaveTextContent("1 kind refused");
+    expect(labels[1]).toHaveTextContent("1 of them");
+  });
+
+  /** The highlighted row, not only the ranking helper, decides where Enter goes. */
+  it("opens an exact Service api ahead of the API navigation links", async () => {
+    search.hits = [
+      hit({
+        name: "api",
+        kind: "Service",
+        plural: "services",
+        namespace: "shop",
+      }),
+    ];
+    await open("api");
+    await userEvent.keyboard("{Control>}{Enter}{/Control}");
+    expect(useScopeTabStore.getState().tabs[1].href).toMatch(
+      /services.*shop.*api$/
+    );
+  });
+
+  /** Confirming an IME candidate is neither a pick nor an instruction for later. */
+  it.each([{ isComposing: true }, { keyCode: 229 }])(
+    "leaves Enter and arrows to the IME during composition $keyCode",
+    async (ime) => {
+      search.hits = [hit(), hit({ name: "burst-other" })];
+      await open("burst");
+      const input = screen.getByRole("combobox");
+      const selected = input.getAttribute("aria-activedescendant");
+      fireEvent.keyDown(input, { key: "ArrowDown", ...ime });
+      expect(input).toHaveAttribute("aria-activedescendant", selected);
+      fireEvent.keyDown(input, { key: "Enter", ctrlKey: true, ...ime });
+      expect(useScopeTabStore.getState().tabs).toHaveLength(1);
+      search.hits = [];
+      refreshResults(false);
+      fireEvent.keyDown(input, { key: "Enter", ctrlKey: true, ...ime });
+      search.hits = [hit()];
+      refreshResults();
+      expect(useScopeTabStore.getState().tabs).toHaveLength(1);
+    }
+  );
+
+  /** The browser switch-tab chord is not an invitation to show a hit's actions. */
+  it("leaves Ctrl+Tab alone in both the search and its actions", async () => {
+    search.hits = [hit()];
+    await open("burst");
+    const input = screen.getByRole("combobox");
+    fireEvent.keyDown(input, { key: "Tab", ctrlKey: true });
+    expect(input).toHaveValue("burst");
+    expect(screen.queryByText("Delete")).toBeNull();
+    fireEvent.keyDown(input, { key: "Tab" });
+    await screen.findByText("Delete");
+    fireEvent.keyDown(input, { key: "Tab", ctrlKey: true, shiftKey: true });
+    expect(screen.getByText("Delete")).toBeInTheDocument();
+  });
+
+  /** Leaving a tab must remove its selected object even before the new client answers. */
+  it.each(["Tab", "2"])(
+    "closes the old search when Ctrl+%s switches clusters",
+    async (key) => {
+      function PaletteAndTabs() {
+        useScopeTabs();
+        return <CommandPalette />;
+      }
+      const dev = useScopeTabStore.getState().tabs[0];
+      useScopeTabStore.setState({
+        tabs: [
+          dev,
+          { ...dev, id: "prod", context: "k3d-prod", href: "/c/k3d-prod" },
+        ],
+      });
+      search.hits = [hit()];
+      await renderWithRouter(<PaletteAndTabs />, {
+        at: "/c/k3d-dev",
+        route: "/c/$cluster/$",
+      });
+      window.dispatchEvent(new Event("command-palette-open"));
+      const input = await screen.findByRole("combobox");
+      await userEvent.type(input, "burst");
+      await screen.findByText("burst-demo");
+      await act(async () => {
+        fireEvent.keyDown(input, { key, ctrlKey: true });
+      });
+      expect(useScopeTabStore.getState().activeId).toBe("prod");
+      expect(screen.queryByRole("combobox")).toBeNull();
+      expect(screen.queryByText("burst-demo")).toBeNull();
+      expect(screen.queryByText("Delete")).toBeNull();
+      await userEvent.keyboard("{Enter}");
+      expect(useScopeTabStore.getState().tabs).toHaveLength(2);
+    }
+  );
+
+  /**
+   * Enter pressed while names were still being read was dropped, and a
+   * second Enter opened the match. Fails if the press is not kept and
+   * acted on the first result once it arrives, or if the field says
+   * nothing about the kept press.
+   */
+  it("keeps an Enter pressed before any name and opens the first match when it arrives", async () => {
+    search.searching = true;
+    search.status = "searching";
+    await open("marco");
+    await screen.findByText(/Still reading names for/);
+
+    await userEvent.keyboard("{Control>}{Enter}{/Control}");
+    expect(await screen.findByText(/Enter is kept/)).toBeInTheDocument();
+    expect(useScopeTabStore.getState().tabs).toHaveLength(1);
+
+    search.hits = [hit({ name: "marco-1", namespace: "shop" })];
+    search.searching = false;
+    search.status = "done";
+    act(() =>
+      useClusterStore.setState({
+        contexts: [...useClusterStore.getState().contexts],
+      })
+    );
+
+    await waitFor(() =>
+      expect(useScopeTabStore.getState().tabs).toHaveLength(2)
+    );
+  });
+
+  /** A kept Enter must not open something the reader has since retyped away from. */
+  it("forgets a kept Enter when the query changes", async () => {
+    search.searching = true;
+    search.status = "searching";
+    await open("marco");
+    await userEvent.keyboard("{Control>}{Enter}{/Control}");
+    await screen.findByText(/Enter is kept/);
+    await userEvent.keyboard("x");
+    expect(screen.queryByText(/Enter is kept/)).toBeNull();
+
+    search.hits = [hit({ name: "marcox", namespace: "shop" })];
+    search.searching = false;
+    search.status = "done";
+    act(() =>
+      useClusterStore.setState({
+        contexts: [...useClusterStore.getState().contexts],
+      })
+    );
+    await screen.findByText(/marcox/);
+    expect(useScopeTabStore.getState().tabs).toHaveLength(1);
+  });
+
+  /**
+   * After a miss the highlight sat on "Search the other kinds too" and
+   * stayed there for the next query, so Enter did not open the match. Fails
+   * if the active row stops resetting to the best match when the text moves.
+   */
+  it("moves the highlight back to the best match when the query changes", async () => {
+    search.hits = [];
+    await open("zzzz");
+    await screen.findByText("Search 1 more kind too");
+    await userEvent.keyboard("{ArrowDown}");
+    const field = screen.getByRole("combobox");
+    expect(field.getAttribute("aria-activedescendant")).toMatch(/search-more/);
+
+    search.hits = [hit({ name: "zzzzy", namespace: "shop" })];
+    await userEvent.keyboard("y");
+    await screen.findByText(/zzzzy/);
+    expect(field.getAttribute("aria-activedescendant")).toMatch(/hit:/);
+  });
+
   it("still opens the kinds it does have a page for", async () => {
     search.hits = [hit()];
     await open("burst-demo");
@@ -579,6 +1513,9 @@ describe("the command palette's hits", () => {
 describe("the command palette's object actions", () => {
   beforeEach(() => {
     search.hits = [];
+    search.cold = [];
+    search.failed = [];
+    search.interruption = null;
     search.unreadable = [];
     search.searched = [{ kind: "Pod", group: "", plural: "pods" }];
     search.loading = [];
@@ -828,6 +1765,21 @@ describe("the command palette's object actions", () => {
     expect(
       await screen.findByRole("link", { name: "Pod burst-demo" })
     ).toHaveAttribute("href", expect.stringMatching(/^\/c\/k3d-stage\//));
+  });
+
+  /** The object's kind icon wrapped onto a line above its name. Fails if the two stop sharing one flex row. */
+  it("keeps the page object's icon on the line of its name", async () => {
+    await renderWithRouter(<CommandPalette />, {
+      at: "/c/k3d-dev/pods/shop/burst-demo",
+      route: "/c/$cluster/pods/$namespace/$name",
+    });
+    window.dispatchEvent(new Event("command-palette-open"));
+    await screen.findByText("Actions on");
+    const name = screen.getByTestId("resource-ref-name");
+    expect(name.parentElement).toHaveClass("flex");
+    expect(name.parentElement).toContainElement(
+      screen.getByTestId("resource-ref-icon")
+    );
   });
 
   /** On an object's page its own actions are one word away. */

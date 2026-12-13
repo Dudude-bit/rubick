@@ -2,6 +2,7 @@ import { describe, it, expect, vi, beforeEach } from "vite-plus/test";
 import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import type { NodeBudget, NodeInfo, PodInfo } from "@/generated/types";
+import { useWriteLog } from "@/stores/writeLogStore";
 
 // ----- Mocks -----
 //
@@ -19,6 +20,12 @@ vi.mock("@/hooks/useMetrics", () => ({
     podMetrics: [],
     nodeStatus: { isLoading: false, error: null, available: true },
     podStatus: { isLoading: false, error: null, available: true },
+    nodeMetricsQuery: {
+      isPending: false,
+      data: {},
+      error: null,
+      refetch: vi.fn(),
+    },
   })),
 }));
 
@@ -67,8 +74,14 @@ vi.mock("@/components/share/ShareDialog", () => ({
 }));
 
 vi.mock("../../../-debug", () => ({
-  DebugNodeDialog: ({ open }: { open: boolean }) =>
-    open ? <div data-testid="debug-dialog" /> : null,
+  DebugNodeDialog: ({
+    open,
+    expectedUid,
+  }: {
+    open: boolean;
+    expectedUid?: string;
+  }) =>
+    open ? <div data-testid="debug-dialog" data-uid={expectedUid} /> : null,
 }));
 
 import { listen } from "@tauri-apps/api/event";
@@ -330,6 +343,25 @@ describe("NodeDetail", () => {
     const button = screen.getByRole("button", { name: /debug node/i });
     expect(button).toBeInTheDocument();
     expect(button).toBeEnabled();
+  });
+
+  /** A node name can be reused while the dialog still holds the previous selection. */
+  it("withdraws an open debug dialog when a replacement node is read", async () => {
+    const { rerender } = await renderPage();
+    fireEvent.click(screen.getByRole("button", { name: /debug node/i }));
+    expect(screen.getByTestId("debug-dialog")).toBeVisible();
+    vi.mocked(useResourceDetail).mockReturnValue(
+      defaultUseResourceDetailReturn(
+        buildNode({ uid: "replacement" })
+      ) as unknown as ReturnType<typeof useResourceDetail>
+    );
+    await rerender(<NodeDetail />);
+    expect(screen.queryByTestId("debug-dialog")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: /debug node/i }));
+    expect(screen.getByTestId("debug-dialog")).toHaveAttribute(
+      "data-uid",
+      "replacement"
+    );
   });
 
   /** A read with no answer yet drew a blank pane; fails if it draws anything but the placeholder. */
@@ -717,6 +749,28 @@ describe("the header actions", () => {
       expect(commands.uncordonNode).toHaveBeenCalledWith("test-node-1")
     );
     expect(commands.cordonNode).toHaveBeenCalledTimes(1);
+  });
+
+  /** Fails if a refused cordon, sent with no dialog, lives only in a toast and leaves nothing in Activity. */
+  it("keeps a refused cordon with the writes that did not go through", async () => {
+    useWriteLog.setState({ records: [] });
+    vi.mocked(commands.checkAccess).mockResolvedValue([]);
+    vi.mocked(commands.cordonNode).mockRejectedValueOnce(
+      Object.assign(new Error("nodes is forbidden"), {
+        code: "PERMISSION_DENIED",
+      })
+    );
+    vi.mocked(useResourceDetail).mockReturnValue(
+      defaultUseResourceDetailReturn(buildNode()) as never
+    );
+    await renderPage();
+    fireEvent.click(screen.getByRole("button", { name: "Cordon" }));
+    await waitFor(() =>
+      expect(useWriteLog.getState().records).toMatchObject([
+        { title: "Could not cordon test-node-1" },
+      ])
+    );
+    vi.mocked(commands.checkAccess).mockReset();
   });
 
   /**

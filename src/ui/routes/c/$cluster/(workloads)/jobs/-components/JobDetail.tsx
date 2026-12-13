@@ -1,7 +1,7 @@
 import { changesTab } from "../../../-changes/changes-tab";
 import { useCallback, useMemo } from "react";
 import { DeleteAction } from "../../../-object/DeleteAction";
-import { keepPreviousData } from "@tanstack/react-query";
+import { Reading } from "@/components/ui/states";
 import { useLiveQuery } from "@/hooks/useLiveQuery";
 import { AlignLeft, BadgeCheck, Info, Layers2 } from "lucide-react";
 
@@ -75,7 +75,7 @@ export function JobDetail() {
   } = useResourceDetail<JobDetailInfo>({
     resourceKind: ResourceType.Job,
     fetchResource: (name, ns) => commands.getJob(name, ns),
-    deleteResource: (name, ns) => commands.deleteJob(name, ns),
+    deleteResource: (name, ns, uid) => commands.deleteJob(name, ns, uid),
     defaultTab: "overview",
   });
   const delivered = watched as JobDetailInfo | undefined;
@@ -89,6 +89,7 @@ export function JobDetail() {
     data: pods = [],
     error: podsError,
     isPending: podsPending,
+    refetch: refetchPods,
   } = useLiveQuery({
     queryKey: podsKey,
     queryFn: async () => {
@@ -104,7 +105,6 @@ export function JobDetail() {
       });
     },
     enabled: !!namespace && !!name,
-    placeholderData: keepPreviousData,
     staleTime: STALE_TIMES.resourceList,
     refresh: "resourceList",
     select: useCallback(
@@ -148,7 +148,12 @@ export function JobDetail() {
     job ? job.uid : null,
     !!job
   );
-  const share = useJobShare(job, pods, podsError, audit);
+  const share = useJobShare(
+    job,
+    podsPending ? undefined : pods,
+    podsError,
+    audit
+  );
 
   const tabs = useMemo(
     () => [
@@ -233,6 +238,7 @@ export function JobDetail() {
                   pods={pods}
                   podsError={podsError}
                   podsPending={podsPending}
+                  onRetryPods={() => void refetchPods()}
                   idle={
                     job?.completionTime
                       ? t("empty", "jobFinished")
@@ -290,6 +296,7 @@ export function JobDetail() {
         id: toPlural(ResourceType.Pod),
         label: t("columns", "pods"),
         glyph: kindGlyph(ResourceType.Pod),
+        reading: podsPending,
         mark: podsMark(pods, t, { error: podsError, pending: podsPending }),
         content: (
           <PodListCard
@@ -305,7 +312,9 @@ export function JobDetail() {
         label: t("action", "logs"),
         glyph: viewGlyph(AlignLeft),
         kind: "surface" as const,
-        content: (
+        content: podsPending ? (
+          <Reading>{t("action", "reading")}</Reading>
+        ) : (
           <div className="flex h-full flex-col">
             <div className="min-h-0 flex-1">
               <LogViewer
@@ -368,6 +377,7 @@ export function JobDetail() {
       job,
       pods,
       podsError,
+      refetchPods,
       podsPending,
       yaml,
       copyYaml,
@@ -404,14 +414,14 @@ export function JobDetail() {
       }
       badges={
         job?.failure?.reason ? (
-          <span className="font-mono text-[11px] text-err">
+          <span className="font-mono text-caption text-err">
             {job.failure.reason}
           </span>
         ) : (
           failed > 0 && (
             // A failed pod the Job is still retrying is a warning; only the
             // controller's Failed condition is a failure.
-            <span className="text-[11px] text-warn">
+            <span className="text-caption text-warn">
               {t("count", "failedPods", { n: failed })}
             </span>
           )

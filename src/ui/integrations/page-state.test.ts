@@ -149,3 +149,21 @@ describe("an extension the cluster would not answer about", () => {
     ).toBe("ready");
   });
 });
+
+/** A failure before the first list used to leave a permanent skeleton at a bookmarked integration. */
+it("stops waiting after a rejected scan and leaves a known negative answer distinct", () => {
+  expect(pageDecision(crdVendor, undefined, undefined, true)).toBe(
+    "cannotTell"
+  );
+  expect(
+    pageDecision(crdVendor, [{ id: "traefik", installed: false }], undefined)
+  ).toBe("absent");
+  expect(pageDecision(connectVendor, [], { state: "unread" })).toBe(
+    "cannotTell"
+  );
+  expect(
+    pageDecision(connectVendor, [{ id: "prometheus", installed: true }], {
+      state: "unread",
+    })
+  ).toBe("ready");
+});

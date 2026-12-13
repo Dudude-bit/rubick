@@ -1,8 +1,10 @@
 import { useEffect, useMemo, useState } from "react";
 
+import { useRenewals } from "@/hooks/useCredentialRenewal";
+import { useClusterStore } from "@/stores/clusterStore";
 import { commands } from "@/lib/commands";
 import { errorToShow } from "@/lib/error-utils";
-import { listenAll, listenEvent } from "@/lib/events";
+import { listenAll, listenBridgeLag, listenEvent } from "@/lib/events";
 import type {
   SearchContextStatus,
   SearchedKind,
@@ -56,13 +58,8 @@ export interface UseResourceSearchOptions {
   allContexts?: boolean;
   /** The namespaces every searched cluster is read in, each on its own; `null` is the whole cluster. */
   scope?: readonly string[] | null;
-  /**
-   * Allow the backend to open a connection to a cluster that has none.
-   * Leave false while the reader is typing: querying a cold cluster
-   * runs its credential plugin, which can prompt. Set it on an
-   * explicit gesture — picking the cluster, or pressing Enter.
-   */
-  connect?: boolean;
+  /** Only these explicitly approved contexts may start a credential plugin. */
+  connectContexts?: readonly string[];
   kinds?: string[];
   /** One opening of the palette: what it listed once is filtered after. */
   session?: string;
@@ -80,6 +77,8 @@ export interface UseResourceSearchOptions {
 }
 
 export interface ResourceSearchResult {
+  /** Identifies a request across debounce, streaming and its terminal answer. */
+  key: string;
   hits: SearchHit[];
   /** Every requested cluster, in request order. */
   clusters: ClusterSearchState[];
@@ -87,13 +86,16 @@ export interface ResourceSearchResult {
   isSearching: boolean;
   /** The search itself could not start (bad query, no cluster, …). */
   error: string | null;
+  interruption: "retrying" | "failed" | null;
 }
 
 const IDLE: ResourceSearchResult = {
+  key: "",
   hits: [],
   clusters: [],
   isSearching: false,
   error: null,
+  interruption: null,
 };
 
 function fromTarget(target: SearchTarget): ClusterSearchState {
@@ -112,6 +114,14 @@ function fromTarget(target: SearchTarget): ClusterSearchState {
 
 function isTerminal(status: SearchContextStatus): boolean {
   return status === "done" || status === "failed" || status === "skipped";
+}
+
+/** Results and actions expire together, including on silent credential renewal. */
+export function useSearchClientKey() {
+  const context = useClusterStore((s) => s.currentContext);
+  const attempt = useClusterStore((s) => s.connectionAttemptId);
+  const renewals = useRenewals();
+  return JSON.stringify([context, attempt, renewals]);
 }
 
 /**
@@ -134,7 +144,7 @@ export function useResourceSearch({
   contexts,
   allContexts = false,
   scope: namespaces = null,
-  connect = false,
+  connectContexts,
   kinds,
   session,
   everything = false,
@@ -147,14 +157,16 @@ export function useResourceSearch({
   // Keeping them inside state lets the hook answer for a query it has
   // not run yet without resetting state from inside the effect (and
   // briefly showing the previous query's results under the new one).
-  const [state, setState] = useState<
-    ResourceSearchResult & { key: string; scope: string }
-  >({ ...IDLE, key: "", scope: "" });
+  const [state, setState] = useState<ResourceSearchResult & { scope: string }>({
+    ...IDLE,
+    scope: "",
+  });
 
   // Consumers build these arrays inline, so the effect depends on
   // their contents rather than their identity — and rebuilds the
   // arrays from these keys, so there is nothing to keep in sync.
   const contextsKey = (contexts ?? []).join(SEP);
+  const approvals = (connectContexts ?? []).join(SEP);
   const kindsKey = (kinds ?? []).join(SEP);
   const namespacesKey = namespaces ? namespaces.join(SEP) : null;
 
@@ -162,21 +174,31 @@ export function useResourceSearch({
   const active = enabled && isSearchable(trimmed);
 
   /** Which clusters are being asked, regardless of what they are asked. */
-  const scope = [contextsKey, String(allContexts)].join(SEP);
+  const client = useSearchClientKey();
+  const scope = JSON.stringify([contextsKey, allContexts, client]);
 
-  const key = active
-    ? [
+  const request = active
+    ? JSON.stringify([
         trimmed,
-        contextsKey,
+        scope,
         kindsKey,
-        String(allContexts),
-        namespacesKey ?? "",
-        String(connect),
-        String(attempt),
-        session ?? "",
-        String(everything),
-      ].join(SEP)
+        namespacesKey,
+        approvals,
+        attempt,
+        session,
+        everything,
+        limitPerContext,
+      ])
     : "";
+
+  const [retry, setRetry] = useState<{
+    request: string;
+    waitMs: number;
+  } | null>(null);
+  if (retry && retry.request !== request) setRetry(null);
+  const replay = retry?.request === request;
+  const waitMs = replay ? retry.waitMs : debounceMs;
+  const key = replay ? `${request}:retry` : request;
 
   useEffect(() => {
     if (!active) return;
@@ -207,7 +229,7 @@ export function useResourceSearch({
           kinds: kindsKey ? kindsKey.split(SEP) : undefined,
           session,
           everything,
-          connect,
+          connectContexts: !replay && approvals ? approvals.split(SEP) : [],
           limitPerContext: limitPerContext ?? undefined,
         });
         if (disposed) {
@@ -217,26 +239,43 @@ export function useResourceSearch({
         searchId = handle.searchId;
 
         const clusters = handle.targets.map(fromTarget);
+        const pending = new Set(
+          clusters.filter((c) => !isTerminal(c.status)).map((c) => c.context)
+        );
         setState({
           key,
           scope,
           hits: [],
           clusters,
-          isSearching: clusters.some((c) => !isTerminal(c.status)),
+          isSearching: pending.size > 0,
           error: null,
+          interruption: null,
         });
 
         const off = await listenAll([
+          listenBridgeLag((_, waitMs) => {
+            if (disposed || pending.size === 0) return;
+            // Invalidate the stream before a trailing Done can seal a partial answer.
+            stop();
+            if (replay)
+              setState({ ...IDLE, key, scope, interruption: "failed" });
+            else setRetry({ request, waitMs });
+          }),
           listenEvent("search-hits", (event) => {
             if (event.payload.search_id !== searchId) return;
             setState((prev) => ({
               ...prev,
-              hits: [...prev.hits, ...event.payload.hits],
+              hits: event.payload.replace
+                ? prev.hits
+                    .filter((hit) => hit.context !== event.payload.context)
+                    .concat(event.payload.hits)
+                : [...prev.hits, ...event.payload.hits],
             }));
           }),
           listenEvent("search-status", (event) => {
             const payload = event.payload;
             if (payload.search_id !== searchId) return;
+            if (isTerminal(payload.status)) pending.delete(payload.context);
             setState((prev) => {
               const clusters = prev.clusters.map((cluster) =>
                 cluster.context === payload.context
@@ -272,16 +311,10 @@ export function useResourceSearch({
         await commands.resourceSearchSubscribed(handle.searchId);
       } catch (error) {
         if (disposed) return;
-        setState({
-          key,
-          scope,
-          hits: [],
-          clusters: [],
-          isSearching: false,
-          error: errorToShow(error),
-        });
+        stop();
+        setState({ ...IDLE, key, scope, error: errorToShow(error) });
       }
-    }, debounceMs);
+    }, waitMs);
 
     return () => {
       window.clearTimeout(timer);
@@ -295,9 +328,11 @@ export function useResourceSearch({
     kindsKey,
     allContexts,
     namespacesKey,
-    connect,
+    approvals,
+    replay,
+    request,
     limitPerContext,
-    debounceMs,
+    waitMs,
     attempt,
     session,
     everything,
@@ -328,9 +363,16 @@ export function useResourceSearch({
                   }
             )
           : [];
-      return { hits: [], clusters: carried, isSearching: active, error: null };
+      return {
+        key,
+        hits: [],
+        clusters: carried,
+        isSearching: active,
+        error: null,
+        interruption: replay ? ("retrying" as const) : null,
+      };
     }
-    const { key: _key, scope: _scope, ...result } = state;
+    const { scope: _scope, ...result } = state;
     return result;
-  }, [state, key, active, scope]);
+  }, [state, key, active, scope, replay]);
 }

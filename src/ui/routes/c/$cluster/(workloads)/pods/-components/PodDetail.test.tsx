@@ -12,6 +12,7 @@ import { listen } from "@tauri-apps/api/event";
 
 import type { EventInfo, PodInfo, ReplicaSetInfo } from "@/generated/types";
 import { REFRESH_INTERVALS } from "@/lib/refresh";
+import { queryKeys } from "@/lib/query-keys";
 import { terminationAt } from "@/lib/pod-status";
 import { useClusterStore } from "@/stores/clusterStore";
 import { useWindowActivity } from "@/lib/window-activity";
@@ -152,11 +153,20 @@ beforeEach(() => {
   });
   useClusterStore.setState({ currentContext: "prod", isConnected: true });
   vi.mocked(invoke).mockImplementation(async (command: string, args) => {
+    if (command === "detect_in_cluster_extensions" || command === "list_events")
+      return [];
+    if (command === "get_pods_metrics")
+      return {
+        data: [],
+        unread: [],
+        status: { status: "available", message: null },
+      };
     if (command === "get_pod") {
       if (gone) throw NOT_FOUND;
       return POD;
     }
     if (command === "get_replicaset") return REPLICA_SET;
+    if (command === "get_deployment") return { uid: "dep-uid" };
     if (command === "open_pod_shell") return "term-1";
     // A string, as the command answers: `undefined` is no answer, and the
     // query it fails retries on this file's fake clock.
@@ -176,7 +186,46 @@ afterEach(() => {
   useClusterStore.setState({ currentContext: null, isConnected: false });
 });
 
+describe("a pod page opened on a pod already gone", () => {
+  /**
+   * Opened from an event about a pod deleted 44 minutes before, the page
+   * said "does not exist" and then flipped back to the full skeleton for 9
+   * of every 10 frames, reading the pod again and again. Fails if the
+   * answer does not hold or the pod is asked for more than the page's own
+   * slow re-check of a gone object.
+   */
+  it("says so once and holds it, without reading the pod in a loop", async () => {
+    gone = true;
+    await renderWithRouter(<PodDetail />, {
+      at: `/c/prod/pods/shop/${NAME}?tab=events&via=events/shop/${NAME}.18e79a07f17740b9`,
+      route: "/c/$cluster/pods/$namespace/$name",
+    });
+    await advance(0);
+    await advance(0);
+    expect(
+      screen.getByText(/This Pod (does not exist|no longer exists)/)
+    ).toBeInTheDocument();
+    const first = calls("get_pod");
+    for (let step = 0; step < 10; step++) {
+      await advance(700);
+      expect(
+        screen.getByText(/This Pod (does not exist|no longer exists)/)
+      ).toBeInTheDocument();
+    }
+    expect(calls("get_pod") - first).toBeLessThanOrEqual(1);
+  });
+});
+
 describe("a pod page whose pod is deleted while it is open", () => {
+  const readDeletedPod = async () => {
+    const beforeGone = calls("get_pod");
+    gone = true;
+    await advance(REFRESH_INTERVALS.resourceDetail);
+    expect(calls("get_pod")).toBeGreaterThan(beforeGone);
+    // React Query schedules the notification from inside the poll's timer.
+    await advance(1);
+  };
+
   /**
    * The page held its last read over the 404 as if a poll had dropped, and
    * read "Running, 1 of 1 ready" with live Restart and Delete a minute after
@@ -190,11 +239,12 @@ describe("a pod page whose pod is deleted while it is open", () => {
     await advance(0);
     expect(screen.queryByText("This Pod no longer exists.")).toBeNull();
 
-    gone = true;
-    await advance(REFRESH_INTERVALS.resourceDetail);
-    await advance(0);
-
+    await readDeletedPod();
     expect(screen.getByText("This Pod no longer exists.")).toBeInTheDocument();
+    expect(calls("get_replicaset")).toBeGreaterThan(0);
+    await advance(1);
+    expect(calls("get_deployment")).toBeGreaterThan(0);
+    await advance(1);
     expect(screen.getByText(/owned it through ReplicaSet/)).toHaveTextContent(
       /^Deployment (Deployment )?cart owned it through ReplicaSet (ReplicaSet )?cart-9df89489c, which replaces what it loses/
     );
@@ -228,12 +278,7 @@ describe("a pod page whose pod is deleted while it is open", () => {
     await advance(0);
     expect(screen.queryByText(/shell ended/)).toBeNull();
 
-    gone = true;
-    for (let read = 0; read < 2; read++) {
-      await advance(REFRESH_INTERVALS.resourceDetail);
-      await advance(0);
-    }
-
+    await readDeletedPod();
     expect(screen.getByText("This Pod no longer exists.")).toBeInTheDocument();
     expect(
       screen.getByText(/shell ended: its pod was deleted/)
@@ -264,10 +309,7 @@ describe("a pod page whose pod is deleted while it is open", () => {
       }
     );
     await advance(0);
-    gone = true;
-    await advance(REFRESH_INTERVALS.resourceDetail);
-    await advance(0);
-
+    await readDeletedPod();
     fireEvent.click(screen.getByRole("button", { name: "Find replacement" }));
     await advance(0);
 
@@ -284,9 +326,7 @@ describe("a pod page whose pod is deleted while it is open", () => {
       route: "/c/$cluster/pods/$namespace/$name",
     });
     await advance(0);
-    gone = true;
-    await advance(REFRESH_INTERVALS.resourceDetail);
-    await advance(0);
+    await readDeletedPod();
     expect(screen.getByText("This Pod no longer exists.")).toBeInTheDocument();
     expect(screen.queryByText(/shell ended/)).toBeNull();
   });
@@ -1095,6 +1135,103 @@ describe("the pod page's Events", () => {
       screen.getByRole("tab", { name: "Events: Could not read events." })
     ).toBeInTheDocument();
   });
+
+  /**
+   * The header said "live" over a page whose events were refused. Fails if
+   * the freshness chip keeps its reading while a read beside the pod failed.
+   */
+  it("says the page is partly unread in the header where the events were refused", async () => {
+    await openEvents(async () => {
+      throw { code: "KUBE_API_ERROR", message: "events is forbidden" };
+    });
+
+    expect(screen.getByTestId("partly-unread")).toHaveTextContent(
+      "partly unread"
+    );
+  });
+});
+
+describe("a running pod that restarts while its probe fails", () => {
+  /**
+   * Two restarts and a failing liveness probe opened on Placement with no
+   * cause. Fails if the overview does not lead with the probe and the last
+   * exit, label the link between them as a guess, and carry the problem in
+   * the status chip.
+   */
+  it("leads with the probe failure and the last exit, and marks the chip", async () => {
+    vi.mocked(invoke).mockImplementation(async (command: string) => {
+      if (command === "get_pod")
+        return {
+          ...POD,
+          containers: [
+            {
+              ...RUNNING,
+              name: "app",
+              restartCount: 2,
+              lastTerminated: {
+                exitCode: 137,
+                signal: null,
+                reason: "Error",
+                message: null,
+                startedAt: null,
+                finishedAt: "2026-10-07T06:20:00Z",
+              },
+            },
+          ],
+        };
+      if (command === "get_replicaset") return REPLICA_SET;
+      if (command === "list_events")
+        return [
+          {
+            ...podEvent("Unhealthy", "Warning", 4),
+            // Inside the window a probe failure counts for.
+            firstTimestamp: new Date(Date.now() - 20 * 60_000).toISOString(),
+            lastTimestamp: new Date(Date.now() - 5 * 60_000).toISOString(),
+            message:
+              "Liveness probe failed: HTTP probe failed with statuscode: 500",
+          },
+        ];
+      return undefined;
+    });
+    await renderWithRouter(<PodDetail />, {
+      at: `/c/prod/pods/shop/${NAME}`,
+      route: "/c/$cluster/pods/$namespace/$name",
+    });
+    await advance(0);
+    await advance(0);
+
+    expect(
+      screen.getByText("app fails its liveness probe")
+    ).toBeInTheDocument();
+    expect(screen.getByText(/Most likely why it restarts/)).toBeInTheDocument();
+    expect(screen.getByText(/2 restarts so far/)).toBeInTheDocument();
+    expect(document.querySelector('[data-problem="warn"]')).toHaveTextContent(
+      "Running"
+    );
+  });
+
+  /** No probe event, no claim: a pod with old restarts and nothing read about why stays unaccused. */
+  it("says nothing of a probe when the events name none", async () => {
+    vi.mocked(invoke).mockImplementation(async (command: string) => {
+      if (command === "get_pod")
+        return {
+          ...POD,
+          containers: [{ ...RUNNING, name: "app", restartCount: 2 }],
+        };
+      if (command === "get_replicaset") return REPLICA_SET;
+      if (command === "list_events") return [podEvent("Pulled", "Normal", 1)];
+      return undefined;
+    });
+    await renderWithRouter(<PodDetail />, {
+      at: `/c/prod/pods/shop/${NAME}`,
+      route: "/c/$cluster/pods/$namespace/$name",
+    });
+    await advance(0);
+    await advance(0);
+
+    expect(screen.queryByText(/probe/)).toBeNull();
+    expect(document.querySelector("[data-problem]")).toBeNull();
+  });
 });
 
 describe("a pod page whose pod changes between its polls", () => {
@@ -1759,6 +1896,18 @@ describe("a pod page runs nothing in the container until the reader asks on it",
     }
   );
 
+  /** An ephemeral container belongs only on the Pod the reader opened Debug for. */
+  it("closes Debug when the Pod is replaced under the same name", async () => {
+    await arrive("/c/prod/pods/shop/cart-a");
+    fireEvent.click(screen.getByRole("button", { name: "Debug" }));
+    expect(
+      screen.getByRole("button", { name: "Start Debug" })
+    ).toBeInTheDocument();
+    served = { ...running("cart-a"), uid: "replacement" } as PodInfo;
+    await nextRead();
+    expect(screen.queryByRole("button", { name: "Start Debug" })).toBeNull();
+  });
+
   /**
    * The Logs pane stays through a re-creation and has to be told which pod
    * of the name it reads. Fails if the page hands it the new pod and the pane
@@ -1865,6 +2014,7 @@ describe("a pod's files read through a debug container", () => {
         return {
           id: `op-${++debuggers}`,
           operationType: "ephemeral",
+          podUid: "uid-cart-a",
           podName,
           containerName: `debugger-${debuggers}`,
           namespace: "shop",
@@ -2000,7 +2150,7 @@ describe("a pod's files read through a debug container", () => {
 
 describe("what a pod page's Restart and a debug pod's Delete Now call", () => {
   /**
-   * A debug pod's delete takes the same two arguments, so a Restart wired to
+   * A debug pod's delete takes the same arguments, so a Restart wired to
    * it compiles. Fails if the confirmed Restart calls anything but
    * `restart_pod` on the pod the page is on.
    */
@@ -2016,17 +2166,13 @@ describe("what a pod page's Restart and a debug pod's Delete Now call", () => {
     await advance(0);
 
     expect(invoke).toHaveBeenCalledWith("restart_pod", {
+      expectedUid: "pod-uid",
       name: NAME,
       namespace: "shop",
     });
   });
 
-  /**
-   * A debug pod outlives its shell, so the shell's end offers to delete it.
-   * Fails if Delete Now calls anything but `delete_debug_pod` on that pod:
-   * a restart in its place leaves the pod running behind a "deleted" toast.
-   */
-  it("deletes the debug pod whose shell just ended", async () => {
+  async function endDebugShell() {
     const answer = vi.mocked(invoke).getMockImplementation()!;
     vi.mocked(invoke).mockImplementation(async (command, args) =>
       command === "get_pod"
@@ -2036,7 +2182,7 @@ describe("what a pod page's Restart and a debug pod's Delete Now call", () => {
           }
         : answer(command, args)
     );
-    await arrive(
+    const { client } = await arrive(
       "/c/prod/pods/shop/cart-debug",
       <>
         <PodDetail />
@@ -2044,15 +2190,88 @@ describe("what a pod page's Restart and a debug pod's Delete Now call", () => {
       </>
     );
     await clickTab(/^Shell/);
-
     fireEvent.click(screen.getByRole("button", { name: "end the shell" }));
     await advance(0);
-    fireEvent.click(screen.getByRole("button", { name: "Delete Now" }));
+    return client;
+  }
+
+  /** A lingering toast must not offer to delete the next occupant of the same name. */
+  it("withdraws Delete Now when a debug Pod is replaced", async () => {
+    const client = await endDebugShell();
+    expect(
+      screen.getByRole("button", { name: "Delete Now" })
+    ).toBeInTheDocument();
+    act(() => {
+      client.setQueryData(queryKeys.detail("Pod", "shop", "cart-debug"), {
+        ...running("cart-debug"),
+        uid: "next",
+      });
+    });
+    await advance(0);
+    expect(screen.queryByRole("button", { name: "Delete Now" })).toBeNull();
+  });
+
+  /** A delete is requested once, using the UID of the debug Pod that ran the shell. */
+  it("deletes the debug pod whose shell just ended", async () => {
+    await endDebugShell();
+    const remove = screen.getByRole("button", { name: "Delete Now" });
+    fireEvent.click(remove);
+    fireEvent.click(remove);
     await advance(0);
 
+    expect(
+      vi.mocked(invoke).mock.calls.filter(([cmd]) => cmd === "delete_debug_pod")
+    ).toHaveLength(1);
+    expect(
+      screen.getByText("Debug Pod deletion request accepted")
+    ).toBeInTheDocument();
     expect(invoke).toHaveBeenCalledWith("delete_debug_pod", {
+      expectedUid: "uid-cart-debug",
       podName: "cart-debug",
       namespace: "shop",
     });
+  });
+});
+
+describe("the Usage of a pod with no container running", () => {
+  const waiting = {
+    ...RUNNING,
+    ready: false,
+    started: false,
+    state: { type: "waiting", reason: "CrashLoopBackOff", message: null },
+    restartCount: 70,
+  };
+  const open = async (container: typeof RUNNING) => {
+    vi.mocked(invoke).mockImplementation(async (command: string) => {
+      if (command === "get_pod") return { ...POD, containers: [container] };
+      if (command === "get_replicaset") return REPLICA_SET;
+      return undefined;
+    });
+    await renderWithRouter(<PodDetail />, {
+      at: `/c/prod/pods/shop/${NAME}`,
+      route: "/c/$cluster/pods/$namespace/$name",
+    });
+    await advance(0);
+    await advance(0);
+  };
+
+  /**
+   * A pod crash-looping between runs said "not reporting" under Usage, the
+   * words for a read that failed, while its row in the list said nothing
+   * runs. Fails if the page and the list disagree, or a running pod is
+   * told it runs nothing.
+   */
+  it("says nothing is running, as its row does, and why there is no line", async () => {
+    await open(waiting as unknown as typeof RUNNING);
+    expect(screen.getAllByText("nothing running").length).toBeGreaterThan(0);
+    expect(
+      screen.getByText(/None of its containers is running now/)
+    ).toBeVisible();
+  });
+
+  /** Fails if a pod whose container runs loses its live line to "nothing running". */
+  it("does not say so of a pod whose container runs", async () => {
+    await open(RUNNING);
+    expect(screen.queryByText("nothing running")).toBeNull();
   });
 });

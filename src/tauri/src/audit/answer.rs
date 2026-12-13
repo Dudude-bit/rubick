@@ -826,7 +826,7 @@ fn readings(
         for (slot, state) in &states {
             let here = slot.kind == key
                 && (slot.namespace.is_none() || in_scope(slot.namespace.as_deref(), scope));
-            if let (true, FeedState::Blind { since }) = (here, state) {
+            if let (true, FeedState::Blind { since, .. }) = (here, state) {
                 world.late.push(Late {
                     kind: kind.clone(),
                     namespace: slot.namespace.clone(),
