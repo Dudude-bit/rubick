@@ -7,6 +7,7 @@ import {
   type QueryState,
 } from "@tanstack/react-query";
 
+import type { T } from "@/i18n/useT";
 import { queryKeys } from "@/lib/query-keys";
 
 /** One field of the object's read on its page or peek, from the entry they share, without asking for it. */
@@ -52,6 +53,27 @@ export function uidIn(read: unknown): string | undefined {
       : undefined;
   const uid = own ?? meta;
   return typeof uid === "string" && uid !== "" ? uid : undefined;
+}
+
+/** A cached detail can still describe a previous occupant of the selected row. */
+export function differentObject(
+  target: { name: string; namespace?: string | null; uid?: string },
+  read: unknown
+): boolean {
+  if (!read || typeof read !== "object") return false;
+  const uid = uidIn(read);
+  return (
+    (!!target.uid && !!uid && uid !== target.uid) ||
+    ("name" in read && read.name !== target.name) ||
+    ("namespace" in read &&
+      (read.namespace || null) !== (target.namespace || null))
+  );
+}
+
+/** Fail before IPC when a read could not identify the object the reader chose. */
+export function requiredUid(uid: string | undefined, t: T): string {
+  if (!uid?.trim()) throw new Error(t("action", "writeNeedsUid"));
+  return uid;
 }
 
 const MIRROR = "kubernetes.io/config.mirror";

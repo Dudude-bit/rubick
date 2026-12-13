@@ -63,7 +63,7 @@ export function EndpointsDetail() {
   } = useResourceDetail<EndpointsInfo>({
     resourceKind: ResourceType.Endpoints,
     fetchResource: (name, ns) => commands.getEndpoints(name, ns),
-    deleteResource: (name, ns) => commands.deleteEndpoints(name, ns),
+    deleteResource: (name, ns, uid) => commands.deleteEndpoints(name, ns, uid),
     defaultTab: "addresses",
   });
 

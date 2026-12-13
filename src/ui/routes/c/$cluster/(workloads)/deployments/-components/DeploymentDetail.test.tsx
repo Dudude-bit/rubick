@@ -742,6 +742,68 @@ describe("a Deployment page before its read has answered", () => {
   });
 });
 
+describe("changing the image of a Deployment", () => {
+  const showTemplate = (uid: string) => {
+    const current = vi.mocked(useResourceDetail)({} as never);
+    vi.mocked(useResourceDetail).mockReturnValue({
+      ...current,
+      activeTab: "container-template",
+      resource: {
+        ...ledger,
+        uid,
+        containers: [
+          {
+            name: "app",
+            image: "nginx:1.27",
+            phase: "app",
+            ports: [80],
+            resources: { requests: {}, limits: {} },
+            probes: { liveness: null, readiness: null, startup: null },
+            env: [],
+            envFrom: [],
+            command: [],
+            args: [],
+          },
+        ],
+      },
+    });
+  };
+  /** Update image uses a dialog outside the header's keyed actions. */
+  it("forgets the image chosen for a Deployment after replacement", async () => {
+    showTemplate("first-uid");
+    const view = await open();
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Update image" })
+    );
+    await screen.findByLabelText("New Image");
+    showTemplate("next-uid");
+    await view.rerender(<DeploymentDetail />);
+    expect(screen.queryByLabelText("New Image")).toBeNull();
+  });
+
+  /** The root Deployment UID belongs on the write, not the pod-template's metadata. */
+  it("sends the UID of the Deployment whose image was edited", async () => {
+    showTemplate("first-uid");
+    await open();
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Update image" })
+    );
+    fireEvent.change(await screen.findByLabelText("New Image"), {
+      target: { value: "nginx:1.28" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Update" }));
+    await waitFor(() =>
+      expect(invoke).toHaveBeenCalledWith("update_deployment_image", {
+        name: "ledger",
+        containerName: "app",
+        image: "nginx:1.28",
+        namespace: "team-blind",
+        expectedUid: "first-uid",
+      })
+    );
+  });
+});
+
 describe("Delete on a Deployment's page", () => {
   /**
    * Restart takes the same two arguments, so a Delete wired to it compiles
@@ -767,6 +829,7 @@ describe("Delete on a Deployment's page", () => {
 
     await waitFor(() =>
       expect(invoke).toHaveBeenCalledWith("delete_deployment", {
+        expectedUid: ledger.uid,
         name: "ledger",
         namespace: "team-blind",
       })

@@ -1,3 +1,4 @@
+import { requiredUid } from "@/hooks/useReadUid";
 import { useCallback, useMemo } from "react";
 import { DeleteAction } from "../../../-object/DeleteAction";
 import { keepPreviousData } from "@tanstack/react-query";
@@ -38,7 +39,7 @@ import { readinessOf, restartedWords } from "@/lib/restart-plan";
 import { guardedOf, useDenied } from "@/lib/access";
 import { useDeliveryIntercept } from "../../../-delivery/useDelivery";
 import { Composition, ConditionRows } from "@/components/object/detail-blocks";
-import { ScaleControl } from "../../../-object/ScaleControl";
+import { ScaleControl, type ScaleRequest } from "../../../-object/ScaleControl";
 import { scaleWarnings } from "@/lib/governance";
 import { serviceAccountRow } from "../../-components/identity-rows";
 import { WorkloadUsage } from "../../-components/workload-usage";
@@ -97,7 +98,8 @@ export function StatefulSetDetail() {
   } = useResourceDetail<StatefulSetDetailInfo>({
     resourceKind: ResourceType.StatefulSet,
     fetchResource: (name, ns) => commands.getStatefulset(name, ns),
-    deleteResource: (name, ns) => commands.deleteStatefulset(name, ns),
+    deleteResource: (name, ns, uid) =>
+      commands.deleteStatefulset(name, ns, uid),
     defaultTab: "overview",
   });
   const scaleDenied = useDenied(
@@ -200,9 +202,13 @@ export function StatefulSetDetail() {
     t
   );
   const restartMutation = useResourceMutation(
-    async () => {
+    async (uid: string | undefined) => {
       if (!name) return;
-      await commands.restartStatefulset(name, namespace || null);
+      await commands.restartStatefulset(
+        name,
+        namespace || null,
+        requiredUid(uid, t)
+      );
     },
     {
       toast: {
@@ -231,16 +237,21 @@ export function StatefulSetDetail() {
   );
 
   const scaleMutation = useResourceMutation(
-    async (replicas: number) => {
+    async ({ replicas, expectedUid }: ScaleRequest) => {
       if (!name) return;
-      await commands.scaleStatefulset(name, replicas, namespace || null);
+      await commands.scaleStatefulset(
+        name,
+        replicas,
+        namespace || null,
+        requiredUid(expectedUid, t)
+      );
     },
     {
       toast: {
         successTitle: t("action", "kindScaled", {
           kind: ResourceType.StatefulSet,
         }),
-        successDescription: (_data, replicas) =>
+        successDescription: (_data, { replicas }) =>
           t("action", "kindScaledTo", {
             kind: ResourceType.StatefulSet,
             name: name ?? "",
@@ -391,6 +402,7 @@ export function StatefulSetDetail() {
         statefulSet
           ? {
               kind: "StatefulSet",
+              uid: statefulSet.uid,
               name: statefulSet.name,
               namespace: statefulSet.namespace,
               labels: statefulSet.labels,
@@ -566,6 +578,7 @@ export function StatefulSetDetail() {
                 warning itself, stacked with the autoscaler's. A second dialog
                 in front of it would ask the same question twice. */}
             <ScaleControl
+              expectedUid={statefulSet?.uid}
               kind={ResourceType.StatefulSet}
               name={name ?? ""}
               namespace={namespace || null}
@@ -577,6 +590,7 @@ export function StatefulSetDetail() {
               mutation={scaleMutation}
             />
             <RestartAction
+              expectedUid={statefulSet?.uid}
               kind={ResourceType.StatefulSet}
               name={name ?? ""}
               namespace={namespace || null}

@@ -139,6 +139,45 @@ beforeEach(() => {
 afterEach(() => useClusterIdentityStore.setState({ marks: {} }));
 
 describe("the object a row's confirmation was opened for", () => {
+  /** A delayed detail must not turn a confirmed row delete or restart into a write by name alone. */
+  it.each(["Delete", "Restart"])(
+    "sends the selected Pod UID on %s while its detail is still in flight",
+    async (action) => {
+      await renderWithRouter(list("Pod", [original]), route);
+      openMenu();
+      fireEvent.click(await screen.findByRole("menuitem", { name: action }));
+      const dialog = await screen.findByRole("alertdialog");
+      fireEvent.change(within(dialog).getByRole("textbox"), {
+        target: { value: "web" },
+      });
+      fireEvent.click(within(dialog).getByRole("button", { name: action }));
+      await waitFor(() =>
+        action === "Delete"
+          ? expect(api.deletePod).toHaveBeenCalledWith(
+              "web",
+              "shop",
+              false,
+              "old"
+            )
+          : expect(api.restartPod).toHaveBeenCalledWith("web", "shop", "old")
+      );
+    }
+  );
+
+  /** A row without a verifiable UID cannot authorise a write against whatever has that name now. */
+  it("refuses to delete by name alone when neither read supplies a UID", async () => {
+    await renderWithRouter(list("Pod", [{ ...original, uid: "" }]), route);
+    fireEvent.click(screen.getByRole("button", { name: "Delete" }));
+    const dialog = await screen.findByRole("alertdialog");
+    fireEvent.change(within(dialog).getByRole("textbox"), {
+      target: { value: "web" },
+    });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Delete" }));
+    await act(async () => {});
+    expect(api.deletePod).not.toHaveBeenCalled();
+    expect(await within(dialog).findByText(/UID/)).toBeVisible();
+  });
+
   /** A second Pod with the same name is not the one for which the name was typed. */
   it.each(["Delete", "Restart"])(
     "drops an open Pod %s when the watch replaces its UID",
@@ -240,6 +279,24 @@ describe("the object a row's confirmation was opened for", () => {
     await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
     expect(api.deleteDeployment).not.toHaveBeenCalled();
   });
+
+  /** A late response can describe a different address even when its UID was copied from a stale cache entry. */
+  it.each([{ name: "other" }, { namespace: "elsewhere" }])(
+    "rejects an unrelated detail with the same UID at %j",
+    async (changed) => {
+      let finish!: (result: unknown) => void;
+      api.getDeployment.mockReturnValue(
+        new Promise((resolve) => {
+          finish = resolve;
+        })
+      );
+      await renderWithRouter(list("Deployment", [original]), route);
+      await ask("Delete");
+      await act(async () => finish({ ...detail, ...changed }));
+      await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+      expect(api.deleteDeployment).not.toHaveBeenCalled();
+    }
+  );
 
   /** A detail response may learn of the replacement before the watch. */
   it("rejects a new UID returned while the old row's Delete is open", async () => {

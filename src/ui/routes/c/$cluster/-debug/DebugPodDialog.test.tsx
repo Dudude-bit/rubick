@@ -3,20 +3,33 @@ import { act, fireEvent, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
-import type { AccessQuery, DebugResult } from "@/generated/types";
+import type {
+  DebugOperation,
+  AccessQuery,
+  DebugResult,
+} from "@/generated/types";
 
 const checkAccess = vi.hoisted(() => vi.fn());
 const startEphemeral = vi.hoisted(() => vi.fn());
 const startCopyPod = vi.hoisted(() => vi.fn());
-vi.mock("@/lib/commands", () => ({ commands: { checkAccess } }));
+const shown = vi.hoisted(() => vi.fn());
+const deleteDebugPod = vi.hoisted(() => vi.fn(async () => {}));
+const timeout = vi.hoisted(() => ({ notify: (_: DebugOperation) => {} }));
+vi.mock("@/lib/commands", () => ({
+  commands: { checkAccess, deleteDebugPod },
+}));
 vi.mock("@/components/ui/use-toast", () => ({
-  useToast: () => ({ toast: vi.fn() }),
+  useToast: () => ({ toast: shown }),
 }));
 const operation = vi.hoisted(() => ({
   onReady: (_: DebugResult) => {},
 }));
 vi.mock("@/hooks", () => ({
-  useDebugOperation: (options: { onReady: (result: DebugResult) => void }) => ({
+  useDebugOperation: (options: {
+    onReady: (result: DebugResult) => void;
+    onTimeout: (op: DebugOperation) => void;
+  }) => ({
+    ...((timeout.notify = options.onTimeout), {}),
     ...((operation.onReady = options.onReady), {}),
     state: "idle",
     operation: null,
@@ -46,6 +59,7 @@ beforeEach(() => {
 function open(props: Partial<Parameters<typeof DebugPodDialog>[0]> = {}) {
   return renderWithProviders(
     <DebugPodDialog
+      expectedUid="source-uid"
       open
       onOpenChange={() => {}}
       podName="left-behind"
@@ -60,6 +74,63 @@ function open(props: Partial<Parameters<typeof DebugPodDialog>[0]> = {}) {
 
 const start = () => screen.getByRole("button", { name: "Start Debug" });
 
+/** An ephemeral session adds a container to a workload. It never creates a Pod to delete. */
+it("offers no Pod deletion when an ephemeral container times out", async () => {
+  checkAccess.mockImplementation(marcoReview);
+  open();
+  act(() =>
+    timeout.notify({
+      id: "op",
+      podName: "left-behind",
+      podUid: "source-uid",
+      namespace: "k8s-gui-test",
+      containerName: "debug",
+      operationType: "ephemeral",
+      createdAt: 1,
+      timeoutSeconds: 30,
+    })
+  );
+  expect(
+    await screen.findByRole("button", { name: "Keep Waiting" })
+  ).toBeEnabled();
+  expect(screen.getByRole("button", { name: "Leave" })).toBeEnabled();
+  expect(screen.queryByRole("button", { name: "Delete Pod" })).toBeNull();
+});
+
+/** A timeout belongs to the debug Pod returned by create, even when another Pod has taken its name. */
+it("uses the timed out debug Pod's UID to delete it", async () => {
+  checkAccess.mockImplementation(marcoReview);
+  open();
+  act(() =>
+    timeout.notify({
+      id: "op",
+      podName: "debug-me",
+      podUid: "debug-uid",
+      namespace: "tools",
+      containerName: "debug",
+      operationType: "copyPod",
+      createdAt: 1,
+      timeoutSeconds: 30,
+    })
+  );
+  fireEvent.click(await screen.findByRole("button", { name: "Delete Pod" }));
+  await waitFor(() =>
+    expect(deleteDebugPod).toHaveBeenCalledWith(
+      "debug-me",
+      "tools",
+      "debug-uid"
+    )
+  );
+  await waitFor(() =>
+    expect(shown).toHaveBeenCalledWith(
+      expect.objectContaining({
+        title: "Debug Pod deletion request accepted",
+        description: "debug-me",
+      })
+    )
+  );
+});
+
 describe("DebugPodDialog", () => {
   /**
    * The dialog is mounted with the pod, before the pod's container list has
@@ -71,6 +142,7 @@ describe("DebugPodDialog", () => {
     const { rerender } = open();
     rerender(
       <DebugPodDialog
+        expectedUid="source-uid"
         open
         onOpenChange={() => {}}
         podName="left-behind"
@@ -102,6 +174,7 @@ describe("DebugPodDialog", () => {
     open({ containers: ["app"] });
     fireEvent.click(start());
     await waitFor(() => expect(startEphemeral).toHaveBeenCalledTimes(1));
+    expect(startEphemeral.mock.calls[0][3]).toBe("source-uid");
     expect(startEphemeral.mock.calls[0][2]).toMatchObject({
       traceProcesses: false,
     });
@@ -151,6 +224,7 @@ describe("a target picked in an earlier opening of the dialog", () => {
           open again
         </button>
         <DebugPodDialog
+          expectedUid="source-uid"
           open={open}
           onOpenChange={setOpen}
           podName="left-behind"
@@ -251,5 +325,6 @@ describe("DebugPodDialog where the cluster refuses this user", () => {
     expect(start()).not.toHaveAttribute("aria-disabled");
     fireEvent.click(start());
     await waitFor(() => expect(startCopyPod).toHaveBeenCalled());
+    expect(startCopyPod.mock.calls[0][3]).toBe("source-uid");
   });
 });

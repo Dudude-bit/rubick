@@ -1,3 +1,4 @@
+import { requiredUid } from "@/hooks/useReadUid";
 import { useCallback, useMemo } from "react";
 import { columnHeader } from "@/i18n/column-header";
 import { useNavigate } from "@tanstack/react-router";
@@ -280,7 +281,8 @@ export function CustomResourceList({
           commands.deleteCustomResource(
             crdName,
             item.name,
-            item.namespace || null
+            item.namespace || null,
+            requiredUid(item.uid, t)
           ),
         invalidateQueryKeys: [queryKeys.customResourceLists(crdName)],
         // With its group, as kubectl spells it: "Delete Service?" over a

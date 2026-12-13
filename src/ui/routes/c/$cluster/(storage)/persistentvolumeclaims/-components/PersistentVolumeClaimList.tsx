@@ -194,7 +194,8 @@ export function PersistentVolumeClaimList() {
         mutationFn: (item) =>
           commands.deletePersistentVolumeClaim(
             item.name,
-            item.namespace ?? null
+            item.namespace ?? null,
+            item.uid
           ),
         invalidateQueryKeys: [queryKey],
         resourceType: ResourceType.PersistentVolumeClaim,

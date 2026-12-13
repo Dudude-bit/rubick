@@ -118,7 +118,7 @@ export const JobList = createWorkloadListPage<JobInfo>({
   fetchList: ({ scope }) => commands.listJobsIn(scope),
   matchPods: matchJobPods,
   watch: ({ scope }) => commands.subscribeJobWatch(scope),
-  deleter: (item) => commands.deleteJob(item.name, item.namespace),
+  deleter: (item) => commands.deleteJob(item.name, item.namespace, item.uid),
   columns,
   refused: (job, refused) => {
     const status = jobWord(job.status, refused);

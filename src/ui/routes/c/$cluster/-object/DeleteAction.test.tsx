@@ -35,7 +35,7 @@ const mutateAsync = vi.fn(() => Promise.resolve());
 const mutation = {
   mutateAsync,
   isPending: false,
-} as unknown as UseMutationResult<void, Error, void>;
+} as unknown as UseMutationResult<void, Error, string | undefined>;
 
 beforeEach(() => {
   mutateAsync.mockReset();
@@ -51,6 +51,7 @@ const renderDelete = () =>
       kind="Deployment"
       name="api"
       namespace="shop"
+      detail={{ uid: "deployment-uid" }}
       intercept={null}
       mutation={mutation}
     />
@@ -97,7 +98,7 @@ describe("Delete on a detail page", () => {
     fireEvent.change(screen.getByRole("textbox"), { target: { value: "api" } });
     expect(confirm).toBeEnabled();
     fireEvent.click(confirm);
-    expect(mutateAsync).toHaveBeenCalledTimes(1);
+    expect(mutateAsync).toHaveBeenCalledWith("deployment-uid");
   });
 
   const confirmDelete = async () => {
@@ -133,6 +134,7 @@ describe("Delete on a detail page", () => {
 
 describe("Restart on a pod's page", () => {
   const owned = {
+    uid: "pod-uid",
     name: "cart-1",
     namespace: "shop",
     status: { phase: "Running" },
@@ -177,7 +179,7 @@ describe("Restart on a pod's page", () => {
         (button) => button.textContent === "Restart"
       )!
     );
-    expect(mutateAsync).toHaveBeenCalledTimes(1);
+    expect(mutateAsync).toHaveBeenCalledWith("pod-uid");
   });
 });
 

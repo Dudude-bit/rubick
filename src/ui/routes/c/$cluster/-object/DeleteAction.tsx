@@ -15,6 +15,7 @@ import { ReasonedAction } from "@/components/object/detail-blocks";
 import { DangerousConfirmDialog } from "@/components/ui/dangerous-confirm-dialog";
 import type { DeliveryIntercept } from "@/lib/delivery";
 import type { PodInfo } from "@/generated/types";
+import { uidIn } from "@/hooks/useReadUid";
 import { useT } from "@/i18n/useT";
 import { guardedOf, noteDenied, useDenied, type Guarded } from "@/lib/access";
 
@@ -102,7 +103,7 @@ export function DeleteAction({
   namespace?: string | null;
   detail?: unknown;
   intercept: DeliveryIntercept | null;
-  mutation: UseMutationResult<void, Error, void> | null;
+  mutation: UseMutationResult<void, Error, string | undefined> | null;
   served?: ServedResource | null;
   disabled?: boolean;
   restart?: boolean;
@@ -145,7 +146,7 @@ export function DeleteAction({
         restart={restart}
         busy={mutation.isPending}
         onConfirm={() =>
-          mutation.mutateAsync().catch((error: unknown) => {
+          mutation.mutateAsync(uidIn(detail)).catch((error: unknown) => {
             noteDenied("delete", guarded, error);
             throw error;
           })

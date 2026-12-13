@@ -1,16 +1,24 @@
-import { fireEvent, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, screen, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
-import type { AccessQuery } from "@/generated/types";
+import type { DebugOperation, AccessQuery } from "@/generated/types";
 
 const checkAccess = vi.hoisted(() => vi.fn());
 const startNodeDebug = vi.hoisted(() => vi.fn());
-vi.mock("@/lib/commands", () => ({ commands: { checkAccess } }));
+const shown = vi.hoisted(() => vi.fn());
+const deleteDebugPod = vi.hoisted(() => vi.fn(async () => {}));
+const timeout = vi.hoisted(() => ({ notify: (_: DebugOperation) => {} }));
+vi.mock("@/lib/commands", () => ({
+  commands: { checkAccess, deleteDebugPod },
+}));
 vi.mock("@/components/ui/use-toast", () => ({
-  useToast: () => ({ toast: vi.fn() }),
+  useToast: () => ({ toast: shown }),
 }));
 vi.mock("@/hooks", () => ({
-  useDebugOperation: () => ({
+  useDebugOperation: (options: {
+    onTimeout: (op: DebugOperation) => void;
+  }) => ({
+    ...((timeout.notify = options.onTimeout), {}),
     state: "idle",
     operation: null,
     startNodeDebug,
@@ -50,6 +58,40 @@ function open() {
 const start = () => screen.getByRole("button", { name: "Start Debug" });
 const namespaceField = () =>
   screen.getByRole("textbox", { name: "Debug Pod Namespace" });
+
+/** A timeout belongs to the debug Pod returned by create, even when another Pod has taken its name. */
+it("uses the timed out debug Pod's UID to delete it", async () => {
+  checkAccess.mockImplementation(marcoReview);
+  open();
+  act(() =>
+    timeout.notify({
+      id: "op",
+      podName: "debug-me",
+      podUid: "debug-uid",
+      namespace: "tools",
+      containerName: "debug",
+      operationType: "nodeDebug",
+      createdAt: 1,
+      timeoutSeconds: 30,
+    })
+  );
+  fireEvent.click(await screen.findByRole("button", { name: "Delete Pod" }));
+  await waitFor(() =>
+    expect(deleteDebugPod).toHaveBeenCalledWith(
+      "debug-me",
+      "tools",
+      "debug-uid"
+    )
+  );
+  await waitFor(() =>
+    expect(shown).toHaveBeenCalledWith(
+      expect.objectContaining({
+        title: "Debug Pod deletion request accepted",
+        description: "debug-me",
+      })
+    )
+  );
+});
 
 describe("DebugNodeDialog where the cluster refuses this user", () => {
   /**

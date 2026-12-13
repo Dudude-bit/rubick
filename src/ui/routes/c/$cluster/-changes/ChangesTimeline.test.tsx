@@ -396,7 +396,12 @@ describe("a rollback the cluster will not take from this reader", () => {
 
   function Timeline() {
     const rollback = useRollback({
-      subject: { kind: "Deployment", name: "api", namespace: "shop" },
+      subject: {
+        kind: "Deployment",
+        name: "api",
+        namespace: "shop",
+        uid: "workload-uid",
+      },
       revisions,
       intercept: null,
     });

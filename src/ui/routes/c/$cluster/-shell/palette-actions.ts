@@ -34,6 +34,7 @@ export function actionTargetOfEntry(
   const { hit } = entry;
   return {
     context: hit.context,
+    uid: hit.uid,
     kind: hit.kind,
     group: hit.group,
     plural: hit.plural,
@@ -44,6 +45,7 @@ export function actionTargetOfEntry(
 
 /** One object the palette can act on, in the cluster it lives in. */
 export interface ActionTarget {
+  uid?: string;
   context: string;
   kind: string;
   group: string;
@@ -98,6 +100,7 @@ export function targetKey(target: ActionTarget): string {
     target.plural,
     target.namespace ?? "",
     target.name,
+    ...(target.uid ? [target.uid] : []),
   ].join("/");
 }
 

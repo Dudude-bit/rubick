@@ -49,7 +49,7 @@ export function SecretDetail() {
   } = useResourceDetail<SecretInfo>({
     resourceKind: ResourceType.Secret,
     fetchResource: (name, ns) => commands.getSecret(name, ns),
-    deleteResource: (name, ns) => commands.deleteSecret(name, ns),
+    deleteResource: (name, ns, uid) => commands.deleteSecret(name, ns, uid),
     defaultTab: "data",
   });
 

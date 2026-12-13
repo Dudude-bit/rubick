@@ -158,6 +158,6 @@ export const StorageClassList = createResourceListPage<StorageClassInfo>({
   scope: "cluster",
   fetcher: () => commands.listStorageClasses(null).then(whole),
   watch: () => commands.subscribeStorageclassWatch(),
-  deleter: (item) => commands.deleteStorageClass(item.name),
+  deleter: (item) => commands.deleteStorageClass(item.name, item.uid),
   columns,
 });

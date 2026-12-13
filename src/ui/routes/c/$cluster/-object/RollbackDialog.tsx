@@ -16,6 +16,7 @@ import { Against } from "../-changes/ChangesTimeline";
 import { DeliveryInterceptBody } from "../-delivery/delivery-intercept";
 
 export interface RollbackSubject {
+  uid: string | undefined;
   kind: "Deployment" | "StatefulSet" | "DaemonSet";
   name: string;
   namespace: string;

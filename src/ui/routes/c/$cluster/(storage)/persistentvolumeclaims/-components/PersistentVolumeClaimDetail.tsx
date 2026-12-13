@@ -52,8 +52,8 @@ export function PersistentVolumeClaimDetail() {
   } = useResourceDetail<PersistentVolumeClaimInfo>({
     resourceKind: ResourceType.PersistentVolumeClaim,
     fetchResource: (name, ns) => commands.getPersistentVolumeClaim(name, ns),
-    deleteResource: (name, ns) =>
-      commands.deletePersistentVolumeClaim(name, ns),
+    deleteResource: (name, ns, uid) =>
+      commands.deletePersistentVolumeClaim(name, ns, uid),
     defaultTab: "overview",
   });
 

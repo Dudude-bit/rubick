@@ -45,6 +45,6 @@ export const SecretList = createResourceListPage<SecretInfo>({
   title: "Secrets",
   fetcher: ({ scope }) => commands.listSecretsIn(scope),
   watch: ({ scope }) => commands.subscribeSecretWatch(scope),
-  deleter: (item) => commands.deleteSecret(item.name, item.namespace),
+  deleter: (item) => commands.deleteSecret(item.name, item.namespace, item.uid),
   columns,
 });

@@ -2960,7 +2960,8 @@ describe("PeekPanel actions", () => {
     expect(commands.deletePod).toHaveBeenCalledWith(
       "log-demo-1",
       "k8s-gui-test",
-      false
+      false,
+      RUNNING_POD.uid
     );
   });
 
@@ -3009,7 +3010,8 @@ describe("PeekPanel actions", () => {
     await waitFor(() =>
       expect(commands.restartPod).toHaveBeenCalledWith(
         "log-demo-1",
-        "k8s-gui-test"
+        "k8s-gui-test",
+        RUNNING_POD.uid
       )
     );
     expect(location()).toBe(RUNNING_PEEK_LOCATION);
@@ -3042,6 +3044,7 @@ describe("PeekPanel actions", () => {
    */
   it("asks before a Deployment's rolling restart, with the cursor on Cancel", async () => {
     vi.mocked(commands.getDeployment).mockResolvedValue({
+      uid: "cart-uid",
       name: "cart",
       namespace: "shop",
       replicas: { desired: 3, ready: 3, updated: 3, available: 3 },
@@ -3084,7 +3087,11 @@ describe("PeekPanel actions", () => {
       ).getByRole("button", { name: "Restart" })
     );
     await waitFor(() =>
-      expect(commands.restartDeployment).toHaveBeenCalledWith("cart", "shop")
+      expect(commands.restartDeployment).toHaveBeenCalledWith(
+        "cart",
+        "shop",
+        "cart-uid"
+      )
     );
   });
 
@@ -3095,6 +3102,7 @@ describe("PeekPanel actions", () => {
    */
   it("confirms a restart the way the page does", async () => {
     vi.mocked(commands.getDeployment).mockResolvedValue({
+      uid: "hello-uid",
       name: "hello-web",
       namespace: "lena-sandbox",
       generation: 2,
@@ -3654,7 +3662,8 @@ describe("restarting a managed workload from the peek on critical infrastructure
     await waitFor(() =>
       expect(commands.restartPod).toHaveBeenCalledWith(
         "log-demo-1",
-        "k8s-gui-test"
+        "k8s-gui-test",
+        RUNNING_POD.uid
       )
     );
   });

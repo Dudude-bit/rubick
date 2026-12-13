@@ -2,7 +2,8 @@ import { useState, useRef, useCallback, useEffect } from "react";
 import { useNowSeconds } from "@/hooks/useNow";
 import { commands } from "@/lib/commands";
 import { errorToShow } from "@/lib/error-utils";
-import type { T } from "@/i18n/useT";
+import { useT, type T } from "@/i18n/useT";
+import { requiredUid } from "./useReadUid";
 import type {
   DebugConfig,
   DebugOperation,
@@ -48,6 +49,7 @@ export function useDebugOperation({
   onTimeout,
   pollInterval = 2000,
 }: UseDebugOperationOptions) {
+  const t = useT();
   const [state, setState] = useState<DebugOperationState>("idle");
   const [operation, setOperation] = useState<DebugOperation | null>(null);
   const [statusReason, setStatusReason] = useState<string | null>(null);
@@ -143,15 +145,39 @@ export function useDebugOperation({
   );
 
   const startEphemeral = useCallback(
-    (podName: string, namespace: string, config: DebugConfig) =>
-      start(() => commands.debugPodEphemeral(podName, namespace, config)),
-    [start]
+    (
+      podName: string,
+      namespace: string,
+      config: DebugConfig,
+      expectedUid: string
+    ) =>
+      start(() =>
+        commands.debugPodEphemeral(
+          podName,
+          namespace,
+          config,
+          requiredUid(expectedUid, t)
+        )
+      ),
+    [start, t]
   );
 
   const startCopyPod = useCallback(
-    (podName: string, namespace: string, config: DebugConfig) =>
-      start(() => commands.debugPodCopy(podName, namespace, config)),
-    [start]
+    (
+      podName: string,
+      namespace: string,
+      config: DebugConfig,
+      expectedUid: string
+    ) =>
+      start(() =>
+        commands.debugPodCopy(
+          podName,
+          namespace,
+          config,
+          requiredUid(expectedUid, t)
+        )
+      ),
+    [start, t]
   );
 
   const startNodeDebug = useCallback(

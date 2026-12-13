@@ -74,7 +74,7 @@ export function ServiceDetail() {
   } = useResourceDetail<ServiceInfo>({
     resourceKind: ResourceType.Service,
     fetchResource: (name, ns) => commands.getService(name, ns),
-    deleteResource: (name, ns) => commands.deleteService(name, ns),
+    deleteResource: (name, ns, uid) => commands.deleteService(name, ns, uid),
     defaultTab: "overview",
   });
 

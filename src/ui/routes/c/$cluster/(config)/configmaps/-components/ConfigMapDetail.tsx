@@ -47,7 +47,7 @@ export function ConfigMapDetail() {
   } = useResourceDetail<ConfigMapInfo>({
     resourceKind: ResourceType.ConfigMap,
     fetchResource: (name, ns) => commands.getConfigmap(name, ns),
-    deleteResource: (name, ns) => commands.deleteConfigmap(name, ns),
+    deleteResource: (name, ns, uid) => commands.deleteConfigmap(name, ns, uid),
     defaultTab: "data",
   });
 

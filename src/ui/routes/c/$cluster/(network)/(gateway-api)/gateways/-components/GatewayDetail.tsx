@@ -298,7 +298,7 @@ export function GatewayDetail() {
   } = useResourceDetail<GatewayInfo>({
     resourceKind: ResourceType.Gateway,
     fetchResource: (name, ns) => commands.getGateway(name, ns),
-    deleteResource: (name, ns) => commands.deleteGateway(name, ns),
+    deleteResource: (name, ns, uid) => commands.deleteGateway(name, ns, uid),
     defaultTab: "overview",
   });
 

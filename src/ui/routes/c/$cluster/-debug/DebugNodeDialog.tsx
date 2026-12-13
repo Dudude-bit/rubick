@@ -1,3 +1,4 @@
+import { requiredUid } from "@/hooks/useReadUid";
 import { useCallback, useEffect, useState } from "react";
 import {
   Dialog,
@@ -173,13 +174,12 @@ export function DebugNodeDialog({
       try {
         await commands.deleteDebugPod(
           timeoutOperation.podName,
-          timeoutOperation.namespace
+          timeoutOperation.namespace,
+          requiredUid(timeoutOperation.podUid, t)
         );
         toast({
-          title: t("action", "debugPodDeleted"),
-          description: t("action", "podDeletedDetail", {
-            pod: timeoutOperation.podName,
-          }),
+          title: t("action", "debugPodDeletionRequested"),
+          description: timeoutOperation.podName,
         });
       } catch (err) {
         toastWriteError(t("action", "failedToDeletePod"), err);

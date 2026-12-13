@@ -1,6 +1,8 @@
 import { useEffect, useImperativeHandle, useMemo, type Ref } from "react";
 import { useQuery } from "@tanstack/react-query";
 
+import { differentObject } from "@/hooks/useReadUid";
+import { useT } from "@/i18n/useT";
 import { errorToShow } from "@/lib/error-utils";
 import { STALE_TIMES } from "@/lib/refresh";
 import { useObjectActions } from "../-object/useObjectActions";
@@ -33,6 +35,7 @@ export default function PaletteActionsHost({
   onReport: (report: ActionsReport) => void;
   ref: Ref<ActionsRunner>;
 }) {
+  const t = useT();
   const kind = registryKindOf(target);
   const peek = useMemo(
     () => ({
@@ -43,33 +46,44 @@ export default function PaletteActionsHost({
     [kind, target.kind, target.name, target.namespace]
   );
   const source = useMemo(() => resolveSource(peek), [peek]);
+  const replaced = (object: unknown) => differentObject(target, object);
   const detail = useQuery({
     queryKey: peekQueryKey(peek),
     queryFn: () => source.fetch(peek.name, peek.namespace),
-    staleTime: STALE_TIMES.resourceDetail,
+    staleTime: (query) =>
+      replaced(query.state.data) ? 0 : STALE_TIMES.resourceDetail,
     enabled: kind !== null,
     retry: false,
   });
   const { plan, busy, run, dialogs } = useObjectActions({
     kind,
-    name: peek.name,
+    name: replaced(detail.data) ? "" : peek.name,
     namespace: peek.namespace,
     detail: detail.data,
+    expectedUid: target.uid,
+    detailRead: detail,
   });
   useImperativeHandle(ref, () => ({ run }), [run]);
 
   const key = targetKey(target);
   const report: ActionsReport =
-    kind !== null && detail.isPending
+    kind !== null &&
+    (detail.isPending || (replaced(detail.data) && detail.isFetching))
       ? { target: key, reading: "pending" }
-      : kind !== null && detail.error
-        ? { target: key, reading: "failed", error: errorToShow(detail.error) }
-        : {
+      : kind !== null && replaced(detail.data)
+        ? {
             target: key,
-            reading: "ready",
-            actions: kind ? [...plan.inline, ...plan.menu] : [],
-            busy,
-          };
+            reading: "failed",
+            error: t("action", "writeReplaced"),
+          }
+        : kind !== null && detail.error
+          ? { target: key, reading: "failed", error: errorToShow(detail.error) }
+          : {
+              target: key,
+              reading: "ready",
+              actions: kind ? [...plan.inline, ...plan.menu] : [],
+              busy,
+            };
   // Every render, and the caller keeps the last report while the words match.
   useEffect(() => onReport(report));
 

@@ -67,6 +67,6 @@ export const PersistentVolumeList =
     scope: "cluster",
     fetcher: () => commands.listPersistentVolumes(null).then(whole),
     watch: () => commands.subscribePersistentvolumeWatch(),
-    deleter: (item) => commands.deletePersistentVolume(item.name),
+    deleter: (item) => commands.deletePersistentVolume(item.name, item.uid),
     columns,
   });

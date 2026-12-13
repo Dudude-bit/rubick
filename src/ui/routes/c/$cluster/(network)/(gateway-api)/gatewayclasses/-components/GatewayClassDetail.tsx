@@ -117,7 +117,7 @@ export function GatewayClassDetail() {
     resourceKind: ResourceType.GatewayClass,
     isClusterScoped: true,
     fetchResource: (name) => commands.getGatewayClass(name),
-    deleteResource: (name) => commands.deleteGatewayClass(name),
+    deleteResource: (name, _ns, uid) => commands.deleteGatewayClass(name, uid),
     defaultTab: "overview",
   });
 

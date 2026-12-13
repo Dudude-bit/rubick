@@ -96,7 +96,7 @@ export function DebugNotReady({
   statusReason: string | null | undefined;
   deleting: boolean;
   onLeave: () => void;
-  onDelete: () => void;
+  onDelete: (() => void) | null;
   onKeepWaiting: () => void;
 }) {
   const t = useT();
@@ -124,9 +124,11 @@ export function DebugNotReady({
           <Button variant="outline" onClick={onLeave} disabled={deleting}>
             {t("action", "leave")}
           </Button>
-          <Button variant="destructive" onClick={onDelete} pending={deleting}>
-            {t("action", "deletePod")}
-          </Button>
+          {onDelete && (
+            <Button variant="destructive" onClick={onDelete} pending={deleting}>
+              {t("action", "deletePod")}
+            </Button>
+          )}
           <Button onClick={onKeepWaiting} disabled={deleting}>
             {t("action", "keepWaiting")}
           </Button>

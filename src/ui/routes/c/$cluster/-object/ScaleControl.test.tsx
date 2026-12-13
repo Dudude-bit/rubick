@@ -21,6 +21,7 @@ const control = (over: Partial<Parameters<typeof ScaleControl>[0]> = {}) => (
     name="web"
     namespace="shop"
     current={3}
+    expectedUid="scale-uid"
     ready
     warnings={[]}
     mutation={idle()}
@@ -115,7 +116,10 @@ describe("the Scale control", () => {
     await userEvent.click(
       screen.getAllByRole("button", { name: /scale/i }).at(-1)!
     );
-    expect(mutate).toHaveBeenCalledWith(5, expect.anything());
+    expect(mutate).toHaveBeenCalledWith(
+      { replicas: 5, expectedUid: "scale-uid" },
+      expect.anything()
+    );
     expect(screen.queryByRole("dialog")).toBeNull();
   });
 });

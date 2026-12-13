@@ -75,7 +75,7 @@ export function JobDetail() {
   } = useResourceDetail<JobDetailInfo>({
     resourceKind: ResourceType.Job,
     fetchResource: (name, ns) => commands.getJob(name, ns),
-    deleteResource: (name, ns) => commands.deleteJob(name, ns),
+    deleteResource: (name, ns, uid) => commands.deleteJob(name, ns, uid),
     defaultTab: "overview",
   });
   const delivered = watched as JobDetailInfo | undefined;

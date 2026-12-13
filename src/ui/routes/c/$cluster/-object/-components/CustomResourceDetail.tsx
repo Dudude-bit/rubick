@@ -1,3 +1,4 @@
+import { requiredUid } from "@/hooks/useReadUid";
 import { changesTab } from "../../-changes/changes-tab";
 import { useCallback, useState } from "react";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
@@ -255,8 +256,13 @@ export function CustomResourceDetail({
     name,
   };
   const deleteMutation = useMutation({
-    mutationFn: () =>
-      commands.deleteCustomResource(crdName, name, namespace || null),
+    mutationFn: (uid: string | undefined) =>
+      commands.deleteCustomResource(
+        crdName,
+        name,
+        namespace || null,
+        requiredUid(uid, t)
+      ),
     onSuccess: () => {
       toast({
         title: t("action", "kindDeleted", {
@@ -482,6 +488,7 @@ export function CustomResourceDetail({
         ? {
             kind: crdInfo.kind,
             group: crdInfo.group,
+            uid: resource.uid,
             name: name,
             namespace: namespace || null,
             createdAt: resource.createdAt ?? null,

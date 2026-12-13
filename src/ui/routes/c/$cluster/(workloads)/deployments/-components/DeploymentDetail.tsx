@@ -1,3 +1,4 @@
+import { requiredUid } from "@/hooks/useReadUid";
 import { useMemo, useState } from "react";
 import { DeleteAction } from "../../../-object/DeleteAction";
 import { WorkloadPodsCause } from "../../../-object/CauseLine";
@@ -60,7 +61,7 @@ import { RevisionRows } from "../../../-object/child-rows";
 import { changesTab } from "../../../-changes/changes-tab";
 import { useRollback } from "../../../-object/useRollback";
 import { revisionOfReplicaSet } from "@/lib/changes";
-import { ScaleControl } from "../../../-object/ScaleControl";
+import { ScaleControl, type ScaleRequest } from "../../../-object/ScaleControl";
 import { ContainerRows } from "../../../-object/container-rows";
 import { deliveryOfKind } from "@/lib/delivery";
 import { scaleWarnings } from "@/lib/governance";
@@ -123,7 +124,8 @@ function PodsAhead({ text, role }: { text: string; role: StatusRole }) {
 
 export function DeploymentDetail() {
   const t = useT();
-  const [imageDialogOpen, setImageDialogOpen] = useState(false);
+  const [imageUid, setImageUid] = useState<string | null>(null);
+  const imageDialogOpen = imageUid !== null;
   const [newImage, setNewImage] = useState("");
   const [selectedContainer, setSelectedContainer] = useState("");
   // Updating a container image rolls out new code — a change to the cluster,
@@ -146,7 +148,7 @@ export function DeploymentDetail() {
   } = useResourceDetail<DeploymentInfo>({
     resourceKind: ResourceType.Deployment,
     fetchResource: (name, ns) => commands.getDeployment(name, ns),
-    deleteResource: (name, ns) => commands.deleteDeployment(name, ns),
+    deleteResource: (name, ns, uid) => commands.deleteDeployment(name, ns, uid),
     defaultTab: "overview",
   });
   const patchDenied = useDenied(
@@ -273,16 +275,21 @@ export function DeploymentDetail() {
   };
 
   const scaleMutation = useResourceMutation(
-    async (replicas: number) => {
+    async ({ replicas, expectedUid }: ScaleRequest) => {
       if (!name) return;
-      await commands.scaleDeployment(name, replicas, namespace || null);
+      await commands.scaleDeployment(
+        name,
+        replicas,
+        namespace || null,
+        requiredUid(expectedUid, t)
+      );
     },
     {
       toast: {
         successTitle: t("action", "kindScaled", {
           kind: ResourceType.Deployment,
         }),
-        successDescription: (_data, replicas) =>
+        successDescription: (_data, { replicas }) =>
           t("action", "kindScaledDetail", {
             kind: ResourceType.Deployment,
             name: name ?? "",
@@ -306,9 +313,9 @@ export function DeploymentDetail() {
     t
   );
   const restartMutation = useResourceMutation(
-    async () => {
+    async (uid: string | undefined) => {
       if (!name || !namespace) return;
-      await commands.restartDeployment(name, namespace);
+      await commands.restartDeployment(name, namespace, requiredUid(uid, t));
     },
     {
       toast: {
@@ -331,14 +338,16 @@ export function DeploymentDetail() {
     }
   );
 
+  if (imageUid !== null && imageUid !== deployment?.uid) setImageUid(null);
   const updateImageMutation = useResourceMutation(
-    async () => {
+    async (uid: string) => {
       if (!name || !namespace) return;
       await commands.updateDeploymentImage(
         name,
         selectedContainer,
         newImage,
-        namespace
+        namespace,
+        requiredUid(uid, t)
       );
     },
     {
@@ -355,7 +364,7 @@ export function DeploymentDetail() {
           ? [queryKeys.detail(ResourceType.Deployment, namespace, name)]
           : [],
       onSuccess: () => {
-        setImageDialogOpen(false);
+        setImageUid(null);
         follow({
           action: "image",
           replicas: null,
@@ -368,7 +377,7 @@ export function DeploymentDetail() {
   const openImageDialog = (containerName: string, currentImage: string) => {
     setSelectedContainer(containerName);
     setNewImage(currentImage);
-    setImageDialogOpen(true);
+    setImageUid(deployment?.uid ?? null);
   };
 
   const deliveryQuery = deliveryOfKind(ResourceType.Deployment, deployment);
@@ -377,6 +386,7 @@ export function DeploymentDetail() {
   const rollback = useRollback({
     subject: {
       kind: "Deployment",
+      uid: deployment?.uid,
       name: name ?? "",
       namespace: namespace ?? "",
     },
@@ -607,6 +617,7 @@ export function DeploymentDetail() {
       deployment
         ? {
             kind: "Deployment",
+            uid: deployment.uid,
             name: deployment.name,
             namespace: deployment.namespace,
             labels: deployment.labels,
@@ -712,6 +723,7 @@ export function DeploymentDetail() {
           <>
             <PinAction kind="Deployment" namespace={namespace} name={name} />
             <ScaleControl
+              expectedUid={deployment?.uid}
               kind={ResourceType.Deployment}
               name={name ?? ""}
               namespace={namespace || null}
@@ -723,6 +735,7 @@ export function DeploymentDetail() {
               mutation={scaleMutation}
             />
             <RestartAction
+              expectedUid={deployment?.uid}
               kind={ResourceType.Deployment}
               name={name ?? ""}
               namespace={namespace || null}
@@ -778,7 +791,12 @@ export function DeploymentDetail() {
           reader is on. Inside the Overview's panel they would be unmounted the
           moment that tab was not the open one. */}
 
-      <Dialog open={imageDialogOpen} onOpenChange={setImageDialogOpen}>
+      <Dialog
+        open={imageDialogOpen}
+        onOpenChange={(open) => {
+          if (!open) setImageUid(null);
+        }}
+      >
         <DialogContent>
           <DialogHeader>
             <DialogTitle>{t("action", "updateContainerImage")}</DialogTitle>
@@ -803,14 +821,19 @@ export function DeploymentDetail() {
           <DialogFooter>
             <Button
               variant="outline"
-              onClick={() => setImageDialogOpen(false)}
+              onClick={() => setImageUid(null)}
               disabled={updateImageMutation.isPending}
             >
               {t("action", "cancel")}
             </Button>
             <ReasonTip reason={patchDenied}>
               <Button
-                onClick={() => !patchDenied && updateImageMutation.mutate()}
+                onClick={() =>
+                  !patchDenied &&
+                  !imageGate.blocked &&
+                  imageUid !== null &&
+                  updateImageMutation.mutate(imageUid)
+                }
                 pending={updateImageMutation.isPending}
                 disabled={!patchDenied && (!newImage || imageGate.blocked)}
                 aria-disabled={patchDenied ? true : undefined}

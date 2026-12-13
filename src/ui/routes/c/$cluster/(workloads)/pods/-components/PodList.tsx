@@ -437,7 +437,7 @@ export function PodList() {
       }
       deleteConfig={{
         mutationFn: (item) =>
-          commands.deletePod(item.name, item.namespace, false),
+          commands.deletePod(item.name, item.namespace, false, item.uid),
         invalidateQueryKeys: [queryKeys.everyPodRows()],
         resourceType: ResourceType.Pod,
       }}

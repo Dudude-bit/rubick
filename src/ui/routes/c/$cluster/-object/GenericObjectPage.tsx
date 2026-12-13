@@ -36,6 +36,7 @@ import { viewGlyph, type DetailTab } from "@/components/object/detail-tab";
 import { useCopyToClipboard } from "@/hooks/useCopyToClipboard";
 import { useAppSearch, useSetSearch } from "@/hooks/useSearchParam";
 import { useLiveQuery } from "@/hooks/useLiveQuery";
+import { uidIn } from "@/hooks/useReadUid";
 import { useT } from "@/i18n/useT";
 import { commands } from "@/lib/commands";
 import { errorCode } from "@/lib/error-utils";
@@ -268,6 +269,7 @@ export function GenericObjectPage({
         ? {
             kind: kind,
             group: target.group,
+            uid: uidIn(object.data),
             name: name,
             namespace: namespace ?? null,
             createdAt: facets?.createdAt ?? null,

@@ -158,12 +158,14 @@ export function RestartDialog({
  */
 export function RestartAction({
   mutation,
+  expectedUid,
   ...dialog
 }: Omit<
   RestartDialogProps,
   "open" | "onOpenChange" | "busy" | "error" | "onConfirm"
 > & {
-  mutation: UseMutationResult<void, Error, void>;
+  expectedUid: string | undefined;
+  mutation: UseMutationResult<void, Error, string | undefined>;
 }) {
   const t = useT();
   const [open, setOpen] = useState(false);
@@ -188,7 +190,7 @@ export function RestartAction({
         busy={mutation.isPending}
         error={mutation.isError ? mutation.error : null}
         onConfirm={() =>
-          mutation.mutate(undefined, {
+          mutation.mutate(expectedUid, {
             onSuccess: () => setOpen(false),
             onError: (error) => noteDenied("patch", guarded, error),
           })

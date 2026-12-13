@@ -70,7 +70,7 @@ const base = {
 describe("the actions beside an object’s tabs", () => {
   /** A name typed for the previous volume must not authorise deletion of its replacement. */
   it("closes an open Delete when a new UID replaces the resource on its detail page", async () => {
-    const remove = vi.fn(async () => {});
+    const remove = vi.fn(async (_uid: string | undefined) => {});
     function Page({ uid }: { uid: string }) {
       const mutation = useMutation({ mutationFn: remove });
       const resource = { name: base.title, uid };
@@ -1603,6 +1603,7 @@ describe("ResourceDetailLayout after its object comes back, and while it cannot"
    * with the object outrank its own failure, or a refusal is not said as one.
    */
   it("says the object's own refusal in the chip, over the parts that fail with it", async () => {
+    useClusterStore.setState({ isConnected: true });
     const refused = new Error('deployments.apps "api" is forbidden');
     await wrap(
       <ResourceDetailLayout

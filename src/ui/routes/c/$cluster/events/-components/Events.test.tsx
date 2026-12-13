@@ -1079,6 +1079,7 @@ describe("a feed a watch keeps", () => {
           group: "serving.knative.dev",
           crds: [
             {
+              uid: "service-crd",
               name: "services.serving.knative.dev",
               group: "serving.knative.dev",
               kind: "Service",

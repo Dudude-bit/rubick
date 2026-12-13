@@ -203,7 +203,8 @@ export function GatewayRouteDetail({ kind }: { kind: ResourceKind }) {
   } = useResourceDetail<RouteInfo>({
     resourceKind: kind,
     fetchResource: (name, ns) => commands.getGatewayRoute(kind, name, ns),
-    deleteResource: (name, ns) => commands.deleteGatewayRoute(kind, name, ns),
+    deleteResource: (name, ns, uid) =>
+      commands.deleteGatewayRoute(kind, name, ns, uid),
     defaultTab: "overview",
   });
 

@@ -1,3 +1,4 @@
+import { requiredUid } from "@/hooks/useReadUid";
 import { useState, useMemo, useCallback } from "react";
 import {
   Dialog,
@@ -45,6 +46,7 @@ export interface DebugPodDialogProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   podName: string;
+  expectedUid: string;
   namespace: string;
   containers: string[];
   /**
@@ -69,6 +71,7 @@ export function DebugPodDialog({
   open,
   onOpenChange,
   podName,
+  expectedUid,
   namespace,
   containers,
   preferredTarget,
@@ -100,7 +103,9 @@ export function DebugPodDialog({
         ? "ephemeralContainer"
         : "copyPod";
   const mode = picked && !deniedOf[picked] ? picked : preferred;
-  const startDenied = deniedOf[mode];
+  const startDenied =
+    deniedOf[mode] ??
+    (!expectedUid?.trim() ? t("action", "writeNeedsUid") : undefined);
   const [selectedImage, setSelectedImage] = useState("busybox:latest");
   const [customImage, setCustomImage] = useState("");
   // Only what the person chose is stored; the default is derived on every
@@ -203,9 +208,9 @@ export function DebugPodDialog({
     };
 
     if (mode === "ephemeralContainer") {
-      await startEphemeral(podName, namespace, config);
+      await startEphemeral(podName, namespace, config, expectedUid);
     } else {
-      await startCopyPod(podName, namespace, config);
+      await startCopyPod(podName, namespace, config, expectedUid);
     }
   };
 
@@ -235,13 +240,12 @@ export function DebugPodDialog({
       try {
         await commands.deleteDebugPod(
           timeoutOperation.podName,
-          timeoutOperation.namespace
+          timeoutOperation.namespace,
+          requiredUid(timeoutOperation.podUid, t)
         );
         toast({
-          title: t("action", "debugPodDeleted"),
-          description: t("action", "podDeletedDetail", {
-            pod: timeoutOperation.podName,
-          }),
+          title: t("action", "debugPodDeletionRequested"),
+          description: timeoutOperation.podName,
         });
       } catch (err) {
         toastWriteError(t("action", "failedToDeletePod"), err);
@@ -277,7 +281,9 @@ export function DebugPodDialog({
         statusReason={statusReason}
         deleting={deleting}
         onLeave={handleLeave}
-        onDelete={handleDeletePod}
+        onDelete={
+          timeoutOperation.operationType === "copyPod" ? handleDeletePod : null
+        }
         onKeepWaiting={handleKeepWaiting}
       />
     );

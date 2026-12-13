@@ -33,7 +33,7 @@ import { DeletionDialog } from "./DeleteAction";
 import { useClusterInfo } from "@/hooks";
 import { useConnections } from "@/hooks/useConnections";
 import { currentConnection } from "@/lib/refusals";
-import { uidIn } from "@/hooks/useReadUid";
+import { requiredUid, uidIn } from "@/hooks/useReadUid";
 import { useCritical } from "@/hooks/useCritical";
 import { useDeliveryIntercept } from "../-delivery/useDelivery";
 import { lifetimeContainers } from "@/lib/container-sequence";
@@ -55,6 +55,7 @@ import type {
 } from "@/generated/types";
 
 import { DeliveryRetry } from "./action-warnings";
+import type { ScaleRequest } from "./ScaleControl";
 import { ScaleDialog } from "./ScaleDialog";
 import { useOpening } from "./use-opening";
 import { RestartDialog } from "./RestartDialog";
@@ -111,6 +112,7 @@ export interface ObjectActionsOptions {
   namespace: string | null;
   /** The object itself, where the surface has it. Undefined narrows nothing. */
   detail: unknown;
+  expectedUid?: string;
   detailRead?: Parameters<typeof useDeliveryIntercept>[1];
   /** Called once a delete lands: the peek closes on it, a table row does not. */
   onGone?: () => void;
@@ -121,6 +123,7 @@ export function useObjectActions({
   name,
   namespace,
   detail,
+  expectedUid,
   detailRead,
   onGone,
 }: ObjectActionsOptions): ObjectActions {
@@ -172,7 +175,9 @@ export function useObjectActions({
     namespace,
     name,
   ]);
-  const uid = uidIn(detail);
+  const readUid = uidIn(detail);
+  const uid = expectedUid ?? readUid;
+  const replaced = !!expectedUid && !!readUid && expectedUid !== readUid;
   const [openedOn, setOpenedOn] = useState<{
     subject: string;
     uid?: string;
@@ -181,12 +186,12 @@ export function useObjectActions({
     if (openedOn) setOpenedOn(null);
   } else if (
     !name ||
-    (openedOn &&
-      (openedOn.subject !== subject || (openedOn.uid && openedOn.uid !== uid)))
+    replaced ||
+    (openedOn && (openedOn.subject !== subject || openedOn.uid !== uid))
   ) {
     setDialog(null);
     setConfirming(null);
-  } else if (!openedOn || (!openedOn.uid && uid)) {
+  } else if (!openedOn) {
     setOpenedOn({ subject, uid });
   }
 
@@ -226,7 +231,10 @@ export function useObjectActions({
         action: t("action", verb).toLowerCase(),
         name,
       }),
-      error
+      error,
+      [t("action", verb), kind, namespace ? `${namespace}/${name}` : name]
+        .filter(Boolean)
+        .join(" · ")
     );
   };
 
@@ -248,12 +256,12 @@ export function useObjectActions({
   };
 
   const restart = useMutation({
-    mutationFn: async () => {
+    mutationFn: async (selected: string | undefined) => {
       // The same table the offer came from, so the button and the command
       // cannot name different kinds.
       const roll = restartCommandFor(kind);
       if (!roll) return;
-      await roll(name, namespace);
+      await roll(name, namespace, requiredUid(selected, t));
     },
     onSuccess: () => {
       invalidate();
@@ -288,10 +296,10 @@ export function useObjectActions({
   });
 
   const remove = useMutation({
-    mutationFn: () => {
+    mutationFn: (selected: string | undefined) => {
       const command = deleteCommandFor(kind);
       if (!command) throw new Error(`No delete command for ${kind}`);
-      return command(name, namespace);
+      return command(name, namespace, requiredUid(selected, t));
     },
     onSuccess: () => {
       invalidate();
@@ -308,11 +316,16 @@ export function useObjectActions({
   const scaleCommand = scaleCommandFor(kind);
 
   const scale = useMutation({
-    mutationFn: (replicas: number) => {
+    mutationFn: ({ replicas, expectedUid }: ScaleRequest) => {
       if (!scaleCommand) throw new Error(`No scale command for ${kind}`);
-      return scaleCommand(name, replicas, namespace);
+      return scaleCommand(
+        name,
+        replicas,
+        namespace,
+        requiredUid(expectedUid, t)
+      );
     },
-    onSuccess: (_, replicas) => {
+    onSuccess: (_, { replicas }) => {
       invalidate();
       setDialog(null);
       toast({
@@ -393,6 +406,7 @@ export function useObjectActions({
   const askDelete = useCallback(() => setConfirming("delete"), []);
 
   const run = (id: PeekActionId) => {
+    if (!name || replaced) return;
     switch (id) {
       case "shell":
         return openShell();
@@ -412,7 +426,7 @@ export function useObjectActions({
         // about the same click.
         return restartNeedsAsking(intercept("Restart") !== null, criticalActive)
           ? setConfirming("managedRestart")
-          : restart.mutate();
+          : restart.mutate(uid);
       case "delete":
         return askDelete();
       case "tell":
@@ -449,6 +463,8 @@ export function useObjectActions({
       {asking.dialog}
       {pod && (
         <DebugPodDialog
+          key={pod.uid}
+          expectedUid={pod.uid}
           open={dialog === "debug"}
           onOpenChange={(open) => setDialog(open ? "debug" : null)}
           podName={pod.name}
@@ -493,7 +509,9 @@ export function useObjectActions({
           error={scale.isError ? scale.error : null}
           warnings={scaleWarnings(governance, intercept("Scale"), t)}
           reading={governance.isPending && governance.fetchStatus !== "idle"}
-          onSubmit={(replicas) => scale.mutate(replicas)}
+          onSubmit={(replicas) =>
+            scale.mutate({ replicas, expectedUid: openedOn?.uid })
+          }
         />
       )}
 
@@ -506,7 +524,7 @@ export function useObjectActions({
         detail={detail}
         intercept={intercept("Delete")}
         busy={remove.isPending}
-        onConfirm={() => remove.mutateAsync()}
+        onConfirm={() => remove.mutateAsync(openedOn?.uid)}
       />
 
       {kind === "Pod" && (
@@ -520,7 +538,7 @@ export function useObjectActions({
           detail={detail}
           intercept={intercept("Restart")}
           busy={restart.isPending}
-          onConfirm={() => restart.mutateAsync()}
+          onConfirm={() => restart.mutateAsync(openedOn?.uid)}
         />
       )}
 
@@ -541,7 +559,7 @@ export function useObjectActions({
           intercept={intercept("Restart")}
           busy={restart.isPending}
           error={restart.isError ? restart.error : null}
-          onConfirm={() => restart.mutate()}
+          onConfirm={() => restart.mutate(openedOn?.uid)}
         />
       )}
 
@@ -559,7 +577,7 @@ export function useObjectActions({
         confirmLabel={t("action", "restart")}
         confirmVariant="destructive"
         confirmDisabled={restart.isPending}
-        onConfirm={() => restart.mutate()}
+        onConfirm={() => restart.mutate(openedOn?.uid)}
       >
         <DeliveryRetry check={intercept("Restart")?.check} />
       </ConfirmDialog>

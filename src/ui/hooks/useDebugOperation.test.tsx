@@ -12,6 +12,7 @@ vi.mock("@/lib/commands", () => ({
   commands: {
     debugPodEphemeral: vi.fn().mockResolvedValue({
       id: "op-1",
+      podUid: "source-uid",
       podName: "web",
       namespace: "shop",
       containerName: "debugger-1",
@@ -21,6 +22,7 @@ vi.mock("@/lib/commands", () => ({
     }),
     debugPodCopy: vi.fn().mockResolvedValue({
       id: "op-copy",
+      podUid: "copy-uid",
       podName: "web-debug-1",
       namespace: "shop",
       containerName: "debugger-1",
@@ -50,6 +52,31 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
+describe("the Pod a debug operation is about", () => {
+  /** Creating the copy and patching a running Pod must both check the original Pod's UID. */
+  it.each(["startEphemeral", "startCopyPod"] as const)(
+    "protects %s with the source UID",
+    async (method) => {
+      const { commands } = await import("@/lib/commands");
+      const { result } = renderHook(() =>
+        useDebugOperation({
+          onReady: vi.fn(),
+          onError: vi.fn(),
+          onTimeout: vi.fn(),
+        })
+      );
+      await act(async () => {
+        await result.current[method]("web", "shop", {} as never, "source-uid");
+      });
+      const start =
+        method === "startCopyPod"
+          ? commands.debugPodCopy
+          : commands.debugPodEphemeral;
+      expect(start).toHaveBeenCalledWith("web", "shop", {}, "source-uid");
+    }
+  );
+});
+
 describe("how long a debug container has been awaited", () => {
   /**
    * The count was one tick of a one-second interval. A hidden window
@@ -65,14 +92,19 @@ describe("how long a debug container has been awaited", () => {
       })
     );
     await act(async () => {
-      await result.current.startEphemeral("web", "shop", {
-        image: "busybox",
-        targetContainer: null,
-        command: null,
-        shareProcesses: false,
-        traceProcesses: false,
-        timeoutSeconds: null,
-      } as never);
+      await result.current.startEphemeral(
+        "web",
+        "shop",
+        {
+          image: "busybox",
+          targetContainer: null,
+          command: null,
+          shareProcesses: false,
+          traceProcesses: false,
+          timeoutSeconds: null,
+        } as never,
+        "source-uid"
+      );
     });
     expect(result.current.elapsedSeconds).toBe(0);
 
@@ -99,7 +131,12 @@ describe("how long a debug container has been awaited", () => {
       })
     );
     await act(async () => {
-      await result.current.startEphemeral("web", "shop", {} as never);
+      await result.current.startEphemeral(
+        "web",
+        "shop",
+        {} as never,
+        "source-uid"
+      );
     });
 
     await act(async () => {
@@ -124,7 +161,12 @@ describe("a debug container the cluster refused", () => {
       useDebugOperation({ onReady: vi.fn(), onError, onTimeout: vi.fn() })
     );
     await act(async () => {
-      await result.current.startEphemeral("web", "shop", {} as never);
+      await result.current.startEphemeral(
+        "web",
+        "shop",
+        {} as never,
+        "source-uid"
+      );
     });
 
     expect(onError).toHaveBeenCalledWith('pods "web" is forbidden');
@@ -151,7 +193,12 @@ describe("a debug pod nobody is waiting for any more", () => {
     vi.mocked(commands.cancelDebugOperation).mockClear();
     const { result, unmount } = waiting();
     await act(async () => {
-      await result.current.startCopyPod("web", "shop", {} as never);
+      await result.current.startCopyPod(
+        "web",
+        "shop",
+        {} as never,
+        "source-uid"
+      );
     });
     expect(commands.cancelDebugOperation).not.toHaveBeenCalled();
 
@@ -176,7 +223,12 @@ describe("a debug pod nobody is waiting for any more", () => {
     });
     const { result, unmount } = waiting();
     await act(async () => {
-      await result.current.startCopyPod("web", "shop", {} as never);
+      await result.current.startCopyPod(
+        "web",
+        "shop",
+        {} as never,
+        "source-uid"
+      );
     });
 
     unmount();
@@ -195,7 +247,12 @@ describe("a debug pod nobody is waiting for any more", () => {
     const { result, unmount } = waiting();
     let started: Promise<void> = Promise.resolve();
     act(() => {
-      started = result.current.startCopyPod("web", "shop", {} as never);
+      started = result.current.startCopyPod(
+        "web",
+        "shop",
+        {} as never,
+        "source-uid"
+      );
     });
     unmount();
     arrive({ id: "op-late" } as never);
@@ -210,7 +267,7 @@ describe("what a failed debug session says of the pod it made", () => {
   const en: T = (section, key, values) => translate("en", section, key, values);
 
   /** "Container terminated: Completed" and a copy left running was all the reader got; the pod's fate is the other half of the answer. */
-  it("says the pod was deleted, or names the one still there", () => {
+  it("reports confirmed removal or asks the reader to check the Pod", () => {
     expect(
       debugFailureWords(
         "Container terminated: Completed",
@@ -221,7 +278,7 @@ describe("what a failed debug session says of the pod it made", () => {
     expect(
       debugFailureWords("x", { name: "web-debug-1", deleted: false }, en)
     ).toBe(
-      "x. Its pod web-debug-1 could not be deleted and is still in the cluster: delete it from its page."
+      "x. Could not confirm deletion of Pod web-debug-1. Check its status on the Pod page."
     );
     expect(debugFailureWords("x", null, en)).toBe("x");
   });
@@ -240,7 +297,12 @@ describe("what a failed debug session says of the pod it made", () => {
       useDebugOperation({ onReady: vi.fn(), onError, onTimeout: vi.fn() })
     );
     await act(async () => {
-      await result.current.startCopyPod("web", "shop", {} as never);
+      await result.current.startCopyPod(
+        "web",
+        "shop",
+        {} as never,
+        "source-uid"
+      );
     });
 
     expect(onError).toHaveBeenCalledWith(

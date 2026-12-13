@@ -191,7 +191,8 @@ export const ServiceList = createResourceListPage<
   title: "Services",
   fetcher: ({ scope }) => commands.listServicesIn(scope),
   watch: ({ scope }) => commands.subscribeServiceWatch(scope),
-  deleter: (item) => commands.deleteService(item.name, item.namespace),
+  deleter: (item) =>
+    commands.deleteService(item.name, item.namespace, item.uid),
   columns,
   useRead: useScopeBacking,
   around: BackingAround,

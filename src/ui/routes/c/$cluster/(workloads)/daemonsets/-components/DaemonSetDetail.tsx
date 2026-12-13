@@ -1,3 +1,4 @@
+import { requiredUid } from "@/hooks/useReadUid";
 import { useCallback, useMemo } from "react";
 import { DeleteAction } from "../../../-object/DeleteAction";
 import { keepPreviousData } from "@tanstack/react-query";
@@ -92,7 +93,7 @@ export function DaemonSetDetail() {
   } = useResourceDetail<DaemonSetDetailInfo>({
     resourceKind: ResourceType.DaemonSet,
     fetchResource: (name, ns) => commands.getDaemonset(name, ns),
-    deleteResource: (name, ns) => commands.deleteDaemonset(name, ns),
+    deleteResource: (name, ns, uid) => commands.deleteDaemonset(name, ns, uid),
     defaultTab: "overview",
   });
 
@@ -105,9 +106,13 @@ export function DaemonSetDetail() {
     t
   );
   const restartMutation = useResourceMutation(
-    async () => {
+    async (uid: string | undefined) => {
       if (!name) return;
-      await commands.restartDaemonset(name, namespace || null);
+      await commands.restartDaemonset(
+        name,
+        namespace || null,
+        requiredUid(uid, t)
+      );
     },
     {
       toast: {
@@ -401,6 +406,7 @@ export function DaemonSetDetail() {
         daemonSet
           ? {
               kind: "DaemonSet",
+              uid: daemonSet.uid,
               name: daemonSet.name,
               namespace: daemonSet.namespace,
               labels: daemonSet.labels,
@@ -565,6 +571,7 @@ export function DaemonSetDetail() {
           <>
             <PinAction kind="DaemonSet" namespace={namespace} name={name} />
             <RestartAction
+              expectedUid={daemonSet?.uid}
               kind={ResourceType.DaemonSet}
               name={name ?? ""}
               namespace={namespace || null}

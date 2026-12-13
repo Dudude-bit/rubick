@@ -8,6 +8,11 @@ import type { ActionWarning } from "@/lib/governance";
 import { ScaleDialog } from "./ScaleDialog";
 import { useOpening } from "./use-opening";
 
+export interface ScaleRequest {
+  replicas: number;
+  expectedUid: string | undefined;
+}
+
 /**
  * The Scale button and its dialog, holding the open state themselves. Held by
  * a whole detail page, pressing the button re-rendered the page's every tab
@@ -19,6 +24,7 @@ export function ScaleControl({
   namespace,
   current,
   ready,
+  expectedUid,
   reason,
   warnings,
   reading = false,
@@ -29,10 +35,11 @@ export function ScaleControl({
   namespace: string | null;
   current: number | undefined;
   ready: boolean;
+  expectedUid: string | undefined;
   reason?: string | null;
   warnings: ActionWarning[];
   reading?: boolean;
-  mutation: UseMutationResult<unknown, Error, number>;
+  mutation: UseMutationResult<unknown, Error, ScaleRequest>;
 }) {
   const t = useT();
   const [open, setOpen] = useState(false);
@@ -61,7 +68,10 @@ export function ScaleControl({
         busy={mutation.isPending}
         error={mutation.isError ? mutation.error : null}
         onSubmit={(replicas) =>
-          mutation.mutate(replicas, { onSuccess: () => setOpen(false) })
+          mutation.mutate(
+            { replicas, expectedUid },
+            { onSuccess: () => setOpen(false) }
+          )
         }
       />
     </>

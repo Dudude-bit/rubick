@@ -1,3 +1,4 @@
+import { requiredUid } from "@/hooks/useReadUid";
 import { useMemo, useState } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { useLiveQuery } from "@/hooks/useLiveQuery";
@@ -45,7 +46,7 @@ import { None } from "@/components/ui/none";
 // the only grouping a CRD list has.
 type CrdListItem = CrdInfo & { namespace: string };
 
-const getCrdRowId = (row: CrdListItem) => row.name;
+const getCrdRowId = (row: CrdListItem) => row.uid || row.name;
 const BY_API_GROUP = byNamespace<CrdListItem>(kindNoun("CRDs"));
 
 const crdLink = (name: string) =>
@@ -97,7 +98,7 @@ export function Crds() {
   const deleteMutation = useMutation({
     mutationFn: async (item: CrdListItem) => {
       try {
-        await commands.deleteCrd(item.name);
+        await commands.deleteCrd(item.name, requiredUid(item.uid, t));
       } catch (err) {
         throw new Error(normalizeTauriError(err), { cause: err });
       }
@@ -127,6 +128,15 @@ export function Crds() {
       ),
     [crdGroups]
   );
+
+  if (
+    deleteTarget &&
+    (!isConnected ||
+      !crds.some(
+        (crd) => crd.name === deleteTarget.name && crd.uid === deleteTarget.uid
+      ))
+  )
+    setDeleteTarget(null);
 
   const columns = useMemo<ColumnDef<CrdListItem>[]>(
     () => [

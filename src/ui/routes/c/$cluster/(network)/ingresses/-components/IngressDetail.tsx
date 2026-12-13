@@ -86,9 +86,9 @@ export function IngressDetail() {
         throw new Error(normalizeTauriError(err), { cause: err });
       }
     },
-    deleteResource: async (name, ns) => {
+    deleteResource: async (name, ns, uid) => {
       try {
-        await commands.deleteIngress(name, ns);
+        await commands.deleteIngress(name, ns, uid);
       } catch (err) {
         throw new Error(normalizeTauriError(err), { cause: err });
       }

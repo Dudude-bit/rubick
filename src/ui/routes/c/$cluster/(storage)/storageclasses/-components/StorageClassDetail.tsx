@@ -42,7 +42,7 @@ export function StorageClassDetail() {
     resourceKind: ResourceType.StorageClass,
     isClusterScoped: true,
     fetchResource: (name) => commands.getStorageClass(name),
-    deleteResource: (name) => commands.deleteStorageClass(name),
+    deleteResource: (name, _ns, uid) => commands.deleteStorageClass(name, uid),
     defaultTab: "overview",
   });
 

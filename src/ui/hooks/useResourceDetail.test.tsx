@@ -542,11 +542,12 @@ describe("a detail page whose object the reader deletes", () => {
       pendingHref: null,
     });
     const result = {} as { current: UseResourceDetailResult<Pod> };
+    const remove = vi.fn(async () => {});
     function Probe() {
       result.current = useResourceDetail<Pod>({
         resourceKind: "Pod",
-        fetchResource: async () => ({ name: "api-7bcd" }),
-        deleteResource: async () => {},
+        fetchResource: async () => ({ name: "api-7bcd", uid: "pod-uid" }),
+        deleteResource: remove,
         refresh: false,
       });
       return null;
@@ -557,9 +558,10 @@ describe("a detail page whose object the reader deletes", () => {
     });
 
     await act(async () => {
-      await result.current.deleteMutation?.mutateAsync();
+      await result.current.deleteMutation?.mutateAsync("pod-uid");
     });
 
+    expect(remove).toHaveBeenCalledWith("api-7bcd", "default", "pod-uid");
     expect(useScopeTabStore.getState().pendingHref).toBe("/c/prod/pods");
   });
 });

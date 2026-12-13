@@ -13,13 +13,14 @@ function mutation() {
     mutate: vi.fn(),
     reset: vi.fn(),
     isPending: false,
-  } as unknown as UseMutationResult<void, Error, void>;
+  } as unknown as UseMutationResult<void, Error, string | undefined>;
 }
 
 async function openRestart() {
   const restart = mutation();
   renderWithProviders(
     <RestartAction
+      expectedUid="restart-uid"
       kind="Deployment"
       name="cart"
       namespace="shop"
@@ -76,7 +77,10 @@ describe("a detail page's Restart", () => {
     await userEvent.click(
       within(dialog).getByRole("button", { name: "Restart" })
     );
-    expect(restart.mutate).toHaveBeenCalledTimes(1);
+    expect(restart.mutate).toHaveBeenCalledWith(
+      "restart-uid",
+      expect.anything()
+    );
   });
 
   it("restarts nothing when cancelled", async () => {
@@ -100,14 +104,16 @@ describe("a Restart on a cluster marked critical", () => {
     useClusterStore.setState({ currentContext: PROD, isConnected: true });
     useClusterIdentityStore.getState().setCritical(PROD, true);
     const restart = {
-      mutate: vi.fn((_: void, options?: { onSuccess?: () => void }) =>
-        options?.onSuccess?.()
+      mutate: vi.fn(
+        (_: string | undefined, options?: { onSuccess?: () => void }) =>
+          options?.onSuccess?.()
       ),
       reset: vi.fn(),
       isPending: false,
-    } as unknown as UseMutationResult<void, Error, void>;
+    } as unknown as UseMutationResult<void, Error, string | undefined>;
     renderWithProviders(
       <RestartAction
+        expectedUid="restart-uid"
         kind="Deployment"
         name="cart"
         namespace="shop"
@@ -126,7 +132,10 @@ describe("a Restart on a cluster marked critical", () => {
     await userEvent.click(
       within(first).getByRole("button", { name: "Restart" })
     );
-    expect(restart.mutate).toHaveBeenCalledTimes(1);
+    expect(restart.mutate).toHaveBeenCalledWith(
+      "restart-uid",
+      expect.anything()
+    );
     await vi.waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
 
     const second = await open();

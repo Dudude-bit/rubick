@@ -45,7 +45,8 @@ export function PersistentVolumeDetail() {
     resourceKind: ResourceType.PersistentVolume,
     isClusterScoped: true,
     fetchResource: (name) => commands.getPersistentVolume(name),
-    deleteResource: (name) => commands.deletePersistentVolume(name),
+    deleteResource: (name, _ns, uid) =>
+      commands.deletePersistentVolume(name, uid),
     defaultTab: "overview",
   });
 

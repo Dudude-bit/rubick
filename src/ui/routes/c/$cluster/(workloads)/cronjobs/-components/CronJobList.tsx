@@ -194,6 +194,7 @@ export const CronJobList = createWorkloadListPage<CronJobInfo>({
     return run === null ? null : { kind: "Job", name: run };
   },
   watch: ({ scope }) => commands.subscribeCronjobWatch(scope),
-  deleter: (item) => commands.deleteCronjob(item.name, item.namespace),
+  deleter: (item) =>
+    commands.deleteCronjob(item.name, item.namespace, item.uid),
   columns,
 });

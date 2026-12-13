@@ -184,6 +184,7 @@ describe("whose actions a row opens", () => {
     kind: "hit" as const,
     path: null,
     hit: {
+      uid: "hit-uid",
       context,
       kind: "Pod",
       group: "",
@@ -200,6 +201,7 @@ describe("whose actions a row opens", () => {
    */
   it("opens a hit's actions only in the cluster this window is on", () => {
     expect(actionTargetOfEntry(hit("k3d-dev"), "k3d-dev")).toMatchObject({
+      uid: "hit-uid",
       context: "k3d-dev",
       name: "api-0",
     });

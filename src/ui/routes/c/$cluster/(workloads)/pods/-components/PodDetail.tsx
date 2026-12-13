@@ -1,8 +1,10 @@
+import { requiredUid } from "@/hooks/useReadUid";
 import { changesTab } from "../../../-changes/changes-tab";
 import {
   useCallback,
   useEffect,
   useMemo,
+  useRef,
   useState,
   type ReactNode,
 } from "react";
@@ -457,7 +459,7 @@ export function PodDetail() {
   const navigate = useNavigate();
   const router = useRouter();
   const { toast } = useToast();
-  const { currentContext } = useClusterStore();
+  const { currentContext, connectionAttemptId } = useClusterStore();
   const queryClient = useQueryClient();
   const { data: clusterInfo } = useClusterInfo();
 
@@ -473,6 +475,7 @@ export function PodDetail() {
   // it wants read. Set whole at every opening, so no opening inherits the
   // last one's purpose.
   const [debug, setDebug] = useState<{
+    uid: string;
     for: "shell" | "files";
     target: string | null;
   } | null>(null);
@@ -509,8 +512,8 @@ export function PodDetail() {
   } = useResourceDetail<PodInfo>({
     resourceKind: ResourceType.Pod,
     fetchResource: (name, namespace) => commands.getPod(name, namespace),
-    deleteResource: (name, namespace) =>
-      commands.deletePod(name, namespace, null),
+    deleteResource: (name, namespace, uid) =>
+      commands.deletePod(name, namespace, null, uid),
     // A link that asked for a shell asked to land on it, not to arrive at the
     // Overview with a terminal running somewhere off screen.
     defaultTab: requestedShell ? "shell" : undefined,
@@ -531,6 +534,7 @@ export function PodDetail() {
     refresh: "slow",
   });
   const pod = useKnownLoop(read, podEvents.data);
+  if (debug && debug.uid !== pod?.uid) setDebug(null);
   const trouble = pod ? troubleCause(pod) : null;
   const evidence = useCauseEvidence(
     pod ?? { name: "", namespace: "" },
@@ -576,10 +580,10 @@ export function PodDetail() {
   }, [pod, podMetrics]);
 
   const restartMutation = useMutation({
-    mutationFn: async () => {
+    mutationFn: async (uid: string | undefined) => {
       if (!name) return;
       try {
-        await commands.restartPod(name, namespace || null);
+        await commands.restartPod(name, namespace || null, requiredUid(uid, t));
       } catch (err) {
         throw new Error(normalizeTauriError(err), { cause: err });
       }
@@ -747,6 +751,15 @@ export function PodDetail() {
     pod?.labels?.["k8s-gui/debug-pod"] === "true" ||
     pod?.labels?.["k8s-gui/check-pod"] === "true";
 
+  const reminder = useRef<ReturnType<typeof toast> | null>(null);
+  useEffect(
+    () => () => {
+      reminder.current?.dismiss();
+      reminder.current = null;
+    },
+    [currentContext, connectionAttemptId, podKey, pod?.uid]
+  );
+
   const handleTerminalClose = useCallback(() => {
     setShellPane((prev) =>
       prev?.pod === podKey ? { ...prev, ended: true, unspent: false } : prev
@@ -756,18 +769,27 @@ export function PodDetail() {
     if (requestedShell) setSearch({ shell: undefined }, { replace: true });
 
     if (isDebugPod && pod) {
-      toast({
-        title: t("action", "debugPodStillRunning"),
+      let requested = false;
+      const offered = toast({
+        title: t("action", "deleteDebugPod", { pod: pod.name }),
         description: t("action", "debugPodDeleteHint"),
         action: (
           <Button
             size="sm"
             variant="destructive"
             onClick={async () => {
+              if (requested || reminder.current !== offered) return;
+              requested = true;
+              offered.dismiss();
               try {
-                await commands.deleteDebugPod(pod.name, pod.namespace);
+                await commands.deleteDebugPod(
+                  pod.name,
+                  pod.namespace,
+                  requiredUid(pod.uid, t)
+                );
+                if (reminder.current !== offered) return;
                 toast({
-                  title: t("action", "debugPodDeleted"),
+                  title: t("action", "debugPodDeletionRequested"),
                   description: pod.name,
                 });
                 router.history.back();
@@ -781,6 +803,7 @@ export function PodDetail() {
         ),
         duration: 10000,
       });
+      reminder.current = offered;
     }
   }, [isDebugPod, pod, podKey, t, toast, router, requestedShell, setSearch]);
 
@@ -1033,7 +1056,9 @@ export function PodDetail() {
             <ReasonedAction
               label={t("action", "debug")}
               icon={Bug}
-              onClick={() => setDebug({ for: "shell", target: null })}
+              onClick={() =>
+                pod && setDebug({ uid: pod.uid, for: "shell", target: null })
+              }
               disabled={!currentContext || !pod}
               reason={denied.debug}
             />
@@ -1250,7 +1275,9 @@ export function PodDetail() {
                 onClaim={claimShell}
                 onChoose={openTerminal}
                 onOpenLogs={openLogs}
-                onDebug={() => setDebug({ for: "shell", target: null })}
+                onDebug={() =>
+                  pod && setDebug({ uid: pod.uid, for: "shell", target: null })
+                }
                 denied={denied}
                 onEnd={handleTerminalClose}
               />
@@ -1267,7 +1294,9 @@ export function PodDetail() {
                 key={`files:${pod.uid}:${through?.via.container ?? ""}`}
                 pod={pod}
                 through={through}
-                onDebug={(target) => setDebug({ for: "files", target })}
+                onDebug={(target) =>
+                  pod && setDebug({ uid: pod.uid, for: "files", target })
+                }
                 debugDenied={denied.ephemeral}
                 onStopVia={() => setFilesVia(null)}
               />
@@ -1351,6 +1380,8 @@ export function PodDetail() {
 
       {pod && (
         <DebugPodDialog
+          key={pod.uid}
+          expectedUid={pod.uid}
           open={debug !== null}
           onOpenChange={(open) => {
             if (!open) setDebug(null);

@@ -9,6 +9,7 @@
  * - Copy to clipboard
  */
 
+import { requiredUid } from "@/hooks/useReadUid";
 import { useCallback, useEffect, useMemo, useRef } from "react";
 import { useNavigate, useParams } from "@tanstack/react-router";
 import {
@@ -44,7 +45,11 @@ export interface UseResourceDetailOptions<T> {
   /** Function for fetching resource */
   fetchResource: (name: string, namespace: string | null) => Promise<T>;
   /** Function for deleting resource */
-  deleteResource?: (name: string, namespace: string | null) => Promise<void>;
+  deleteResource?: (
+    name: string,
+    namespace: string | null,
+    expectedUid: string
+  ) => Promise<void>;
   /** Optional callback when resource is fetched */
   onResourceFetched?: (resource: T) => void;
   /** Optional callback after successful deletion */
@@ -89,7 +94,9 @@ export interface UseResourceDetailResult<T> {
   goBack: () => void;
   navigate: ReturnType<typeof useNavigate>;
 
-  deleteMutation: ReturnType<typeof useMutation<void, Error, void>> | null;
+  deleteMutation: ReturnType<
+    typeof useMutation<void, Error, string | undefined>
+  > | null;
 
   // Toast
   toast: ReturnType<typeof useToast>["toast"];
@@ -252,9 +259,13 @@ export function useResourceDetail<T>(
   const goBack = backInTab;
 
   const deleteMutation = useMutation({
-    mutationFn: async () => {
+    mutationFn: async (expectedUid: string | undefined) => {
       if (!name || !deleteResource) return;
-      await deleteResource(name, namespace || null);
+      await deleteResource(
+        name,
+        namespace || null,
+        requiredUid(expectedUid, t)
+      );
     },
     onSuccess: () => {
       toast({

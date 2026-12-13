@@ -62,7 +62,7 @@ import { toastWriteError } from "@/lib/toast-error";
 import { None } from "@/components/ui/none";
 import { eventsTab } from "../../../-object/events-tab";
 import { useObjectEvents } from "@/hooks/useObjectEvents";
-import { useReadUidAt } from "@/hooks/useReadUid";
+import { requiredUid, useReadUidAt } from "@/hooks/useReadUid";
 
 export function CrdDetail() {
   const t = useT();
@@ -138,10 +138,10 @@ export function CrdDetail() {
   });
 
   const deleteMutation = useMutation({
-    mutationFn: async () => {
+    mutationFn: async (uid: string | undefined) => {
       if (!name) return;
       try {
-        await commands.deleteCrd(name);
+        await commands.deleteCrd(name, requiredUid(uid, t));
       } catch (err) {
         throw new Error(normalizeTauriError(err), { cause: err });
       }
@@ -479,6 +479,7 @@ export function CrdDetail() {
             <DeleteAction
               kind={ResourceType.CustomResourceDefinition}
               name={name ?? ""}
+              detail={crd}
               intercept={intercept("Delete")}
               mutation={name ? deleteMutation : null}
             />

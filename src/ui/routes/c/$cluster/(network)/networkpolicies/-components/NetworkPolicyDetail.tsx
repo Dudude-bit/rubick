@@ -137,8 +137,8 @@ export function NetworkPolicyDetail() {
     resourceKind: ResourceType.NetworkPolicy,
     fetchResource: (name, namespace) =>
       commands.getNetworkPolicy(name, namespace),
-    deleteResource: async (name, namespace) => {
-      await commands.deleteNetworkPolicy(name, namespace);
+    deleteResource: async (name, namespace, uid) => {
+      await commands.deleteNetworkPolicy(name, namespace, uid);
     },
     defaultTab: "overview",
   });

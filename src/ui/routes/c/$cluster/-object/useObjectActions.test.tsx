@@ -18,10 +18,12 @@ vi.mock("@/lib/commands", async (original) => {
 
 import { useClusterStore } from "@/stores/clusterStore";
 import { useTellMeWhenStore } from "@/stores/tellMeWhenStore";
+import { useWriteLog } from "@/stores/writeLogStore";
 import { renderWithRouter } from "@/test/render";
 import { PeekActions } from "../-peek/PeekActions";
 
 const CART = {
+  uid: "cart-uid",
   name: "cart",
   namespace: "shop",
   generation: 1,
@@ -83,6 +85,25 @@ describe("a confirmation when the object in the peek changes", () => {
   );
 });
 
+/** A dropped reply may follow a successful restart. Its history entry must leave that open. */
+it("names the operation and object without claiming an unanswered restart failed", async () => {
+  restartDeployment.mockRejectedValueOnce({
+    code: "NO_ANSWER",
+    message: "timeout",
+  });
+  useWriteLog.setState({ records: [] });
+  await peek();
+  fireEvent.click(screen.getByRole("button", { name: "Restart" }));
+  const dialog = await screen.findByRole("dialog");
+  fireEvent.click(within(dialog).getByRole("button", { name: "Restart" }));
+  await waitFor(() =>
+    expect(useWriteLog.getState().records[0]).toMatchObject({
+      outcome: "unanswered",
+      title: "Restart · Deployment · shop/cart",
+    })
+  );
+});
+
 describe("what a Deployment's actions leave watching", () => {
   /**
    * Dana scaled cart 2 to 3 from its peek and was told "cart rolled out, 3
@@ -98,7 +119,12 @@ describe("what a Deployment's actions leave watching", () => {
     fireEvent.submit(field.closest("form")!);
 
     await waitFor(() =>
-      expect(scaleDeployment).toHaveBeenCalledWith("cart", 3, "shop")
+      expect(scaleDeployment).toHaveBeenCalledWith(
+        "cart",
+        3,
+        "shop",
+        "cart-uid"
+      )
     );
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
     expect(open()).toEqual([]);
@@ -112,7 +138,9 @@ describe("what a Deployment's actions leave watching", () => {
     const dialog = await screen.findByRole("dialog");
     fireEvent.click(within(dialog).getByRole("button", { name: "Restart" }));
 
-    await waitFor(() => expect(restartDeployment).toHaveBeenCalled());
+    await waitFor(() =>
+      expect(restartDeployment).toHaveBeenCalledWith("cart", "shop", "cart-uid")
+    );
     await waitFor(() => expect(open()).toHaveLength(1));
     expect(open()[0].after?.action).toBe("restart");
   });

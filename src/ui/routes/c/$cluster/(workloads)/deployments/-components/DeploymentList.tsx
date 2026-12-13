@@ -56,6 +56,7 @@ export const DeploymentList = createWorkloadListPage<DeploymentInfo>({
   matchPods: matchDeploymentPods,
   watch: ({ scope }) => commands.subscribeDeploymentWatch(scope),
   rolloutFromPods: true,
-  deleter: (item) => commands.deleteDeployment(item.name, item.namespace),
+  deleter: (item) =>
+    commands.deleteDeployment(item.name, item.namespace, item.uid),
   columns,
 });

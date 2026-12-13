@@ -44,6 +44,7 @@ const WINDOW_MS = 7 * 24 * 60 * 60_000;
 
 /** The object a Changes tab is about. */
 export interface ObjectChangesSubject {
+  uid?: string;
   kind: string;
   /** Where a kind's name alone does not say which kind it is. */
   group?: string | null;
@@ -182,7 +183,12 @@ function RevisedChanges({
   const deliveries = useDeliveries(deliveryQuery ? [deliveryQuery] : []);
   const intercept = useDeliveryIntercept(deliveryQuery);
   const rollback = useRollback({
-    subject: { kind: subject.kind, name: subject.name, namespace },
+    subject: {
+      kind: subject.kind,
+      name: subject.name,
+      namespace,
+      uid: subject.uid,
+    },
     revisions: revisions.data ?? [],
     intercept: intercept(t("action", "rollBack")),
   });

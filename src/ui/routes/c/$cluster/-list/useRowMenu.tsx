@@ -2,7 +2,7 @@ import { useCallback, useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 
 import type { QuickAction } from "@/components/ui/quick-actions";
-import { uidIn } from "@/hooks/useReadUid";
+import { differentObject, uidIn } from "@/hooks/useReadUid";
 import { isResourceNotFoundError } from "@/hooks/useResourceDetail";
 import { peekOfRow, type PeekTarget } from "@/hooks/usePeek";
 import { useObjectActions } from "../-object/useObjectActions";
@@ -41,10 +41,9 @@ export function useRowMenu<Row extends Listed>({
       ? selected.row
       : null;
   const uid = uidIn(row);
-  const different = (detail: unknown) => {
-    const read = uidIn(detail);
-    return !!uid && !!read && uid !== read;
-  };
+  const different = (detail: unknown) =>
+    !!row &&
+    differentObject({ name: row.name, namespace: row.namespace, uid }, detail);
   // The object as the peek and the page read it, never the list's row: a row
   // is a summary of another shape (a pod row's containers carry no ports), and
   // until the read lands the actions know as little as the peek's do.
@@ -75,6 +74,7 @@ export function useRowMenu<Row extends Listed>({
     kind,
     name: row?.name ?? "",
     namespace: row?.namespace ?? null,
+    expectedUid: uid,
     detail: mismatch ? undefined : detail.data,
     detailRead: detail,
   });

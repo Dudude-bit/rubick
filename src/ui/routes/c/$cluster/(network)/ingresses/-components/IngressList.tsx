@@ -486,7 +486,11 @@ export function IngressList() {
           emptyStateLabel={toPlural(ResourceType.Ingress)}
           deleteConfig={{
             mutationFn: (item) =>
-              commands.deleteIngress(item.name, item.namespace ?? null),
+              commands.deleteIngress(
+                item.name,
+                item.namespace ?? null,
+                item.uid
+              ),
             invalidateQueryKeys: [queryKey],
             resourceType: ResourceType.Ingress,
           }}

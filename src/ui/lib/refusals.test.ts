@@ -208,8 +208,12 @@ describe("a read the cluster refused on this connection", () => {
 
   /** An action is the reader's to try again: a delete refused once is sent again when asked. */
   it("never answers an action from memory", async () => {
-    await commands.deletePod("api", "team-checkout", null).catch(() => {});
-    await commands.deletePod("api", "team-checkout", null).catch(() => {});
+    await commands
+      .deletePod("api", "team-checkout", null, "api-uid")
+      .catch(() => {});
+    await commands
+      .deletePod("api", "team-checkout", null, "api-uid")
+      .catch(() => {});
     expect(asked).toEqual(["delete", "delete"]);
   });
 });

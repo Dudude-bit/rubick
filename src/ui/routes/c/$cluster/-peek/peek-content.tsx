@@ -14,7 +14,7 @@ import {
 } from "react";
 import { useNavigate } from "@tanstack/react-router";
 import { useLiveQuery } from "@/hooks/useLiveQuery";
-import { useReadEventsUidAt } from "@/hooks/useReadUid";
+import { uidIn, useReadEventsUidAt } from "@/hooks/useReadUid";
 import {
   eventsKindOf,
   latestOf,
@@ -453,6 +453,7 @@ export function PeekContent({
         <PeekActions
           target={target}
           detail={data}
+          expectedUid={uidIn(data ?? held?.row)}
           detailRead={read}
           gone={gone}
           onOpenFullPage={routable ? openFullPage : undefined}

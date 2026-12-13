@@ -88,6 +88,7 @@ export const DaemonSetList = createWorkloadListPage<DaemonSetInfo>({
   matchPods: matchDaemonSetPods,
   watch: ({ scope }) => commands.subscribeDaemonsetWatch(scope),
   rolloutFromPods: true,
-  deleter: (item) => commands.deleteDaemonset(item.name, item.namespace),
+  deleter: (item) =>
+    commands.deleteDaemonset(item.name, item.namespace, item.uid),
   columns,
 });

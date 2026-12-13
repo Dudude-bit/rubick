@@ -117,6 +117,7 @@ describe("a call to a command", () => {
       "name",
       "replicas",
       "namespace",
+      "expectedUid",
     ]);
   });
 });

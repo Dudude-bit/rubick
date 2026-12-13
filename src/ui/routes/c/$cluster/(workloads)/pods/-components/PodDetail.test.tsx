@@ -12,6 +12,7 @@ import { listen } from "@tauri-apps/api/event";
 
 import type { EventInfo, PodInfo, ReplicaSetInfo } from "@/generated/types";
 import { REFRESH_INTERVALS } from "@/lib/refresh";
+import { queryKeys } from "@/lib/query-keys";
 import { terminationAt } from "@/lib/pod-status";
 import { useClusterStore } from "@/stores/clusterStore";
 import { useWindowActivity } from "@/lib/window-activity";
@@ -1886,6 +1887,18 @@ describe("a pod page runs nothing in the container until the reader asks on it",
     }
   );
 
+  /** An ephemeral container belongs only on the Pod the reader opened Debug for. */
+  it("closes Debug when the Pod is replaced under the same name", async () => {
+    await arrive("/c/prod/pods/shop/cart-a");
+    fireEvent.click(screen.getByRole("button", { name: "Debug" }));
+    expect(
+      screen.getByRole("button", { name: "Start Debug" })
+    ).toBeInTheDocument();
+    served = { ...running("cart-a"), uid: "replacement" } as PodInfo;
+    await nextRead();
+    expect(screen.queryByRole("button", { name: "Start Debug" })).toBeNull();
+  });
+
   /**
    * The Logs pane stays through a re-creation and has to be told which pod
    * of the name it reads. Fails if the page hands it the new pod and the pane
@@ -1992,6 +2005,7 @@ describe("a pod's files read through a debug container", () => {
         return {
           id: `op-${++debuggers}`,
           operationType: "ephemeral",
+          podUid: "uid-cart-a",
           podName,
           containerName: `debugger-${debuggers}`,
           namespace: "shop",
@@ -2127,7 +2141,7 @@ describe("a pod's files read through a debug container", () => {
 
 describe("what a pod page's Restart and a debug pod's Delete Now call", () => {
   /**
-   * A debug pod's delete takes the same two arguments, so a Restart wired to
+   * A debug pod's delete takes the same arguments, so a Restart wired to
    * it compiles. Fails if the confirmed Restart calls anything but
    * `restart_pod` on the pod the page is on.
    */
@@ -2143,17 +2157,13 @@ describe("what a pod page's Restart and a debug pod's Delete Now call", () => {
     await advance(0);
 
     expect(invoke).toHaveBeenCalledWith("restart_pod", {
+      expectedUid: "pod-uid",
       name: NAME,
       namespace: "shop",
     });
   });
 
-  /**
-   * A debug pod outlives its shell, so the shell's end offers to delete it.
-   * Fails if Delete Now calls anything but `delete_debug_pod` on that pod:
-   * a restart in its place leaves the pod running behind a "deleted" toast.
-   */
-  it("deletes the debug pod whose shell just ended", async () => {
+  async function endDebugShell() {
     const answer = vi.mocked(invoke).getMockImplementation()!;
     vi.mocked(invoke).mockImplementation(async (command, args) =>
       command === "get_pod"
@@ -2163,7 +2173,7 @@ describe("what a pod page's Restart and a debug pod's Delete Now call", () => {
           }
         : answer(command, args)
     );
-    await arrive(
+    const { client } = await arrive(
       "/c/prod/pods/shop/cart-debug",
       <>
         <PodDetail />
@@ -2171,13 +2181,43 @@ describe("what a pod page's Restart and a debug pod's Delete Now call", () => {
       </>
     );
     await clickTab(/^Shell/);
-
     fireEvent.click(screen.getByRole("button", { name: "end the shell" }));
     await advance(0);
-    fireEvent.click(screen.getByRole("button", { name: "Delete Now" }));
+    return client;
+  }
+
+  /** A lingering toast must not offer to delete the next occupant of the same name. */
+  it("withdraws Delete Now when a debug Pod is replaced", async () => {
+    const client = await endDebugShell();
+    expect(
+      screen.getByRole("button", { name: "Delete Now" })
+    ).toBeInTheDocument();
+    act(() => {
+      client.setQueryData(queryKeys.detail("Pod", "shop", "cart-debug"), {
+        ...running("cart-debug"),
+        uid: "next",
+      });
+    });
+    await advance(0);
+    expect(screen.queryByRole("button", { name: "Delete Now" })).toBeNull();
+  });
+
+  /** A delete is requested once, using the UID of the debug Pod that ran the shell. */
+  it("deletes the debug pod whose shell just ended", async () => {
+    await endDebugShell();
+    const remove = screen.getByRole("button", { name: "Delete Now" });
+    fireEvent.click(remove);
+    fireEvent.click(remove);
     await advance(0);
 
+    expect(
+      vi.mocked(invoke).mock.calls.filter(([cmd]) => cmd === "delete_debug_pod")
+    ).toHaveLength(1);
+    expect(
+      screen.getByText("Debug Pod deletion request accepted")
+    ).toBeInTheDocument();
     expect(invoke).toHaveBeenCalledWith("delete_debug_pod", {
+      expectedUid: "uid-cart-debug",
       podName: "cart-debug",
       namespace: "shop",
     });

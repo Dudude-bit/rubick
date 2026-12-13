@@ -687,8 +687,10 @@ export const ru: Catalogue = {
     compactView: "Компактный вид",
     comfortableView: "Свободный вид",
     searchEllipsis: "Поиск…",
-    writeNeedsUid: "Не удалось прочитать UID объекта. Откройте объект заново и повторите действие.",
-    writeReplaced: "Объект заменён. Выберите его заново, чтобы проверить новый объект.",
+    writeNeedsUid:
+      "Не удалось прочитать UID объекта. Откройте объект заново и повторите действие.",
+    writeReplaced:
+      "Объект заменён. Выберите его заново, чтобы проверить новый объект.",
     verbAnyway: "{verb} всё равно",
     portsOutOfRange: "Порты должны быть от 1 до 65535.",
     portForwardStartFailed: "Не удалось запустить проброс порта",
@@ -1217,7 +1219,7 @@ export const ru: Catalogue = {
     podRestarted: "Pod: перезапуск запущен",
     podRestartingDetail: "Pod {name} перезапускается.",
     failedToRestartPod: "Не удалось перезапустить {name}",
-    debugPodStillRunning: "Отладочный под ещё работает",
+    deleteDebugPod: "Удалить отладочный Pod {pod}?",
     debugPodDeleteHint:
       "Удалите его, когда закончите, чтобы освободить ресурсы кластера",
     deleteNow: "Удалить сейчас",
@@ -1273,11 +1275,10 @@ export const ru: Catalogue = {
     debugFailed: "Отладка не удалась",
     debugPodRemoved: "Созданный для неё Pod {pod} удалён.",
     debugPodLeft:
-      "Созданный для неё Pod {pod} удалить не удалось, он остался в кластере: удалите его с его страницы.",
+      "Не удалось подтвердить удаление Pod {pod}. Проверьте его состояние на странице Pod.",
     invalidImage: "Некорректный образ",
     invalidImageDetail: "Выберите или введите корректный образ для отладки",
-    debugPodDeleted: "Под для отладки удалён",
-    podDeletedDetail: "Pod «{pod}» удалён",
+    debugPodDeletionRequested: "Запрос на удаление отладочного Pod принят",
     failedToDeletePod: "Не удалось удалить под",
     containerNotReady: "Контейнер не готов",
     debugContainerInPod: "Контейнер для отладки в поде",

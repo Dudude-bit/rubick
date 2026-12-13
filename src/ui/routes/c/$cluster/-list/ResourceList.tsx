@@ -93,7 +93,7 @@ import { NamedRowsBanner } from "./NamedRows";
 import { useNamedRows } from "./useNamedRows";
 import { useHeldAnswer } from "./held-rows";
 import { releasePointerHold, usePointerOnTable } from "@/lib/pointer-hold";
-import { shareStructure } from "@/lib/watched-rows";
+import { rowsDiffer, shareStructure } from "@/lib/watched-rows";
 import { useAppSearchValue, useSetSearch } from "@/hooks/useSearchParam";
 import { rowName } from "@/lib/links";
 import { StaleRows } from "@/components/ui/stale-rows";
@@ -135,7 +135,7 @@ function containsRow<Row extends { name: string; namespace?: string | null }>(
   const same = (item: Row) =>
     item === row ||
     (uid
-      ? uidIn(item) === uid
+      ? uidIn(item) === uid && rowName(item) === rowName(row)
       : rowName(item) === rowName(row) && shareStructure(row, item) === row);
   const slot = positions.get(row);
   if (slot !== undefined && slot < rows.length && same(rows[slot])) return true;
@@ -510,8 +510,15 @@ export function ResourceList<
     scopeCacheKey(namespaceScope),
     queryKey,
   ]);
+  const connection = JSON.stringify([currentContext, currentConnection()]);
+  const [answeredOn, setAnsweredOn] = useState(connection);
+  if (isConnected && !placeholder && answeredOn !== connection)
+    setAnsweredOn(connection);
   const rowIsCurrent = (row: Row) =>
-    isConnected && !placeholder && containsRow(resources, row);
+    isConnected &&
+    scope.matches(row.namespace) &&
+    (!placeholder || (answeredOn === connection && !!uidIn(row))) &&
+    containsRow(resources, row);
   const rowMenu = useRowMenu<Row>({
     kind: listKind,
     getRowHref,
@@ -574,7 +581,11 @@ export function ResourceList<
     : deliveries.isPending
       ? "pending"
       : "known";
-  const of = (row: unknown) => deliveries.of(identity(row as Row));
+  const lookup = deliveries.of;
+  const of = useCallback(
+    (row: unknown) => lookup(identity(row as Row)),
+    [lookup, identity]
+  );
   const hasDelivery =
     !!delivery && deliveries.available && resources.length > 0;
   const canFilter =
@@ -585,12 +596,15 @@ export function ResourceList<
     hasDelivery && (deliveryState !== "known" || canFilter);
   const named = useNamedRows();
   const setSearch = useSetSearch();
-  const current =
-    canFilter && deliveryFilter !== "all"
-      ? resources.filter((row) =>
-          matchesDeliveryFilter(deliveryFilter, of(row))
-        )
-      : resources;
+  const current = useMemo(
+    () =>
+      canFilter && deliveryFilter !== "all"
+        ? resources.filter((row) =>
+            matchesDeliveryFilter(deliveryFilter, of(row))
+          )
+        : resources,
+    [canFilter, deliveryFilter, resources, of]
+  );
   const liveRows = useMemo(
     () => (named ? current.filter((row) => named.has(rowName(row))) : current),
     [named, current]
@@ -623,13 +637,7 @@ export function ResourceList<
   );
   const { rows, delivered, showDelivery } = shown;
   const rowsWaiting = useMemo(
-    () =>
-      rows !== liveRows &&
-      (rows.length !== liveRows.length ||
-        rows.some(
-          (row, i) =>
-            row !== liveRows[i] && shareStructure(row, liveRows[i]) !== row
-        )),
+    () => rowsDiffer(rows, liveRows),
     [rows, liveRows]
   );
   const deliveryWaiting =
@@ -892,6 +900,34 @@ export function ResourceList<
       : metricsNotice?.status,
   ]);
 
+  const {
+    canFilter: showFilter,
+    resources: shownResources,
+    reading: { of: shownDelivery },
+  } = shown;
+  const deliveryControl = useMemo(
+    () =>
+      showFilter &&
+      !showSkeleton && (
+        <DeliveryFilterControl
+          value={deliveryFilter}
+          onChange={setDeliveryFilter}
+          deliveries={
+            deliveryFilter === "trouble"
+              ? shownResources.map(shownDelivery)
+              : []
+          }
+        />
+      ),
+    [
+      showFilter,
+      showSkeleton,
+      deliveryFilter,
+      setDeliveryFilter,
+      shownResources,
+      shownDelivery,
+    ]
+  );
   if (!isConnected) {
     return <ConnectClusterEmptyState resourceLabel={emptyStateLabel} />;
   }
@@ -1013,17 +1049,7 @@ export function ResourceList<
         />
       </HeldWhilePointed>
       {!embedded && !aboutBelowAlert && aboutLine}
-      {shown.canFilter && !showSkeleton && (
-        <DeliveryFilterControl
-          value={deliveryFilter}
-          onChange={setDeliveryFilter}
-          deliveries={
-            deliveryFilter === "trouble"
-              ? shown.resources.map(shown.reading.of)
-              : []
-          }
-        />
-      )}
+      {deliveryControl}
       {showSkeleton && !slow && (
         <div data-testid="reading-list" className="relative h-0">
           {noticed && (

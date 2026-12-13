@@ -93,7 +93,7 @@ const mutation = (mutateAsync = vi.fn(() => Promise.resolve())) =>
   ({ mutateAsync, isPending: false }) as unknown as UseMutationResult<
     void,
     Error,
-    void
+    string | undefined
   >;
 
 beforeEach(() => {
@@ -185,6 +185,7 @@ describe("Delete for a reader who may not delete", () => {
   it("greys the Deployment page's Restart, which needs patch", async () => {
     await renderWithRouter(
       <RestartAction
+        expectedUid="worker-uid"
         kind="Deployment"
         name={WORKER.name}
         namespace={WORKER.namespace}
@@ -605,6 +606,7 @@ describe("a Role that grants a verb on named objects alone", () => {
     checkAccess.mockImplementation(byName);
     await renderWithRouter(
       <RestartAction
+        expectedUid="worker-uid"
         kind="Deployment"
         name={WORKER.name}
         namespace={WORKER.namespace}

@@ -37,6 +37,7 @@ export interface PeekActionsProps {
   target: PeekTarget;
   /** The object the panel's own query fetched; undefined until it lands. */
   detail: unknown;
+  expectedUid?: string;
   detailRead?: ObjectActionsOptions["detailRead"];
   /** The object is no longer there, so there is nothing to act on. */
   gone?: boolean;
@@ -49,6 +50,7 @@ export interface PeekActionsProps {
 export function PeekActions({
   target,
   detail,
+  expectedUid,
   detailRead,
   gone = false,
   onOpenFullPage,
@@ -60,6 +62,7 @@ export function PeekActions({
     name: gone ? "" : target.name,
     namespace: target.namespace ?? null,
     detail: gone ? undefined : detail,
+    expectedUid,
     detailRead,
     onGone: onClose,
   });
