@@ -580,7 +580,15 @@ function PaletteSession() {
           // The rest of one cluster's hits is that cluster on its own,
           // which is a scope the reader already has a word for.
           setScope({ kind: "context", context: entry.context });
-          setWake(null);
+          setWake(
+            (previous) =>
+              previous && {
+                ...previous,
+                connectContexts: previous.connectContexts.filter(
+                  (context) => context === entry.context
+                ),
+              }
+          );
           inputRef.current?.focus();
           return;
         case "hit": {

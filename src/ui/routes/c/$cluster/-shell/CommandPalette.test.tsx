@@ -242,6 +242,44 @@ describe("the command palette's hits", () => {
     expect(search.options.connectContexts).toEqual([]);
   });
 
+  /** More narrows this search, including the decision to connect to that cluster only. */
+  it.each(["stage", "k3d-dev"])(
+    "keeps the same search when showing more on %s",
+    async (context) => {
+      search.cold = ["stage", "qa"];
+      useClusterStore.setState({
+        contexts: contexts("k3d-dev", "stage", "qa"),
+      });
+      await open("!*{Enter}marco");
+      for (const target of ["qa", "stage"]) {
+        await userEvent.click(
+          screen.getByRole("option", {
+            name: new RegExp(target + ".*to search it"),
+          })
+        );
+      }
+      const session = search.options.session;
+      expect(search.options.connectContexts).toEqual(["qa", "stage"]);
+      search.cold = [];
+      search.hits = Array.from({ length: 7 }, (_, index) =>
+        hit({ context, name: "marco-" + index, uid: "uid-" + index })
+      );
+      refreshResults();
+      await userEvent.click(
+        await screen.findByRole("option", { name: /2 more on this cluster/ })
+      );
+      expect(search.options.contexts).toEqual([context]);
+      expect(search.options.connectContexts).toEqual(
+        context === "stage" ? ["stage"] : []
+      );
+      expect(search.options.session).toBe(session);
+      expect(search.options.attempt).toBe(2);
+      expect(
+        await screen.findByRole("option", { name: /marco-6/ })
+      ).toBeVisible();
+    }
+  );
+
   /** A replacement stream cannot inherit a promise to open a hit from an interrupted stream. */
   it("cancels a kept Enter on interruption and offers a manual retry after a second loss", async () => {
     await queueSearch();
