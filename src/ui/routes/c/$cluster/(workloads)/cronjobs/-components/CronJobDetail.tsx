@@ -25,7 +25,6 @@ import {
   useCronJobRuns,
 } from "../../../-peek/cron-runs";
 import { LastRunCause } from "../../../-peek/peek-workload-diagnosis";
-import { Alert } from "@/components/ui/alert";
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import { Input } from "@/components/ui/input";
 import { Unknown } from "@/components/ui/unknown";
@@ -42,7 +41,7 @@ import {
 } from "@/components/object/detail-tab";
 import { ContainerRows } from "../../../-object/container-rows";
 import { deliveryOfKind } from "@/lib/delivery";
-import { InterceptedAction } from "../../../-delivery/delivery-intercept";
+import { DeliveryInterceptBody } from "../../../-delivery/delivery-intercept";
 import { guardedOf, noteDenied, useDeniedOf } from "@/lib/access";
 import { useDeliveryIntercept } from "../../../-delivery/useDelivery";
 import { JobRows } from "../../../-object/child-rows";
@@ -52,7 +51,11 @@ import {
   nextRunMeets,
   type NextRunMeets,
 } from "./cron-schedule";
-import { Composition, Headline } from "@/components/object/detail-blocks";
+import {
+  Composition,
+  Headline,
+  ReasonedAction,
+} from "@/components/object/detail-blocks";
 import {
   CountBlock,
   FactBlock,
@@ -78,7 +81,6 @@ import { useRefusals } from "@/hooks/useRefusals";
 import { toldRuns } from "@/lib/create-refusal";
 import type { JobStatus } from "@/lib/status-meaning";
 import { useT, type T } from "@/i18n/useT";
-import { errorToShow } from "@/lib/error-utils";
 import { auditTab } from "../../../-audit/audit-tab";
 import { useObjectAudit } from "../../../-audit/useAudit";
 import { toastWriteError } from "@/lib/toast-error";
@@ -497,6 +499,7 @@ export function CronJobDetail() {
 
   const deliveryQuery = deliveryOfKind(ResourceType.CronJob, cronJob);
   const intercept = useDeliveryIntercept(deliveryQuery);
+  const runWarning = intercept("Run");
 
   const events = useObjectEvents(ResourceType.CronJob, name, namespace, {
     refresh: "slow",
@@ -783,8 +786,7 @@ export function CronJobDetail() {
         actions={
           <>
             <PinAction kind="CronJob" namespace={namespace} name={name} />
-            <InterceptedAction
-              intercept={intercept("Run")}
+            <ReasonedAction
               label={t("action", "runNow")}
               icon={Play}
               onClick={() => {
@@ -819,19 +821,17 @@ export function CronJobDetail() {
         }}
         title={t("action", "runNowTitle")}
         description={t("action", "runNowBody", { name: name ?? "" })}
-        confirmLabel={t("action", "runNow")}
-        confirmDisabled={runName.trim() === ""}
+        confirmLabel={runWarning?.confirmLabel ?? t("action", "runNow")}
+        confirmDisabled={!!runDenied || runName.trim() === ""}
         onConfirm={() => runUid !== null && runMutation.mutateAsync(runUid)}
       >
+        {runWarning && <DeliveryInterceptBody intercept={runWarning} />}
         <Input
           value={runName}
           onChange={(event) => setRunName(event.target.value)}
           aria-label={t("action", "runNowName")}
           className="font-mono"
         />
-        {runMutation.isError && (
-          <Alert variant="destructive">{errorToShow(runMutation.error)}</Alert>
-        )}
       </ConfirmDialog>
     </>
   );

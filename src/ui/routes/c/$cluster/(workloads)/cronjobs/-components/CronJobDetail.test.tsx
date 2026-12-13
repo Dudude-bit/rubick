@@ -35,8 +35,17 @@ vi.mock("@/hooks", () => ({
 vi.mock("@/lib/commands", () => ({
   commands: {
     getCronjob: vi.fn(async () => buildCronJob()),
+    detectInClusterExtensions: vi.fn(async () => []),
+    detectGatewayApi: async () => ({
+      installed: false,
+      bundleVersion: null,
+      channel: null,
+      mixedBundle: null,
+      kinds: [],
+    }),
     deleteCronjob: vi.fn(),
     listJobs: vi.fn(async () => []),
+    listGatewayClasses: vi.fn(async () => []),
     listPods: vi.fn(async () => []),
     getPodsMetrics: vi.fn(async () => ({
       data: [],
@@ -965,6 +974,73 @@ describe("Run now and the access review", () => {
     );
     await act(async () => created("nightly-backup-2"));
     await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+  });
+
+  /** Delivery discovery can finish after Run now was clicked; losing its dialog loses the name and the click. */
+  it("keeps the Job name and one confirmation while delivery discovery finishes", async () => {
+    let finish!: () => void;
+    vi.mocked(commands.detectInClusterExtensions).mockReturnValueOnce(
+      new Promise((resolve) => {
+        finish = () => resolve([]);
+      })
+    );
+    vi.mocked(commands.triggerCronjob).mockClear();
+    mockDetail(buildCronJob({ namespace: "team-checkout" }));
+    vi.mocked(commands.checkAccess).mockImplementation(marcoReview);
+    await renderPage();
+    fireEvent.click(runNow());
+    const dialog = await screen.findByRole("alertdialog");
+    expect(
+      within(dialog).getByText(/Checking whether a delivery controller/)
+    ).toBeVisible();
+    const input = within(dialog).getByRole("textbox");
+    fireEvent.change(input, { target: { value: "a-new-run" } });
+    await act(async () => finish());
+    expect(
+      await within(dialog).findByRole("button", { name: "Run now" })
+    ).toBeEnabled();
+    expect(input).toHaveValue("a-new-run");
+    expect(commands.triggerCronjob).not.toHaveBeenCalled();
+    fireEvent.click(within(dialog).getByRole("button", { name: "Run now" }));
+    await waitFor(() =>
+      expect(commands.triggerCronjob).toHaveBeenCalledExactlyOnceWith(
+        "nightly-backup",
+        "a-new-run",
+        "team-checkout",
+        "cronjob-uid"
+      )
+    );
+  });
+
+  /** No delivery controller is needed for the critical cluster to require its typed name. */
+  it("asks for the critical context once in the same Job confirmation", async () => {
+    const { useClusterIdentityStore } =
+      await import("@/stores/clusterIdentityStore");
+    useClusterIdentityStore.getState().setCritical("prod", true);
+    vi.mocked(commands.triggerCronjob).mockClear();
+    try {
+      mockDetail(buildCronJob({ namespace: "team-checkout" }));
+      vi.mocked(commands.checkAccess).mockImplementation(marcoReview);
+      await renderPage();
+      fireEvent.click(runNow());
+      const dialog = await screen.findByRole("alertdialog");
+      expect(within(dialog).getByRole("alert")).toHaveTextContent("prod");
+      const confirm = await within(dialog).findByRole("button", {
+        name: "Run now",
+      });
+      expect(confirm).toBeDisabled();
+      fireEvent.change(within(dialog).getByPlaceholderText("prod"), {
+        target: { value: "prod" },
+      });
+      expect(confirm).toBeEnabled();
+      expect(commands.triggerCronjob).not.toHaveBeenCalled();
+      fireEvent.click(confirm);
+      await waitFor(() =>
+        expect(commands.triggerCronjob).toHaveBeenCalledOnce()
+      );
+    } finally {
+      useClusterIdentityStore.setState({ marks: {} });
+    }
   });
 
   /** Marco's Role grants create on jobs in team-checkout. Fails if the guard shuts it. */
