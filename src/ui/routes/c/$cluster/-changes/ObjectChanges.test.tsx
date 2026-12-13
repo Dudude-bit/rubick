@@ -359,6 +359,7 @@ it("draws no stretch as watched or unwatched from a timeline it could not read",
     await screen.findByText(/^The timeline could not be read: /)
   ).toBeInTheDocument();
   expect(screen.queryByText(/^Not observed /)).toBeNull();
+  expect(screen.queryByText("Nothing on this clock in the window.")).toBeNull();
 });
 
 /**

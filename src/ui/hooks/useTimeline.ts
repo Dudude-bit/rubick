@@ -71,9 +71,14 @@ export interface TimelineRead {
   /** Where the rows read end while older ones remain unread; `null` when all are read. */
   readFrom: number | null;
   loadOlder: () => void;
+  olderError: Error | null;
   isPending: boolean;
   error: Error | null;
 }
+
+type HeldPage = TimelinePage & {
+  olderFailure?: { tail: number; error: Error };
+};
 
 const NO_ROWS: readonly TimelineRow[] = [];
 
@@ -163,7 +168,7 @@ export function useTimeline(ask: TimelineAsk): TimelineRead {
     [context, subject, scope, ask.windowMs, ask.show]
   );
   const enabled = (ask.enabled ?? true) && context !== null;
-  const query = useQuery({
+  const query = useQuery<HeldPage>({
     queryKey: key,
     queryFn: () => commands.timelineRead(question({})),
     enabled,
@@ -212,7 +217,7 @@ export function useTimeline(ask: TimelineAsk): TimelineRead {
         const from = Date.now() - ask.windowMs;
         // Checked against what is held now, not when it was asked: a reset
         // meanwhile holds another cluster's rows, numbered from the start.
-        client.setQueryData<TimelinePage>(key, (now) =>
+        client.setQueryData<HeldPage>(key, (now) =>
           now && now.epoch === page.epoch
             ? {
                 ...page,
@@ -230,6 +235,7 @@ export function useTimeline(ask: TimelineAsk): TimelineRead {
                 ).filter((row) => row.at >= from),
                 newest: Math.max(now.newest, page.newest),
                 more: now.more,
+                olderFailure: now.olderFailure,
               }
             : now
         );
@@ -276,7 +282,7 @@ export function useTimeline(ask: TimelineAsk): TimelineRead {
           void startOver(client, key, page.epoch);
           return;
         }
-        client.setQueryData<TimelinePage>(key, (now) => {
+        client.setQueryData<HeldPage>(key, (now) => {
           if (
             !now ||
             now.epoch !== page.epoch ||
@@ -287,12 +293,38 @@ export function useTimeline(ask: TimelineAsk): TimelineRead {
           // already, in its later place.
           const held = new Set(now.rows.map((row) => row.id));
           const older = page.rows.filter((row) => !held.has(row.id));
-          return { ...now, rows: [...now.rows, ...older], more: page.more };
+          return {
+            ...now,
+            rows: [...now.rows, ...older],
+            more: page.more,
+            olderFailure: undefined,
+          };
         });
       })
-      .catch(() => {});
+      .catch((error) => {
+        client.setQueryData<HeldPage>(key, (now) =>
+          now?.more &&
+          now.epoch === held.epoch &&
+          now.rows.at(-1)?.seq === last.seq
+            ? {
+                ...now,
+                olderFailure: {
+                  tail: last.seq,
+                  error:
+                    error instanceof Error
+                      ? error
+                      : new Error(errorToShow(error)),
+                },
+              }
+            : now
+        );
+      });
   }, [client, key, question]);
 
+  const olderError =
+    data?.olderFailure && data.olderFailure.tail === data.rows.at(-1)?.seq
+      ? data.olderFailure.error
+      : null;
   return {
     read: data !== undefined,
     rows: data?.rows ?? NO_ROWS,
@@ -306,8 +338,10 @@ export function useTimeline(ask: TimelineAsk): TimelineRead {
     unreadable: data?.unreadable ?? 0,
     readFrom: data?.more ? (data.rows.at(-1)?.at ?? null) : null,
     loadOlder,
+    olderError,
     isPending: enabled && query.isPending,
-    error: query.error ?? (behind?.key === key ? behind.error : null),
+    error:
+      query.error ?? (behind?.key === key ? behind.error : null) ?? olderError,
   };
 }
 

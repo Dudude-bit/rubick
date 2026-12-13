@@ -10,6 +10,7 @@
  */
 
 import { hashKey } from "@tanstack/react-query";
+import type { TimelineSubject } from "@/generated/types";
 
 import { segmentOf } from "./access-kinds";
 import { scopeCacheKey } from "./namespace-scope";
@@ -319,13 +320,14 @@ export const queryKeys = {
    */
   timeline: (
     context: string | null,
-    subject: { kind: string; namespace: string | null; name: string } | null,
+    subject: TimelineSubject | null,
     namespaces: readonly string[],
     windowMs: number,
     show: string
   ): (string | number | null)[] => [
     "timeline",
     context,
+    subject?.group ?? null,
     subject
       ? `${subject.kind}/${home(subject.namespace) ?? ""}/${subject.name}`
       : null,

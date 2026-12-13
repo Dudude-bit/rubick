@@ -179,6 +179,65 @@ describe("one surface reading the timeline", () => {
     expect(result.current.readFrom).toBeNull();
   });
 
+  /** A failed older page is not the end of the record, and a newer read cannot clear its error. */
+  it("keeps an older page failure until that page answers", async () => {
+    answers = [page([row("a", 10)], { more: true })];
+    const { result } = renderHook(
+      () => useTimeline({ windowMs: WIDE, show: "all" }),
+      { wrapper: wrapperOf(fresh()) }
+    );
+    await settled();
+    answers = [new Error("older rows unavailable")];
+    act(() => result.current.loadOlder());
+    await waitFor(() =>
+      expect(result.current.error).toMatchObject({
+        message: expect.stringContaining("older rows unavailable"),
+      })
+    );
+    expect(result.current.readFrom).toBe(10);
+    answers = [page([row("b", 20)])];
+    told("prod");
+    await waitFor(() => expect(result.current.rows).toHaveLength(2));
+    expect(result.current.error?.message).toContain("older rows unavailable");
+    answers = [page([row("x", 5)])];
+    act(() => result.current.loadOlder());
+    await waitFor(() => expect(result.current.rows).toHaveLength(3));
+    expect(result.current.error).toBeNull();
+    expect(result.current.readFrom).toBeNull();
+  });
+
+  /** A custom kind with a built-in name must not reuse the other group's cached rows or cursor. */
+  it("reads a namesake in another API group from its own first page", async () => {
+    answers = [page([row("builtin", 10)])];
+    const { result, rerender } = renderHook(
+      ({ group }) =>
+        useTimeline({
+          windowMs: WIDE,
+          show: "all",
+          subject: {
+            kind: "Deployment",
+            group,
+            namespace: "shop",
+            name: "api",
+          },
+        }),
+      { initialProps: { group: "apps" }, wrapper: wrapperOf(fresh()) }
+    );
+    await settled();
+    expect(result.current.rows[0]?.id).toBe("builtin");
+    answers = [page([{ ...row("custom", 5), group: "example.test" }])];
+    rerender({ group: "example.test" });
+    await waitFor(() =>
+      expect(asked[2]).toMatchObject({
+        subject: { group: "example.test" },
+        after: null,
+      })
+    );
+    await waitFor(() =>
+      expect(result.current.rows.map((each) => each.id)).toEqual(["custom"])
+    );
+  });
+
   /**
    * A relist records every live event again under a new number and its old
    * time. Fails if one older than the last row read becomes the tail: the

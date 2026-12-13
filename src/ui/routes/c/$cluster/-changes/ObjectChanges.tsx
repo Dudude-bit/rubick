@@ -1,6 +1,7 @@
 import { useMemo, useState, type ReactNode } from "react";
 
 import { ChangesTimeline } from "./ChangesTimeline";
+import { ReadAgain } from "@/components/ui/read-again";
 import { ShowFilter } from "./ShowFilter";
 import { Reading } from "@/components/ui/states";
 import { keepingWords } from "./changes-share";
@@ -367,6 +368,9 @@ function ChangesPanel({
             {line}
           </p>
         ))}
+        {read.olderError && (
+          <ReadAgain error={read.olderError} onRetry={read.loadOlder} />
+        )}
         {/* Nothing is known since a moment of a timeline that was not read, or whose last read failed. */}
         {read.read && !read.error && Number.isFinite(sinceMs) ? (
           <p className="px-1.5 pb-1 text-caption text-fg-fnt">
@@ -381,21 +385,26 @@ function ChangesPanel({
           <Reading className="px-1.5 py-1">
             {t("changes", "readingKept")}
           </Reading>
-        ) : (
+        ) : items.length > 0 ||
+          (read.read && !read.error && unread.length === 0) ? (
           <ChangesTimeline
             items={items}
             since={Number.isFinite(sinceMs) ? sinceMs : null}
             onRollback={onRollback}
             rollbackDenied={rollbackDenied}
             revisions={revisions}
-            onEnd={read.readFrom === null ? undefined : read.loadOlder}
+            onEnd={
+              read.readFrom === null || read.olderError
+                ? undefined
+                : read.loadOlder
+            }
             empty={
               show === "warnings"
                 ? t("changes", "noWarningsInWindow")
                 : undefined
             }
           />
-        )}
+        ) : null}
         {dialog}
         <p className="px-1.5 pt-2 text-caption text-fg-fnt">
           {t("changes", "explained")}

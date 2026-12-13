@@ -1,6 +1,7 @@
 import { useMemo, useState } from "react";
 
 import { ChangesTimeline } from "./ChangesTimeline";
+import { ReadAgain } from "@/components/ui/read-again";
 import { RefusedWords } from "./RefusedWords";
 import { ShowFilter } from "./ShowFilter";
 import { Reading, SegmentedControl } from "@/components/ui/states";
@@ -150,10 +151,10 @@ export function Changes() {
 
   // A read that failed or has not answered says nothing of watching, and
   // holds no rows to call the window empty by.
-  const unread = read.read
-    ? null
-    : read.error
-      ? t("changes", "readFailed", { reason: errorToShow(read.error) })
+  const unread = read.error
+    ? t("changes", "readFailed", { reason: errorToShow(read.error) })
+    : read.read
+      ? null
       : t("share", "stillReading");
 
   useShareSection("changes", () => [
@@ -251,6 +252,13 @@ export function Changes() {
               {line}
             </p>
           ))}
+          {read.olderError && (
+            <ReadAgain
+              error={read.olderError}
+              onRetry={read.loadOlder}
+              className="self-start"
+            />
+          )}
           {quiet !== null && (
             <p
               className="flex items-center gap-1.5 px-1.5 pb-1 text-xs text-fg-mut"
@@ -272,12 +280,16 @@ export function Changes() {
             </Reading>
           ) : (
             read.read &&
-            (items.length > 0 || quiet === null) && (
+            (items.length > 0 || (quiet === null && !read.error)) && (
               <ChangesTimeline
                 items={items}
                 showObject
                 fill
-                onEnd={read.readFrom === null ? undefined : read.loadOlder}
+                onEnd={
+                  read.readFrom === null || read.olderError
+                    ? undefined
+                    : read.loadOlder
+                }
                 empty={
                   show === "warnings"
                     ? t("changes", "noWarningsInWindow")
