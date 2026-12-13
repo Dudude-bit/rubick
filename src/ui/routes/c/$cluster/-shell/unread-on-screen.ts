@@ -132,10 +132,11 @@ const READS: Record<string, readonly string[]> = {
 /** The kinds `answered` read and did not hold back. */
 function readBy(answered: Query): Set<string> {
   const held = heldBack(answered);
+  const root = String(answered.queryKey[0]);
   return new Set(
     [
       ...kindsOfKey(answered.queryKey),
-      ...(READS[String(answered.queryKey[0])] ?? []),
+      ...(Object.hasOwn(READS, root) ? READS[root] : []),
     ].filter((kind) => !held.has(kind))
   );
 }
@@ -327,7 +328,7 @@ const ASKED_FOR_COUNT = {
 /** {@link readName}, but a read the count asks for itself in words rather than by its key. */
 export function readWords(key: QueryKey, context: string | null, t: T): string {
   const root = String(key[0]);
-  if (!(root in ASKED_FOR_COUNT)) return readName(key, context);
+  if (!Object.hasOwn(ASKED_FOR_COUNT, root)) return readName(key, context);
   const what = key.find(
     (part, at) => at > 0 && typeof part === "string" && part !== ""
   );

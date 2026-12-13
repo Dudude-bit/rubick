@@ -755,6 +755,50 @@ describe("what Needs attention lists beyond pods", () => {
     ).toEqual({ at: 1000, refused: true });
   });
 
+  /** A repeated successful answer keeps its array identity, but is evidence from a later time. */
+  it("dates a retained Service from the last identical answer", () => {
+    const key = "same-service-answer";
+    const told = [nothingPublished(false)];
+    servicesKept(key, told, 1000);
+    servicesKept(key, told, 2000);
+    const lost = [{ ...nothingPublished(true), unread: [refusedInShop] }];
+    const kept = servicesKept(key, lost, 3000);
+    expect(kept.map((entry) => entry.at)).toEqual([2000]);
+    expect(servicesKept(key, lost, 4000)).toBe(kept);
+  });
+
+  /** Losing one Service's pods cannot undo a sibling's recovery, or change when the sibling was last checked. */
+  it("remembers the most recent verdict of each Service independently", () => {
+    const key = "independent-services";
+    const group = (names: string[], state: "down" | "up" | "unknown") => ({
+      ...nothingPublished(state === "unknown").groups[0],
+      names,
+      ...(state === "up" && { ready: 1, stop: undefined }),
+    });
+    const read = (at: number, ...groups: ServiceHealthGroup[]) => {
+      const answered = [
+        { namespace: "shop", groups, networks: [], unread: [refusedInShop] },
+      ];
+      const kept = servicesKept(key, answered, at);
+      return attention({ services: { answered, kept, unread: [] } })
+        .items.map((item) => [item.name, item.lastKnown?.at])
+        .sort();
+    };
+    read(1000, group(["a", "b", "c", "gone"], "down"));
+    read(
+      2000,
+      group(["a"], "unknown"),
+      group(["b"], "up"),
+      group(["c"], "down")
+    );
+    expect(read(3000, group(["a", "b", "c", "gone"], "unknown"))).toEqual([
+      ["a", 1000],
+      ["c", 2000],
+    ]);
+    expect(read(4000, group(["a", "b", "c"], "up"))).toEqual([]);
+    expect(read(5000, group(["a", "b", "c"], "unknown"))).toEqual([]);
+  });
+
   /**
    * A crash-looping pod's row said "not rechecked" with no time when a
    * Service's answer named its pods refused. Fails if a row marked by a lost

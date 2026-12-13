@@ -1,3 +1,4 @@
+import { withoutCredentials } from "@/lib/redact";
 import {
   Fragment,
   useEffect,
@@ -8,6 +9,7 @@ import {
   type RefObject,
 } from "react";
 import { Link, useNavigate } from "@tanstack/react-router";
+import { replaceEqualDeep } from "@tanstack/react-query";
 import { CircleSlash, EyeOff, Info, Lock, TriangleAlert } from "lucide-react";
 
 import { Section, SectionBody, SectionHeader } from "@/components/ui/section";
@@ -74,7 +76,7 @@ import {
 } from "@/lib/status-role";
 import { TONE_TEXT } from "@/lib/tone";
 import { HOLD_ATTRIBUTE, usePointerOnTable } from "@/lib/pointer-hold";
-import { cn } from "@/lib/utils";
+import { cn, formatAge, formatWhen } from "@/lib/utils";
 import { RealtimeAge } from "@/components/ui/realtime";
 import { getDisplayPlural, ResourceType } from "@/lib/resource-registry";
 import type {
@@ -777,15 +779,36 @@ function useHeldRoom() {
   return [box, content, room] as const;
 }
 
-/** Focus on nothing in particular: the page itself, or the scroller a click on its canvas lands in. */
-/** What the list draws, so a recomputed answer that changes nothing is not news. */
-const drawnAs = (attention: Attention) =>
-  [
-    attention.total,
-    ...attention.items.map((item) => `${item.key}:${item.tone}`),
-    ...attention.checks.map((check) => `${checkKey(check)}:${check.state}`),
-  ].join("|");
+/** Compare the age and last-known clock the row draws. The full HPA object is only for the peek. */
+function sameRows(held: Attention, live: Attention, t: T): boolean {
+  const drawn = (item: AttentionItem, other: AttentionItem) => ({
+    ...item,
+    autoscaler: undefined,
+    since:
+      item.since && item.since !== other.since
+        ? formatAge(item.since, t)
+        : item.since,
+    lastKnown: item.lastKnown && formatWhen(item.lastKnown.at, "clock"),
+  });
+  const match = (before: AttentionItem[], after: AttentionItem[]) =>
+    before.length === after.length &&
+    before.every((item, i) => {
+      const next = after[i];
+      if (item === next) return true;
+      if (item.key !== next.key) return false;
+      const left = drawn(item, next);
+      return replaceEqualDeep(left, drawn(next, item)) === left;
+    });
+  return (
+    held === live ||
+    (held.total === live.total &&
+      match(held.items, live.items) &&
+      match(held.unconfirmed, live.unconfirmed) &&
+      replaceEqualDeep(held.checks, live.checks) === held.checks)
+  );
+}
 
+/** Focus on nothing in particular: the page itself, or the scroller a click on its canvas lands in. */
 function holdsNoControl(active: Element | null) {
   return active === document.body || active?.id === "main-content";
 }
@@ -817,7 +840,9 @@ export function AttentionPanel({
   nodesKnown: boolean;
 }) {
   const t = useT();
-  useShareSection("overview-problems", () => attentionShare(live, t));
+  useShareSection("overview-problems", () =>
+    attentionShare(live, t, refreshFailing, answeredAt)
+  );
   useShareSection("overview-unchecked", () => uncheckedShare(live, t));
   // Rows reordered under a resting pointer every few seconds during an
   // incident; what is drawn waits for the pointer to leave the list.
@@ -825,7 +850,7 @@ export function AttentionPanel({
   const [held, setHeld] = useState(live);
   if (!pointed && held !== live) setHeld(live);
   const attention = pointed ? held : live;
-  const waiting = pointed && drawnAs(held) !== drawnAs(live);
+  const waiting = pointed && !sameRows(held, live, t);
   const { items, total, complete, worst } = attention;
   const expanded = useAttentionExpanded((state) => state.expanded);
   const setExpanded = useAttentionExpanded((state) => state.setExpanded);
@@ -1517,7 +1542,7 @@ function WarningRow({ warning }: { warning: WarningGroup }) {
       </span>
       <span
         className={SAID}
-        title={warning.sample ?? undefined}
+        title={warning.sample ? withoutCredentials(warning.sample) : undefined}
         data-testid="warning-said"
       >
         {subject && past ? (

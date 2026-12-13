@@ -60,13 +60,19 @@ const PAGE_SIZE: u32 = 500;
 /// namespace picker's, with room for a switch between them.
 const KEPT_SCOPES: usize = 8;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RefusedRead {
+    List,
+    Watch,
+}
+
 /// Watches per connected cluster, started on the first overview request.
 #[derive(Default)]
 pub struct OverviewCache {
     clusters: Arc<DashMap<String, Arc<ClusterWatch>>>,
     cooldown: Arc<DashMap<String, Instant>>,
     /// Clusters that refused a watch: not started again until a reconnect.
-    refused: Arc<DashSet<String>>,
+    refused: Arc<DashMap<String, RefusedRead>>,
     /// Per cluster, the counts it refused: not asked again until a reconnect.
     refused_counts: DashMap<String, Arc<RefusedCounts>>,
     holders: DashMap<String, Arc<HolderMemo>>,
@@ -244,7 +250,7 @@ impl Health {
     /// Counting the marker kept this ladder on its first rung and neither
     /// `broken` nor `given up` was reachable under a 403.
     fn saw<K>(&mut self, kind: &str, event: &kube::runtime::watcher::Event<K>) {
-        if crate::watch::answered(event) {
+        if crate::watch::complete(event) {
             self.recovered(kind);
         }
     }
@@ -450,6 +456,10 @@ impl OverviewCache {
         lost: Vec<OverviewUnread>,
     ) {
         let key = (context.to_string(), scope.clone());
+        if lost.is_empty() {
+            self.probed.remove(&key);
+            return;
+        }
         if self.probed.len() >= KEPT_SCOPES && !self.probed.contains_key(&key) {
             self.probed.clear();
         }
@@ -462,13 +472,10 @@ impl OverviewCache {
         self.clusters.iter().map(|e| e.key().clone()).collect()
     }
 
-    /// A listing of the whole overview answered for `context`: what is left
-    /// of a pause after the watches gave up is cut to [`EASED`], so they
-    /// start again soon rather than five minutes after the cluster is back,
-    /// and a watch refusal is asked again, since every kind it watches just
-    /// listed (a pods 403 kept the Overview polling until a reconnect).
+    /// Listing every kind again proves list access, never the watch verb.
     pub fn listed_whole(&self, context: &str) {
-        self.refused.remove(context);
+        self.refused
+            .remove_if(context, |_, read| *read == RefusedRead::List);
         self.ease_cooldown(context, Instant::now());
     }
 
@@ -479,7 +486,7 @@ impl OverviewCache {
     }
 
     fn cooling_down(&self, context: &str) -> bool {
-        if self.refused.contains(context) {
+        if self.refused.contains_key(context) {
             return true;
         }
         // The read guard is released before `remove` asks for the write
@@ -622,7 +629,7 @@ struct WatchConfigs {
     stop: CancellationToken,
     clusters: Arc<DashMap<String, Arc<ClusterWatch>>>,
     cooldown: Arc<DashMap<String, Instant>>,
-    refused: Arc<DashSet<String>>,
+    refused: Arc<DashMap<String, RefusedRead>>,
     changes: Arc<Changes>,
 }
 
@@ -674,10 +681,18 @@ impl WatchConfigs {
                             error = %crate::error::watch_failure(&error),
                             "overview watch refused; listing instead until a reconnect"
                         );
-                        refused.insert(context.clone());
-                        if let Some((_, watch)) = clusters.remove(&context) {
-                            watch.stop.cancel();
-                        }
+                        let denial = if matches!(error, watcher::Error::InitialListFailed(_)) {
+                            RefusedRead::List
+                        } else {
+                            RefusedRead::Watch
+                        };
+                        clusters.remove_if(&context, |_, watch| {
+                            if !Arc::ptr_eq(&watch.health, &health) {
+                                return false;
+                            }
+                            refused.insert(context.clone(), denial);
+                            true
+                        });
                         stop.cancel();
                         break;
                     }
@@ -696,10 +711,13 @@ impl WatchConfigs {
                                 kind,
                                 "overview watch given up; retry after cooldown"
                             );
-                            cooldown.insert(context.clone(), Instant::now() + COOLDOWN);
-                            if let Some((_, watch)) = clusters.remove(&context) {
-                                watch.stop.cancel();
-                            }
+                            clusters.remove_if(&context, |_, watch| {
+                                if !Arc::ptr_eq(&watch.health, &health) {
+                                    return false;
+                                }
+                                cooldown.insert(context.clone(), Instant::now() + COOLDOWN);
+                                true
+                            });
                             stop.cancel();
                             break;
                         }
@@ -1315,14 +1333,35 @@ mod tests {
         assert!(cache.cooldown.get("stage").is_none());
     }
 
+    /// The reflector still serves its old rows until the last page arrives.
+    #[test]
+    fn a_partial_relist_does_not_restore_the_old_snapshot() {
+        let mut health = Health::new(KINDS);
+        for _ in 0..BROKEN_STREAK {
+            health.failed("Pod");
+        }
+        health.saw("Pod", &watcher::Event::InitApply(Pod::default()));
+        assert!(!health.serves());
+        health.saw("Pod", &watcher::Event::<Pod>::InitDone);
+        assert!(health.serves());
+    }
+
+    /// An earlier success cannot prove that a list still answers.
+    #[test]
+    fn a_successful_probe_does_not_hide_a_later_refusal() {
+        let cache = OverviewCache::default();
+        cache.keep_probe("lab", &None, Vec::new());
+        assert!(cache.probed("lab", &None).is_none());
+    }
+
     /// A pods 403 for a few seconds kept the Overview polling for the rest of
     /// the connection. Fails if a whole listing does not ask a refused watch
     /// again, or clears another cluster's refusal.
     #[test]
-    fn a_whole_listing_asks_a_refused_watch_again() {
+    fn a_whole_listing_retries_a_watch_whose_initial_list_was_refused() {
         let cache = OverviewCache::default();
-        cache.refused.insert("prod".to_string());
-        cache.refused.insert("stage".to_string());
+        cache.refused.insert("prod".to_string(), RefusedRead::List);
+        cache.refused.insert("stage".to_string(), RefusedRead::List);
         assert!(cache.cooling_down("prod"));
         cache.listed_whole("prod");
         assert!(!cache.cooling_down("prod"));
@@ -1351,7 +1390,8 @@ mod tests {
     #[test]
     fn a_refused_cluster_is_not_restarted_until_a_reconnect() {
         let cache = OverviewCache::default();
-        cache.refused.insert("prod".to_string());
+        cache.refused.insert("prod".to_string(), RefusedRead::Watch);
+        cache.listed_whole("prod");
         assert!(cache.cooling_down("prod"));
         assert!(!cache.cooling_down("dev"), "only the cluster that refused");
 

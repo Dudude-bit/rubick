@@ -17,6 +17,7 @@ import { PartlyUnread } from "../-object/ResourceDetailHeader";
 import { ClusterFrontDoor } from "../../../-components/ClusterFrontDoor";
 import { MyServices } from "./MyServices";
 import { ShareScreenAction } from "@/components/share/ShareAction";
+import { useShareCaveat } from "@/components/share/screen-share";
 import { Section, SectionHeader } from "@/components/ui/section";
 import { Button } from "@/components/ui/button";
 import { Unknown } from "@/components/ui/unknown";
@@ -64,15 +65,17 @@ function uncheckedReads(
 function overviewStats(
   overview: ClusterOverviewData,
   attention: Attention,
-  t: T
+  t: T,
+  refreshFailing: boolean
 ): ReportStat[] {
+  const complete = attention.complete && !refreshFailing;
   const { pods } = overview;
   const podsUnread = overview.unread.filter((entry) => entry.kind === "Pod");
   const stats: ReportStat[] = [
     {
       label: t("action", "needsAttention"),
-      value: attentionWords(attention, t),
-      role: attention.worst ?? (attention.complete ? "ok" : "neutral"),
+      value: attentionWords({ total: attention.total, complete }, t),
+      role: attention.worst ?? (complete ? "ok" : "neutral"),
     },
     {
       label: "Pods",
@@ -188,13 +191,12 @@ export function ClusterOverview() {
   const refreshFailing = freshness.stale || !!error;
   const unchecked = uncheckedReads(overview, attention);
   const nodePods = overview.nodePodsUnread;
-  const NodePodsIcon =
-    nodePods?.code === ERROR_CODES.PERMISSION ? Lock : TriangleAlert;
   const screen = {
     title: t("nav", "overview"),
     icon: LayoutDashboard,
     scope: namespaceScope,
-    stats: () => (attention ? overviewStats(overview, attention, t) : []),
+    stats: () =>
+      attention ? overviewStats(overview, attention, t, refreshFailing) : [],
   };
 
   return (
@@ -224,9 +226,8 @@ export function ClusterOverview() {
       {refreshFailing && (
         <StaleRows
           label={t("nav", "overview").toLowerCase()}
-          shared={false}
           since={freshness.dataUpdatedAt}
-          error={error}
+          error={freshness.failure ?? error}
           onRetry={() => void refetch()}
         />
       )}
@@ -246,57 +247,58 @@ export function ClusterOverview() {
         <AttentionPending />
       )}
       <WorkloadsPanel overview={overview} scope={scope} />
-      {overview.nodesKnown ? (
-        <>
-          {nodePods ? (
-            // The nodes were read and the pods they hold were not: the
-            // headroom is a sum over those pods, so it is unknown, not zero.
-            <Section>
-              <SectionHeader title={t("cluster", "schedulerHeadroom")} />
-              <div
-                className="flex items-center gap-2 py-1"
-                data-testid="headroom-unread"
-                title={nodePods.message}
-              >
-                <NodePodsIcon
-                  className="h-4 w-4 text-warn"
-                  aria-hidden="true"
-                />
-                <p className="text-xs text-fg-mut">
-                  {t("empty", "headroomNeedsReads", {
-                    kinds: getDisplayPlural(nodePods.kind),
-                  })}
-                </p>
-              </div>
-            </Section>
-          ) : (
-            <SchedulerPanel
-              scheduler={overview.scheduler}
-              metricsAvailable={overview.metricsAvailable}
-              scoped={namespaceScope.length > 0}
-            />
-          )}
-          <NodesPanel
-            nodes={overview.nodes}
-            version={clusterInfo?.server_version}
-          />
-        </>
+      {overview.nodesKnown && !nodePods ? (
+        <SchedulerPanel
+          scheduler={overview.scheduler}
+          metricsAvailable={overview.metricsAvailable}
+          scoped={namespaceScope.length > 0}
+        />
       ) : (
-        // The scheduler headroom and node rows both come from the cluster-wide
-        // node read, which this token was refused — one honest note in their
-        // place, not two panels drawing an empty cluster.
-        <Section>
-          <SectionHeader title="Nodes" />
-          <div className="flex items-center gap-2 py-1">
-            <Lock className="h-4 w-4 text-warn" aria-hidden="true" />
-            <p className="text-xs text-fg-mut">{t("empty", "noNodeAccess")}</p>
-          </div>
-        </Section>
+        <MissingCapacity overview={overview} />
+      )}
+      {overview.nodesKnown && (
+        <NodesPanel
+          nodes={overview.nodes}
+          version={clusterInfo?.server_version}
+        />
       )}
       <WarningsPanel
         warnings={overview.warnings}
         short={overview.warningsShort}
       />
     </div>
+  );
+}
+
+function MissingCapacity({ overview }: { overview: ClusterOverviewData }) {
+  const t = useT();
+  const entry = overview.nodesKnown
+    ? overview.nodePodsUnread
+    : overview.unread.find((read) => read.kind === "Node");
+  const refused = entry?.code === ERROR_CODES.PERMISSION;
+  const Icon = refused ? Lock : TriangleAlert;
+  const note =
+    overview.nodesKnown && entry
+      ? t("empty", "headroomNeedsReads", {
+          kinds: getDisplayPlural(entry.kind),
+        })
+      : t("empty", refused ? "noNodeAccess" : "nodesUnread");
+  useShareCaveat(note);
+  return (
+    <Section>
+      <SectionHeader
+        title={
+          overview.nodesKnown ? t("cluster", "schedulerHeadroom") : "Nodes"
+        }
+      />
+      <div
+        className="flex items-center gap-2 py-1"
+        data-testid="headroom-unread"
+        title={entry?.message}
+      >
+        <Icon className="h-4 w-4 shrink-0 text-warn" aria-hidden="true" />
+        <p className="text-xs text-fg-mut">{note}</p>
+      </div>
+    </Section>
   );
 }

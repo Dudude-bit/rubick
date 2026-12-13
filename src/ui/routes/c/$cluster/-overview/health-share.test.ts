@@ -18,15 +18,14 @@ const pressure = (requested: number, allocatable: number) =>
 
 describe("the scheduler headroom figures", () => {
   /**
-   * Lena's Russian Overview read "0.8/2.0 cores" and "0.8/3.9Gi": a decimal
-   * point and English units. Fails if either pair stops going through the
-   * reader's decimal mark and unit names.
+   * Memory uses the reader's decimal mark and units. CPU always uses
+   * millicores so a small reservation never rounds to zero.
    */
   it("says the pair in the reader's language", () => {
-    expect(cpuRatio(pressure(820, 2000), "ru")).toEqual({
-      used: "0,8",
-      total: "2,0",
-      unit: " ядра",
+    expect(cpuRatio(pressure(820, 2000))).toEqual({
+      used: "820",
+      total: "2000",
+      unit: "m",
     });
     expect(
       memoryRatio(
@@ -38,10 +37,10 @@ describe("the scheduler headroom figures", () => {
 
   /** Fails if the English pair stops reading as kubectl's units. */
   it("keeps kubectl's units in English", () => {
-    expect(cpuRatio(pressure(820, 2000), "en")).toEqual({
-      used: "0.8",
-      total: "2.0",
-      unit: " cores",
+    expect(cpuRatio(pressure(820, 2000))).toEqual({
+      used: "820",
+      total: "2000",
+      unit: "m",
     });
     expect(
       memoryRatio(
@@ -54,6 +53,15 @@ describe("the scheduler headroom figures", () => {
 
 describe("the scheduler headroom share", () => {
   const t: T = (section, key, values) => translate("en", section, key, values);
+
+  /** Overview and its report rounded a real 10m reservation down to zero cores. */
+  it("shares small reservations in millicores beside a whole-core capacity", () => {
+    const section = schedulerShare(
+      { cpu: pressure(10, 4000), memory: pressure(1, 4) },
+      t
+    );
+    expect(JSON.stringify(section.body)).toContain("10/4000m");
+  });
 
   /**
    * The node page cuts a share down as kubectl describe node does; the

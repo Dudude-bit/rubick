@@ -11,9 +11,8 @@ import userEvent from "@testing-library/user-event";
 
 import { renderWithRouter, testQueryClient } from "@/test/render";
 import { queryKeys } from "@/lib/query-keys";
-import { formatWhen } from "@/lib/utils";
 import { useClusterStore } from "@/stores/clusterStore";
-import { unreadLines } from "@/lib/report-parts";
+import { unreadLines, utcMoment } from "@/lib/report-parts";
 import {
   AttentionPanel,
   OverviewSkeleton,
@@ -641,9 +640,7 @@ describe("a problem kept over a read that no longer answers", () => {
     const share = attentionShare(kept, t);
     const items = share.body.type === "findings" ? share.body.items : [];
     expect(items[0]?.title).toMatch(
-      new RegExp(
-        `· not rechecked · last known at ${formatWhen(AT_LAST, "clock")}$`
-      )
+      new RegExp(`· not rechecked · last known at ${utcMoment(AT_LAST)}$`)
     );
     expect(items[0]?.role).toBe("err");
   });
@@ -1056,6 +1053,68 @@ describe("the Needs attention rows while the list changes", () => {
     await act(async () => {});
     expect(names()).toEqual(["web", "api", "cart"]);
     expect(screen.getByTestId("attention-waiting")).toHaveTextContent("");
+  });
+
+  /** Rows with the same key and severity still change, and so can a check that stays unread. */
+  it("announces changed evidence, pending verdicts and failures under a resting pointer", async () => {
+    const unread = {
+      namespace: "shop",
+      code: "NO_ANSWER",
+      message: "timed out",
+    };
+    const base = attentionFrom([problem]);
+    const first: Attention = {
+      ...base,
+      complete: false,
+      checks: [{ kind: "Pod", state: "unread", unread: [unread] }],
+    };
+    const { rerender } = await wrap(panel(first));
+    fireEvent.pointerMove(screen.getByTestId("attention-rows"));
+    const waiting = () => screen.getByTestId("attention-waiting").textContent;
+    const item = first.items[0];
+    const check = first.checks[0];
+    const changes: Partial<Attention>[] = [
+      {
+        items: [{ ...item, detail: { says: "said", text: "a later message" } }],
+      },
+      { items: [{ ...item, since: null }] },
+      {
+        items: [
+          { ...item, since: new Date(Date.now() - 3_600_000).toISOString() },
+        ],
+      },
+      { items: [{ ...item, restarts: 3 }] },
+      {
+        items: [
+          { ...item, stale: true, lastKnown: { at: 2000, refused: false } },
+        ],
+      },
+      { unconfirmed: [item] },
+      { checks: [{ ...check, unread: [{ ...unread, namespace: "lab" }] }] },
+      {
+        checks: [
+          { ...check, unread: [{ ...unread, code: "PERMISSION_DENIED" }] },
+        ],
+      },
+      {
+        checks: [
+          { ...check, unread: [{ ...unread, message: "connection lost" }] },
+        ],
+      },
+    ];
+    for (const change of changes) {
+      await rerender(panel({ ...first, ...change }));
+      expect(waiting()).toMatch(/shown when the pointer leaves/);
+      await rerender(
+        panel({
+          ...first,
+          items: [{ ...item }],
+          checks: [{ ...check, unread: [{ ...unread }] }],
+        })
+      );
+      expect(waiting()).toBe("");
+    }
+    fireEvent.pointerMove(document.body);
   });
 
   /**
@@ -2027,6 +2086,27 @@ describe("what the panels offer Share", () => {
     const rows = section.body.type === "table" ? section.body.rows : [];
     expect(rows[0].cells[1]).toMatchObject({ text: "Ready", role: "ok" });
     expect(rows[1].cells[1]).toMatchObject({ text: "NotReady", role: "err" });
+  });
+
+  /** A node is still listed when the cluster did not let us count its pods, with or without a capacity. */
+  it("shares unread pod counts as unread on each node", () => {
+    const pressure = { requested: 0, allocatable: 0, usage: null };
+    const nodes = [110, null].map((podCapacity, i) => ({
+      name: "node-" + i,
+      ready: true,
+      schedulable: true,
+      roles: [],
+      podCount: null,
+      podCapacity,
+      cpu: pressure,
+      memory: pressure,
+    }));
+    const section = nodesShare(nodes, undefined, t);
+    const rows = section.body.type === "table" ? section.body.rows : [];
+    expect(rows.map((row) => row.cells[3].text)).toEqual([
+      "pods not read",
+      "pods not read",
+    ]);
   });
 
   /** The events body carries the object a warning is about; deleting the ref

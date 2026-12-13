@@ -21,10 +21,12 @@ vi.mock("@/lib/commands", () => ({
 
 import {
   ScreenShareProvider,
+  useScreenCaveats,
   useScreenSections,
 } from "@/components/share/screen-share";
 import { commands } from "@/lib/commands";
 import { SCOPE_PICKER_OPEN } from "@/lib/read-deadline";
+import { queryKeys } from "@/lib/query-keys";
 import type { ClusterOverview as ClusterOverviewData } from "@/generated/types";
 import { useClusterStore } from "@/stores/clusterStore";
 import { usePinnedServicesStore } from "@/stores/pinnedServicesStore";
@@ -34,6 +36,8 @@ vi.mock("@/components/share/ShareAction", async (original) =>
 );
 
 import { ClusterOverview } from "./ClusterOverview";
+import * as attentionSource from "@/hooks/useAttention";
+import * as share from "@/components/share/ShareAction";
 
 const getClusterOverview = vi.mocked(commands.getClusterOverview);
 
@@ -281,7 +285,137 @@ describe("the pods Needs attention does not name", () => {
   });
 });
 
+async function sharedOverview(client = testQueryClient()) {
+  let sections: ReturnType<typeof useScreenSections> = null;
+  let caveats: ReturnType<typeof useScreenCaveats> = null;
+  function Probe() {
+    sections = useScreenSections();
+    caveats = useScreenCaveats();
+    return null;
+  }
+  await mount(
+    <ScreenShareProvider>
+      <ClusterOverview />
+      <Probe />
+    </ScreenShareProvider>,
+    client
+  );
+  await waitFor(() =>
+    expect(sections?.().some((s) => s.id === "overview-problems")).toBe(true)
+  );
+  return { client, sections: () => sections!(), caveats: () => caveats!() };
+}
+
 describe("what the overview offers Share", () => {
+  /** A report made over a failed refresh used to declare the last good reading complete and healthy. */
+  it("marks a failed overview refresh in the shared count, summary and unread list until recovery", async () => {
+    useClusterStore.setState({ currentContext: "prod" });
+    getClusterOverview.mockResolvedValue(FULL_OVERVIEW);
+    const count = vi.spyOn(attentionSource, "useAttention").mockReturnValue({
+      items: [],
+      unconfirmed: [],
+      checks: [],
+      complete: true,
+      total: 0,
+      worst: null,
+      byNamespace: new Map(),
+    });
+    const button = vi.spyOn(share, "ShareScreenAction");
+    try {
+      const { client, sections, caveats } = await sharedOverview();
+      const stat = () => button.mock.calls.at(-1)?.[0].screen.stats?.()[0];
+      const summary = () =>
+        sections().find((s) => s.id === "overview-problems")?.body;
+      expect(stat()?.role).toBe("ok");
+      expect(summary()).toMatchObject({ text: "nothing needs attention" });
+      getClusterOverview.mockRejectedValue(new Error("overview unavailable"));
+      await act(() => client.invalidateQueries());
+      await screen.findByText(/overview unavailable/);
+      expect(caveats().join(" ")).toMatch(
+        /Could not read overview.*UTC.*overview unavailable/
+      );
+      expect(stat()).toMatchObject({
+        role: "neutral",
+        value: "no problems found · not all checked",
+      });
+      expect(summary()).toMatchObject({
+        text: "no problems found · not all checked",
+      });
+      getClusterOverview.mockResolvedValue(FULL_OVERVIEW);
+      await act(() => client.invalidateQueries());
+      await waitFor(() => expect(stat()?.role).toBe("ok"));
+      expect(caveats()).toEqual([]);
+    } finally {
+      button.mockRestore();
+      count.mockRestore();
+    }
+  });
+
+  /** The first retry carries failureReason before React Query fills error. The file and the screen still owe the actual reason. */
+  it("names the failed overview read while its retry is in flight", async () => {
+    useClusterStore.setState({ currentContext: "prod" });
+    const client = testQueryClient();
+    const key = queryKeys.clusterOverview("prod");
+    client.setQueryDefaults(key, { retry: 1, retryDelay: 0 });
+    let finish: (value: ClusterOverviewData) => void = () => {};
+    const waiting = new Promise<ClusterOverviewData>((resolve) => {
+      finish = resolve;
+    });
+    getClusterOverview
+      .mockResolvedValueOnce(FULL_OVERVIEW)
+      .mockRejectedValueOnce(new Error("waiting for etcd"))
+      .mockReturnValue(waiting);
+    const { caveats } = await sharedOverview(client);
+    try {
+      act(() => {
+        void client.invalidateQueries({ queryKey: key });
+      });
+      await screen.findByText("read failing");
+      expect(caveats().join(" ")).toContain("waiting for etcd");
+      expect(screen.getByText(/waiting for etcd/)).toBeInTheDocument();
+    } finally {
+      await act(async () => {
+        finish(FULL_OVERVIEW);
+        await waiting;
+      });
+    }
+  });
+
+  /** A complete read at first, then no answer: every finding in the file needs the same warning as its row. */
+  it("labels shared findings as not rechecked after a whole overview failure", async () => {
+    useClusterStore.setState({ currentContext: "prod" });
+    getClusterOverview.mockResolvedValue({
+      ...FULL_OVERVIEW,
+      problems: [
+        {
+          severity: "critical",
+          kind: "Pod",
+          name: "cart",
+          namespace: "shop",
+          reason: "CrashLoopBackOff",
+          detail: null,
+          since: null,
+          restarts: 4,
+          foldedPods: null,
+          replaced: false,
+        },
+      ],
+    });
+    const { client, sections } = await sharedOverview();
+    getClusterOverview.mockRejectedValue(new Error("overview unavailable"));
+    await act(() => client.invalidateQueries());
+    expect(
+      await screen.findByTestId("attention-not-rechecked")
+    ).toHaveTextContent("last known at");
+    const body = sections().find((s) => s.id === "overview-problems")?.body;
+    expect(body?.type === "findings" && body.items[0]).toMatchObject({
+      title: expect.stringMatching(
+        /CrashLoopBackOff.*not rechecked.*last known at .* UTC/
+      ),
+      role: "err",
+    });
+  });
+
   /** One section per panel, deleting a hook makes its panel's evidence
    *  vanish from a report that otherwise looked complete. */
   it("collects a section from every panel once the overview has loaded", async () => {
@@ -292,24 +426,8 @@ describe("what the overview offers Share", () => {
     });
     getClusterOverview.mockResolvedValue(FULL_OVERVIEW);
 
-    let collect: ReturnType<typeof useScreenSections> = null;
-    function Probe() {
-      collect = useScreenSections();
-      return null;
-    }
-    await mount(
-      <ScreenShareProvider>
-        <ClusterOverview />
-        <Probe />
-      </ScreenShareProvider>
-    );
-
-    await waitFor(() =>
-      expect(
-        collect?.().some((section) => section.id === "overview-problems")
-      ).toBe(true)
-    );
-    const ids = collect!().map((section) => section.id);
+    const { sections } = await sharedOverview();
+    const ids = sections().map((section) => section.id);
     expect(ids).toEqual(
       expect.arrayContaining([
         "overview-problems",
@@ -408,6 +526,55 @@ describe("an overview whose refresh fails over data it has", () => {
 });
 
 describe("the gap where the nodes are not shown", () => {
+  /** A node timeout is not an RBAC denial, on either the card or the missing capacity panel. */
+  it.each([
+    ["NO_ANSWER", "could not be read", "The cluster's nodes could not be read"],
+    [
+      "PERMISSION_DENIED",
+      "not readable with this access",
+      "You do not have permission to read the cluster's nodes",
+    ],
+  ])(
+    "explains a Node %s consistently in the card, capacity note and report",
+    async (code, legend, why) => {
+      useClusterStore.setState({ currentContext: "prod" });
+      getClusterOverview.mockResolvedValue({
+        ...FULL_OVERVIEW,
+        nodes: [],
+        nodesKnown: false,
+        counts: { ...FULL_OVERVIEW.counts, nodes: null },
+        unread: [
+          {
+            kind: "Node",
+            namespace: null,
+            code,
+            message: "nodes read interrupted",
+          },
+        ],
+      });
+      const { caveats, sections } = await sharedOverview();
+      const note = screen.getByText((text) => text.startsWith(why));
+      expect(caveats()).toContain(note.textContent);
+      const tile = screen
+        .getAllByText("Nodes")
+        .map((label) => label.closest("[data-unread]"))
+        .find(Boolean);
+      expect(tile).toHaveTextContent(legend);
+      expect(
+        tile?.querySelector(
+          code === "NO_ANSWER" ? ".lucide-triangle-alert" : ".lucide-lock"
+        )
+      ).not.toBeNull();
+      const report = sections().find(
+        (s) => s.id === "overview-workloads"
+      )?.body;
+      expect(
+        report?.type === "facts" &&
+          report.rows.find((row) => row.label === "Nodes")?.values
+      ).toContainEqual({ text: "across the cluster", quiet: true });
+    }
+  );
+
   /**
    * With pods refused the page said the nodes were forbidden and hid their
    * readiness, while the Nodes page read all of them. Fails if the nodes and
@@ -431,8 +598,11 @@ describe("the gap where the nodes are not shown", () => {
         message: "pods is forbidden",
       },
     });
-    await mount();
+    const { caveats } = await sharedOverview();
     expect(await screen.findByText("node-a")).toBeInTheDocument();
+    expect(caveats().join(" ")).toContain(
+      "Pods could not be read across the cluster"
+    );
     expect(screen.getByTestId("headroom-unread")).toHaveTextContent(
       "Pods could not be read across the cluster"
     );

@@ -248,6 +248,26 @@ describe("the reads on screen the problem count cannot vouch for", () => {
     await waitFor(() => expect(result.current).toEqual([]));
   });
 
+  /** A context names the first segment of a vendor read, not an inherited key of a table of checks. */
+  it.each(["constructor", "__proto__"])(
+    "accepts %s as a context while another read is waiting",
+    async (context) => {
+      const { client, wrapper, onScreen } = setup();
+      const off = onScreen(["deployment", "shop", "api"], () =>
+        Promise.reject(timeout)
+      );
+      const { result } = renderHook(() => useUnreadOnScreen(), { wrapper });
+      await waitFor(() => expect(result.current).toHaveLength(1));
+      const key = [context, "argocd", "applications"];
+      await expect(
+        client.fetchQuery({ queryKey: key, queryFn: async () => [] })
+      ).resolves.toEqual([]);
+      expect(readWords(key, context, t)).toBe("argocd applications");
+      expect(result.current[0]?.error).toBe(timeout);
+      off();
+    }
+  );
+
   /** Fails if the strip cannot render where no query client is above it. */
   it("is empty with no query client above it", () => {
     const { result } = renderHook(() => useUnreadOnScreen());

@@ -256,9 +256,13 @@ function lastKnownOf(
 }
 
 /** What a last-known row adds after its words, in every reader: not rechecked, and the time it is known at, or why there is none. */
-export const notRecheckedWords = (t: T, at: number | undefined): string =>
+export const notRecheckedWords = (
+  t: T,
+  at: number | undefined,
+  time: (ms: number) => string = (ms) => formatWhen(ms, "clock")
+): string =>
   at
-    ? t("cluster", "problemNotRecheckedAt", { time: formatWhen(at, "clock") })
+    ? t("cluster", "problemNotRecheckedAt", { time: time(at) })
     : t("cluster", "problemNotRecheckedUnseen");
 
 /** One namespace's share of an attention read across several. */
@@ -500,71 +504,62 @@ export type KeptServices = ServiceHealthInputs & {
   refused?: boolean;
 };
 
-/** Each namespace's Services as the last read that could tell all their verdicts answered. */
-type Checked = ReadonlyMap<string, KeptServices>;
-
-/** `last` moved on by `answered`: a namespace told whole again replaces what was kept of it, and one gone from the answer is let go. */
-function checkedAfter(
-  last: Checked,
-  answered: readonly ServiceHealthInputs[],
-  at: number
-): Checked {
-  const next = new Map<string, KeptServices>();
-  for (const inputs of answered) {
-    const kept =
-      heldBack(inputs).length > 0
-        ? last.get(inputs.namespace)
-        : { ...inputs, at };
-    if (kept) next.set(inputs.namespace, kept);
-  }
-  return next;
+interface ServiceAnswer {
+  answered: readonly ServiceHealthInputs[];
+  at: number;
+  kept: KeptServices[];
 }
 
-/** What `checked` last said of the Services whose verdicts `answered` cannot tell now. */
-function keptServices(
-  checked: Checked,
-  answered: readonly ServiceHealthInputs[]
-): KeptServices[] {
-  return answered.flatMap((inputs) => {
-    const untold = new Set(heldBack(inputs).flatMap((group) => group.names));
-    const last = checked.get(inputs.namespace);
-    if (!last || untold.size === 0) return [];
-    const groups = last.groups.flatMap((group) => {
-      const names = group.names.filter((name) => untold.has(name));
-      return names.length > 0 ? [{ ...group, names }] : [];
-    });
-    const refused =
-      inputs.unread.length > 0 &&
-      inputs.unread.every((entry) => entry.code === ERROR_CODES.PERMISSION);
-    return groups.length > 0 ? [{ ...last, groups, refused }] : [];
-  });
-}
-
-const checkedBy = new Map<
-  string,
-  {
-    answered: readonly ServiceHealthInputs[];
-    checked: Checked;
-    kept: KeptServices[];
-  }
->();
+const checkedBy = new Map<string, ServiceAnswer>();
 keptByName(() => checkedBy.clear());
 
-/**
- * The Services under `key` (a cluster and a scope) whose verdicts went
- * untold, as the last read that told them answered at `at`. Moved on once
- * per answer, so every reader of one answer is handed the same rows.
- */
+/** Only the names now left unanswered keep an earlier fault, even where one group split in two. */
+function keptServices(
+  last: ServiceAnswer,
+  answered: readonly ServiceHealthInputs[]
+): KeptServices[] {
+  const missing = new Map<string, { names: Set<string>; refused: boolean }>();
+  for (const inputs of answered) {
+    const unknown = heldBack(inputs);
+    if (unknown.length === 0) continue;
+    missing.set(inputs.namespace, {
+      names: new Set(unknown.flatMap((group) => group.names)),
+      refused:
+        inputs.unread.length > 0 &&
+        inputs.unread.every((entry) => entry.code === ERROR_CODES.PERMISSION),
+    });
+  }
+  if (missing.size === 0) return [];
+  const kept: KeptServices[] = [];
+  const keep = (inputs: ServiceHealthInputs, at: number) => {
+    const lost = missing.get(inputs.namespace);
+    if (!lost) return;
+    const groups = inputs.groups.flatMap((group) => {
+      if (!SERVES_NOBODY.has(serviceHealthOf(group, group, null).state))
+        return [];
+      const names = group.names.filter((name) => lost.names.has(name));
+      return names.length > 0 ? [{ ...group, names }] : [];
+    });
+    if (groups.length > 0)
+      kept.push({ ...inputs, groups, at, refused: lost.refused });
+  };
+  for (const inputs of last.answered) keep(inputs, last.at);
+  for (const inputs of last.kept) keep(inputs, inputs.at);
+  return kept;
+}
+
 export function servicesKept(
   key: string,
   answered: readonly ServiceHealthInputs[],
   at: number
 ): KeptServices[] {
   const was = checkedBy.get(key);
-  if (was?.answered === answered) return was.kept;
-  const checked = checkedAfter(was?.checked ?? new Map(), answered, at);
-  const kept = keptServices(checked, answered);
-  checkedBy.set(key, { answered, checked, kept });
+  if (was?.answered === answered) {
+    was.at = at;
+    return was.kept;
+  }
+  const kept = was ? keptServices(was, answered) : [];
+  checkedBy.set(key, { answered, at, kept });
   return kept;
 }
 

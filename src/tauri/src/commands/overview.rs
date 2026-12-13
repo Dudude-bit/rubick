@@ -1164,7 +1164,7 @@ fn probe_problems<'a>(
                 folded_pods: None,
                 replaced: crate::resources::replaced(pod),
                 workload: crate::resources::PodWorkload::of(pod),
-                node: None,
+                node: node_of(pod),
             })
         })
         .collect()
@@ -1770,11 +1770,7 @@ fn recent_warnings<'a>(
         if event.type_.as_deref() != Some("Warning") {
             continue;
         }
-        let last = event
-            .last_timestamp
-            .as_ref()
-            .map(Moment::moment)
-            .or_else(|| event.event_time.as_ref().map(Moment::moment));
+        let last = crate::resources::EventInfo::last_seen(event);
         if last.is_some_and(|t| t < cutoff) {
             continue;
         }
@@ -1827,7 +1823,7 @@ fn recent_warnings<'a>(
         // Keep the newest occurrence as the representative sample.
         if entry.last_seen.is_none() || last_rfc > entry.last_seen {
             entry.last_seen = last_rfc;
-            entry.sample.clone_from(&event.message);
+            entry.sample = event.message.as_deref().map(crate::resources::shown_text);
             entry.object_kind.clone_from(&event.involved_object.kind);
             entry
                 .object_api_version
@@ -3040,9 +3036,12 @@ pub async fn cluster_overview(
                         return lost;
                     }
                     let lost = unlistable(&client, scope.as_deref()).await;
-                    state
-                        .overview_cache
-                        .keep_probe(&context, &scope, lost.clone());
+                    let _lifecycle = state.cluster_lifecycle.lock();
+                    if state.still_holds(&context, &here.client) {
+                        state
+                            .overview_cache
+                            .keep_probe(&context, &scope, lost.clone());
+                    }
                     lost
                 },
             );
@@ -3055,9 +3054,15 @@ pub async fn cluster_overview(
         // Live usage is best-effort: metrics-server is not installed everywhere.
         usage_by_node: usage_index(metrics.ok()),
     };
-    let beside = state
-        .overview_cache
-        .keep_sides(&context, &scope, KeptSides { sides, partial });
+    let beside = {
+        let _lifecycle = state.cluster_lifecycle.lock();
+        if !state.still_holds(&context, &here.client) {
+            return Err(Error::NotConnected(context));
+        }
+        state
+            .overview_cache
+            .keep_sides(&context, &scope, KeptSides { sides, partial })
+    };
     let scope = scope.as_deref();
     let Some((snapshot, looked)) = watched else {
         let sides = beside.sides.clone();
@@ -3066,8 +3071,15 @@ pub async fn cluster_overview(
             .counts_partial
             .extend(beside.partial.iter().cloned());
         let failed = |short: &EventsShort| matches!(short, EventsShort::Failed { .. });
-        if overview.unread.is_empty() && !overview.warnings_short.iter().any(failed) {
-            state.overview_cache.listed_whole(&context);
+        if scope.is_none()
+            && overview.unread.is_empty()
+            && overview.node_pods_unread.is_none()
+            && !overview.warnings_short.iter().any(failed)
+        {
+            let _lifecycle = state.cluster_lifecycle.lock();
+            if state.still_holds(&context, &here.client) {
+                state.overview_cache.listed_whole(&context);
+            }
         }
         return Ok(overview);
     };
@@ -3110,8 +3122,17 @@ async fn unlistable(client: &Client, scope: Option<&[String]>) -> Vec<OverviewUn
             .err()
             .map(|error| OverviewUnread::of("Node", None, &Error::from(error)))
     };
-    let (lost, nodes) = tokio::join!(join_all(reads), nodes);
-    lost.into_iter().flatten().flatten().chain(nodes).collect()
+    let accounting = async {
+        scope?;
+        probe::<Pod>(client, "Pod", None).await
+    };
+    let (lost, nodes, pods) = tokio::join!(join_all(reads), nodes, accounting);
+    lost.into_iter()
+        .flatten()
+        .flatten()
+        .chain(nodes)
+        .chain(pods)
+        .collect()
 }
 
 /// See [`follow_cluster_overview`]. The stores announce up to a change a
@@ -3172,11 +3193,7 @@ fn names_to_look_up<'a>(
     let mut newest: HashMap<Named, Warned> = HashMap::new();
     for event in events {
         let object = &event.involved_object;
-        let last = event
-            .last_timestamp
-            .as_ref()
-            .map(Moment::moment)
-            .or_else(|| event.event_time.as_ref().map(Moment::moment));
+        let last = crate::resources::EventInfo::last_seen(event);
         let (Some(kind), Some(name), Some(uid), Some(api_version)) =
             (&object.kind, &object.name, &object.uid, &object.api_version)
         else {
@@ -5461,7 +5478,8 @@ mod tests {
     #[test]
     fn a_pod_whose_probe_fails_while_it_restarts_needs_attention() {
         let now = Utc::now();
-        let pod = probed(2);
+        let mut pod = probed(2);
+        pod.spec.as_mut().unwrap().node_name = Some("worker-1".into());
         let event = unhealthy(
             "Liveness probe failed: HTTP probe failed with statuscode: 500",
             5,
@@ -5470,6 +5488,7 @@ mod tests {
         let rows = probe_problems([&pod], &[&event], &[], now);
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].reason, UNHEALTHY);
+        assert_eq!(rows[0].node.as_deref(), Some("worker-1"));
         assert_eq!(rows[0].restarts, Some(2));
         assert!(matches!(
             &rows[0].detail,
@@ -8163,6 +8182,17 @@ mod across_namespaces {
         );
     }
 
+    /// The selected namespace can list Pods while the cluster-wide sum cannot.
+    #[tokio::test]
+    async fn the_scoped_probe_checks_the_pods_behind_headroom() {
+        let (client, _) = server(Cluster::new().refuse("/api/v1/pods").0).await;
+        let lost = unlistable(&client, Some(&[PROD.to_string()])).await;
+        assert_eq!(lost.len(), 1);
+        assert_eq!(lost[0].kind, "Pod");
+        assert_eq!(lost[0].namespace, None);
+        assert_eq!(lost[0].code, "PERMISSION_DENIED");
+    }
+
     /// Nodes refused under a node watch still streaming read "4 of 4 nodes
     /// ready" on the Overview beside a Nodes page that said refused. Fails if
     /// a node list that no longer answers goes unnamed.
@@ -9099,6 +9129,30 @@ mod across_namespaces {
             )
         });
         event
+    }
+
+    /// A warning first seen yesterday still belongs here when the series just repeated.
+    #[test]
+    fn a_warning_series_uses_its_latest_observation_and_hides_private_keys() {
+        let now = Utc::now();
+        let warning: Event = serde_json::from_value(serde_json::json!({
+            "metadata": {"name": "api.by-kubelet", "namespace": "shop"},
+            "type": "Warning", "reason": "Unhealthy",
+            "involvedObject": {"kind": "Pod", "name": "api", "fieldPath": "spec.containers{app}"},
+            "message": format!("Liveness probe failed: -----BEGIN {}-----\nexample\n-----END {}-----", "PRIVATE KEY", "PRIVATE KEY"),
+            "eventTime": (now - chrono::Duration::days(1)).to_rfc3339(),
+            "series": {"count": 4, "lastObservedTime": now.to_rfc3339()}
+        })).unwrap();
+        let groups = recent_warnings([&warning], |_| Incarnation::Unchecked);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].older.as_ref().unwrap().count, 4);
+        assert_eq!(
+            groups[0].sample.as_deref(),
+            Some(crate::resources::WITHHELD_MARKER)
+        );
+        let info = serde_json::to_value(crate::resources::EventInfo::from(&warning)).unwrap();
+        assert_eq!(info["involvedObject"]["fieldPath"], "spec.containers{app}");
+        assert_eq!(info["message"], crate::resources::WITHHELD_MARKER);
     }
 
     /// The sample describes one event and has to keep describing one: the
