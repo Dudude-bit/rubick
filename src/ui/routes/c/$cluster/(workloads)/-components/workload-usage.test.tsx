@@ -1,6 +1,13 @@
 import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
+import {
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from "vite-plus/test";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 
 vi.mock("@/lib/commands", () => ({
@@ -20,6 +27,11 @@ import { useCapabilityState } from "@/integrations";
 import { useUsageHistoryStore } from "@/stores/usageHistoryStore";
 import { WorkloadUsage } from "./workload-usage";
 import type { PodInfo } from "@/generated/types";
+
+// Keep the lazy chart import outside the first render's waitFor deadline.
+beforeAll(async () => {
+  await import("../../-usage/usage-band");
+});
 
 function pod(name: string, phase: string): PodInfo {
   return {
