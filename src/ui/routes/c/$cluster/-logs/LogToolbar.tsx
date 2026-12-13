@@ -22,6 +22,7 @@ import { Button } from "@/components/ui/button";
 import { SegmentedControl } from "@/components/ui/states";
 import {
   ArrowDown,
+  ChevronsDown,
   Copy,
   Download,
   History,
@@ -184,6 +185,7 @@ export function LogToolbar({
   // The chip and the status read one state: nothing is followed while no line can arrive.
   const live = isStreaming || isConnecting;
   const following = autoScroll && live;
+  const FollowIcon = !isAtBottom && !autoScroll ? ChevronsDown : ArrowDown;
   const partly = isStreaming && followed.followed < followed.total;
 
   return (
@@ -254,10 +256,7 @@ export function LogToolbar({
               : t("action", STOPPED_FOLLOW_HINT[stoppedFollow])
         }
       >
-        <ArrowDown
-          aria-hidden="true"
-          className={`h-3 w-3 ${!isAtBottom && !autoScroll ? "animate-bounce" : ""}`}
-        />
+        <FollowIcon aria-hidden="true" className="h-3 w-3" />
         {t("action", "follow")}
       </ToolbarToggle>
 
