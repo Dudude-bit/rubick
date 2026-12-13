@@ -302,7 +302,7 @@ interface Session {
    * `retry` is what empties it.
    */
   refused: Set<string>;
-  /** Sources seen before their container started. */
+  /** Attempts opened before startup that have not yet delivered a line. */
   unstarted: Set<string>;
   /** source key -> the uid of the pod its lane reads. */
   uidOf: Map<string, string>;
@@ -507,8 +507,6 @@ export function useLogStream({
         const lane = s.opened.get(key);
         if (!replaced && lane && lane.id === undefined) return false;
         if (source.uid !== undefined) s.uidOf.set(key, source.uid);
-        if (replaced) s.unstarted.delete(key);
-        if (source.started === false) s.unstarted.add(key);
         if (replaced) return true;
         if (source.started !== true || !s.unstarted.has(key)) return false;
         const last = failuresRef.current.find((failure) =>
@@ -568,6 +566,9 @@ export function useLogStream({
           const key = sourceKey(source);
           const lane: Attachment = { state: "opening" };
           s.opened.set(key, lane);
+          // A watch can still say Waiting after this very stream has delivered lines.
+          if (source.started === false) s.unstarted.add(key);
+          else s.unstarted.delete(key);
           const again = s.again.delete(key);
           const heard = again ? s.heard.get(key) : undefined;
           const since = heard?.epoch ?? (previous ? null : s.since);

@@ -1075,6 +1075,65 @@ describe("useLogStream on a workload whose pods are replaced", () => {
     }
   );
 
+  /** Another pod arriving with an old status for A must not make A's delivered stream look unstarted. */
+  it("keeps a delivered lane stopped after a stale watch and another pod joining", async () => {
+    byPod();
+    const a = {
+      pod: "api-new",
+      namespace: "n",
+      container: "app",
+      started: false,
+    };
+    const b = { ...a, pod: "api-extra", started: true };
+    const { result, rerender } = workloadPane([a]);
+    await waitFor(() => expect(subscribedCalls).toHaveLength(1));
+    act(() => listeners["log-batch"]!(logEvent("api-new-app-1", "started")));
+    rerender({ sources: [a, b] });
+    await waitFor(() => expect(subscribedCalls).toHaveLength(2));
+    rerender({ sources: [{ ...a, started: true }, b] });
+    await act(async () => {
+      listeners["stream-failed"]!(
+        failureEvent("api-new-app-1", "broken", "ordinary disconnect")
+      );
+    });
+    expect(streamConfigs.map(({ podName }) => podName)).toEqual([
+      "api-new",
+      "api-extra",
+    ]);
+    expect(result.current.failures).toMatchObject([
+      { pod: "api-new", kind: "broken", message: "ordinary disconnect" },
+    ]);
+    expect(commands.stopLogStream).not.toHaveBeenCalled();
+    expect(result.current.isStreaming).toBe(true);
+  });
+
+  /** What the old pod printed says nothing about whether the next pod under that name has started. */
+  it("retries a replacement pod's own waiting lane after its predecessor delivered", async () => {
+    byPod();
+    const old = {
+      pod: "api-new",
+      namespace: "n",
+      container: "app",
+      started: false,
+      uid: "first",
+    };
+    const next = { ...old, uid: "second" };
+    const { result, rerender } = workloadPane([old]);
+    await waitFor(() => expect(subscribedCalls).toHaveLength(1));
+    act(() => listeners["log-batch"]!(logEvent("api-new-app-1", "started")));
+    rerender({ sources: [next] });
+    await waitFor(() => expect(subscribedCalls).toHaveLength(2));
+    rerender({ sources: [{ ...next, started: true }] });
+    act(() =>
+      listeners["stream-failed"]!(
+        failureEvent("api-new-app-2", "broken", "waiting for startup")
+      )
+    );
+    await waitFor(() => expect(subscribedCalls).toHaveLength(3));
+    expect(result.current.failures).toHaveLength(0);
+    expect(result.current.isStreaming).toBe(true);
+  });
+
   /**
    * A stream that broke under a running container is the reader's to
    * reconnect. Fails if any change in the pod list takes its notice away,
