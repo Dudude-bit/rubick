@@ -1143,7 +1143,7 @@ function PaletteSession() {
             </div>
           )}
 
-          <div className="flex flex-none items-center gap-3.5 border-t border-hair px-3 py-1.5 text-caption text-fg-fnt">
+          <div className="flex flex-none flex-wrap items-center gap-x-3.5 gap-y-1 border-t border-hair px-3 py-1.5 text-caption text-fg-fnt">
             {alert !== null ? (
               <>
                 <FootKey shortcut="↑↓">{t("action", "hintMove")}</FootKey>
@@ -1238,7 +1238,7 @@ function FootKey({
   children: ReactNode;
 }) {
   return (
-    <span className="flex items-center gap-1.5">
+    <span className="flex items-center gap-1.5 whitespace-nowrap">
       <Kbd shortcut={shortcut} />
       {children}
     </span>
