@@ -640,16 +640,15 @@ describe("PodTerminal while the shell opens and after it ends", () => {
    * handshake. Fails if the pane stops telling the terminal it is connecting.
    */
   it("tells the terminal it is connecting until the shell answers", async () => {
-    let answer: (id: string) => void = () => {};
+    let answer!: (id: string) => void;
     vi.mocked(commands.openPodShell).mockImplementationOnce(
       () => new Promise<string>((resolve) => (answer = resolve))
     );
     render(<PodTerminal {...props} />);
-    await waitFor(() =>
-      expect(screen.getByTestId("terminal-stub")).toHaveAttribute(
-        "data-connecting",
-        "true"
-      )
+    await waitFor(() => expect(commands.openPodShell).toHaveBeenCalledOnce());
+    expect(screen.getByTestId("terminal-stub")).toHaveAttribute(
+      "data-connecting",
+      "true"
     );
     await act(async () => answer("term-1"));
     await waitFor(() =>

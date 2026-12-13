@@ -153,6 +153,14 @@ beforeEach(() => {
   });
   useClusterStore.setState({ currentContext: "prod", isConnected: true });
   vi.mocked(invoke).mockImplementation(async (command: string, args) => {
+    if (command === "detect_in_cluster_extensions" || command === "list_events")
+      return [];
+    if (command === "get_pods_metrics")
+      return {
+        data: [],
+        unread: [],
+        status: { status: "available", message: null },
+      };
     if (command === "get_pod") {
       if (gone) throw NOT_FOUND;
       return POD;
@@ -208,6 +216,15 @@ describe("a pod page opened on a pod already gone", () => {
 });
 
 describe("a pod page whose pod is deleted while it is open", () => {
+  const readDeletedPod = async () => {
+    const beforeGone = calls("get_pod");
+    gone = true;
+    await advance(REFRESH_INTERVALS.resourceDetail);
+    expect(calls("get_pod")).toBeGreaterThan(beforeGone);
+    // React Query schedules the notification from inside the poll's timer.
+    await advance(1);
+  };
+
   /**
    * The page held its last read over the 404 as if a poll had dropped, and
    * read "Running, 1 of 1 ready" with live Restart and Delete a minute after
@@ -221,11 +238,10 @@ describe("a pod page whose pod is deleted while it is open", () => {
     await advance(0);
     expect(screen.queryByText("This Pod no longer exists.")).toBeNull();
 
-    gone = true;
-    await advance(REFRESH_INTERVALS.resourceDetail);
-    await advance(0);
-
+    await readDeletedPod();
     expect(screen.getByText("This Pod no longer exists.")).toBeInTheDocument();
+    expect(calls("get_replicaset")).toBeGreaterThan(0);
+    await advance(1);
     expect(screen.getByText(/owned it through ReplicaSet/)).toHaveTextContent(
       /^Deployment (Deployment )?cart owned it through ReplicaSet (ReplicaSet )?cart-9df89489c, which replaces what it loses/
     );
@@ -259,12 +275,7 @@ describe("a pod page whose pod is deleted while it is open", () => {
     await advance(0);
     expect(screen.queryByText(/shell ended/)).toBeNull();
 
-    gone = true;
-    for (let read = 0; read < 2; read++) {
-      await advance(REFRESH_INTERVALS.resourceDetail);
-      await advance(0);
-    }
-
+    await readDeletedPod();
     expect(screen.getByText("This Pod no longer exists.")).toBeInTheDocument();
     expect(
       screen.getByText(/shell ended: its pod was deleted/)
@@ -295,10 +306,7 @@ describe("a pod page whose pod is deleted while it is open", () => {
       }
     );
     await advance(0);
-    gone = true;
-    await advance(REFRESH_INTERVALS.resourceDetail);
-    await advance(0);
-
+    await readDeletedPod();
     fireEvent.click(screen.getByRole("button", { name: "Find replacement" }));
     await advance(0);
 
@@ -315,9 +323,7 @@ describe("a pod page whose pod is deleted while it is open", () => {
       route: "/c/$cluster/pods/$namespace/$name",
     });
     await advance(0);
-    gone = true;
-    await advance(REFRESH_INTERVALS.resourceDetail);
-    await advance(0);
+    await readDeletedPod();
     expect(screen.getByText("This Pod no longer exists.")).toBeInTheDocument();
     expect(screen.queryByText(/shell ended/)).toBeNull();
   });
