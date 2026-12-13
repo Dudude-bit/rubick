@@ -229,7 +229,7 @@ mod tests {
         }
     }
 
-    /// A new Deployment's current revision says nothing about an older ReplicaSet.
+    /// A replacement `Deployment` cannot make an older `ReplicaSet` current.
     #[tokio::test]
     async fn a_recreated_owner_cannot_mark_an_old_replica_set_current() {
         let (state, _) = cluster(200, "new").await;
