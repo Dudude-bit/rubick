@@ -201,7 +201,12 @@ export function useAttention({
             unread: services.unread,
             overdue: servicesLate,
             at: servicesAt,
-            kept: servicesKept(keptKey, services.answered, servicesAt),
+            kept: servicesKept(
+              keptKey,
+              services.answered,
+              servicesAt,
+              services.unread
+            ),
           },
           ingresses: {
             data: ingressData,

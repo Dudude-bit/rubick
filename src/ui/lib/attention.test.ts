@@ -718,7 +718,7 @@ describe("what Needs attention lists beyond pods", () => {
         services: {
           answered,
           unread: [],
-          kept: servicesKept(key, answered, (at += 1000)),
+          kept: servicesKept(key, answered, (at += 1000), []),
         },
       });
 
@@ -743,12 +743,12 @@ describe("what Needs attention lists beyond pods", () => {
     const key = "dates-a-kept-service";
     const told = nothingPublished(false);
     const untold = { ...nothingPublished(true), unread: [refusedInShop] };
-    servicesKept(key, [told], 1000);
+    servicesKept(key, [told], 1000, []);
     const kept = attention({
       services: {
         answered: [untold],
         unread: [],
-        kept: servicesKept(key, [untold], 2000),
+        kept: servicesKept(key, [untold], 2000, []),
       },
     });
     expect(
@@ -756,16 +756,81 @@ describe("what Needs attention lists beyond pods", () => {
     ).toEqual({ at: 1000, refused: true });
   });
 
+  /** A failed namespace disappears from rows. A successful empty reply may reuse exactly the same rows array. */
+  it("keeps a missing namespace at the last successful time until its Service list really answers", () => {
+    const key = "lost-service-namespace";
+    const told = [nothingPublished(false)];
+    const rows = [{ ...nothingPublished(false), namespace: "tools" }];
+    const lost = [
+      { namespace: "shop", code: "PERMISSION_DENIED", message: "forbidden" },
+    ];
+    servicesKept(key, told, 1000, []);
+    const first = servicesKept(key, rows, 2000, lost);
+    expect(first).toMatchObject([
+      {
+        namespace: "shop",
+        at: 1000,
+        refused: true,
+        groups: [{ names: ["ledger"] }],
+      },
+    ]);
+    expect(servicesKept(key, rows, 3000, lost)).toBe(first);
+    const failed = [{ ...lost[0], code: "NO_ANSWER" }];
+    expect(servicesKept(key, rows, 4000, failed)).toMatchObject([
+      { namespace: "shop", at: 1000, refused: false },
+    ]);
+    expect(servicesKept(key, rows, 5000, [])).toEqual([]);
+    expect(servicesKept(key, rows, 6000, lost)).toEqual([]);
+  });
+
+  /** Whole-query failures leave rows in the query cache. Only the omitted scope needs a second copy. */
+  it("neither duplicates cached Services nor loses an older fault when the rest of the scope fails", () => {
+    const key = "whole-service-failure";
+    const shop = nothingPublished(false);
+    const tools = { ...shop, namespace: "tools" };
+    const rows = [tools];
+    const full = [{ namespace: null, code: "NO_ANSWER", message: "offline" }];
+    servicesKept(key, [shop, tools], 1000, []);
+    servicesKept(key, rows, 2000, [
+      { namespace: "shop", code: "PERMISSION_DENIED", message: "forbidden" },
+    ]);
+    const kept = servicesKept(key, rows, 2000, full);
+    const listed = attention({
+      services: { answered: rows, unread: full, at: 2000, kept },
+    });
+    expect(
+      listed.items
+        .map((item) => [
+          item.namespace,
+          item.lastKnown?.at,
+          item.lastKnown?.refused,
+        ])
+        .sort()
+    ).toEqual([
+      ["shop", 1000, false],
+      ["tools", 2000, false],
+    ]);
+    expect(
+      servicesKept(key, [], 0, "reading")
+        .map((item) => [item.namespace, item.at])
+        .sort()
+    ).toEqual([
+      ["shop", 1000],
+      ["tools", 2000],
+    ]);
+    expect(servicesKept(key, [], 3000, [])).toEqual([]);
+  });
+
   /** A repeated successful answer keeps its array identity, but is evidence from a later time. */
   it("dates a retained Service from the last identical answer", () => {
     const key = "same-service-answer";
     const told = [nothingPublished(false)];
-    servicesKept(key, told, 1000);
-    servicesKept(key, told, 2000);
+    servicesKept(key, told, 1000, []);
+    servicesKept(key, told, 2000, []);
     const lost = [{ ...nothingPublished(true), unread: [refusedInShop] }];
-    const kept = servicesKept(key, lost, 3000);
+    const kept = servicesKept(key, lost, 3000, []);
     expect(kept.map((entry) => entry.at)).toEqual([2000]);
-    expect(servicesKept(key, lost, 4000)).toBe(kept);
+    expect(servicesKept(key, lost, 4000, [])).toBe(kept);
   });
 
   /** Losing one Service's pods cannot undo a sibling's recovery, or change when the sibling was last checked. */
@@ -780,7 +845,7 @@ describe("what Needs attention lists beyond pods", () => {
       const answered = [
         { namespace: "shop", groups, networks: [], unread: [refusedInShop] },
       ];
-      const kept = servicesKept(key, answered, at);
+      const kept = servicesKept(key, answered, at, []);
       return attention({ services: { answered, kept, unread: [] } })
         .items.map((item) => [item.name, item.lastKnown?.at])
         .sort();

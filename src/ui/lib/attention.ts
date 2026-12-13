@@ -506,6 +506,7 @@ export type KeptServices = ServiceHealthInputs & {
 
 interface ServiceAnswer {
   answered: readonly ServiceHealthInputs[];
+  unread: readonly Unread[] | "reading";
   at: number;
   kept: KeptServices[];
 }
@@ -516,32 +517,58 @@ keptByName(() => checkedBy.clear());
 /** Only the names now left unanswered keep an earlier fault, even where one group split in two. */
 function keptServices(
   last: ServiceAnswer,
-  answered: readonly ServiceHealthInputs[]
+  answered: readonly ServiceHealthInputs[],
+  unread: ServiceAnswer["unread"]
 ): KeptServices[] {
-  const missing = new Map<string, { names: Set<string>; refused: boolean }>();
+  const missing = new Map<
+    string,
+    { names: Set<string> | null; refused: boolean }
+  >();
+  const lost = (namespace: string | null, refused: boolean) => {
+    const all = { names: null, refused };
+    if (namespace !== null) missing.set(namespace, all);
+    else {
+      for (const row of last.answered) missing.set(row.namespace, all);
+      for (const row of last.kept) missing.set(row.namespace, all);
+    }
+  };
+  if (unread === "reading") lost(null, false);
+  else
+    for (const entry of unread)
+      lost(entry.namespace, entry.code === ERROR_CODES.PERMISSION);
+
+  // A failed poll keeps cached rows. A partial answer omits the failed namespace.
   for (const inputs of answered) {
     const unknown = heldBack(inputs);
-    if (unknown.length === 0) continue;
+    if (unknown.length === 0) {
+      missing.delete(inputs.namespace);
+      continue;
+    }
     missing.set(inputs.namespace, {
       names: new Set(unknown.flatMap((group) => group.names)),
       refused:
-        inputs.unread.length > 0 &&
-        inputs.unread.every((entry) => entry.code === ERROR_CODES.PERMISSION),
+        missing.get(inputs.namespace)?.refused ??
+        (inputs.unread.length > 0 &&
+          inputs.unread.every(
+            (entry) => entry.code === ERROR_CODES.PERMISSION
+          )),
     });
   }
   if (missing.size === 0) return [];
   const kept: KeptServices[] = [];
   const keep = (inputs: ServiceHealthInputs, at: number) => {
-    const lost = missing.get(inputs.namespace);
-    if (!lost) return;
+    const scope = missing.get(inputs.namespace);
+    if (!scope) return;
+    const { names: unknown, refused } = scope;
     const groups = inputs.groups.flatMap((group) => {
       if (!SERVES_NOBODY.has(serviceHealthOf(group, group, null).state))
         return [];
-      const names = group.names.filter((name) => lost.names.has(name));
+      const names = unknown
+        ? group.names.filter((name) => unknown.has(name))
+        : group.names;
       return names.length > 0 ? [{ ...group, names }] : [];
     });
-    if (groups.length > 0)
-      kept.push({ ...inputs, groups, at, refused: lost.refused });
+    if (groups.length > 0) kept.push({ ...inputs, groups, at, refused });
   };
   for (const inputs of last.answered) keep(inputs, last.at);
   for (const inputs of last.kept) keep(inputs, inputs.at);
@@ -551,15 +578,19 @@ function keptServices(
 export function servicesKept(
   key: string,
   answered: readonly ServiceHealthInputs[],
-  at: number
+  at: number,
+  unread: ServiceAnswer["unread"]
 ): KeptServices[] {
   const was = checkedBy.get(key);
-  if (was?.answered === answered) {
+  if (
+    was?.answered === answered &&
+    (was.unread === unread || (was.unread.length === 0 && unread.length === 0))
+  ) {
     was.at = at;
     return was.kept;
   }
-  const kept = was ? keptServices(was, answered) : [];
-  checkedBy.set(key, { answered, at, kept });
+  const kept = was ? keptServices(was, answered, unread) : [];
+  checkedBy.set(key, { answered, at, kept, unread });
   return kept;
 }
 

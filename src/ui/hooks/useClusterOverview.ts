@@ -297,7 +297,8 @@ function useDeploymentsFollowed(overview: ClusterOverview | undefined) {
   const client = useQueryClient();
   const context = useClusterStore((s) => s.currentContext);
   const scope = useClusterStore((s) => s.namespaceScope);
-  const where = JSON.stringify(blindDeployments(overview, scope) ?? false);
+  const reach = blindDeployments(overview, scope);
+  const where = JSON.stringify(reach === undefined ? false : reach);
   const blind = useMemo(
     () => JSON.parse(where) as string[] | null | false,
     [where]
