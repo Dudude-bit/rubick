@@ -28,6 +28,7 @@ vi.mock("@/stores/clusterStore", () => ({
 
 const podRead = vi.hoisted(() => ({
   data: [] as unknown[],
+  statuses: null as unknown[] | null,
   read: false,
   error: null as Error | null,
   unread: [] as unknown[],
@@ -35,6 +36,7 @@ const podRead = vi.hoisted(() => ({
 vi.mock("@/hooks/usePodsWithMetrics", () => ({
   usePodsWithMetrics: () => ({
     ...podRead,
+    pods: podRead.statuses ?? podRead.data,
     podStatus: null,
     podUnread: [],
     refetchPodMetrics: vi.fn(),
@@ -109,6 +111,7 @@ beforeEach(() => {
   watch.live = true;
   watch.resyncing = false;
   podRead.data = [];
+  podRead.statuses = null;
   podRead.read = false;
   podRead.error = null;
   podRead.unread = [];
@@ -117,6 +120,144 @@ beforeEach(() => {
 });
 
 describe("a workload list under a live watch", () => {
+  /** A timer or a refreshed attention wrapper carries no new pods and must not regroup them. */
+  it("does not rescan pods for a refresh of the same workload inputs", async () => {
+    const owner = vi.fn(matchDeploymentPods);
+    podRead.read = true;
+    podRead.data = [
+      {
+        name: "api-0",
+        namespace: "prod",
+        workload: { kind: "Deployment", name: "api" },
+        status: { phase: "Running", display: "Running" },
+        containers: [],
+        initContainers: [],
+        cpuMillicores: 10,
+        memoryBytes: 4,
+      },
+    ];
+    const List = createWorkloadListPage<Item>({
+      resourceType: ResourceType.Deployment,
+      title: "Deployments",
+      fetchList: async () => ({
+        rows: [{ name: "api", namespace: "prod" }],
+        unread: [],
+      }),
+      matchPods: owner,
+      deleter: async () => undefined,
+      columns: () => [{ accessorKey: "name", header: "Name" }],
+    });
+    const refresh = await mount(new QueryClient(), List);
+    await screen.findByText("api");
+    expect(owner).toHaveBeenCalled();
+    owner.mockClear();
+    await refresh();
+    expect(owner).not.toHaveBeenCalled();
+  });
+
+  /** The delivery and table caches key off final row identity, not an intermediate aggregate. */
+  it("keeps an unaffected workload row while another pod updates and recovers from a refusal", async () => {
+    podRead.read = true;
+    const rows = [
+      { name: "api", namespace: "prod" },
+      { name: "worker", namespace: "staging" },
+    ];
+    const [api, worker] = rows.map(({ name, namespace }) => ({
+      name: name + "-0",
+      namespace,
+      workload: { kind: "Deployment", name },
+      status: { phase: "Running", display: "Running" },
+      containers: [],
+      initContainers: [],
+      cpuMillicores: 10,
+      memoryBytes: 4,
+    }));
+    podRead.data = [api, worker];
+    const seen = new Map<string, Item>();
+    const List = createWorkloadListPage<Item>({
+      resourceType: ResourceType.Deployment,
+      title: "Deployments",
+      fetchList: async () => ({ rows, unread: [] }),
+      matchPods: matchDeploymentPods,
+      deleter: async () => undefined,
+      columns: () => [
+        { accessorKey: "name", header: "Name" },
+        {
+          id: "usage",
+          header: "Usage",
+          cell: ({ row }) => {
+            const item = row.original;
+            seen.set(item.name, item);
+            return item.name + " " + (item.cpuMillicores ?? "unknown");
+          },
+        },
+      ],
+    });
+    const refresh = await mount(new QueryClient(), List);
+    await screen.findByText("worker 10");
+    const first = seen.get("api");
+    expect(first).toBeDefined();
+    podRead.data = [api, { ...worker, cpuMillicores: 21 }];
+    await refresh();
+    expect(screen.getByText("worker 21")).toBeVisible();
+    expect(seen.get("api")).toBe(first);
+    podRead.unread = [deadline];
+    await refresh();
+    expect(screen.getByText("worker unknown")).toBeVisible();
+    expect(seen.get("api")).toBe(first);
+    podRead.unread = [];
+    await refresh();
+    expect(screen.getByText("worker 21")).toBeVisible();
+    expect(seen.get("api")).toBe(first);
+  });
+
+  /** Signalling a CPU-only tick must not rerun the cause and rollout pass over every pod. */
+  it("updates a usage cell without rereading pod status for a metrics tick", async () => {
+    podRead.read = true;
+    const cause = vi.fn(() => null);
+    const api = {
+      name: "api-0",
+      namespace: "prod",
+      workload: { kind: "Deployment", name: "api" },
+      status: {
+        phase: "Running",
+        display: "Running",
+        get cause() {
+          return cause();
+        },
+      },
+      start: { state: "settled" },
+      containers: [],
+      initContainers: [],
+      cpuMillicores: 20,
+      memoryBytes: 10,
+    };
+    podRead.statuses = [api];
+    podRead.data = [api];
+    const List = createWorkloadListPage<Item>({
+      resourceType: ResourceType.Deployment,
+      title: "Deployments",
+      fetchList: async () => ({
+        rows: [{ name: "api", namespace: "prod" }],
+        unread: [],
+      }),
+      matchPods: matchDeploymentPods,
+      deleter: async () => undefined,
+      columns: () => [
+        { accessorKey: "name", header: "Name" },
+        { accessorKey: "cpuMillicores", header: "CPU" },
+      ],
+    });
+    const refresh = await mount(new QueryClient(), List);
+    await screen.findByText("20");
+    expect(cause).toHaveBeenCalled();
+    cause.mockClear();
+    podRead.data = [{ ...api, cpuMillicores: 42 }];
+    await refresh();
+    expect(screen.getByText("42")).toBeVisible();
+    expect(cause).not.toHaveBeenCalled();
+  });
+
   /** A resync holds the last rows, but the stream cannot vouch for them until it finishes. */
   it("keeps the old rows without calling them live during a resync", async () => {
     const client = new QueryClient();

@@ -23,7 +23,7 @@
  */
 
 import { useT, type T } from "@/i18n/useT";
-import { useMemo } from "react";
+import { useCallback, useMemo } from "react";
 import {
   hashKey,
   useQueries,
@@ -80,8 +80,8 @@ const NO_OBJECTS: DeliveryQuery[] = [];
 
 function combine(results: UseQueryResult<Array<Delivery | null>>[]) {
   return {
-    answers: results.map((result) =>
-      result.error ? null : (result.data ?? null)
+    answers: results.flatMap((result) =>
+      !result.error && result.data?.some(Boolean) ? [result.data] : []
     ),
     isPending: results.some((result) => result.isPending),
     error: results.find((result) => result.error)?.error ?? null,
@@ -158,11 +158,15 @@ export function useDeliveries(
     return index;
   }, [answers, listedAt, objects]);
 
+  const of = useCallback<Deliveries["of"]>(
+    (object) => byKey.get(deliveryKey(object)) ?? NONE,
+    [byKey]
+  );
   return {
     available,
     answers,
     hasClaims: byKey.size > 0,
-    of: (object) => byKey.get(deliveryKey(object)) ?? NONE,
+    of,
     isPending,
     error,
     retry,

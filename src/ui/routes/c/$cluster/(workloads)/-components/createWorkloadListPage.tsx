@@ -25,7 +25,8 @@ import { keepWatched, scopeCacheKey } from "@/lib/namespace-scope";
 import type { Scoped } from "@/generated/types";
 import { useResourceList } from "@/hooks/useResource";
 import { usePodsWithMetrics } from "@/hooks/usePodsWithMetrics";
-import { useScopeRefusals } from "@/hooks/useRefusals";
+import { useScopeRefusals, type ScopeRefusals } from "@/hooks/useRefusals";
+import { shareStructure } from "@/lib/watched-rows";
 import { attachAggregatedPodMetrics, type PodOwner } from "@/lib/metrics";
 import { queryKeys } from "@/lib/query-keys";
 import { hrefOf, objectLink } from "@/lib/links";
@@ -48,6 +49,7 @@ import {
   rowPods,
   rowRefusal,
   type CauseOwner,
+  type RowPods,
   type WorkloadRow,
 } from "./row-cause";
 import { problemOfRow, rowProblems } from "../../-object/row-items";
@@ -119,7 +121,8 @@ export function createWorkloadListPage<T extends Workload>(
     // Read for the aggregated CPU and memory columns only. The workloads are
     // this page's subject and do not wait on them — see `usePodsWithMetrics`.
     const {
-      data: pods,
+      data: measuredPods,
+      pods,
       read: podsRead,
       error: podsError,
       unread: podsUnread,
@@ -178,7 +181,7 @@ export function createWorkloadListPage<T extends Workload>(
         : read;
     }, [listQuery.data, starts, ranOut]);
 
-    const attention = useAttention();
+    const items = useAttention()?.items;
     const podsFailed = !podsRead && !!podsError;
     const causePods = useMemo(
       () =>
@@ -186,48 +189,74 @@ export function createWorkloadListPage<T extends Workload>(
       [pods, podsRead, podsUnread, podsFailed]
     );
     const causeAt = useLastPassed(causePods?.deadlines ?? []);
-    const problems = useMemo(
-      () => rowProblems(attention?.items ?? []),
-      [attention]
-    );
+    const problems = useMemo(() => rowProblems(items ?? []), [items]);
     const refusalsIn = useScopeRefusals(
       scope.wire,
       config.resourceType !== ResourceType.Deployment
     );
-    const dataWithMetrics = useMemo(
-      () =>
-        attachAggregatedPodMetrics<T>(
-          rows,
-          pods,
-          config.matchPods,
-          causePods?.unread ?? null
-        ).map((row): WorkloadRow<T> => {
+    // Delivery, table cells and the answer held under a pointer all read these final rows.
+    const decorate = useMemo(() => {
+      type Described = T & Pick<WorkloadRow<Workload>, "podsCause" | "problem">;
+      const known = new WeakMap<T, Described>();
+      return (
+        input: T[],
+        causes: RowPods | null,
+        now: number,
+        refusals: ScopeRefusals,
+        byRow: ReturnType<typeof rowProblems>
+      ) => {
+        return input.map((row) => {
           const owner = ownerOf(row);
           const refused = rowRefusal(
             row,
             owner,
-            causePods,
-            refusalsIn(row.namespace)
+            causes,
+            refusals(row.namespace)
           );
-          return {
-            ...row,
-            ...(config.refused?.(row, refused) ?? {}),
-            podsCause: rowCause(
-              row.namespace,
-              owner,
-              causePods,
-              causeAt,
-              refused
-            ),
-            problem: problemOfRow(
-              problems,
-              config.resourceType,
-              row.namespace,
-              row.name
-            ),
-          };
-        }),
-      [rows, pods, causePods, causeAt, refusalsIn, problems]
+          const podsCause = rowCause(
+            row.namespace,
+            owner,
+            causes,
+            now,
+            refused
+          );
+          const problem = problemOfRow(
+            byRow,
+            config.resourceType,
+            row.namespace,
+            row.name
+          );
+          let result = known.get(row);
+          if (
+            !result ||
+            shareStructure(result.podsCause, podsCause) !== result.podsCause ||
+            shareStructure(result.problem, problem) !== result.problem
+          ) {
+            result = {
+              ...row,
+              ...(config.refused?.(row, refused) ?? {}),
+              podsCause,
+              problem,
+            };
+            known.set(row, result);
+          }
+          return result;
+        });
+      };
+    }, []);
+    const described = useMemo(
+      () => decorate(rows, causePods, causeAt, refusalsIn, problems),
+      [decorate, rows, causePods, causeAt, refusalsIn, problems]
+    );
+    const dataWithMetrics = useMemo(
+      () =>
+        attachAggregatedPodMetrics(
+          described,
+          measuredPods,
+          config.matchPods,
+          causePods?.unread ?? null
+        ),
+      [described, measuredPods, causePods]
     );
 
     const columns = useMemo(() => config.columns(), []);

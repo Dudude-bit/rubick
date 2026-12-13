@@ -1,4 +1,5 @@
-import { describe, it, expect } from "vite-plus/test";
+import { describe, it, expect, vi } from "vite-plus/test";
+import { replacedRows } from "./watched-rows";
 import type { NodeInfo, PodMetrics } from "@/generated/types";
 
 import {
@@ -78,6 +79,63 @@ const usage = (rows: Array<{ name: string; cpuMillicores: number | null }>) =>
   rows.map((row) => [row.name, row.cpuMillicores] as const);
 
 describe("node readings", () => {
+  /** A watch changed one node while the same sample still fed both the list and the detail page. */
+  it("indexes the same metric answer only once across node updates", () => {
+    const read = vi.fn(() => "worker");
+    const samples = [
+      {
+        get name() {
+          return read();
+        },
+        cpuMillicores: 5,
+        memoryBytes: 128,
+      },
+    ];
+    const first = mergeNodesWithMetrics(
+      [{ name: "worker" } as NodeInfo],
+      samples
+    );
+    const next = mergeNodesWithMetrics(
+      [{ name: "worker", uid: "other" } as NodeInfo],
+      samples
+    );
+    expect(next[0].uid).toBe("other");
+    expect(next[0].memoryBytes).toBe(first[0].memoryBytes);
+    expect(read).toHaveBeenCalledTimes(1);
+  });
+
+  /** A tick for the tail leaves untouched nodes alone, but skipping a cache revision must not lose an earlier edit. */
+  it("merges only changed nodes for one watch batch and catches up after a skipped batch", () => {
+    const name = vi.fn(() => "api");
+    const nodes = [
+      {
+        get name() {
+          return name();
+        },
+      },
+      { name: "worker" },
+    ] as NodeInfo[];
+    const samples = [{ name: "worker", cpuMillicores: 10, memoryBytes: 20 }];
+    const original = mergeNodesWithMetrics(nodes, samples);
+    const update = (before: NodeInfo[], at: number, uid: string) => {
+      const after = before.slice();
+      after[at] = { ...before[at], uid };
+      return replacedRows(before, after, [at]);
+    };
+    name.mockClear();
+    const batch = update(nodes, 1, "new");
+    const projected = mergeNodesWithMetrics(batch, samples);
+    expect(name).not.toHaveBeenCalled();
+    expect(projected[0]).toBe(original[0]);
+    expect(projected[1].uid).toBe("new");
+    const skipped = update(batch, 0, "replaced");
+    const latest = update(skipped, 1, "latest");
+    expect(
+      mergeNodesWithMetrics(latest, samples).map((row) => row.uid)
+    ).toEqual(["replaced", "latest"]);
+    expect(mergeNodesWithMetrics(latest, [])[1].cpuMillicores).toBeNull();
+  });
+
   /** A watch update of one node must not invalidate unrelated rows or leave the old sample on a missing node. */
   it("changes only the node whose reading changed and clears a lost sample", () => {
     const nodes = ["a", "b"].map((name) => ({ name }) as NodeInfo);
@@ -225,6 +283,94 @@ describe("mergePodsWithMetrics", () => {
 
 describe("attachAggregatedPodMetrics", () => {
   const allRead = new Set<string>();
+  /** A Pod tick must not invalidate every owner or transfer an old reading across an ownership or access change. */
+  it("keeps unrelated workload rows when the tail changes or loses its owner", () => {
+    const workloads = ["api", "worker"].map((name) => ({
+      name,
+      namespace: "default",
+    }));
+    const api = pod({ name: "api-1", of: "Deployment/api" });
+    const worker = pod({ name: "worker-1", of: "Deployment/worker" });
+    const read = (other: PodWithMetrics, unread = allRead) =>
+      attachAggregatedPodMetrics(
+        workloads,
+        [api, other],
+        matchDeploymentPods,
+        unread
+      );
+    const first = read(worker);
+    const next = read({ ...worker, cpuMillicores: 22 });
+    expect(next[0]).toBe(first[0]);
+    expect(next[1].cpuMillicores).toBe(22);
+    const moved = read({ ...worker, workload: api.workload });
+    expect(moved[0].cpuMillicores).toBe(20);
+    expect(moved[1].idle).toBe(true);
+    const missing = read(worker, new Set(["default"]));
+    expect(missing[0].cpuMillicores).toBeNull();
+    expect(missing[1].idle).toBeUndefined();
+    expect(first[1].cpuMillicores).toBe(10);
+  });
+
+  /** A watch spoke about just one owner. Moving the pod must both withdraw its old values and add its new ones. */
+  it("updates the two affected workload sums without regrouping other pods", () => {
+    const head = vi.fn(() => "api");
+    const workloads = [
+      {
+        get name() {
+          return head();
+        },
+        namespace: "default",
+      },
+      { name: "worker", namespace: "default" },
+      { name: "db", namespace: "default" },
+    ];
+    const sources = workloads.map(({ name }) =>
+      pod({ name: name + "-1", of: "Deployment/" + name })
+    );
+    const owner = vi.fn(matchDeploymentPods);
+    const read = (rows: PodWithMetrics[]) =>
+      attachAggregatedPodMetrics(workloads, rows, owner, allRead);
+    const first = read(sources);
+    const shifted = replacedRows(
+      sources,
+      [
+        sources[0],
+        {
+          ...sources[1],
+          workload: sources[2].workload,
+          cpuMillicores: 0,
+          memoryBytes: null,
+        },
+        sources[2],
+      ],
+      [1]
+    );
+    owner.mockClear();
+    head.mockClear();
+    const moved = read(shifted);
+    expect(moved[0]).toBe(first[0]);
+    expect(moved[1].idle).toBe(true);
+    expect(moved[2].cpuMillicores).toBe(10);
+    expect(moved[2].memoryBytes).toBe(100);
+    expect(owner).not.toHaveBeenCalledWith(sources[0]);
+    expect(owner).not.toHaveBeenCalledWith(sources[2]);
+    expect(head).not.toHaveBeenCalled();
+    const ended = replacedRows(
+      shifted,
+      [
+        sources[0],
+        shifted[1],
+        pod({ name: "db-1", of: "Deployment/db", phase: "Succeeded" }),
+      ],
+      [2]
+    );
+    const tail = read(ended);
+    expect(tail[2].cpuMillicores).toBe(0);
+    expect(tail[2].memoryBytes).toBeNull();
+    expect(tail[2].idle).toBeUndefined();
+    expect(usage(read(sources))).toEqual(usage(first));
+  });
+
   /** A row is the sum of the pods its workload owns, and of no namesake's in another namespace. */
   it("sums each workload's own pods, a namespace at a time", () => {
     const deployments = [

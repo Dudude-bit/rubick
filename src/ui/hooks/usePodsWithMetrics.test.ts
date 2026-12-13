@@ -168,6 +168,26 @@ it("marks the rows of the pods the overview found the kubelet warning about", ()
   ]);
 });
 
+/** A CPU sample cannot change the kubelet's warning or require a new diagnosis of every workload. */
+it("keeps the warned status input stable when only the CPU sample changes", () => {
+  state.pods = state.pods.map((pod, i) => ({ ...pod, uid: "pod-" + i }));
+  client.setQueryData(
+    queryKeys.clusterOverview("kind-dev", state.cluster.namespaceScope),
+    { podsWarned: ["pod-0"] }
+  );
+  const { result, rerender } = renderHook(() => usePodsWithMetrics());
+  const statuses = result.current.pods;
+  expect(statuses[0].kubeletWarned).toBe(true);
+  state.metrics = [
+    { ...state.metrics[0], cpuMillicores: 40 },
+    state.metrics[1],
+  ];
+  rerender();
+  expect(result.current.data[0].cpuMillicores).toBe(40);
+  expect(result.current.data[0].kubeletWarned).toBe(true);
+  expect(result.current.pods).toBe(statuses);
+});
+
 /** The hook must expose changed CPU while leaving other annotated rows stable. */
 it("replaces only the final row whose CPU changed", () => {
   const { result, rerender } = renderHook(() => usePodsWithMetrics());

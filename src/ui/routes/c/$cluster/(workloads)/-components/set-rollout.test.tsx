@@ -44,6 +44,7 @@ vi.mock("@/stores/clusterStore", () => {
 vi.mock("@/hooks/usePodsWithMetrics", () => ({
   usePodsWithMetrics: () => ({
     data: pods.rows,
+    pods: pods.rows,
     read: pods.read,
     unread: pods.unread,
     podStatus: null,

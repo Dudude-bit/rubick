@@ -14,6 +14,7 @@ import {
 } from "@/components/share/screen-share";
 import type { ColumnDef } from "@/components/ui/table-features";
 import { columnHeader } from "@/i18n/column-header";
+import { applyChanges } from "@/hooks/useResourceWatch";
 import { queryKeys } from "@/lib/query-keys";
 import { getResourceRowId } from "@/lib/table-utils";
 import { useClusterStore } from "@/stores/clusterStore";
@@ -76,6 +77,40 @@ describe("the answer under the pointer", () => {
     leave();
     expect(names()).toEqual(["db", "api"]);
     expect(screen.queryByTestId("list-held")).toBeNull();
+  });
+
+  /** Reading an untouched prefix at each tick froze a long table even while the pointer held its previous answer. */
+  it("checks just the changed tail under the pointer and notices a return to the held answer", async () => {
+    const held = new Map(
+      original.map((row, at) => [row.namespace + "\0" + row.name, { row, at }])
+    );
+    const update = (rows: Item[], ...changes: Item[]) =>
+      applyChanges(
+        rows,
+        changes.map((resource) => ({ op: "applied" as const, resource })),
+        held
+      );
+    const { rerender } = await renderWithRouter(list(), route);
+    point();
+    const next = update(original, { ...second, restarts: 99 });
+    const firstRead = vi.fn(() => first);
+    Object.defineProperty(next, 0, { get: firstRead, enumerable: true });
+    await rerender(list({ data: next }));
+    expect(screen.getByTestId("list-held")).toBeVisible();
+    expect(firstRead).not.toHaveBeenCalled();
+    const reverted = update(next, { ...second });
+    await rerender(list({ data: reverted }));
+    expect(screen.queryByTestId("list-held")).toBeNull();
+    const batch = update(
+      reverted,
+      { ...first, restarts: 7 },
+      { ...second, restarts: 12 }
+    );
+    const latest = update(batch, second);
+    await rerender(list({ data: latest }));
+    expect(screen.getByTestId("list-held")).toBeVisible();
+    leave();
+    expect(screen.getByText("7")).toBeVisible();
   });
 
   /** A removed row must neither move the next button into its place nor act on a replacement with the same name. */

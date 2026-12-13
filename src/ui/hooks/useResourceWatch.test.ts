@@ -1418,6 +1418,30 @@ describe("useResourceWatch", () => {
     expect(rows.find((row) => row.name === "b")?.data).toBe(1);
   });
 
+  /** A repeated last event is not new data and must not clear a failed re-read or wake every table. */
+  it("keeps the cached list when a batch ends where it started", () => {
+    const rows = [
+      { name: "api", data: 1 },
+      { name: "worker", data: 2 },
+    ];
+    const held = new Map(rows.map((row, at) => ["\0" + row.name, { row, at }]));
+    const update = (...values: number[]) =>
+      applyChanges(
+        rows,
+        values.map((data) => ({
+          op: "applied" as const,
+          resource: { name: "worker", data },
+        })),
+        held
+      );
+    expect(update(2)).toBe(rows);
+    expect(update(3, 2)).toBe(rows);
+    const changed = update(2, 3);
+    expect(changed[0]).toBe(rows[0]);
+    expect(changed[1].data).toBe(3);
+    expect(rows[1].data).toBe(2);
+  });
+
   /**
    * Dana's Events page stalled on a busy cluster: each event that happened
    * again rewrote the place of every row under it, so a batch cost its

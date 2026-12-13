@@ -204,6 +204,63 @@ describe("delivery answers arriving after the rows", () => {
     expect(providers[1]).toHaveBeenCalledTimes(1);
   });
 
+  /** Hovering the table must not filter every row again. Changing provider answers must still move the match. */
+  it("reuses the delivery filter under the pointer and updates it when a different provider remains", async () => {
+    providers[0].mockResolvedValue([claim, null]);
+    const read = vi.fn(() => "web");
+    const data = [
+      {
+        ...rows[0],
+        get name() {
+          return read();
+        },
+      },
+      rows[1],
+    ];
+    const view = () => (
+      <ResourceList
+        title="Deployments"
+        kind="Deployment"
+        delivery={{ group: "apps", kind: "Deployment" }}
+        data={data}
+        columns={columns}
+        emptyStateLabel="Deployments"
+      />
+    );
+    const { rerender } = await renderWithRouter(view(), {
+      at: "/c/prod/deployments",
+      route: "/c/$cluster/$",
+    });
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Not delivered" })
+    );
+    expect(screen.queryByText("web")).toBeNull();
+    read.mockClear();
+    fireEvent.pointerMove(screen.getByText("api"));
+    expect(read).not.toHaveBeenCalled();
+    active.from = 1;
+    await rerender(view());
+    expect(screen.queryByText("web")).toBeNull();
+    expect(screen.getByTestId("list-held")).toBeVisible();
+    fireEvent.pointerMove(document.body);
+    expect(await screen.findByText("web")).toBeVisible();
+    expect(row("api").getByText("not delivered")).toBeVisible();
+  });
+
+  /** Losing a provider which had no claims changes no cell and must not wake a held table. */
+  it("leaves the table quiet when discovery loses only an empty provider", async () => {
+    providers[1].mockResolvedValue([claim, null]);
+    const { rerender } = await draw();
+    expect(await row("web").findByText("labelled, not listed")).toBeVisible();
+    fireEvent.pointerMove(screen.getByText("web"));
+    active.from = 1;
+    await rerender(page());
+    expect(screen.queryByTestId("list-held")).toBeNull();
+    fireEvent.pointerMove(document.body);
+    expect(row("web").getByText("labelled, not listed")).toBeVisible();
+    expect(row("api").getByText("not delivered")).toBeVisible();
+  });
+
   /** A successful refresh can transfer the only claim without changing either row or the column's visibility. */
   it("signals a changed claim under the pointer but ignores an equal answer", async () => {
     providers[0].mockResolvedValue([claim, null]);

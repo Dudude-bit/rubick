@@ -16,11 +16,17 @@ export const isRunOf = (cronJob: string, job: Pick<JobInfo, "cronJob">) =>
 
 /** Whether a pod is one of a CronJob's runs', by the Job that owns it. */
 export const isPodOfRun = (
-  runs: readonly Pick<JobInfo, "name">[],
-  pod: Pick<PodInfo, "workload">
+  runs: readonly Pick<JobInfo, "name" | "uid">[],
+  pod: Pick<PodInfo, "workload" | "ownerReferences">
 ) => {
   const owner = pod.workload;
-  return owner?.kind === "Job" && runs.some((run) => run.name === owner.name);
+  if (owner?.kind !== "Job") return false;
+  const controller = pod.ownerReferences.find(
+    (ref) => ref.controller && ref.kind === "Job"
+  );
+  return runs.some(
+    (run) => run.name === owner.name && run.uid === controller?.uid
+  );
 };
 
 /** The Jobs a CronJob still holds, as its page, its peek and its events read them. */

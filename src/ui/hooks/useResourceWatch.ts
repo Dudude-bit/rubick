@@ -16,7 +16,7 @@ import {
 import { useRenewals } from "@/hooks/useCredentialRenewal";
 import { useT } from "@/i18n/useT";
 import type { Scoped } from "@/generated/types";
-import { watched } from "@/lib/watched-rows";
+import { replacedRows, shareStructure, watched } from "@/lib/watched-rows";
 import { queryKeys } from "@/lib/query-keys";
 import { useWindowActivity } from "@/lib/window-activity";
 
@@ -735,6 +735,7 @@ export function applyChanges<T extends Row>(
       finals.set(identify(resource), op === "deleted" ? null : resource);
 
   let next: T[] | undefined;
+  const replaced: number[] = [];
   const leaving: number[] = [];
   const arriving: Array<Slot<T>> = [];
   for (const [key, row] of finals) {
@@ -748,7 +749,8 @@ export function applyChanges<T extends Row>(
       } else held.delete(key);
       continue;
     }
-    if (row === slot.row) continue;
+    if (row === slot.row || (row && shareStructure(slot.row, row) === slot.row))
+      continue;
     if (row === null) {
       held.delete(key);
       leaving.push(at);
@@ -762,9 +764,11 @@ export function applyChanges<T extends Row>(
     } else {
       next ??= list.slice();
       next[at] = row;
+      replaced.push(at);
     }
   }
-  if (leaving.length === 0 && arriving.length === 0) return next ?? list;
+  if (leaving.length === 0 && arriving.length === 0)
+    return next ? replacedRows(list, next, replaced) : list;
 
   const from = next ?? list;
   // The batch's own rows are put in order, never the list.

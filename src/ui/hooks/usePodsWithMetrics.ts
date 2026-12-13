@@ -93,7 +93,7 @@ export function usePodsWithMetrics(options?: UsePodsWithMetricsOptions) {
     refresh,
   });
 
-  const pods = answer?.rows ?? EMPTY_PODS;
+  const rawPods = answer?.rows ?? EMPTY_PODS;
   // The last scope's answer stands in while this one is read, and its unread
   // namespaces are not this scope's.
   const unread = isPlaceholderData
@@ -113,13 +113,18 @@ export function usePodsWithMetrics(options?: UsePodsWithMetricsOptions) {
   const silent = useSilentNodes(enabled);
   const warned = useWarnedPods();
 
+  // Status and rollout readers need the warning, but not every new CPU sample.
+  const pods = useMemo(
+    () => withKubeletWarned(rawPods, warned),
+    [rawPods, warned]
+  );
   const mergedPods = useMemo(
     () => mergePodsWithMetrics(pods, podMetrics),
     [pods, podMetrics]
   );
   const podsWithMetrics = useMemo(
-    () => withKubeletWarned(withNodeSilence(mergedPods, silent), warned),
-    [mergedPods, silent, warned]
+    () => withNodeSilence(mergedPods, silent),
+    [mergedPods, silent]
   );
 
   return {
