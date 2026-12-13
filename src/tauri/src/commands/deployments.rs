@@ -139,14 +139,14 @@ async fn update_image(
                 .find(|(_, c)| c.name == container_name)
         })
         .ok_or_else(|| Error::InvalidInput(format!("Container '{container_name}' not found")))?;
-    let path = format!("/spec/template/spec/containers/{index}");
+    let container_path = format!("/spec/template/spec/containers/{index}");
     let mut ops = vec![
         json!({"op":"test", "path":"/metadata/uid", "value":expected_uid}),
-        json!({"op":"test", "path":format!("{path}/name"), "value":container_name}),
+        json!({"op":"test", "path":format!("{container_path}/name"), "value":container_name}),
     ];
     // A concurrent edit of a sibling or a field unknown to these bindings survives.
     if let Some(previous) = &container.image {
-        ops.push(json!({"op":"test", "path":format!("{path}/image"), "value":previous}));
+        ops.push(json!({"op":"test", "path":format!("{container_path}/image"), "value":previous}));
     } else {
         let version = deployment
             .metadata
@@ -154,7 +154,7 @@ async fn update_image(
             .ok_or_else(|| Error::InvalidInput("metadata.resourceVersion".into()))?;
         ops.push(json!({"op":"test", "path":"/metadata/resourceVersion", "value":version}));
     }
-    ops.push(json!({"op":"add", "path":format!("{path}/image"), "value":image}));
+    ops.push(json!({"op":"add", "path":format!("{container_path}/image"), "value":image}));
     let patch = serde_json::from_value(serde_json::Value::Array(ops))?;
     api.patch(name, &PatchParams::default(), &Patch::Json::<()>(patch))
         .await?;

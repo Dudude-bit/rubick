@@ -499,7 +499,8 @@ describe("StatefulSetDetail", () => {
     await waitFor(() =>
       expect(commands.deleteStatefulset).toHaveBeenCalledWith(
         "stateful-demo",
-        "k8s-gui-test"
+        "k8s-gui-test",
+        "sts-uid"
       )
     );
   });
