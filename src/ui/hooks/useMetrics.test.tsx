@@ -40,6 +40,27 @@ describe("pod metrics for a selection", () => {
     expect(commands.getPodsMetrics).not.toHaveBeenCalled();
   });
 
+  /** A 403 for one name must not slow a neighbouring failed request for five minutes. */
+  it("keeps mixed failures visible and retries them at the failing rate", async () => {
+    const unread = [
+      { namespace: "prod", code: "PERMISSION_DENIED", message: "Forbidden" },
+      { namespace: "staging", code: "NO_ANSWER", message: "Unavailable" },
+    ];
+    vi.mocked(commands.getPodsMetricsIn).mockResolvedValueOnce({
+      status: { status: "notAnswering", message: "Unavailable" },
+      data: [],
+      unread,
+    });
+    const { result } = renderHook(
+      () => useMetrics({ scope: ["prod", "staging"], includeNodes: false }),
+      { wrapper }
+    );
+    await waitFor(() => expect(result.current.podUnread).toEqual(unread));
+    expect(result.current.podFreshness.everyMs).toBe(
+      REFRESH_INTERVALS.metricsFailing
+    );
+  });
+
   /** Dropped here, a namespace refused beside one that answered reaches the
    *  pages as an "available" status with no word about it. */
   it("hands on the namespaces whose metrics were not read", async () => {

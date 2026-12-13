@@ -33,7 +33,7 @@ import { entryOf } from "@/lib/named";
 
 interface MetricsStatusBannerProps {
   status?: MetricsStatus | null;
-  /** Namespaces of a selection whose samples were not read while others were. */
+  /** Unread namespaces when the selection received different answers. */
   unread?: readonly UnreadNamespace[];
   onRetry?: () => void;
   className?: string;
@@ -222,16 +222,16 @@ export function MetricsStatusBanner({
 
   // The list under it was not read: there is no CPU column to explain.
   if (!status || listUnread) return null;
-  if (absence === null) {
-    return unread?.length ? (
+  if (unread?.length) {
+    return (
       <UnreadNamespaces
         unread={unread}
         label={t("cluster", "podMetricsLabel")}
         onRetry={onRetry}
       />
-    ) : null;
+    );
   }
-  if (listEmpty) return null;
+  if (absence === null || listEmpty) return null;
   if (absence === "notInstalled" && hidden.includes(absence)) return null;
   if (!settled) return null;
 

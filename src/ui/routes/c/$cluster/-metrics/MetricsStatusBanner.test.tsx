@@ -61,6 +61,31 @@ describe("MetricsStatusBanner", () => {
     ).toBeInTheDocument();
   });
 
+  /** A single cluster-wide warning hides that some namespaces need permission and others may recover. */
+  it("names each failed namespace when none of their metrics answered", async () => {
+    const retry = vi.fn();
+    await renderWithRouter(
+      <MetricsStatusBanner
+        status={{ status: "notAnswering", message: "Unavailable" }}
+        unread={[
+          {
+            namespace: "prod",
+            code: "PERMISSION_DENIED",
+            message: "Forbidden",
+          },
+          { namespace: "staging", code: "NO_ANSWER", message: "Unavailable" },
+        ]}
+        onRetry={retry}
+      />
+    );
+    expect(
+      screen.getByText("Could not read pod metrics in prod.")
+    ).toBeVisible();
+    expect(
+      screen.getByText("Could not read pod metrics in staging.")
+    ).toBeVisible();
+  });
+
   /** Every namespace answered: there is nothing to say. */
   it("says nothing when every namespace answered", async () => {
     const { container } = await renderWithRouter(

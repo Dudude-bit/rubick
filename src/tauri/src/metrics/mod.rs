@@ -90,12 +90,22 @@ fn combined(
 ) -> PodMetricsResponse {
     let mut data = Vec::new();
     let mut unread = Vec::new();
-    let mut refused = None;
+    let mut failure: Option<MetricsStatus> = None;
+    let mut mixed = false;
     for (name, answer) in names.iter().zip(answers) {
         match answer {
             Ok(mut part) => data.append(&mut part),
             Err(err) => {
-                refused.get_or_insert_with(|| metrics_status_from_error(&err));
+                let status = metrics_status_from_error(&err);
+                if let Some(previous) = &failure {
+                    mixed |= priority(previous) != priority(&status);
+                }
+                if failure
+                    .as_ref()
+                    .is_none_or(|old| priority(&status) > priority(old))
+                {
+                    failure = Some(status);
+                }
                 // A 401 that got here is the metrics API's own, not the session's.
                 let said = match crate::error::session_over(&err) {
                     Some(_) => Error::KubeApi(err),
@@ -105,17 +115,31 @@ fn combined(
             }
         }
     }
-    match refused {
-        Some(status) if unread.len() == names.len() => PodMetricsResponse {
-            status,
-            data,
-            unread: Vec::new(),
-        },
-        _ => PodMetricsResponse {
-            status: metrics_status_available(),
-            data,
-            unread,
-        },
+    let status = match failure {
+        Some(status) if unread.len() == names.len() => {
+            if !mixed {
+                unread.clear();
+            }
+            status
+        }
+        _ => metrics_status_available(),
+    };
+    PodMetricsResponse {
+        status,
+        data,
+        unread,
+    }
+}
+
+// A single refusal must not cache a neighbour's outage for five minutes.
+// A 404 still needs discovery before it can speak for the whole API.
+fn priority(status: &MetricsStatus) -> u8 {
+    match status.status {
+        MetricsStatusKind::Available => 0,
+        MetricsStatusKind::Forbidden => 1,
+        MetricsStatusKind::NotInstalled => 2,
+        MetricsStatusKind::Error => 3,
+        MetricsStatusKind::NotAnswering => 4,
     }
 }
 
@@ -381,6 +405,8 @@ mod tests {
         assert_eq!(hits.lock().unwrap().get("/apis"), Some(&1));
     }
 
+    const GROUPS_WITH_METRICS: &str = r#"{"kind":"APIGroupList","apiVersion":"v1","groups":[{"name":"metrics.k8s.io","versions":[{"groupVersion":"metrics.k8s.io/v1beta1","version":"v1beta1"}],"preferredVersion":{"groupVersion":"metrics.k8s.io/v1beta1","version":"v1beta1"}}]}"#;
+
     const API_GROUPS_WITHOUT_METRICS: &str =
         r#"{"kind":"APIGroupList","apiVersion":"v1","groups":[]}"#;
 
@@ -397,11 +423,7 @@ mod tests {
         crate::tls::provider();
         let (state, hits) = connected(ServedIndex::default(), |path, _| {
             if path == "/apis" {
-                return (
-                    200,
-                    r#"{"kind":"APIGroupList","apiVersion":"v1","groups":[{"name":"metrics.k8s.io","versions":[{"groupVersion":"metrics.k8s.io/v1beta1","version":"v1beta1"}],"preferredVersion":{"groupVersion":"metrics.k8s.io/v1beta1","version":"v1beta1"}}]}"#
-                        .to_string(),
-                );
+                return (200, GROUPS_WITH_METRICS.to_string());
             }
             (404, "404 page not found".to_string())
         })
@@ -614,19 +636,78 @@ mod tests {
         assert_eq!(codes, ["READ_DEADLINE", "KUBE_API_ERROR"]);
     }
 
-    /// With no namespace answering, the refusal is the answer, never an
-    /// empty "available".
+    /// Only a refusal everywhere can stand for the whole selection.
     #[test]
-    fn no_namespace_answering_is_the_first_refusal() {
+    fn every_namespace_refusing_is_one_refusal() {
         let answer = combined(
             &names(&["prod", "staging"]),
             vec![
                 Err(failure(403, "Forbidden")),
-                Err(failure(404, "NotFound")),
+                Err(failure(403, "Forbidden")),
             ],
         );
         assert!(matches!(answer.status.status, MetricsStatusKind::Forbidden));
         assert!(answer.data.is_empty());
         assert!(answer.unread.is_empty(), "the status already says it");
+    }
+
+    /// A refusal next to a moving metrics server cannot delay recovery for five minutes.
+    #[test]
+    fn a_transient_failure_is_retried_in_either_namespace_order() {
+        for reversed in [false, true] {
+            let mut answers = vec![
+                Err(failure(403, "Forbidden")),
+                Err(failure(503, "ServiceUnavailable")),
+            ];
+            if reversed {
+                answers.reverse();
+            }
+            let answer = combined(&names(&["prod", "staging"]), answers);
+            assert!(matches!(
+                answer.status.status,
+                MetricsStatusKind::NotAnswering
+            ));
+            assert!(answer.data.is_empty());
+            assert_eq!(answer.unread.len(), 2);
+            assert_eq!(
+                answer.unread[usize::from(reversed)].code,
+                "PERMISSION_DENIED"
+            );
+            assert_eq!(answer.unread[usize::from(!reversed)].code, "NO_ANSWER");
+            let cache = Unserved::default();
+            let now = Instant::now();
+            cache.record("ctx", "pods/prod,staging", &answer.status, now);
+            assert!(cache.standing("ctx", "pods/prod,staging", now).is_none());
+        }
+    }
+
+    /// A 403 for one namespace cannot hide a registered API's 404 or its recovery.
+    #[tokio::test]
+    async fn a_refusal_and_a_moving_registered_api_recover_without_a_reconnect() {
+        use crate::client::served::{test_server, ServedIndex};
+        crate::tls::provider();
+        let (state,hits) = test_server::connected(ServedIndex::default(), |path, nth| {
+            if path == "/apis" { return (200, GROUPS_WITH_METRICS.to_string()); }
+            if path.ends_with("/prod/pods") { return test_server::failure(403, "Forbidden"); }
+            if path.ends_with("/staging/pods") && nth > 1 {
+                return (200, r#"{"kind":"PodMetricsList","apiVersion":"metrics.k8s.io/v1beta1","metadata":{},"items":[{"metadata":{"namespace":"staging","name":"api"},"containers":[{"usage":{"cpu":"2m"}}]}]}"#.to_string());
+            }
+            test_server::failure(404, "NotFound")
+        }).await;
+        let scope = names(&["prod", "staging"]);
+        let first = get_pod_metrics_in(Some(&scope), &state).await.unwrap();
+        assert_eq!(hits.lock().unwrap().get("/apis"), Some(&1));
+        assert!(matches!(
+            first.status.status,
+            MetricsStatusKind::NotAnswering
+        ));
+        assert_eq!(first.unread.len(), 2);
+        assert_eq!(first.unread[0].namespace, "prod");
+        assert_eq!(first.unread[1].namespace, "staging");
+        let next = get_pod_metrics_in(Some(&scope), &state).await.unwrap();
+        assert!(matches!(next.status.status, MetricsStatusKind::Available));
+        assert_eq!(next.data[0].name, "api");
+        assert_eq!(next.unread.len(), 1);
+        assert_eq!(next.unread[0].namespace, "prod");
     }
 }

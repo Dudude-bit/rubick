@@ -897,11 +897,11 @@ export function ResourceList<
     unreadError && [errorCode(unreadError), errorToShow(unreadError)],
     unread,
     more && resources.length,
-    metricsNotice?.status?.status === "available"
-      ? metricsNotice.unread?.length
-        ? metricsNotice.unread
-        : null
-      : metricsNotice?.status,
+    metricsNotice?.unread?.length
+      ? metricsNotice.unread
+      : metricsNotice?.status?.status === "available"
+        ? null
+        : metricsNotice?.status,
   ]);
 
   const {

@@ -255,6 +255,35 @@ describe("the answer under the pointer", () => {
     expect(await screen.findByText(/Metrics are not readable/)).toBeVisible();
   });
 
+  /** A recovered namespace or changed reason matters even if the top-level metrics status is unchanged. */
+  it("signals a change to one of several failed metrics reads under the pointer", async () => {
+    const banner = (name: string) =>
+      list({
+        metricsNotice: {
+          status: { status: "notAnswering", message: "Unavailable" },
+          unread: [
+            {
+              namespace: name,
+              code: "PERMISSION_DENIED",
+              message: "Forbidden",
+            },
+            { namespace: "staging", code: "NO_ANSWER", message: "Unavailable" },
+          ],
+        },
+      });
+    const { rerender } = await renderWithRouter(banner("prod"), route);
+    point();
+    await rerender(banner("shop"));
+    expect(screen.getByTestId("list-held")).toBeVisible();
+    expect(
+      screen.getByText("Could not read pod metrics in prod.")
+    ).toBeVisible();
+    leave();
+    expect(
+      await screen.findByText("Could not read pod metrics in shop.")
+    ).toBeVisible();
+  });
+
   /** A failure changing its cause in one namespace is news even if no namespace changed its name. */
   it("signals a changed reason on a kept row or unread namespace", async () => {
     const failure = (message: string) => list({ error: new Error(message) });
