@@ -45,7 +45,13 @@ fn spawn_relisting(
     relist_every: Duration,
     page_within: Duration,
 ) {
-    spawn_slot(index, slot, resource, relist_every, page_within);
+    spawn_slot(index, slot, resource, relist_every, page_within, |_| true);
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AfterEvent {
+    Continue,
+    Relist,
 }
 
 /// Where one kind's watch writes, and what it shares with every other.
@@ -87,7 +93,7 @@ pub(crate) trait SlotHost: Send + Sync + 'static {
         resource: &ApiResource,
         event: Event<Self::Object>,
         stop: &CancellationToken,
-    );
+    ) -> AfterEvent;
     fn listed(&self, slot: &SlotKey, stop: &CancellationToken);
     fn failed(&self, slot: &SlotKey, message: String, stop: &CancellationToken);
     fn refused(self: &Arc<Self>, slot: &SlotKey, message: String, stop: Option<&CancellationToken>);
@@ -100,20 +106,25 @@ pub(crate) fn spawn_slot<H: SlotHost>(
     resource: ApiResource,
     relist_every: Duration,
     page_within: Duration,
+    start: impl FnOnce(&BTreeMap<SlotKey, SlotState>) -> bool,
 ) {
-    let known = index.known_refusal(&slot);
-    if let Some(message) = known {
-        index.refused(&slot, message, None);
-        return;
-    }
     let stop = index.stop().child_token();
-    let mut watch = index.watches().clone().try_acquire_owned().ok();
+    let mut watch;
     {
         let mut slots = index.slots().lock();
+        if !start(&slots) {
+            return;
+        }
+        if let Some(message) = index.known_refusal(&slot) {
+            drop(slots);
+            index.refused(&slot, message, None);
+            return;
+        }
         let mut stops = index.stops().lock();
         if stops.contains_key(&slot) {
             return;
         }
+        watch = index.watches().clone().try_acquire_owned().ok();
         stops.insert(slot.clone(), stop.clone());
         let state = if watch.is_some() {
             SlotState::Syncing
@@ -172,11 +183,13 @@ pub(crate) fn spawn_slot<H: SlotHost>(
                     match next {
                         Some(Ok(event)) => {
                             let listed = matches!(event, Event::InitDone);
+                            if index.saw(&slot, &resource, event, &stop) == AfterEvent::Relist {
+                                continue 'list;
+                            }
                             if listed {
                                 listing = false;
                                 failures.live(Instant::now());
                             }
-                            index.saw(&slot, &resource, event, &stop);
                             // The stream's next step opens the watch.
                             if listed && watch.is_none() {
                                 index.listed(&slot, &stop);
@@ -369,8 +382,9 @@ impl SlotHost for ClusterIndex {
         resource: &ApiResource,
         event: Event<Meta>,
         stop: &CancellationToken,
-    ) {
+    ) -> AfterEvent {
         ClusterIndex::saw(self, slot, resource, event, stop);
+        AfterEvent::Continue
     }
 
     fn listed(&self, slot: &SlotKey, stop: &CancellationToken) {

@@ -29,6 +29,55 @@ fn now() -> chrono::DateTime<chrono::Utc> {
     chrono::Utc::now()
 }
 
+/// A successful cluster list retires the narrower watch. Losing access
+/// again must not turn its last status into evidence that shop is read.
+#[test]
+fn topology_recovery_forgets_the_earlier_fallback_after_the_cluster_list() {
+    let mut stores = Stores::default();
+    let denied = || {
+        read(
+            Kind::Deployment,
+            None,
+            Reading::Refused {
+                message: SAID.into(),
+            },
+        )
+    };
+    stores.apply(denied());
+    stores.apply(read(Kind::Deployment, Some("shop"), Reading::Synced));
+    stores.apply(Feed::Applied(deployment("shop", "cart")));
+    stores.apply(read(Kind::Deployment, None, Reading::Syncing));
+    assert_eq!(
+        stores
+            .held("shop", OtherPolicies::none(), now())
+            .deployments
+            .map(|items| items.len()),
+        Ok(1)
+    );
+    stores.apply(read(Kind::Deployment, None, Reading::Synced));
+    stores.apply(Feed::Relisted {
+        kind: Kind::Deployment,
+        namespace: None,
+        objects: vec![deployment("shop", "cart")],
+    });
+    stores.apply(denied());
+    assert_eq!(
+        stores
+            .held("shop", OtherPolicies::none(), now())
+            .deployments
+            .map(|items| items.len()),
+        Err(SAID.to_string())
+    );
+    stores.apply(read(Kind::Deployment, Some("shop"), Reading::Synced));
+    assert_eq!(
+        stores
+            .held("shop", OtherPolicies::none(), now())
+            .deployments
+            .map(|items| items.len()),
+        Ok(1)
+    );
+}
+
 /// A token refused Deployments across the cluster and allowed them in
 /// `shop` reads them there and nowhere else: the other namespace's answer is
 /// the refusal in the cluster's words, never an empty list.

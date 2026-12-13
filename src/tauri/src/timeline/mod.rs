@@ -18,7 +18,7 @@ mod spans;
 mod store;
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -587,6 +587,7 @@ pub struct Timelines {
     writer: OnceLock<()>,
     /// The one context being recorded: the cluster on screen.
     following: Mutex<Option<follow::Follower>>,
+    next_follow: AtomicU64,
     /// One keeping switch at a time, saved and then applied.
     keeping_turn: tokio::sync::Mutex<()>,
     /// One writer of the files at a time: a flush, or a clear.
@@ -604,9 +605,26 @@ impl Timelines {
             events,
             writer: OnceLock::new(),
             following: Mutex::new(None),
+            next_follow: AtomicU64::new(0),
             keeping_turn: tokio::sync::Mutex::new(()),
             io: Mutex::new(()),
         }
+    }
+
+    // Both ends of a follow request run under the client's lifecycle lock.
+    pub(crate) fn begin_follow(&self) -> u64 {
+        self.next_follow.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    pub(crate) fn latest_follow(&self, request: u64) -> bool {
+        self.next_follow.load(Ordering::Relaxed) == request
+    }
+
+    pub(crate) fn follows(&self, context: &str) -> bool {
+        self.following
+            .lock()
+            .as_ref()
+            .is_some_and(|follower| follower.context == context && !follower.control.is_closed())
     }
 
     /// Records `context` from what `subscription` hands over, in place of

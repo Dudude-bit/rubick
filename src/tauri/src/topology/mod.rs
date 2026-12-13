@@ -378,6 +378,15 @@ impl Stores {
                 namespace,
                 objects,
             } => {
+                if namespace.is_none() {
+                    let before = self.reads.len();
+                    self.reads
+                        .retain(|(other, ns), _| *other != kind || ns.is_none());
+                    if self.reads.len() != before {
+                        touched.reads = true;
+                        touched.all = true;
+                    }
+                }
                 touched.namespaces = self.objects.clear(kind, namespace.as_deref());
                 for object in objects.into_iter().filter(|object| object.kind() == kind) {
                     touched.namespaces.insert(object.key().0);
