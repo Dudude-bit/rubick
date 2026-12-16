@@ -105,7 +105,7 @@ function reader() {
       : was;
   };
   return (root: HTMLElement): Frame => {
-    const shell = root.querySelector<HTMLElement>(".h-screen")!;
+    const shell = root.querySelector<HTMLElement>(".h-window")!;
     const cluster = shell.style.getPropertyValue("--cluster");
     const fill = (element: HTMLElement | null) =>
       element?.style.background === "var(--cluster)"

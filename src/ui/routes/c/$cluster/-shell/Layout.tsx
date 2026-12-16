@@ -82,7 +82,7 @@ export function Layout({
 
   return (
     <div
-      className="flex h-screen flex-col overflow-hidden bg-canvas text-fg-mid"
+      className="flex h-window flex-col overflow-hidden bg-canvas text-fg-mid"
       // The cluster's colour is a runtime value, so it rides a custom
       // property on the shell and every consumer reads `--cluster`
       // instead of being handed a colour prop.

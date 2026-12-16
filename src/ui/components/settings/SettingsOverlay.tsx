@@ -204,7 +204,7 @@ function SettingsLayer({ onClose }: { onClose: () => void }) {
         // component wearing a variant's name. The first attempt at that also
         // dropped `display:flex`, so the header and the scrolling body below
         // silently stopped laying out.
-        className="fixed inset-0 z-50 flex flex-col bg-canvas text-fg-mid duration-150 data-[state=open]:animate-in data-[state=open]:fade-in-0 data-[state=closed]:animate-out data-[state=closed]:fade-out-0 motion-reduce:animate-none"
+        className="fixed inset-x-0 bottom-0 top-(--titlebar-height) z-50 flex flex-col bg-canvas text-fg-mid duration-150 data-[state=open]:animate-in data-[state=open]:fade-in-0 data-[state=closed]:animate-out data-[state=closed]:fade-out-0 motion-reduce:animate-none"
       >
         {/* Header and body share one centred column, so the title sits on the
             nav's left edge and the close on the pane's right. */}

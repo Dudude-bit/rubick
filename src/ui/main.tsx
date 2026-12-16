@@ -10,6 +10,7 @@ import { RouterProvider } from "@tanstack/react-router";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { TitleTooltips } from "@/components/ui/title-tooltips";
 import { Toaster } from "@/components/ui/toaster";
+import { WindowTitleBar } from "@/components/WindowTitleBar";
 import { makeRouter } from "./router";
 // Fonts are bundled, not fetched: the app's CSP is `style-src 'self'` /
 // `font-src 'self' data:`, which blocks the Google Fonts stylesheet and
@@ -87,7 +88,9 @@ askAgainWhenLetGo(queryClient);
 const router = makeRouter(queryClient);
 
 // Kbd reads the platform synchronously, so it is set before the first render.
-setHostOs(hostOsFromUserAgent(navigator.userAgent));
+const platform = hostOsFromUserAgent(navigator.userAgent);
+setHostOs(platform);
+document.documentElement.dataset.platform = platform;
 
 function render() {
   markStartup("root");
@@ -95,6 +98,7 @@ function render() {
     <React.StrictMode>
       <QueryClientProvider client={queryClient}>
         <TooltipProvider>
+          <WindowTitleBar />
           <RouterProvider router={router} />
           <Toaster />
           <TitleTooltips />
