@@ -67,6 +67,7 @@ import { listWords } from "@/i18n/say";
 import { ACCESS_KINDS, type AccessKind } from "@/lib/access-kinds";
 import {
   clusterLink,
+  hrefOf,
   listLink,
   pageLink,
   servedListLink,
@@ -79,6 +80,7 @@ import { queryKeys } from "@/lib/query-keys";
 import { boardMark, gatewaysMark } from "@/lib/route-rows";
 import { useClusterMark } from "@/stores/clusterIdentityStore";
 import { useClusterStore } from "@/stores/clusterStore";
+import { useScopeTabStore } from "@/stores/scopeTabStore";
 import { scopeCacheKey } from "@/lib/namespace-scope";
 import { useSettingsStore } from "@/stores/settingsStore";
 import { useUpdaterStore } from "@/stores/updaterStore";
@@ -980,6 +982,17 @@ function NavRow({
 }) {
   const t = useT();
   const overviewRow = item.labelKey === "overview";
+  const searches = useScopeTabStore(
+    (s) => s.tabs.find((tab) => tab.id === s.activeId)?.searches
+  );
+  const scope = useClusterStore((s) => scopeCacheKey(s.namespaceScope));
+  const path =
+    searches?.length && (item.kind || item.query)
+      ? hrefOf(item.path).split("?")[0]
+      : null;
+  const remembered =
+    path &&
+    searches?.find((each) => each.path === path && each.scope === scope)?.q;
 
   const isOpen = (routerSaysActive: boolean) => active ?? routerSaysActive;
   // A row that decides its own highlight takes nothing from the router's.
@@ -988,6 +1001,14 @@ function NavRow({
   return (
     <Link
       {...item.path}
+      search={
+        remembered
+          ? {
+              ...(typeof item.path.search === "object" ? item.path.search : {}),
+              q: remembered,
+            }
+          : item.path.search
+      }
       activeOptions={{ exact: overviewRow, includeSearch: false }}
       onClick={onPress}
       className={
@@ -1008,7 +1029,7 @@ function NavRow({
           </span>
           {lock && <LockMark lock={lock} reason={deniedReason} />}
           {note !== undefined ? (
-            <span className="ml-auto text-caption text-fg-fnt">{note}</span>
+            <span className="ml-auto text-caption text-fg-mid">{note}</span>
           ) : scopeGone?.whole ? (
             <ScopeMissingMark missing={scopeGone} />
           ) : value === undefined ? (
@@ -1203,7 +1224,7 @@ function NavCount({
   }
   return (
     <span
-      className={cn("ml-auto text-caption text-fg-fnt", behind)}
+      className={cn("ml-auto text-caption text-fg-mid", behind)}
       title={[
         age,
         scoped && missing && missing.missing.length > 0

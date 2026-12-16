@@ -52,6 +52,8 @@ export interface AppColumnMeta {
         rows: readonly never[],
         absence: MetricsAbsence | null
       ) => number);
+  /** A placeholder can yield room to another header until the cells have been measured. */
+  loadingFloor?: number;
   /** Pixels it is drawn at while the port has room for every column's. */
   ideal?: number | ((t: T, rows: readonly never[]) => number);
   /** What the column sorts by, for a column that draws a derived cell: the table makes it sortable. */
@@ -124,6 +126,33 @@ export type CellContext<
 > = VendorCellContext<TableStack, TData, TValue>;
 
 const searchableIn = new WeakMap<object, Map<string, boolean>>();
+
+/** TanStack calls a global filter once per column until one returns true.
+ * Test the whole row on the first searchable column, without building cells
+ * for rows outside the viewport. A quoted phrase stays within one column. */
+export function matchTerms<TData extends RowData>(query: string) {
+  const terms = Array.from(
+    query.toLowerCase().matchAll(/"([^"]+)"|(\S+)/g),
+    (match) => match[1] ?? match[2]
+  );
+  let columns: string[] | undefined;
+  return (row: Row<TData>, column: string) => {
+    if (!terms.length) return true;
+    if (terms.length === 1)
+      return String(row.getValue(column) ?? "")
+        .toLowerCase()
+        .includes(terms[0]);
+    columns ??= row.table
+      .getAllLeafColumns()
+      .filter((c) => c.getCanGlobalFilter())
+      .map((c) => c.id);
+    if (column !== columns[0]) return false;
+    const values = columns.map((id) =>
+      String(row.getValue(id) ?? "").toLowerCase()
+    );
+    return terms.every((term) => values.some((value) => value.includes(term)));
+  };
+}
 
 /**
  * Whether the search box reads a column: the vendor's own rule, a first value

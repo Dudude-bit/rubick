@@ -7,6 +7,7 @@
 import type { ColumnDef, RowData } from "@/components/ui/table-features";
 import { AgeHeader } from "@/components/ui/sortable-header";
 import { T } from "@/i18n/T";
+import type { MetricsAbsence } from "@/lib/metrics-absence";
 import { columnHeader } from "@/i18n/column-header";
 import type { T as Translate } from "@/i18n/useT";
 import { CELL_PADS_PX } from "@/components/ui/column-shares";
@@ -146,7 +147,7 @@ const UNREAD_GLYPH_PX = 14;
 /** As wide as what its rows say: a figure where one has one, the nothing-running word where nothing runs, and the unread glyph the rest draw. */
 export const metricCellFloor =
   <Row,>(valueOf: (row: Row) => number | null | undefined) =>
-  (t: Translate, rows: readonly Row[]) => {
+  (t: Translate, rows: readonly Row[], absence?: MetricsAbsence | null) => {
     const idle = (row: Row) => (row as { idle?: boolean }).idle === true;
     const figure = rows.some((row) => typeof valueOf(row) === "number");
     const none = rows.some(idle);
@@ -154,7 +155,8 @@ export const metricCellFloor =
       (row) => !idle(row) && typeof valueOf(row) !== "number"
     );
     return Math.max(
-      figure ? METRIC_CELL_PX : 0,
+      // Reserve a figure while the first sample is in flight.
+      figure || (!absence && (glyph || !rows.length)) ? METRIC_CELL_PX : 0,
       none
         ? widestText([t("empty", "nothingRunningShort")], "sans", 7) +
             CELL_PADS_PX

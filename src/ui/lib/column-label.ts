@@ -70,6 +70,23 @@ export function columnFloor(
   );
 }
 
+/** Before the first answer, let the placeholder yield to headers that would otherwise disappear. */
+export function columnBounds(
+  column: LabelledColumn,
+  t: T,
+  rows: readonly unknown[],
+  absence: MetricsAbsence | null,
+  loading: boolean
+) {
+  const estimate = loading
+    ? (column.meta as AppColumnMeta | undefined)?.loadingFloor
+    : undefined;
+  const floor = columnFloor(column, t, rows, absence);
+  return estimate === undefined
+    ? { floor, ideal: columnIdeal(column, t, rows) }
+    : { floor: Math.max(headerFloor(column, t), estimate), ideal: floor };
+}
+
 /** The width a column keeps while the table has room for every column's. */
 export function columnIdeal(
   column: LabelledColumn,

@@ -19,6 +19,12 @@ beforeEach(() => {
 });
 
 describe("what the freshness reading claims", () => {
+  it("can reserve the reading's space without claiming the first answer is live", () => {
+    const { container } = wrap(<DataFreshness live pending />);
+    expect(container.querySelector("[data-text]")).not.toBeNull();
+    expect(screen.queryByText("live")).toBeNull();
+  });
+
   it("says nothing until data has arrived", () => {
     const { container } = wrap(<DataFreshness live />);
     expect(container).toBeEmptyDOMElement();

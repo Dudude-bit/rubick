@@ -116,7 +116,7 @@ function reader() {
       "aside span[aria-label$='connected'], aside span[aria-label='connecting']"
     );
     const tab = shell.querySelector<HTMLElement>(
-      "[role='tab'][data-active='true'] [data-connected]"
+      "[data-scope-tab][data-active='true'] [data-connected]"
     );
     const bar = shell.querySelector("footer")?.textContent ?? "";
     const pods = [...shell.querySelectorAll("aside a")]

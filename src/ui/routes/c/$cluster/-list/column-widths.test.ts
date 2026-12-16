@@ -950,7 +950,7 @@ describe("a short value a row holds, in a 1024px window in Russian", () => {
     );
   });
 
-  /** Fails if one long status in the list makes the Pods status floor grow past 15 glyphs, which hides Node for every row, or if the ideal stops asking for the whole word. */
+  /** CrashLoopBackOff should fit even as the column shrinks. Longer reasons must still yield space to Node. */
   it("caps the Pods status floor and asks for the whole word only while there is room", () => {
     const status = (pods as Column[]).find((c) => nameOf(c) === "status")!;
     const running = [{ status: { display: "Running" } }];
@@ -961,8 +961,12 @@ describe("a short value a row holds, in a 1024px window in Russian", () => {
     expect(columnFloor(status, en, running)).toBeLessThan(
       columnFloor(status, en, failing)
     );
+    const crash = "CrashLoopBackOff";
+    expect(
+      columnFloor(status, en, [{ status: { display: crash } }])
+    ).toBeGreaterThanOrEqual(badgeCellPx([crash]));
     expect(columnFloor(status, en, failing)).toBeLessThanOrEqual(
-      statusCellPx(15)
+      statusCellPx(crash.length)
     );
     expect(columnIdeal(status, en, failing)).toBeGreaterThanOrEqual(
       Math.ceil("CreateContainerConfigError".length * 6.6 + 14 + 20)

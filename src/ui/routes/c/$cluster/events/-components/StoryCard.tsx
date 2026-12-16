@@ -47,7 +47,7 @@ const STATE_LABEL: Record<StoryState, keyof typeof en.readings> = {
 // `done` and `unknown` are drawn neutral, never green: the reassuring colour is the one
 // the reader stops looking at, and nothing here established it.
 const STATE_TONE: Record<StoryState, string> = {
-  stillHappening: "bg-info/15 text-info",
+  stillHappening: "bg-info/15 text-fg",
   settled: "bg-fg-fnt/15 text-fg-mut",
   done: "bg-fg-fnt/15 text-fg-mut",
   unknown: "bg-fg-fnt/15 text-fg-mut",

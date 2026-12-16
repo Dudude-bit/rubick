@@ -6,7 +6,7 @@ import {
 } from "@/components/ui/column-shares";
 import { translate } from "@/i18n";
 import type { T } from "@/i18n/useT";
-import { columnFloor } from "@/lib/column-label";
+import { columnBounds } from "@/lib/column-label";
 import type { MetricsAbsence } from "@/lib/metrics-absence";
 import { columns } from "./PodList";
 
@@ -44,7 +44,7 @@ const laidOutAt = (
   const specs = [
     ...shown.map((column) => ({
       id: idOf(column),
-      floor: columnFloor(column, en, rows, absence),
+      floor: columnBounds(column, en, rows, absence, rows.length === 0).floor,
       yields: column.meta?.yields,
     })),
     { id: "actions", floor: actionsColumnSize(1, 10) },
@@ -59,6 +59,15 @@ const laidOutAt = (
 };
 
 describe("the Pods list under a refused metrics read", () => {
+  it("keeps the same columns from the skeleton through the first metric sample", () => {
+    const pod = { ...crashing, nodeName: "node-01" };
+    const measured = { ...pod, cpuMillicores: 28, memoryBytes: 2e7 };
+    const loaded = laidOutAt(1152, [measured], null);
+    expect(loaded.kept).toContain("ip");
+    expect(laidOutAt(1152, [], null).kept).toEqual(loaded.kept);
+    expect(laidOutAt(1152, [pod], null).floors).toBe(loaded.floors);
+  });
+
   /**
    * Once the pointer left, Node was hidden for the whole refusal: a problem
    * that was not rechecked added its words to the status floor. Fails if the

@@ -242,7 +242,7 @@ function ScrapeTruth({
   const t = useT();
   if (targets.state === "notConnected") {
     return (
-      <Note>
+      <Alert variant="info">
         {t("monitors", "notConnected")}{" "}
         <Link
           {...pageLink("integrations", { vendor: "prometheus" })}
@@ -250,13 +250,13 @@ function ScrapeTruth({
         >
           {t("monitors", "connectPrometheus")}
         </Link>
-      </Note>
+      </Alert>
     );
   }
   if (targets.state === "unanswered") {
     return (
       <Unknown
-        className="max-w-[52ch]"
+        className="w-full min-w-0 wrap-anywhere"
         question={t("monitors", "scrapeUnanswered")}
         error={targets.reason}
         onRetry={onRetry}
@@ -344,14 +344,6 @@ function ScrapeTruth({
         </p>
       </div>
     </div>
-  );
-}
-
-function Note({ children }: { children: React.ReactNode }) {
-  return (
-    <Alert variant="info" className="max-w-[52ch]">
-      {children}
-    </Alert>
   );
 }
 

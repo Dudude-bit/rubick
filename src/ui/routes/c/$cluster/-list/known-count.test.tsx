@@ -5,7 +5,7 @@ import { describe, expect, it } from "vite-plus/test";
 
 import { queryKeys } from "@/lib/query-keys";
 import { ResourceType } from "@/lib/resource-registry";
-import { useKnownCount } from "./known-count";
+import { useListEstimate } from "./known-count";
 
 const withClient = (client: QueryClient) =>
   function Wrapper({ children }: { children: ReactNode }) {
@@ -20,6 +20,21 @@ const answered = (n: number) => ({
 });
 
 describe("the row count a loading list holds its skeleton to", () => {
+  it("does not borrow the length of another namespace's list", () => {
+    const client = new QueryClient();
+    client.setQueryData(
+      queryKeys.resources(ResourceType.ConfigMap, "other"),
+      answered(80)
+    );
+    const { result } = renderHook(
+      () => useListEstimate(ResourceType.ConfigMap).count,
+      {
+        wrapper: withClient(client),
+      }
+    );
+    expect(result.current).toBeNull();
+  });
+
   /**
    * Storage Classes has no sidebar count and drew eight skeleton rows for
    * four. Fails if a kind the sidebar does not count stops using the last
@@ -29,8 +44,9 @@ describe("the row count a loading list holds its skeleton to", () => {
     const client = new QueryClient();
     const kind = ResourceType.StorageClass;
     const count = () =>
-      renderHook(() => useKnownCount(kind), { wrapper: withClient(client) })
-        .result.current;
+      renderHook(() => useListEstimate(kind).count, {
+        wrapper: withClient(client),
+      }).result.current;
 
     expect(count()).toBeNull();
 

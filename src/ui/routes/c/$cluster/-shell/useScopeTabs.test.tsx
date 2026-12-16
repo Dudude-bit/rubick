@@ -135,14 +135,36 @@ describe("the router bridge", () => {
     expect(state().tabs[0].href).toBe(href());
   });
 
-  // One live connection means everything cached belonged to a scope that is
-  // no longer being watched, so none of it may be redrawn as current.
-  it("empties the query cache on a tab switch", async () => {
+  it("keeps a list when two tabs share a live connection", async () => {
+    useClusterStore.setState({
+      currentContext: "prod",
+      lastConnected: "prod",
+      isConnected: true,
+      namespaceScope: [],
+    });
+    useScopeTabStore.setState({
+      tabs: [
+        tab({ id: "a", context: "prod", href: "/c/prod/pods" }),
+        tab({ id: "b", context: "prod", href: "/c/prod/nodes" }),
+      ],
+      activeId: "a",
+    });
+    await mount("/c/prod/pods");
+    const key = ["pods", "web"];
+    client.setQueryDefaults(key, { gcTime: Infinity });
+    const rows = [{ name: "api-1" }];
+    client.setQueryData(key, rows);
+    await act(async () => state().activateTab("b"));
+    expect(client.getQueryData(key)).toBe(rows);
+  });
+
+  it("empties the query cache on a tab switch without a shared connection", async () => {
     useScopeTabStore.setState({
       tabs: [tab({ id: "a" }), tab({ id: "b", href: "/c/prod/nodes" })],
       activeId: "a",
     });
     await mount("/");
+    client.setQueryDefaults(["pods", "web"], { gcTime: Infinity });
     client.setQueryData(["pods", "web"], [{ name: "api-1" }]);
     await act(async () => {
       await state().activateTab("b");

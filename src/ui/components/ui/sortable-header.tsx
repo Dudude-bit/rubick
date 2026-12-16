@@ -13,7 +13,13 @@
  * when pressed. A column becomes sortable by saying what to sort *by*.
  */
 
-import { ArrowDown, ArrowUp, ChevronsUpDown } from "lucide-react";
+import { ArrowDown, ArrowUp, ChevronsUpDown, Info } from "lucide-react";
+import { ABSENCE_SHORT, useMetricsAbsence } from "@/lib/metrics-absence";
+import {
+  Tooltip,
+  TooltipContent,
+  TooltipTrigger,
+} from "@/components/ui/tooltip";
 
 import type { en } from "@/i18n/catalogue";
 import { cn } from "@/lib/utils";
@@ -34,11 +40,16 @@ export function SortableHeader({
 }) {
   const t = useT();
   const label = t("columns", k);
+  const absence = useMetricsAbsence();
+  const missing =
+    (k === "cpu" || k === "memory") && absence
+      ? t("cluster", ABSENCE_SHORT[absence])
+      : null;
   const sorted = column.getIsSorted();
   const Mark =
     sorted === "asc" ? ArrowUp : sorted === "desc" ? ArrowDown : ChevronsUpDown;
 
-  return (
+  const button = (
     <button
       type="button"
       onClick={() => column.toggleSorting()}
@@ -51,18 +62,32 @@ export function SortableHeader({
         sorted ? "text-fg" : "text-fg-mut"
       )}
       // A narrow column cuts "Готовность" to "Готов…"; hovering has it whole.
-      title={label}
+      title={missing ? undefined : label}
       aria-label={`${label}: ${t("action", "sortByColumn")}`}
     >
       <span className="min-w-0 truncate">{label}</span>
-      <Mark
-        className={cn(
-          "h-3 w-3 flex-none",
-          sorted ? "opacity-100" : "opacity-40"
-        )}
-        aria-hidden="true"
-      />
+      {missing && !sorted ? (
+        <Info aria-hidden className="size-3 flex-none text-fg-mut" />
+      ) : (
+        <Mark
+          className={cn(
+            "h-3 w-3 flex-none",
+            sorted ? "opacity-100" : "opacity-40"
+          )}
+          aria-hidden="true"
+        />
+      )}
     </button>
+  );
+  return missing ? (
+    <Tooltip>
+      <TooltipTrigger asChild>{button}</TooltipTrigger>
+      <TooltipContent>
+        {label} · {missing}
+      </TooltipContent>
+    </Tooltip>
+  ) : (
+    button
   );
 }
 

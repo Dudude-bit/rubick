@@ -251,7 +251,7 @@ export function ScopeTabs() {
       >
         <div
           ref={stripRef}
-          role="tablist"
+          role="toolbar"
           aria-label={t("action", "openScopes")}
           className="relative flex min-w-0 flex-1 items-center gap-1 overflow-hidden"
         >
@@ -761,8 +761,6 @@ function ScopeTabItem({
   if (!context && !tab.missing) {
     return (
       <div
-        role="tab"
-        aria-selected={active}
         data-active={active}
         data-scope-tab
         data-overflow={overflow || undefined}
@@ -787,6 +785,7 @@ function ScopeTabItem({
         >
           <button
             type="button"
+            aria-pressed={active}
             className={cn(
               segClass(open === "ctx"),
               "text-info ring-1 ring-inset ring-info/45 hover:bg-info/10",
@@ -821,9 +820,6 @@ function ScopeTabItem({
     <Tooltip {...tip.tooltip}>
       <TooltipTrigger asChild>
         <div
-          role="tab"
-          aria-selected={active}
-          aria-label={keepsShell ? `${title}. ${keepsShell}` : title}
           data-active={active}
           data-scope-tab
           data-overflow={overflow || undefined}
@@ -858,13 +854,11 @@ function ScopeTabItem({
                 <button
                   type="button"
                   aria-haspopup="menu"
+                  aria-label={`${t("cluster", "chooseCluster")}, ${context ?? t("cluster", "noCluster")}`}
                   className={cn(segClass(open === "ctx"), "flex-none")}
                 >
-                  {/* Only the dot carries the cluster colour here, and the mark
-                    stays at text contrast so the tab reads as one label and
-                    the colour signal has a single owner. A cluster that is
-                    not connected keeps its hue as a ring, and one the
-                    kubeconfig has lost loses the hue too. */}
+                  {/* The dot keeps the cluster hue as a ring while disconnected.
+                    A context missing from kubeconfig loses the hue too. */}
                   <span
                     data-connected={connected}
                     data-window-cluster={active ? "dot" : undefined}
@@ -942,10 +936,17 @@ function ScopeTabItem({
                 aria-hidden="true"
               />
             )}
-            <RouteName
-              name={route}
-              className={active ? "text-fg" : "text-fg-mut"}
-            />
+            <button
+              type="button"
+              aria-pressed={active}
+              aria-label={keepsShell ? `${title}. ${keepsShell}` : title}
+              className="flex min-w-0 items-center rounded-sm focus-visible:outline-offset-[-1px]"
+            >
+              <RouteName
+                name={route}
+                className={active ? "text-fg" : "text-fg-mut"}
+              />
+            </button>
           </span>
 
           <button

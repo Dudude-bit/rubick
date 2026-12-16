@@ -18,7 +18,7 @@ import { useMetricsNoticeStore } from "@/stores/metricsNoticeStore";
 import { queryKeys } from "@/lib/query-keys";
 import { formatWhen } from "@/lib/utils";
 import { MetricsStatusBanner } from "./MetricsStatusBanner";
-import { LIST_NOTICE_WIDTH, ListEmpty, ListUnread } from "../-list/list-unread";
+import { ListEmpty, ListUnread } from "../-list/list-unread";
 import { named } from "@/lib/named";
 
 const available = { status: "available" as const, message: null };
@@ -59,6 +59,7 @@ describe("MetricsStatusBanner", () => {
     expect(
       screen.getByText("Could not read pod metrics in staging.")
     ).toBeInTheDocument();
+    expect(screen.getByTestId("unread-namespaces")).toHaveClass("w-full");
   });
 
   /** A single cluster-wide warning hides that some namespaces need permission and others may recover. */
@@ -181,16 +182,17 @@ describe("MetricsStatusBanner", () => {
     ).toBeInTheDocument();
   });
 
-  /** The notice spanned the whole column while the list's own read notices stopped at 68ch; fails if it takes a width other than theirs. */
-  it("keeps to the one width every list notice has", async () => {
-    await renderWithRouter(
-      <MetricsStatusBanner status={{ status: "forbidden", message: null }} />
-    );
-    const banner = bannerOf(
-      "Metrics are not readable with this access, so CPU and memory are not shown"
-    );
-    expect(banner.className).toContain(LIST_NOTICE_WIDTH);
-  });
+  it.each(["notInstalled", "forbidden", "notAnswering"] as const)(
+    "uses the available column for a %s notice",
+    async (status) => {
+      await renderWithRouter(
+        <MetricsStatusBanner status={{ status, message: null }} />
+      );
+      const banner = screen.getByRole("status");
+      expect(banner).toHaveClass("w-full", "min-w-0");
+      expect(banner.className).not.toContain("max-w-");
+    }
+  );
 
   /**
    * The notice said "Refused since 17:17" when the first refused answer came
@@ -245,6 +247,10 @@ describe("MetricsStatusBanner", () => {
       <MetricsStatusBanner status={notInstalled} />
     );
     expect(screen.queryByText(/metrics-server is not installed/)).toBeNull();
+    await userEvent.click(
+      screen.getByRole("button", { name: /Show metrics status/ })
+    );
+    expect(screen.getByText(/metrics-server is not installed/)).toBeVisible();
     again.unmount();
 
     useClusterStore.setState({ currentContext: "acme-prod" });
@@ -346,6 +352,9 @@ describe("MetricsStatusBanner", () => {
       "metrics-server is not installed, so CPU and memory are not shown"
     );
     expect(title.style.webkitLineClamp).toBe("1");
+    const retry = screen.getByRole("button", { name: "Try the read again" });
+    expect(retry).toHaveAttribute("title", "Try the read again");
+    expect(retry).toBeEnabled();
     expect(
       screen.getByText(/^Installing it is a job for whoever runs this cluster/)
         .style.webkitLineClamp

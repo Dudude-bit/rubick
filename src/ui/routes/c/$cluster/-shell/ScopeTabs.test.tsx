@@ -104,7 +104,16 @@ async function mount(at = "/c/k3d-dev") {
   return router;
 }
 
-const tabs = () => screen.getAllByRole("tab");
+const tabButtons = () =>
+  Array.from(
+    screen
+      .getByRole("toolbar")
+      .querySelectorAll<HTMLButtonElement>(
+        "[data-scope-tab] button[aria-pressed]"
+      )
+  );
+const tabs = () =>
+  tabButtons().map((each) => each.closest<HTMLElement>("[data-scope-tab]")!);
 
 /**
  * jsdom lays nothing out, so the strip is given a room `room` pixels wide,
@@ -372,7 +381,7 @@ describe("what a tab says", () => {
     });
     await mount();
 
-    expect(tabs()[0]).toHaveAttribute(
+    expect(tabButtons()[0]).toHaveAttribute(
       "aria-label",
       "k3d-dev · kube-system · Nodes"
     );
@@ -406,8 +415,8 @@ describe("what a tab says", () => {
     });
     await mount();
 
-    expect(tabs()[0].getAttribute("aria-label")).not.toMatch(/shell/);
-    expect(tabs()[1]).toHaveAttribute(
+    expect(tabButtons()[0].getAttribute("aria-label")).not.toMatch(/shell/);
+    expect(tabButtons()[1]).toHaveAttribute(
       "aria-label",
       "k3d-dev · all namespaces · cart-4f68h. A shell is running in cart-4f68h/app. Closing this tab ends it."
     );
@@ -494,11 +503,15 @@ describe("a strip with more tabs than room", () => {
   const roomOf1100 = () => layout(1100);
   /** The menu's tabs stay mounted to be measured, out of sight: what the strip draws is the rest. */
   const drawn = () =>
-    screen
-      .getAllByRole("tab")
-      .filter((each) => !each.hasAttribute("data-overflow"));
+    tabs().filter((each) => !each.hasAttribute("data-overflow"));
   const inStrip = () =>
-    drawn().map((each) => each.getAttribute("aria-label")?.split(" · ").at(-1));
+    drawn().map((each) =>
+      each
+        .querySelector("button[aria-pressed]")!
+        .getAttribute("aria-label")
+        ?.split(" · ")
+        .at(-1)
+    );
   const menuItems = async () => {
     await userEvent.click(screen.getByRole("button", { name: /do not fit/ }));
     return screen.getAllByRole("menuitem");
@@ -630,7 +643,9 @@ describe("a strip with more tabs than room", () => {
     try {
       await mount();
       const before = inStrip();
-      await userEvent.click(screen.getByRole("tab", { name: /Pods$/ }));
+      await userEvent.click(
+        screen.getByRole("button", { name: /Pods$/, pressed: false })
+      );
       expect(useScopeTabStore.getState().activeId).toBe("t0");
       expect(inStrip()).toEqual(before);
     } finally {
@@ -647,7 +662,7 @@ describe("a strip with more tabs than room", () => {
     six("cart");
     await mount();
     const name = screen
-      .getByRole("tab", { name: /cart-667846ff79-4f68h/ })
+      .getByRole("button", { name: /cart-667846ff79-4f68h/, pressed: true })
       .querySelector("[data-route-name]")!;
     const [head, cut, end] = [...name.children] as HTMLElement[];
     expect(name).toHaveClass("font-mono");
@@ -661,7 +676,7 @@ describe("a strip with more tabs than room", () => {
     );
     expect(
       screen
-        .getByRole("tab", { name: /Pods$/ })
+        .getByRole("button", { name: /Pods$/, pressed: false })
         .querySelector("[data-route-name]")
     ).toBeNull();
   });
@@ -713,7 +728,7 @@ describe("watching several namespaces at once", () => {
 
   it("names the whole selection where a reader cannot see the strip", async () => {
     await draw(["ns-0", "ns-1"]);
-    expect(tabs()[0]).toHaveAttribute(
+    expect(tabButtons()[0]).toHaveAttribute(
       "aria-label",
       "k3d-dev · ns-0, ns-1 · Overview"
     );
@@ -1296,7 +1311,7 @@ describe("a cluster that has been renamed", () => {
     // A reader who cannot see the strip still has to know which context is
     // about to be acted on; one who can needs the name they gave it.
     await mount();
-    expect(tabs()[0]).toHaveAttribute(
+    expect(tabButtons()[0]).toHaveAttribute(
       "aria-label",
       "payments (k3d-dev) · all namespaces · Overview"
     );
@@ -1774,7 +1789,7 @@ describe("a picker open on one tab", () => {
     await user.keyboard("{Escape}");
 
     expect(useScopeTabStore.getState().activeId).toBe("b");
-    expect(tabs()[1]).toHaveAttribute("aria-selected", "true");
+    expect(tabButtons()[1]).toHaveAttribute("aria-pressed", "true");
     expect(screen.queryByRole("dialog")).toBeNull();
   });
 });
@@ -1881,6 +1896,20 @@ describe("the new tab button", () => {
 });
 
 describe("the tab bar as one tab stop", () => {
+  it("keeps the cluster picker, namespace and close controls outside the selectable tab", async () => {
+    useScopeTabStore.setState({
+      tabs: [tab({ id: "a", href: "/c/k3d-dev/pods" })],
+      activeId: "a",
+      pendingHref: null,
+    });
+    await mount();
+    expect(
+      screen.getByRole("button", { name: /Choose a cluster.*k3d-dev/ })
+    ).toBeVisible();
+    expect(tabButtons()[0].querySelector("button")).toBeNull();
+    expect(tabButtons()[0].tagName).toBe("BUTTON");
+  });
+
   /**
    * Tab walked every control of every tab before the page. Fails if more than
    * one control is in the tab order, if the open tab does not hold the stop,

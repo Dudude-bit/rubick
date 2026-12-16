@@ -1030,6 +1030,25 @@ describe("the list keys, from anywhere on a list page", () => {
     expect(document.activeElement).toBe(document.body);
   });
 
+  it("matches words in different columns of one row, in either order, and preserves quoted phrases", async () => {
+    await wrap(
+      <DataTable
+        columns={[
+          ...columns,
+          { accessorKey: "namespace", header: "Namespace" },
+        ]}
+        data={DATA}
+      />
+    );
+    for (const value of ["ns b-2", "B-2 ns"]) {
+      fireEvent.change(search(), { target: { value } });
+      expect(await screen.findByText("b-2")).toBeVisible();
+      expect(screen.queryByText("a-1")).toBeNull();
+    }
+    fireEvent.change(search(), { target: { value: '"b-2 ns"' } });
+    expect(screen.queryByText("b-2")).toBeNull();
+  });
+
   it("puts the focus in the filter on /", async () => {
     await wrap(page());
     press("/");
@@ -3441,9 +3460,56 @@ describe("sorting a column that is not the name", () => {
 });
 
 describe("the loading skeleton", () => {
+  it("keeps the search, density and headers usable across the first answer", async () => {
+    const show = (pending: boolean, n: number) => (
+      <DataTable<Item>
+        columns={columns}
+        data={pending ? [] : DATA}
+        isLoading={pending}
+        loadingRows={n}
+        loadingCaptions={n > 5 ? [0, 5] : undefined}
+      />
+    );
+    const { rerender } = await wrapRerenderable(show(true, 3));
+    const search = screen.getByRole("textbox");
+    const table = screen.getByRole("table");
+    const header = screen.getByRole("columnheader", { name: /Name/ });
+    expect(screen.getByRole("button", { name: /view/i })).toBeVisible();
+    expect(table).toHaveAttribute("aria-busy", "true");
+    expect(table.querySelectorAll("tbody > tr")).toHaveLength(3);
+    expect(table.querySelector("[data-empty-state]")).toBeNull();
+    search.focus();
+    fireEvent.change(search, { target: { value: "b-2" } });
+    await rerender(show(true, 24));
+    expect(screen.getAllByTestId("skeleton-row")).toHaveLength(3);
+    expect(screen.queryByTestId("skeleton-caption")).toBeNull();
+    await rerender(show(false, 24));
+    expect(search).toHaveFocus();
+    expect(search).toHaveValue("b-2");
+    expect(screen.getByRole("columnheader", { name: /Name/ })).toBe(header);
+    expect(screen.getByRole("table")).toBe(table);
+    expect(table).not.toHaveAttribute("aria-busy", "true");
+    expect(await screen.findByText("b-2")).toBeVisible();
+    expect(screen.queryByText("a-1")).toBeNull();
+  });
+
+  it("keeps a custom toolbar while just the body loads", async () => {
+    await wrap(
+      <DataTable<Item>
+        columns={columns}
+        data={[]}
+        isLoading
+        toolbar={<button type="button">Filter events</button>}
+      />
+    );
+    expect(screen.getByRole("button", { name: "Filter events" })).toBeVisible();
+    expect(screen.queryByRole("textbox")).toBeNull();
+    expect(screen.queryByText(/0 rows/)).toBeNull();
+  });
+
   const loading = (props: {
     loadingRows?: number | null;
-    loadingGrouped?: boolean;
+    loadingCaptions?: readonly number[];
   }) =>
     wrap(<DataTable<Item> columns={columns} data={[]} isLoading {...props} />);
 
@@ -3453,14 +3519,14 @@ describe("the loading skeleton", () => {
    * the sidebar already knows, or captions a list that will not group.
    */
   it("holds as many rows as are known, without captions for a flat list", async () => {
-    await loading({ loadingRows: 5, loadingGrouped: false });
+    await loading({ loadingRows: 5 });
     expect(screen.getAllByTestId("skeleton-row")).toHaveLength(5);
     expect(screen.queryByTestId("skeleton-caption")).toBeNull();
   });
 
   /** Fails if a list that will group loses the caption lines the rows will have. */
   it("holds caption lines where the list will group", async () => {
-    await loading({ loadingRows: 6, loadingGrouped: true });
+    await loading({ loadingRows: 6, loadingCaptions: [0, 3] });
     expect(screen.getAllByTestId("skeleton-caption").length).toBeGreaterThan(0);
   });
 

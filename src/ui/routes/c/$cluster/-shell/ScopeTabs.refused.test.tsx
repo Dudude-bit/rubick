@@ -78,6 +78,9 @@ afterAll(() => setTransport(real));
 const wholeClusterAsks = () =>
   overviewScopes.filter((scope) => scope === null).length;
 
+const firstTab = () =>
+  within(document.querySelector<HTMLElement>("[data-scope-tab]")!);
+
 let attempt = 0;
 
 beforeEach(() => {
@@ -122,10 +125,7 @@ afterEach(() => {
 async function marco() {
   const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
   await renderWithRouter(<ScopeTabs />, { at: "/c/acme-staging", route: "$" });
-  const toggle = () =>
-    user.click(
-      within(screen.getAllByRole("tab")[0]).getByText(/team-checkout/)
-    );
+  const toggle = () => user.click(firstTab().getByText(/team-checkout/));
   const wait = (ms: number) => act(() => vi.advanceTimersByTimeAsync(ms));
   return { toggle, wait };
 }
@@ -194,9 +194,7 @@ describe("a namespace the window has moved off", () => {
       route: "$",
     });
     await act(() => vi.advanceTimersByTimeAsync(1_000));
-    await user.click(
-      within(screen.getAllByRole("tab")[0]).getByText(/team-blind/)
-    );
+    await user.click(firstTab().getByText(/team-blind/));
     await act(() => vi.advanceTimersByTimeAsync(1_000));
 
     const row = await screen.findByRole("option", { name: /^team-checkout/ });
@@ -225,7 +223,7 @@ describe("the namespace the window has just left", () => {
       route: "$",
     });
     await act(() => vi.advanceTimersByTimeAsync(1_000));
-    await user.click(within(screen.getAllByRole("tab")[0]).getByText(/lena/));
+    await user.click(firstTab().getByText(/lena/));
     await act(() => vi.advanceTimersByTimeAsync(1_000));
 
     const row = await screen.findByRole("option", { name: /^team-checkout/ });

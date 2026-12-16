@@ -30,6 +30,7 @@ import {
   clampScope,
   decodeScope,
   sameScope,
+  scopeCacheKey,
   scopeShowing,
   wireNamespace,
 } from "@/lib/namespace-scope";
@@ -88,6 +89,8 @@ export interface ScopeTab {
    * has one history for every tab, and Back in it walked into the others.
    */
   back?: string[];
+  /** Sidebar navigation restores only the list filter, never a peek or selection. */
+  searches?: { path: string; scope: string | null; q: string }[];
 }
 
 interface ScopeTabState {
@@ -153,7 +156,26 @@ const makeId = () => `scope-${++nextId}`;
 const BACK_LIMIT = 50;
 
 /** A tab as it is written to disk: its Back belongs to this session. */
-const withoutHistory = ({ back: _back, ...tab }: ScopeTab): ScopeTab => tab;
+const withoutHistory = ({
+  back: _back,
+  searches: _searches,
+  ...tab
+}: ScopeTab): ScopeTab => tab;
+
+function rememberSearch(tab: ScopeTab, href: string): ScopeTab {
+  const [path, query] = href.split("?");
+  const { currentContext, namespaceScope } = useClusterStore.getState();
+  if (!currentContext || clusterOf(path) !== currentContext)
+    return { ...tab, href };
+  const scope = scopeCacheKey(namespaceScope);
+  const q = new URLSearchParams(query).get("q");
+  if (!q && !tab.searches?.length) return { ...tab, href };
+  const searches = (tab.searches ?? []).filter(
+    (each) => each.path !== path || each.scope !== scope
+  );
+  if (q) searches.push({ path, scope, q });
+  return { ...tab, href, searches: searches.slice(-BACK_LIMIT) };
+}
 
 function makeTab(init: Partial<ScopeTab> = {}): ScopeTab {
   return {
@@ -477,7 +499,7 @@ export const useScopeTabStore = create<ScopeTabState>()(
           if (!active || active.href === href) return state;
           return {
             tabs: state.tabs.map((tab) =>
-              tab.id === state.activeId ? { ...tab, href } : tab
+              tab.id === state.activeId ? rememberSearch(tab, href) : tab
             ),
           };
         }),

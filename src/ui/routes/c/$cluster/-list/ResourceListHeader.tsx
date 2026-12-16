@@ -56,7 +56,7 @@ export function ResourceListHeader({
         (countPending ? (
           <span
             aria-hidden="true"
-            className="inline-block h-2.5 w-5 animate-pulse rounded bg-hover align-baseline"
+            className="inline-block h-2.5 w-5 motion-safe:animate-pulse rounded bg-hover align-baseline"
           />
         ) : undefined)
       }
@@ -77,6 +77,7 @@ export function ResourceListHeader({
           )}
           {/* First: the room it keeps for its longest reading falls left of the actions. */}
           <DataFreshness
+            pending={countPending}
             dataUpdatedAt={dataUpdatedAt}
             live={live}
             slowed={slowed}

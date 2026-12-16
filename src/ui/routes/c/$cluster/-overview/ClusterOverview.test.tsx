@@ -58,6 +58,13 @@ beforeEach(() => {
 });
 
 describe("what the overview does when the read is refused", () => {
+  it("shows the screen title while the first overview is still being read", async () => {
+    getClusterOverview.mockReturnValue(new Promise(() => {}));
+    await mount();
+    expect(await screen.findByText("Overview")).toBeVisible();
+    expect(screen.getByRole("status", { name: "Reading…" })).toBeVisible();
+  });
+
   /** Fails if a refusal is called a fault, or offered no read again after rights change. */
   it("names the refusal and still offers the read again when the cluster forbids it", async () => {
     getClusterOverview.mockRejectedValue(

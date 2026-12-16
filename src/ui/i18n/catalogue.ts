@@ -5563,6 +5563,8 @@ export const en = {
       "Whether these policies select this pod cannot be evaluated: {names}",
   },
   cluster: {
+    metricsRestore: "Show metrics status",
+    metricsHidden: "Metrics notice hidden for {context}",
     integrationsHint:
       "What this cluster has that the app can use. Most of it is detected by whether its CRDs exist; anything with its own address is configured here, per cluster.",
     configuredGroup: "Configured: an address per cluster",

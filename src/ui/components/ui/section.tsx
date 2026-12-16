@@ -183,8 +183,11 @@ export function SectionHeader({
         ref={rowRef}
         data-folded={folded || undefined}
         className={cn(
-          "flex items-baseline gap-x-2 gap-y-1",
-          foldActions ? "flex-nowrap" : "flex-wrap"
+          "flex gap-x-2 gap-y-1",
+          // An icon-only action has a different baseline from its label.
+          foldActions
+            ? "min-h-7 flex-nowrap items-center"
+            : "flex-wrap items-baseline"
         )}
       >
         <h2

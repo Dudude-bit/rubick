@@ -270,8 +270,8 @@ export const queryKeys = {
 
   /**
    * The cluster overview for one scope: the namespaces it adds up, or none
-   * for the whole cluster. The context is the second element because
-   * `ofSameCluster` reads it from there.
+   * for the whole cluster. Held sessions check the context in position two
+   * before restoring a cached overview.
    */
   clusterOverview: (
     context: string | null,

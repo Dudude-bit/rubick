@@ -10,7 +10,13 @@
  */
 
 import { useEffect, useRef } from "react";
-import { useQueryClient } from "@tanstack/react-query";
+import {
+  dehydrate,
+  hydrate,
+  useQueryClient,
+  type DehydratedState,
+  type QueryKey,
+} from "@tanstack/react-query";
 
 import { readOverview } from "@/hooks/useClusterOverview";
 import { commands } from "@/lib/commands";
@@ -18,8 +24,8 @@ import { keptByName } from "@/lib/kept-by-name";
 import { listPodRows } from "@/lib/pod-rows";
 import { scopeCacheKey, wireScope } from "@/lib/namespace-scope";
 import { EVERY_NAMESPACE, queryKeys } from "@/lib/query-keys";
-import { STALE_TIMES } from "@/lib/refresh";
-import { ResourceType } from "@/lib/resource-registry";
+import { REFRESH_INTERVALS, STALE_TIMES } from "@/lib/refresh";
+import { RESOURCE_REGISTRY, ResourceType } from "@/lib/resource-registry";
 import { useClusterStore } from "@/stores/clusterStore";
 
 /**
@@ -31,6 +37,21 @@ let rebound = false;
 keptByName(() => {
   rebound = true;
 });
+
+// Only list answers may follow a held connection. Detail, permission and
+// credential queries must be asked under the newly focused connection.
+const listRoots = new Set([
+  ...queryKeys.everyPodRows(),
+  ...RESOURCE_REGISTRY.filter(
+    ({ kind }) => kind !== ResourceType.Secret
+  ).flatMap(({ kind }) => queryKeys.lists(kind)),
+]);
+
+function reusable([root, second, ...rest]: QueryKey, context: string) {
+  if (root === queryKeys.everyOverview()[0]) return second === context;
+  if (root === queryKeys.metrics.all()[0]) return true;
+  return typeof root === "string" && listRoots.has(root) && rest.length === 0;
+}
 
 export function usePrefetchCoreLists(): void {
   const isConnected = useClusterStore((state) => state.isConnected);
@@ -50,20 +71,64 @@ export function usePrefetchCoreLists(): void {
   // refetch answered, and forever where the new cluster refuses the read.
   // A landing under the name it left is another cluster too, once the
   // kubeconfig files changed in between.
-  useEffect(
-    () =>
-      useClusterStore.subscribe((state, prev) => {
-        const elsewhere =
-          prev.lastConnected !== null &&
-          state.lastConnected !== prev.lastConnected;
-        const landed = state.isConnected && !prev.isConnected;
-        if (!elsewhere && !(landed && rebound)) return;
-        rebound = false;
-        queryClient.removeQueries();
-        dropped.current = state.lastConnected;
-      }),
-    [queryClient]
-  );
+  useEffect(() => {
+    const held = new Map<string, DehydratedState>();
+    const forget = keptByName(() => held.clear());
+    const unsubscribe = useClusterStore.subscribe((state, prev) => {
+      for (const context of held.keys()) {
+        if (!state.live.includes(context)) held.delete(context);
+      }
+      const leaving = prev.currentContext;
+      const cutoff = Date.now() - REFRESH_INTERVALS.steady;
+      if (
+        !rebound &&
+        prev.isConnected &&
+        leaving &&
+        state.pendingContext &&
+        leaving !== state.pendingContext &&
+        state.live.includes(leaving) &&
+        !queryClient.isMutating()
+      ) {
+        held.set(
+          leaving,
+          dehydrate(queryClient, {
+            shouldDehydrateMutation: () => false,
+            shouldDehydrateQuery: ({ queryKey, state }) =>
+              state.status === "success" &&
+              !state.isInvalidated &&
+              state.dataUpdatedAt > cutoff &&
+              reusable(queryKey, leaving),
+          })
+        );
+      }
+
+      const elsewhere =
+        prev.lastConnected !== null &&
+        state.lastConnected !== prev.lastConnected;
+      const landed = state.isConnected && !prev.isConnected;
+      if (!elsewhere && !(landed && rebound)) return;
+      const target = state.lastConnected;
+      const restore =
+        target && prev.live.includes(target) && !rebound
+          ? held.get(target)
+          : undefined;
+      rebound = false;
+      queryClient.removeQueries();
+      if (target) held.delete(target);
+      if (restore) {
+        // Preserve the original timestamps so a stale list still refreshes in the background.
+        restore.queries = restore.queries.filter(
+          ({ state }) => state.dataUpdatedAt > cutoff
+        );
+        hydrate(queryClient, restore);
+      }
+      dropped.current = target;
+    });
+    return () => {
+      unsubscribe();
+      forget();
+    };
+  }, [queryClient]);
 
   useEffect(() => {
     if (!isConnected || context === null) {
@@ -78,30 +143,29 @@ export function usePrefetchCoreLists(): void {
     const key = scopeCacheKey(namespaceScope);
     const scope = `${context}/${key ?? EVERY_NAMESPACE}`;
     if (warmed.current === scope) return;
+    const landing = warmed.current === null;
     warmed.current = scope;
 
-    if (dropped.current === context) {
+    const switched = dropped.current === context;
+    if (switched) {
       dropped.current = null;
-    } else {
+    } else if (landing) {
       // Everything asked before this connection stood was answered by
       // nothing — a restored route fires its list the moment it mounts,
       // caches the error, and sat on "No cluster connected" over a
       // connected cluster. A connection landing is the one moment every
       // cached answer is stale.
-      void queryClient.invalidateQueries();
+      void queryClient.invalidateQueries(undefined, { cancelRefetch: false });
     }
 
     const wire = wireScope(namespaceScope);
 
-    // The landing page's own read, and the most expensive one in the app —
-    // it was the only first-screen query NOT warmed here, so Overview spent
-    // its first second asking what the connect beat could already have
-    // started. Same key as `useClusterOverview`, so the page mounts onto an
-    // answer already in flight.
+    // The rail marks pre-switch counts as held until this session confirms
+    // them. Share that read with Overview without resetting the lists.
     void queryClient.prefetchQuery({
       queryKey: queryKeys.clusterOverview(context, namespaceScope),
       queryFn: () => readOverview(namespaceScope),
-      staleTime: STALE_TIMES.overview,
+      staleTime: switched ? 0 : STALE_TIMES.overview,
     });
 
     void queryClient.prefetchQuery({

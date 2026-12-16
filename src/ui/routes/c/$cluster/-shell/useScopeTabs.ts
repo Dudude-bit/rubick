@@ -142,22 +142,27 @@ export function useScopeTabs(): void {
     });
   }, []);
 
-  // Everything cached belonged to the connection the parked tab no longer
-  // has, so none of it may be shown as live. Resource query keys do not
-  // carry the context either — `["pods","default"]` is the same entry in
-  // every cluster — so a filtered eviction would be a guess. Dropping the
-  // lot costs a refetch and buys the guarantee that the numbers on screen
-  // came from the cluster the tab names. The outlet is shut while this
-  // runs, so the pages that reappear mount against an empty cache and show
-  // their own loading state rather than a minutes-old count. Reset rather
-  // than removed: the shell never unmounts, and its counts would go on
-  // polling an evicted entry on their own schedule beside a fresh list.
-  const firstRender = useRef(true);
+  // Namespace scopes have their own keys. Only a change of connection
+  // makes the answers under those keys belong to a different cluster.
+  const previousTab = useRef(activeId);
   useEffect(() => {
-    if (firstRender.current) {
-      firstRender.current = false;
+    if (previousTab.current === activeId) return;
+    previousTab.current = activeId;
+    const active = useScopeTabStore
+      .getState()
+      .tabs.find((tab) => tab.id === activeId);
+    const { isConnected, currentContext, pendingContext } =
+      useClusterStore.getState();
+    // The connection's landing owns eviction and restoration. Resetting here
+    // starts reads against the old session before focusCluster has returned.
+    if (pendingContext) return;
+    if (
+      isConnected &&
+      currentContext &&
+      active?.context === currentContext &&
+      !active.missing
+    )
       return;
-    }
     void queryClient.resetQueries();
   }, [activeId, queryClient]);
 

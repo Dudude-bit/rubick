@@ -224,7 +224,8 @@ export function ResourceName({
   const widths = nameCut({
     name,
     stem,
-    generated: tail !== "" || kind === ResourceType.Node,
+    generated:
+      tail !== "" || kind === ResourceType.Node || kind === ResourceType.Pod,
     before: namespace ? namespace.length + 1 : 0,
     label: showKind ? kindLabel.length + 1 : 0,
   });

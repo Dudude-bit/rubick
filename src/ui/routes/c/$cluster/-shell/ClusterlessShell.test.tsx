@@ -134,7 +134,9 @@ describe("a tab whose cluster left the kubeconfig", () => {
   it("keeps the strip beside its notice, and says a tab led here", async () => {
     await openLostTab();
 
-    expect(screen.getAllByRole("tab")).toHaveLength(2);
+    expect(
+      screen.getByRole("toolbar").querySelectorAll("[data-scope-tab]")
+    ).toHaveLength(2);
     expect(screen.getByText(t("empty", "clusterMissingTabBody"))).toBeVisible();
     expect(
       screen.queryByText(t("empty", "clusterMissingBody"))
@@ -147,7 +149,9 @@ describe("a tab whose cluster left the kubeconfig", () => {
   it("goes to the tab beside it on a click in the strip", async () => {
     const { router } = await openLostTab();
 
-    fireEvent.click(screen.getAllByRole("tab")[0]);
+    fireEvent.click(
+      screen.getByRole("toolbar").querySelector("button[aria-pressed=false]")!
+    );
 
     await vi.waitFor(() =>
       expect(router.state.location.pathname).toBe("/c/acme-staging")
@@ -172,7 +176,9 @@ describe("a tab whose cluster left the kubeconfig", () => {
       route: "/c/$cluster",
     });
 
-    expect(screen.getAllByRole("tab")).toHaveLength(2);
+    expect(
+      screen.getByRole("toolbar").querySelectorAll("[data-scope-tab]")
+    ).toHaveLength(2);
     await vi.waitFor(() =>
       expect(useScopeTabStore.getState().tabs[1].missing).toBe(true)
     );

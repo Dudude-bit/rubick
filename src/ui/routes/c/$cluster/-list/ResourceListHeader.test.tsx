@@ -86,7 +86,7 @@ describe("the list header beside a peek", () => {
       { at: "/c/prod/pods" }
     );
     const share = screen.getByRole("button", { name: /Поделиться/ });
-    const row = share.closest("[class*='items-baseline']") as HTMLElement;
+    const row = screen.getByRole("heading", { name: "Pods" }).parentElement!;
     return { ...rendered, share, row };
   };
 
@@ -97,7 +97,7 @@ describe("the list header beside a peek", () => {
    */
   it("draws Share and the freshness mark without their words, on one line, where the words do not fit", async () => {
     const { share, row, container } = await mountAt(304);
-    expect(row).toHaveClass("flex-nowrap");
+    expect(row).toHaveClass("flex-nowrap", "items-center", "min-h-7");
     expect(share).not.toHaveTextContent("Поделиться");
     expect(screen.getByText("онлайн")).toHaveClass("sr-only");
     expect(container.querySelectorAll("[data-text]")).toHaveLength(0);
@@ -105,7 +105,8 @@ describe("the list header beside a peek", () => {
 
   /** Fails if the words go where the row has room for them. */
   it("keeps the words where the row has room for them", async () => {
-    const { share } = await mountAt(784);
+    const { share, row } = await mountAt(784);
+    expect(row).toHaveClass("items-center", "min-h-7");
     expect(share).toHaveTextContent("Поделиться");
     expect(screen.getByText("онлайн")).not.toHaveClass("sr-only");
   });

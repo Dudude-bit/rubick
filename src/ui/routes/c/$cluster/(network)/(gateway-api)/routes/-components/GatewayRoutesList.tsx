@@ -677,7 +677,6 @@ export function GatewayRoutesList() {
             <TableSkeleton
               widths={[28, 255, 320, 84, 170, 105, 50]}
               rows={8}
-              showSearch={false}
               compact
             />
           </div>

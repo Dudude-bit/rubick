@@ -63,12 +63,92 @@ describe("usePrefetchCoreLists", () => {
       currentNamespace: "",
       namespaceScope: [],
       isConnected: true,
+      live: ["prod-eu"],
+      pendingContext: null,
     });
   });
 
   afterEach(() => {
     useClusterStore.setState({ isConnected: false, currentContext: null });
   });
+
+  function switchTo(context: string) {
+    act(() =>
+      useClusterStore.setState({
+        pendingContext: context,
+        currentContext: context,
+        isConnected: false,
+      })
+    );
+    act(() =>
+      useClusterStore.setState({
+        lastConnected: context,
+        pendingContext: null,
+        isConnected: true,
+        live: ["prod-eu", "staging-eu"],
+      })
+    );
+  }
+
+  it("refreshes the held totals on focus without rereading fresh lists", async () => {
+    client.setDefaultOptions({ queries: { gcTime: Infinity } });
+    const overview = vi.mocked(commands.getClusterOverview);
+    const deployments = vi.mocked(commands.listDeploymentsIn);
+    const key = queryKeys.resources(ResourceType.Deployment, null);
+    renderHook(() => usePrefetchCoreLists(), { wrapper });
+    await waitFor(() => expect(client.getQueryData(key)).toBeDefined());
+    switchTo("staging-eu");
+    await waitFor(() => expect(client.getQueryData(key)).toBeDefined());
+    overview.mockClear();
+    deployments.mockClear();
+    switchTo("prod-eu");
+    expect(client.getQueryData(key)).toBeDefined();
+    expect(deployments).not.toHaveBeenCalled();
+    expect(overview).toHaveBeenCalledTimes(1);
+  });
+
+  it("restores only successful list reads when the backend still holds the session", async () => {
+    client.setDefaultOptions({ queries: { gcTime: Infinity } });
+    renderHook(() => usePrefetchCoreLists(), { wrapper });
+    await waitFor(() =>
+      expect(client.getQueryData(queryKeys.podRows(null))).toBeDefined()
+    );
+    const secret = queryKeys.resources(ResourceType.Secret, null);
+    const detail = queryKeys.detail(ResourceType.Pod, "payments", "app");
+    const stale = queryKeys.resources(ResourceType.ConfigMap, "other");
+    const at = Date.now() - 1500;
+    for (const key of [PARKED, stale, secret, detail])
+      client.setQueryData(key, ["prod"], { updatedAt: at });
+    await client.invalidateQueries({ queryKey: stale });
+    switchTo("staging-eu");
+    expect(client.getQueryData(PARKED)).toBeUndefined();
+    client.setQueryData(PARKED, ["stage"]);
+    switchTo("prod-eu");
+    expect(client.getQueryData(PARKED)).toEqual(["prod"]);
+    expect(client.getQueryState(PARKED)?.dataUpdatedAt).toBe(at);
+    for (const key of [secret, stale, detail])
+      expect(client.getQueryData(key)).toBeUndefined();
+    switchTo("staging-eu");
+    expect(client.getQueryData(PARKED)).toEqual(["stage"]);
+  });
+
+  it.each(["released", "rebound", "expired"])(
+    "does not restore a %s session's list",
+    async (why) => {
+      client.setDefaultOptions({ queries: { gcTime: Infinity } });
+      renderHook(() => usePrefetchCoreLists(), { wrapper });
+      await waitFor(() => expect(invalidate).toHaveBeenCalledTimes(1));
+      client.setQueryData(PARKED, ["prod"], {
+        updatedAt: Date.now() - (why === "expired" ? 60000 : 100),
+      });
+      switchTo("staging-eu");
+      if (why === "rebound") namesRebound();
+      if (why === "released")
+        act(() => useClusterStore.setState({ live: ["staging-eu"] }));
+      switchTo("prod-eu");
+      expect(client.getQueryData(PARKED)).toBeUndefined();
+    }
+  );
 
   it("flushes the cache once per landing, not once per scope", async () => {
     renderHook(() => usePrefetchCoreLists(), { wrapper });
@@ -185,6 +265,32 @@ describe("usePrefetchCoreLists", () => {
     await waitFor(() => expect(invalidate).toHaveBeenCalledTimes(1));
     rerender();
     expect(invalidate).toHaveBeenCalledTimes(1);
+  });
+
+  it("warms a new namespace without restarting reads for the session", async () => {
+    client.setDefaultOptions({ queries: { retry: false, gcTime: Infinity } });
+    renderHook(() => usePrefetchCoreLists(), { wrapper });
+    await waitFor(() => expect(invalidate).toHaveBeenCalledTimes(1));
+    client.setQueryData(PARKED, { rows: [{ name: "one" }], unread: [] });
+    act(() => useClusterStore.setState({ namespaceScope: ["shop"] }));
+    await waitFor(() =>
+      expect(client.getQueryData(queryKeys.podRows("shop"))).toBeDefined()
+    );
+    expect(client.getQueryState(PARKED)?.isInvalidated).toBe(false);
+    expect(invalidate).toHaveBeenCalledTimes(1);
+  });
+
+  it("serves a quick return from cache but still honors an invalidation", async () => {
+    const get = vi.mocked(commands.getClusterOverview);
+    get.mockClear();
+    const key = queryKeys.clusterOverview("prod-eu");
+    const old = { counts: { pods: 5 } };
+    client.setQueryData(key, old, { updatedAt: Date.now() - 2500 });
+    const { result } = renderHook(() => useClusterOverview([]), { wrapper });
+    expect(result.current.data).toEqual(old);
+    expect(get).not.toHaveBeenCalled();
+    await act(async () => client.invalidateQueries({ queryKey: key }));
+    await waitFor(() => expect(result.current.data?.counts.pods).toBe(3));
   });
 
   /**

@@ -20,12 +20,15 @@ export function ReadAgain({
   error,
   onRetry,
   className,
+  collapseLabel = false,
 }: {
   error: unknown;
   onRetry: () => unknown;
   className?: string;
+  collapseLabel?: boolean;
 }) {
   const t = useT();
+  const label = t("empty", "unknownRetry");
   // Busy until the answer replaces the error it was pressed on: a refetch's
   // promise can settle before the read lands, and a second press asks twice.
   const [asked, setAsked] = useState<{ about: unknown } | null>(null);
@@ -40,6 +43,7 @@ export function ReadAgain({
       type="button"
       variant="outline"
       size="sm"
+      title={collapseLabel ? label : undefined}
       disabled={asking}
       aria-busy={asking || undefined}
       onClick={() => {
@@ -54,17 +58,21 @@ export function ReadAgain({
       // Russian runs longer than English: the label wraps inside the button.
       className={cn(
         "h-auto min-h-6 items-start whitespace-normal py-0.5 text-left",
+        collapseLabel && "@max-lg:size-6 @max-lg:items-center @max-lg:p-0",
         className
       )}
     >
       <RefreshCw
         className={cn(
           "mr-1.5 mt-0.5 h-3 w-3 flex-none",
+          collapseLabel && "@max-lg:m-0",
           asking && "animate-spin"
         )}
         aria-hidden="true"
       />
-      {t("empty", "unknownRetry")}
+      <span className={collapseLabel ? "@max-lg:sr-only" : undefined}>
+        {label}
+      </span>
     </Button>
   );
 }

@@ -275,7 +275,7 @@ function Header({
         <p className="mt-0.5 text-xs text-fg-mut">{t("alerts", "pageHint")}</p>
       </div>
       {read.state === "notConnected" ? (
-        <Note>
+        <Alert variant="info">
           {t("alerts", "notConnected")}{" "}
           <Link
             {...pageLink("integrations", { vendor: "prometheus" })}
@@ -283,10 +283,10 @@ function Header({
           >
             {t("monitors", "connectPrometheus")}
           </Link>
-        </Note>
+        </Alert>
       ) : read.state === "unanswered" ? (
         <Unknown
-          className="max-w-[52ch]"
+          className="w-full min-w-0 wrap-anywhere"
           question={t("alerts", "rulesUnanswered")}
           error={read.reason}
           onRetry={onRetry}
@@ -297,14 +297,6 @@ function Header({
         </p>
       )}
     </div>
-  );
-}
-
-function Note({ children }: { children: React.ReactNode }) {
-  return (
-    <Alert variant="info" className="max-w-[52ch]">
-      {children}
-    </Alert>
   );
 }
 

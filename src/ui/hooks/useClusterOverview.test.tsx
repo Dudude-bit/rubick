@@ -96,7 +96,7 @@ describe("useClusterOverview", () => {
     expect(result.current.data).toBeUndefined();
   });
 
-  it("keeps the counts it has while the same cluster is asked a narrower question", async () => {
+  it("does not label the whole cluster count as a single namespace's", async () => {
     getClusterOverview.mockResolvedValueOnce(overview(51));
     const { result, rerender } = renderHook(
       ({ scope }: { scope: string[] }) => useClusterOverview(scope),
@@ -110,7 +110,7 @@ describe("useClusterOverview", () => {
     rerender({ scope: ["shop"] });
 
     await waitFor(() => expect(getClusterOverview).toHaveBeenCalledTimes(2));
-    expect(result.current.data).toEqual(overview(51));
+    expect(result.current.data).toBeUndefined();
   });
 
   /**

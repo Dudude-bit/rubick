@@ -55,7 +55,7 @@ import { problemOfRow, rowProblems } from "../../../-object/row-items";
 import { useAttention } from "@/hooks/useAttention";
 import { statusRole } from "@/lib/status-role";
 
-const STATUS_FLOOR_GLYPHS = 15;
+const STATUS_FLOOR_GLYPHS = "CrashLoopBackOff".length;
 
 const cappedBadgePx = (words: readonly string[]) =>
   Math.min(badgeCellPx(words), statusCellPx(STATUS_FLOOR_GLYPHS));
@@ -152,6 +152,7 @@ export const columns: ColumnDef<PodRow>[] = [
       // is whole on hover), with a problem's mark at its narrowest: one long
       // status must not take the room Node and IP need for every row. A mark
       // that was not rechecked needs no more: its words give way to the count.
+      loadingFloor: statusCellPx(STATUS_FLOOR_GLYPHS),
       floor: (_t, rows: readonly PodRow[]) =>
         rows.length === 0
           ? 224
@@ -257,6 +258,7 @@ export const columns: ColumnDef<PodRow>[] = [
     accessorFn: (pod) => pod.restartCount,
     enableSorting: true,
     meta: {
+      loadingFloor: 0,
       floor: (t, rows: readonly PodRow[]) =>
         rows.length === 0 ? 136 : restartsFloorPx(t, rows),
       ideal: (t, rows: readonly PodRow[]) =>
@@ -322,6 +324,7 @@ export function PodList() {
   const navigate = useNavigate();
   const {
     data: podsWithMetrics,
+    metricsLoading,
     podStatus,
     podUnread,
     refetchPodMetrics,
@@ -427,6 +430,7 @@ export function PodList() {
       // list owns the window's height now, and a banner outside it is one more
       // box the height has to be threaded through.
       headerContent={filter && <PodSelectorBanner filter={filter} />}
+      metricsLoading={metricsLoading}
       metricsNotice={{
         status: podStatus,
         unread: podUnread,

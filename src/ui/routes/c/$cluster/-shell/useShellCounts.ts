@@ -66,8 +66,8 @@ const WATCHED: ReadonlySet<keyof ResourceCounts> = new Set(
 
 /**
  * The counts the sidebar and the status bar draw for the window's scope.
- * A tab switch empties the cache, so a held cluster's last complete counts
- * stand in, marked, until its own answer lands.
+ * A held cluster's last complete counts stand in, marked, until its
+ * connection has answered again. Every namespace selection has its own key.
  */
 export function useShellCounts(): ShellCounts {
   const { context, live } = useWindowCluster();
@@ -113,7 +113,6 @@ export function useShellCounts(): ShellCounts {
     answered && attention && (!stored || at > stored.at)
       ? { overview: answered, attention, at }
       : stored;
-  // A placeholder is a narrower question in flight here, not a switch.
   if (live && held && !scoped.isPlaceholderData)
     return {
       overview: held.overview,

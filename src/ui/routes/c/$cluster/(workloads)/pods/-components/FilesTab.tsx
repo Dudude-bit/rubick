@@ -573,12 +573,7 @@ export function FilesTab({
           aria-label={t("files", "listingOf", { path })}
           className="px-3 py-2"
         >
-          <TableSkeleton
-            widths={[260, 100, 80, 90]}
-            rows={8}
-            showSearch={false}
-            compact
-          />
+          <TableSkeleton widths={[260, 100, 80, 90]} rows={8} compact />
         </div>
       ) : state.phase === "idle" ? null : state.phase === "failed" ? (
         <Failure

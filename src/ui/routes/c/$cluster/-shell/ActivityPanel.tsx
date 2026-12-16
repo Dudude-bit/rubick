@@ -117,7 +117,7 @@ export function ActivityPanel() {
         <div
           role="tablist"
           aria-label={t("activity", "title")}
-          className="flex flex-none items-center gap-1 border-b border-hair px-2 pb-1.5"
+          className="flex flex-none items-center gap-1 overflow-x-auto border-b border-hair px-2 pb-1.5"
         >
           {TABS.map((item) => {
             const selected = tab === item.id;

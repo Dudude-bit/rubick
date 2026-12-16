@@ -63,6 +63,76 @@ beforeEach(() => {
 });
 
 describe("the answer under the pointer", () => {
+  it("does not add an extra line for a namespace until its grouping is known", async () => {
+    await renderWithRouter(list({ data: [], isLoading: true }), route);
+    expect(screen.getAllByTestId("skeleton-row")).toHaveLength(3);
+    expect(screen.queryByTestId("skeleton-caption")).toBeNull();
+  });
+
+  it.each([
+    { counts: [8, 0], captions: [] },
+    { counts: [1, 1, 6], captions: [] },
+    { counts: [3, 5], captions: [0, 4] },
+  ])(
+    "holds the actual namespace breaks for Pods with counts $counts",
+    async ({ counts, captions }) => {
+      const client = testQueryClient();
+      client.setQueryData(queryKeys.clusterOverview("prod", []), {
+        counts: { pods: 8 },
+        countsPartial: [],
+        unread: [],
+        namespaces: counts
+          .map((podCount, index) => ({ name: String(index), podCount }))
+          .reverse(),
+      });
+      const { container } = await renderWithRouter(
+        list({ data: [], isLoading: true }),
+        { ...route, client }
+      );
+      const lines = [...container.querySelectorAll("tbody tr")];
+      expect(
+        lines.flatMap((line, i) =>
+          line.getAttribute("data-testid") === "skeleton-caption" ? [i] : []
+        )
+      ).toEqual(captions);
+      expect(screen.getAllByTestId("skeleton-row")).toHaveLength(8);
+    }
+  );
+
+  it("does not infer namespace groups from a total alone", async () => {
+    const client = testQueryClient();
+    client.setQueryData(queryKeys.clusterOverview("prod", []), {
+      counts: { configMaps: 8 },
+      countsPartial: [],
+      unread: [],
+    });
+    await renderWithRouter(
+      list({ kind: "ConfigMap", data: [], isLoading: true }),
+      { ...route, client }
+    );
+    expect(screen.getAllByTestId("skeleton-row")).toHaveLength(8);
+    expect(screen.queryByTestId("skeleton-caption")).toBeNull();
+    expect(screen.getByText("Namespace")).toBeVisible();
+  });
+
+  it("places a late metrics notice after the table so the rows stay put", async () => {
+    const { rerender } = await renderWithRouter(
+      list({ metricsNotice: { status: null } }),
+      route
+    );
+    const table = screen.getByRole("table");
+    await rerender(
+      list({
+        metricsNotice: { status: { status: "forbidden", message: null } },
+      })
+    );
+    const notice = await screen.findByText(/Metrics are not readable/);
+    expect(screen.getByRole("table")).toBe(table);
+    expect(
+      table.compareDocumentPosition(notice) & Node.DOCUMENT_POSITION_FOLLOWING
+    ).toBeTruthy();
+  });
+
   /** An automatic re-sort can move a different pod under a pending click. Equal answers must stay quiet. */
   it("holds a changed ranking until the pointer leaves and ignores an equal read", async () => {
     const { rerender } = await renderWithRouter(list(), route);

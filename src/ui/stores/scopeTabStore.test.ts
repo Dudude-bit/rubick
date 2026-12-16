@@ -83,6 +83,24 @@ beforeEach(() => {
 });
 
 describe("a tab holds a route", () => {
+  it("keeps a sidebar search with its list, cluster, namespace and tab only, until cleared", () => {
+    seed(
+      [tab({ id: "a", context: "prod" }), tab({ id: "b", context: "prod" })],
+      "a"
+    );
+    liveScope("prod", ["shop"]);
+    state().recordHref("/c/prod/configmaps?q=storefront");
+    state().recordHref("/c/prod/pods?q=Crash");
+    expect(state().tabs[0].searches).toHaveLength(2);
+    expect(state().tabs[1].searches).toBeUndefined();
+    liveScope("prod", ["ops"]);
+    state().recordHref("/c/prod/configmaps");
+    expect(state().tabs[0].searches).toHaveLength(2);
+    liveScope("prod", ["shop"]);
+    state().recordHref("/c/prod/configmaps?q=storefront");
+    state().recordHref("/c/prod/configmaps");
+    expect(state().tabs[0].searches?.map((each) => each.q)).toEqual(["Crash"]);
+  });
   it("records every navigation onto the active tab", () => {
     seed([tab({ id: "a" }), tab({ id: "b" })], "a");
     state().recordHref("/c/prod/pods?peek=pods%2Fdefault%2Fapi-1");
