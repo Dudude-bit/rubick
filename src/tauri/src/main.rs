@@ -483,6 +483,9 @@ fn main() {
             commands::settings::save_cluster_preferences,
             // Authentication commands
             commands::auth::cancel_auth_session,
+            commands::auth::cloud_login_target,
+            commands::auth::check_cloud_login,
+            commands::auth::cloud_login,
             // Storage commands
             commands::storage::list_persistent_volumes,
             commands::storage::get_persistent_volume,

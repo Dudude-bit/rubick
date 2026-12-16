@@ -9,6 +9,7 @@
 //! reports when a plugin is missing.
 
 mod azure_aks;
+pub mod cloud_login;
 mod gcp_gke;
 mod interactive;
 

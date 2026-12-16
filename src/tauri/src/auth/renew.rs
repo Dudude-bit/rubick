@@ -486,7 +486,7 @@ async fn renew_once(
         .map_err(|e| crate::error::Error::Config(e.to_string()))?;
     let kubeconfig = state
         .client_manager
-        .kubeconfig_clone()
+        .renewal_config(context)
         .await
         .map_err(|e| crate::error::Error::Config(e.to_string()))?;
     let prepared = crate::auth::prepare_kubeconfig_for_context(

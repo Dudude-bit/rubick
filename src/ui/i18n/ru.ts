@@ -6394,8 +6394,58 @@ export const ru: Catalogue = {
       "Фоновое обновление этой сессии потребовало человека и остановилось. Пока всё работает: текущие учётные данные ещё принимают, а войти попросят, когда они истекут.",
     renewalRanOutHint:
       "Плагин учётных данных каждый раз отдавал те же данные, что уже используются, поэтому подставить до истечения было нечего. Пока всё работает, а войти попросят, когда они истекут.",
-    stillRefusedHint:
-      "Всё ещё отказ? Возможно, плагину учётных данных этого контекста сначала нужен свой вход. Для GKE это",
+    loginGoogle: "Войти через Google Cloud",
+    loginGoogleAdc: "Войти через Google Cloud ADC",
+    loginAws: "Войти через AWS SSO",
+    loginAzure: "Войти через Microsoft Azure",
+    loginBrowser:
+      "Завершите вход в браузере. Rubick сам подключится к кластеру.",
+    loginWillOpen: "После входа в браузере Rubick подключится к кластеру.",
+    loginTerminal: "Открыть терминал плагина",
+    loginAccount: "Аккаунт",
+    loginLast: "Последний вход",
+    loginChoose: "Выбрать в браузере",
+    loginUseAnother: "Другой аккаунт",
+    loginUseLast: "Вернуть прежний",
+    loginAwsProfile: "Профиль AWS",
+    loginLastAws: "Последний профиль AWS",
+    loginLastTenant: "Последний тенант",
+    loginAnyTenant: "Не задан",
+    loginUseAnotherTenant: "Другой тенант",
+    loginUseLastTenant: "Вернуть прежний",
+    loginRememberTenant:
+      "Войдите через Microsoft. После подключения Rubick запомнит тенант.",
+    loginRememberAws:
+      "Rubick запомнит этот профиль после подключения к кластеру.",
+    loginRemember:
+      "Rubick запомнит email, если кластер подтвердит его при подключении.",
+    loginProfile: "Профиль",
+    loginProject: "Проект",
+    loginTenant: "Тенант",
+    loginChecking: "Проверяем настройки входа…",
+    loginCheck: "Проверить",
+    loginWatching: "Проверяем вход каждые {seconds} с.",
+    loginWaiting: "Вход пока не подтверждён. Проверяем каждые {seconds} с.",
+    loginExisting: "В CLI уже есть сессия. После входа нажмите «Проверить».",
+    loginVerified: "Вход подтверждён. Подключаемся к кластеру…",
+    loginStopped:
+      "Автопроверка остановлена. Нажмите «Проверить», чтобы продолжить.",
+    loginCheckTimeout: "CLI не ответила. Повторим через {seconds} с.",
+    loginUnavailable:
+      "Не удалось запустить облачную CLI. Проверьте установку и путь к ней.",
+    loginFailed:
+      "Вход не завершён. Проверьте профиль CLI и попробуйте ещё раз.",
+    loginAwsFailed:
+      "Вход не завершён. Проверьте, настроен ли SSO для этого профиля AWS.",
+    loginChanged:
+      "Настройки входа изменились. Проверьте их перед повторной попыткой.",
+    loginTimeout:
+      "Вход в браузере занял больше пяти минут. Попробуйте ещё раз.",
+    loginCancelled: "Вход отменён.",
+    loginSetup: "Настройка CLI",
+    loginCopy: "Скопировать команду",
+    loginCopied: "Команда входа скопирована. Вставьте её в терминал.",
+    loginCommand: "Команда для терминала",
     healthy: "В порядке",
     schedulerHeadroom: "Запас планировщика",
     undated: "без даты",
@@ -6557,8 +6607,7 @@ export const ru: Catalogue = {
     failCredentials:
       "Кластер ответил и отклонил эти учётные данные. Войдите заново или обновите токен.",
     failSignIn: "Вход не удался ещё до обращения к кластеру.",
-    failPlugin:
-      "Плагин учётных данных {plugin} завершился с ошибкой, поэтому войти было нечем.",
+    failPlugin: "Плагин {plugin} не смог получить учётные данные.",
     backToConnected: "Вернуться к {context}, он всё ещё подключён",
     orPickAnother: "или выберите другой ниже",
     server: "Сервер",

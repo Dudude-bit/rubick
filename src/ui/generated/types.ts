@@ -4328,3 +4328,40 @@ export type Stalled =
 export type RawJson = RawValue;
 
 export type Values = (number | null)[];
+
+export interface CloudLoginTarget {
+  provider: CloudLoginProvider;
+  identity: string | null;
+  configuration: string | null;
+  project: string | null;
+}
+
+export interface CloudLoginOffer {
+  target: CloudLoginTarget;
+  command: string;
+  chooseAccountCommand: string | null;
+  remembered: boolean;
+  awsProfiles: AwsLoginProfile[];
+}
+
+export type CloudLoginResult =
+  | { status: "complete"; info: ClusterInfo }
+  | { status: "changed" }
+  | { status: "cancelled" }
+  | { status: "unavailable" }
+  | { status: "timedOut" }
+  | { status: "failed" };
+
+export type CloudLoginProvider = "google" | "googleAdc" | "awsSso" | "azure";
+
+export interface AwsLoginProfile {
+  name: string;
+  command: string;
+}
+
+export type CloudLoginCheck =
+  | "ready"
+  | "waiting"
+  | "changed"
+  | "unavailable"
+  | "timedOut";

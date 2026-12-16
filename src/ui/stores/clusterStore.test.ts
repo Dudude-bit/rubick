@@ -10,6 +10,10 @@ import {
 vi.mock("@/lib/commands", () => ({
   commands: {
     connectCluster: vi.fn(async (context: string) => ({ context })),
+    cloudLogin: vi.fn(async (context: string) => ({
+      status: "complete",
+      info: { context },
+    })),
     disconnectCluster: vi.fn(async () => undefined),
     focusCluster: vi.fn(async () => null),
     releaseClusters: vi.fn(async () => []),
@@ -90,6 +94,93 @@ describe("what the window is scoped to", () => {
 });
 
 describe("moving between clusters", () => {
+  const login = {
+    provider: "google",
+    identity: "ops@example.org",
+    configuration: "work",
+    project: null,
+  } as const;
+
+  const signedIn = {
+    status: "complete",
+    info: {
+      context: "prod-eu",
+      connected_through: "kubectl_proxy",
+    } as ClusterInfo,
+  } as const;
+
+  /** A second connect would throw away the profile used for the browser sign-in. */
+  it("keeps the session opened by the browser flow without connecting twice", async () => {
+    const pending = gate();
+    vi.mocked(commands.cloudLogin)
+      .mockClear()
+      .mockReturnValueOnce(pending.promise.then(() => signedIn));
+    vi.mocked(commands.connectCluster).mockClear();
+    useClusterStore.setState({
+      pendingContext: "prod-eu",
+      isAuthenticating: true,
+    });
+    const first = state().connect("prod-eu", { login });
+    const second = state().connect("prod-eu", { login });
+    expect(commands.cloudLogin).toHaveBeenCalledExactlyOnceWith(
+      "prod-eu",
+      login,
+      false
+    );
+    expect(commands.connectCluster).not.toHaveBeenCalled();
+    pending.open();
+    await Promise.all([first, second]);
+    expect(commands.connectCluster).not.toHaveBeenCalled();
+    expect(state().connectedThrough).toBe("kubectl_proxy");
+    expect(state().pendingLogin).toBeNull();
+    expect(state().isConnected).toBe(true);
+  });
+
+  it("uses the checked profile without opening the browser again", async () => {
+    vi.mocked(commands.cloudLogin).mockClear().mockResolvedValueOnce(signedIn);
+    vi.mocked(commands.connectCluster).mockClear();
+    const profile = {
+      ...login,
+      provider: "awsSso",
+      identity: "ops",
+      configuration: null,
+    } as const;
+    const connecting = state().connect("prod-eu", {
+      login: profile,
+      alreadySignedIn: true,
+    });
+    expect(state().pendingLogin).toEqual({
+      target: profile,
+      alreadySignedIn: true,
+    });
+    const second = state().connect("prod-eu", {
+      login: profile,
+      alreadySignedIn: true,
+    });
+    await Promise.all([connecting, second]);
+    expect(state().pendingLogin).toBeNull();
+    expect(commands.cloudLogin).toHaveBeenCalledExactlyOnceWith(
+      "prod-eu",
+      profile,
+      true
+    );
+    expect(commands.connectCluster).not.toHaveBeenCalled();
+    expect(state().isConnected).toBe(true);
+  });
+
+  /** A late browser answer must not take the reader back to the old cluster. */
+  it("ignores cloud login after a disconnect", async () => {
+    const pending = gate();
+    vi.mocked(commands.cloudLogin).mockReturnValueOnce(
+      pending.promise.then(() => signedIn)
+    );
+    vi.mocked(commands.connectCluster).mockClear();
+    const moving = state().connect("prod-eu", { login });
+    await state().disconnect();
+    pending.open();
+    await moving;
+    expect(commands.connectCluster).not.toHaveBeenCalled();
+  });
   /**
    * Reported from a shop with six clusters and rights to a couple of
    * namespaces in each: switching cleared the selection every time, so the
@@ -864,8 +955,13 @@ describe("switching clusters keeps the one left until the new one lands", () => 
 
     await state().setNamespaceScope(["team-checkout"]);
     expect(state().errorContext).toBe("acme-prod-eu");
+    expect(state().failedAttempt?.direct).toMatchObject({
+      state: "failed",
+      failure: "timeout",
+    });
 
     await state().connect("acme-staging");
+    expect(state().failedAttempt).toBeUndefined();
     expect(entryOf(state().failures, "acme-prod-eu")).toEqual({
       kind: "timeout",
       error: "client error (Connect): deadline has elapsed",

@@ -113,7 +113,7 @@ export function AzureProfilesSection() {
   return (
     <>
       <ProfileSection
-        title="Azure"
+        vendor="azure"
         addLabel={t("settings", "addProfile")}
         onAdd={openCreateDialog}
         isLoading={isLoading}

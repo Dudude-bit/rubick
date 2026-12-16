@@ -316,6 +316,7 @@ impl AppState {
             flow: flow.to_string(),
             seen,
             cancel_tx,
+            cloud_wait: None,
         };
         self.auth_sessions.insert(session_id.clone(), session);
         Some((session_id, cancel_rx))
@@ -380,9 +381,7 @@ impl AppState {
     /// the context's.
     #[must_use]
     pub fn still_holds(&self, context: &str, client: &Arc<kube::Client>) -> bool {
-        self.client_manager
-            .get_client(context)
-            .is_some_and(|held| Arc::ptr_eq(&held, client))
+        self.client_manager.still_holds(context, client)
     }
 
     /// Where `plural` in `group` is served on the current cluster; `None`

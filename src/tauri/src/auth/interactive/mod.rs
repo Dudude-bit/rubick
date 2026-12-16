@@ -126,7 +126,10 @@ pub async fn prepare_kubeconfig_for_context(
     })
 }
 
-fn resolve_context(kubeconfig: &Kubeconfig, context_name: &str) -> Result<(String, String)> {
+pub(super) fn resolve_context(
+    kubeconfig: &Kubeconfig,
+    context_name: &str,
+) -> Result<(String, String)> {
     let context = kubeconfig
         .contexts
         .iter()
@@ -139,6 +142,24 @@ fn resolve_context(kubeconfig: &Kubeconfig, context_name: &str) -> Result<(Strin
         .clone()
         .ok_or_else(|| Error::Config(format!("Context {context_name} has no user")))?;
     Ok((user, context.cluster.clone()))
+}
+
+pub(super) fn azure_tenant(file: &Kubeconfig, context: &str) -> Option<String> {
+    use secrecy::ExposeSecret;
+    let (user, _) = resolve_context(file, context).ok()?;
+    let token = file
+        .auth_infos
+        .iter()
+        .find(|info| info.name == user)?
+        .auth_info
+        .as_ref()?
+        .token
+        .as_ref()?;
+    let claims = cred::jwt_claims(token.expose_secret()).ok()?;
+    if claims.get("idtyp").and_then(serde_json::Value::as_str) == Some("app") {
+        return None;
+    }
+    Some(claims.get("tid")?.as_str()?.to_owned())
 }
 
 fn find_auth_info_mut<'a>(

@@ -2,11 +2,8 @@ import { flavourOf, type ClusterProvider } from "@/integrations";
 import { cn } from "@/lib/utils";
 
 /**
- * A mark per Kubernetes flavour: one simplified shape, legible at 13px beside
- * the context name. It says which kind of cluster this is; the colour beside it
- * says which one. Vendor shapes live with that vendor's integration; the
- * heptagon is Kubernetes' own and stands in when no vendor claims the name —
- * k3d and k3s included, having no mark worth drawing this small.
+ * The mark identifies the provider. The dot beside it keeps the user's
+ * cluster colour. Use the same fallback for unrecognised contexts, k3d and k3s.
  */
 const HEPTAGON = (
   <>
@@ -29,6 +26,7 @@ export function ProviderMark({
 }: ProviderMarkProps) {
   return (
     <svg
+      data-provider={provider}
       viewBox="0 0 24 24"
       fill="none"
       stroke="currentColor"
@@ -40,5 +38,20 @@ export function ProviderMark({
     >
       {flavourOf(provider)?.mark ?? HEPTAGON}
     </svg>
+  );
+}
+
+const cloudFlavours = { gcp: "gke", aws: "eks", azure: "aks" } as const;
+
+/** Credential plugins identify their provider even when the context is an alias. */
+export function CloudProviderMark({
+  vendor,
+  className,
+}: {
+  vendor: keyof typeof cloudFlavours;
+  className?: string;
+}) {
+  return (
+    <ProviderMark provider={cloudFlavours[vendor]} className={className} />
   );
 }

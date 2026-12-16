@@ -127,6 +127,7 @@ export default function App() {
         </Suspense>
         {authTerminalSession && (
           <AuthTerminal
+            key={authTerminalSession.authSessionId}
             open={true}
             onClose={closeAuthTerminal}
             authSessionId={authTerminalSession.authSessionId}

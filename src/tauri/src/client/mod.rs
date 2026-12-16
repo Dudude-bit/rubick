@@ -296,12 +296,14 @@ pub struct CliTarget {
     pub context: String,
     /// The files the app read, joined as the child's `KUBECONFIG`.
     pub kubeconfig: std::ffi::OsString,
+    pub(crate) aws_profile: Option<String>,
 }
 
 /// Manages Kubernetes client connections for multiple clusters
 pub struct K8sClientManager {
     /// Active clients by context name
     clients: DashMap<String, Arc<Client>>,
+    aws_profiles: DashMap<String, crate::auth::cloud_login::AwsProfile>,
 
     /// The kubeconfig and what is known about how it was loaded, under one
     /// lock. Five separate ones let a reader see the new file beside the
@@ -412,6 +414,7 @@ impl K8sClientManager {
     pub fn new() -> Self {
         Self {
             clients: DashMap::new(),
+            aws_profiles: DashMap::new(),
             loaded: RwLock::new(LoadedKubeconfig::default()),
             credential_deadlines: DashMap::new(),
             proxies: DashMap::new(),
@@ -631,6 +634,22 @@ impl K8sClientManager {
             .ok_or_else(|| Error::Config("Kubeconfig not loaded".to_string()))
     }
 
+    pub(crate) fn use_aws_profile(
+        &self,
+        context: &str,
+        profile: crate::auth::cloud_login::AwsProfile,
+    ) {
+        self.aws_profiles.insert(context.to_owned(), profile);
+    }
+
+    pub(crate) async fn renewal_config(&self, context: &str) -> Result<Kubeconfig> {
+        let mut file = self.kubeconfig_clone().await?;
+        if let Some(profile) = self.aws_profiles.get(context) {
+            profile.apply(&mut file, context)?;
+        }
+        Ok(file)
+    }
+
     /// Load kubeconfig from a specific path
     pub async fn load_kubeconfig_from_path(&self, path: PathBuf) -> Result<()> {
         // Resolve symlinks and `..` segments before opening the file.
@@ -678,15 +697,31 @@ impl K8sClientManager {
     /// Nothing is loaded, a path cannot be put in a path list, or the files
     /// the context needs name one of its entries twice.
     pub async fn cli_target(&self, context: &str) -> Result<CliTarget> {
-        let files = files_for(context, &*self.loaded.read().await)?;
+        let loaded = self.loaded.read().await;
+        let files = files_for(context, &loaded)?;
         if files.is_empty() {
             return Err(Error::Config("Kubeconfig not loaded".to_string()));
         }
         let kubeconfig = std::env::join_paths(&files)
             .map_err(|e| Error::Config(format!("kubeconfig paths cannot be joined: {e}")))?;
+        let aws_profile = if let Some(profile) = self.aws_profiles.get(context) {
+            if !loaded
+                .kubeconfig
+                .as_ref()
+                .is_some_and(|file| profile.matches(file, context))
+            {
+                return Err(Error::Config(
+                    "The AWS context changed. Reconnect before continuing.".into(),
+                ));
+            }
+            Some(profile.name.clone())
+        } else {
+            None
+        };
         Ok(CliTarget {
             context: context.to_string(),
             kubeconfig,
+            aws_profile,
         })
     }
 
@@ -880,6 +915,7 @@ impl K8sClientManager {
     /// Disconnect from a cluster
     pub fn disconnect(&self, context: &str) {
         self.clients.remove(context);
+        self.aws_profiles.remove(context);
         self.paths.remove(context);
         self.served.forget(context);
         // Dropping it kills the process; nothing else talks to that port.
@@ -893,6 +929,7 @@ impl K8sClientManager {
     /// non-existent) cluster.
     pub fn disconnect_all(&self) {
         self.clients.clear();
+        self.aws_profiles.clear();
         self.paths.clear();
         self.served.clear();
         self.proxies.clear();
@@ -922,6 +959,12 @@ impl K8sClientManager {
 
     pub fn get_client(&self, context: &str) -> Option<Arc<Client>> {
         self.clients.get(context).map(|c| c.clone())
+    }
+
+    pub(crate) fn still_holds(&self, context: &str, client: &Arc<Client>) -> bool {
+        self.clients
+            .get(context)
+            .is_some_and(|held| Arc::ptr_eq(&held, client))
     }
 
     /// Get list of connected contexts

@@ -72,6 +72,11 @@ async fn current_target(state: &AppState) -> Result<CliTarget> {
 
 /// The context by name, in the files the app read it from.
 fn aimed(cmd: ShellCommand, target: &CliTarget) -> ShellCommand {
+    let cmd = if let Some(profile) = &target.aws_profile {
+        cmd.env("AWS_PROFILE", profile)
+    } else {
+        cmd
+    };
     cmd.arg("--kube-context")
         .arg(&target.context)
         .env("KUBECONFIG", &target.kubeconfig)
@@ -284,10 +289,11 @@ mod tests {
         let target = CliTarget {
             context: "kubernetes-admin@kubernetes".to_string(),
             kubeconfig: "/clusters/prod.yaml".into(),
+            aws_profile: Some("ops".into()),
         };
         let stand_in = ShellCommand::new("sh").args([
             "-c",
-            r#"printf '%s %s %s' "$KUBECONFIG" "$1" "$2""#,
+            r#"printf '%s %s %s %s' "$KUBECONFIG" "$1" "$2" "$AWS_PROFILE""#,
             "helm",
         ]);
 
@@ -295,7 +301,7 @@ mod tests {
 
         assert_eq!(
             seen,
-            "/clusters/prod.yaml --kube-context kubernetes-admin@kubernetes"
+            "/clusters/prod.yaml --kube-context kubernetes-admin@kubernetes ops"
         );
     }
 

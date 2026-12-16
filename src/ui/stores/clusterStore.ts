@@ -10,6 +10,8 @@
 
 import type {
   ClusterInfo,
+  CloudLoginTarget,
+  ConnectAttempt,
   ConnectFailure,
   ConnectionPath,
 } from "@/generated/types";
@@ -95,7 +97,10 @@ interface ClusterState {
   isAuthenticating: boolean;
   error: string | null;
   pendingContext: string | null;
+  pendingLogin: { target: CloudLoginTarget; alreadySignedIn: boolean } | null;
+  loginError: string | null;
   errorContext: string | null;
+  failedAttempt: ConnectAttempt | undefined;
   connectionAttemptId: number;
   /**
    * When the in-flight connect started, so the waiting screen can say how
@@ -147,7 +152,11 @@ interface ClusterState {
    */
   connect: (
     context?: string,
-    options?: { keepRoute?: boolean }
+    options?: {
+      keepRoute?: boolean;
+      login?: CloudLoginTarget;
+      alreadySignedIn?: boolean;
+    }
   ) => Promise<void>;
   disconnect: () => Promise<void>;
   /** Disconnect every held cluster nothing on screen uses any longer. */
@@ -173,6 +182,13 @@ export interface ConnectFailed {
   /** The server's words, for Details and a hover; never a headline. */
   error: string;
 }
+
+const noError = {
+  error: null,
+  errorContext: null,
+  failedAttempt: undefined,
+  loginError: null,
+};
 
 let releases = 0;
 /**
@@ -257,9 +273,9 @@ export const useClusterStore = create<ClusterState>((set, get) => ({
   connectedThrough: null,
   isLoading: false,
   isAuthenticating: false,
-  error: null,
+  ...noError,
   pendingContext: null,
-  errorContext: null,
+  pendingLogin: null,
   connectionAttemptId: 0,
   connectStartedAt: null,
   lastConnected: null,
@@ -271,7 +287,7 @@ export const useClusterStore = create<ClusterState>((set, get) => ({
   turnedAt: 0,
 
   loadContexts: async () => {
-    set({ isLoading: true, error: null, errorContext: null });
+    set({ isLoading: true, ...noError });
     try {
       const contexts = await commands.listContexts();
       const kubeconfigCurrent = await commands.getCurrentContext();
@@ -346,8 +362,7 @@ export const useClusterStore = create<ClusterState>((set, get) => ({
     set({
       currentContext: context,
       ...scopeFor(get(), context, changed),
-      error: null,
-      errorContext: null,
+      ...noError,
     });
   },
 
@@ -389,25 +404,34 @@ export const useClusterStore = create<ClusterState>((set, get) => ({
     }
   },
 
-  connect: async (context?: string, options?: { keepRoute?: boolean }) => {
+  connect: async (context, options) => {
     const targetContext = context ?? get().currentContext;
     if (!targetContext) {
       set({
+        ...noError,
         error: translate(currentLocale(), "cluster", "noClusterSelected"),
-        errorContext: null,
       });
       return;
     }
 
-    // Prevent multiple concurrent connection attempts to the same context
+    // A user can replace the waiting plugin with a cloud sign-in once.
     const before = get();
-    if (before.pendingContext === targetContext) {
+    const login = options?.login;
+    const alreadySignedIn = options?.alreadySignedIn ?? false;
+    if (
+      before.pendingContext === targetContext &&
+      (!login || before.pendingLogin)
+    ) {
       return;
     }
 
     // A connect still in flight elsewhere is abandoned, and its sign-in
     // modal only closes on the cancel this sends.
-    if (before.isAuthenticating && before.pendingContext !== null) {
+    if (
+      before.isAuthenticating &&
+      before.pendingContext !== null &&
+      before.pendingContext !== targetContext
+    ) {
       commands.disconnectCluster(before.pendingContext).catch(() => {
         // Best-effort cleanup to avoid stale auth sessions.
       });
@@ -418,9 +442,9 @@ export const useClusterStore = create<ClusterState>((set, get) => ({
     const attemptId = before.connectionAttemptId + 1;
     if (changed) leaving(before);
     const moving = {
-      error: null,
-      errorContext: null,
+      ...noError,
       pendingContext: targetContext,
+      pendingLogin: login ? { target: login, alreadySignedIn } : null,
       currentContext: targetContext,
       ...scopeFor(before, targetContext, changed),
       isConnected: false,
@@ -440,6 +464,7 @@ export const useClusterStore = create<ClusterState>((set, get) => ({
         get().lastConnected !== null &&
         get().lastConnected !== connectedContext;
       set({
+        pendingLogin: null,
         lastConnected: connectedContext,
         contextSwitches: get().contextSwitches + (arrived ? 1 : 0),
         currentContext: connectedContext,
@@ -469,7 +494,7 @@ export const useClusterStore = create<ClusterState>((set, get) => ({
 
     // A cluster the backend still holds comes back as it was left: no
     // sign-in, no probe, no waiting screen.
-    if (changed && before.live.includes(targetContext)) {
+    if (!login && changed && before.live.includes(targetContext)) {
       set({
         ...moving,
         connectedThrough: entryOf(before.paths, targetContext) ?? null,
@@ -494,7 +519,49 @@ export const useClusterStore = create<ClusterState>((set, get) => ({
       live: get().live.filter((name) => name !== targetContext),
     });
     try {
-      const info = await commands.connectCluster(targetContext);
+      let info: ClusterInfo;
+      if (login) {
+        const result = await commands.cloudLogin(
+          targetContext,
+          login,
+          alreadySignedIn
+        );
+        if (result.status !== "complete") {
+          if (get().connectionAttemptId !== attemptId) return;
+          const message = {
+            cancelled: "loginCancelled",
+            unavailable: "loginUnavailable",
+            failed:
+              login.provider === "awsSso" ? "loginAwsFailed" : "loginFailed",
+            changed: "loginChanged",
+            timedOut: "loginTimeout",
+          } as const;
+          const error = translate(
+            currentLocale(),
+            "cluster",
+            message[result.status]
+          );
+          set({
+            pendingLogin: null,
+            pendingContext: null,
+            connectStartedAt: null,
+            loginError: error,
+            error,
+            errorContext: targetContext,
+            isLoading: false,
+            isAuthenticating: false,
+            failures: withEntry(get().failures, targetContext, {
+              kind: "signIn",
+              error,
+            }),
+          });
+          void get().release();
+          return;
+        }
+        info = result.info;
+      } else {
+        info = await commands.connectCluster(targetContext);
+      }
       if (get().connectionAttemptId !== attemptId) {
         // Landed after the reader moved on, so nothing on screen uses it.
         void get().release();
@@ -524,6 +591,7 @@ export const useClusterStore = create<ClusterState>((set, get) => ({
         // Every reader of this field puts it on screen.
         error: shown,
         errorContext: targetContext,
+        failedAttempt: attempt ?? undefined,
         failures: withEntry(get().failures, targetContext, {
           kind:
             attempt?.direct.state === "failed"
@@ -536,6 +604,7 @@ export const useClusterStore = create<ClusterState>((set, get) => ({
         isConnected: false,
         connectedThrough: null,
         pendingContext: null,
+        pendingLogin: null,
         connectStartedAt: null,
       });
       void get().release();
@@ -553,8 +622,8 @@ export const useClusterStore = create<ClusterState>((set, get) => ({
       // window straight back to it.
       lastContext: null,
       pendingContext: null,
-      error: null,
-      errorContext: null,
+      pendingLogin: null,
+      ...noError,
       isAuthenticating: false,
       isLoading: false,
       connectStartedAt: null,
@@ -656,7 +725,12 @@ export const useClusterStore = create<ClusterState>((set, get) => ({
     }
     // A connect in flight was dropped with the rest, so it is not the
     // attempt `connect` would wait on.
-    set({ pendingContext: null, isAuthenticating: false });
+    set({
+      pendingContext: null,
+      pendingLogin: null,
+      ...noError,
+      isAuthenticating: false,
+    });
     await get().connect(currentContext, { keepRoute: true });
   },
 }));

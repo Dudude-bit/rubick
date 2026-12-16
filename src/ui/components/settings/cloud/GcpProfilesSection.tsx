@@ -129,7 +129,7 @@ export function GcpProfilesSection() {
   return (
     <>
       <ProfileSection
-        title="GCP"
+        vendor="gcp"
         addLabel={t("settings", "addProfile")}
         onAdd={openCreateDialog}
         isLoading={isLoading}

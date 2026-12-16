@@ -5,13 +5,13 @@ import { useT, type T } from "@/i18n/useT";
 import { ToastAction } from "@/components/ui/toast";
 import { commands } from "@/lib/commands";
 import { listenEvent } from "@/lib/events";
-import { shownPath } from "@/lib/hide-paths";
 import type { AuthOutcome } from "@/generated/types";
 
-function outcomeWords(why: AuthOutcome, t: T): string {
+function outcomeWords(why: AuthOutcome, t: T): string | null {
   switch (why.says) {
     case "said":
-      return shownPath(why.text);
+      // Plugin output belongs in the connection details, never in a toast.
+      return null;
     case "timedOut":
       return t("readings", "authTimedOut");
     case "noTokenInCredential":
@@ -340,6 +340,7 @@ export function useAuthFlowEvents() {
             current?.authSessionId === payload.session_id ? null : current
           );
 
+          if (payload.why?.says === "superseded") return;
           toastRef.current({
             title: tRef.current("auth", "cancelled"),
             description:

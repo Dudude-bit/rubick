@@ -1,8 +1,126 @@
 //! Authentication commands
 
+use crate::auth::cloud_login::{
+    plan, selected, CloudLoginCheck, CloudLoginOffer, CloudLoginResult, CloudLoginTarget,
+};
 use crate::error::Result;
 use crate::state::AppState;
 use tauri::State;
+
+/// Only displayable account hints cross the webview boundary.
+#[tauri::command]
+pub async fn cloud_login_target(
+    context: String,
+    state: State<'_, AppState>,
+) -> Result<Option<CloudLoginOffer>> {
+    Ok(plan(&state, &context).await?.map(|p| p.offer()))
+}
+
+/// Checking never launches a sign-in or tears down a cluster. When Rubick
+/// opened the browser, only the original command can finish the connection.
+#[tauri::command]
+pub async fn check_cloud_login(
+    context: String,
+    target: CloudLoginTarget,
+    resume_browser: bool,
+    state: State<'_, AppState>,
+) -> Result<CloudLoginCheck> {
+    use CloudLoginCheck::{Changed, Ready};
+    if state.get_current_context().as_deref() != Some(&context) {
+        return Ok(Changed);
+    }
+    let generation = state
+        .connect_generation
+        .load(std::sync::atomic::Ordering::SeqCst);
+    let Some(login) = selected(&state, &context, &target).await? else {
+        return Ok(Changed);
+    };
+    let status = login.check().await;
+    if !state.is_latest_connect_generation(generation)
+        || state.get_current_context().as_deref() != Some(&context)
+    {
+        return Ok(Changed);
+    }
+    if status == Ready && resume_browser {
+        complete_wait(&state, &context, generation, &target);
+    }
+    Ok(status)
+}
+
+fn complete_wait(state: &AppState, context: &str, generation: u64, target: &CloudLoginTarget) {
+    let _lifecycle = state.cluster_lifecycle.lock();
+    if !state.is_latest_connect_generation(generation) {
+        return;
+    }
+    for mut session in state.auth_sessions.iter_mut() {
+        if session.context == context
+            && session
+                .cloud_wait
+                .as_ref()
+                .is_some_and(|(desired, _)| desired == target)
+        {
+            if let Some((_, ready)) = session.cloud_wait.take() {
+                let _ = ready.send(());
+            }
+            return;
+        }
+    }
+}
+
+/// The plugin may still be waiting for input. Its late answer must not win
+/// over this sign-in, nor should a late browser answer undo a disconnect.
+#[tauri::command]
+pub async fn cloud_login(
+    context: String,
+    target: CloudLoginTarget,
+    already_signed_in: bool,
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<CloudLoginResult> {
+    use CloudLoginResult::{Cancelled, Changed};
+    if state.get_current_context().as_deref() != Some(&context) {
+        return Ok(Cancelled);
+    }
+    let generation = super::cluster::begin(&state, &context);
+    let Some((id, cancelled)) = state.create_auth_session(&context, "cloud", true) else {
+        return Ok(Cancelled);
+    };
+    let (ready, checked) = tokio::sync::oneshot::channel();
+    if let Some(mut session) = state.auth_sessions.get_mut(&id) {
+        session.cloud_wait = Some((target.clone(), ready));
+    }
+    let result: Result<_> = tokio::select! {
+        biased;
+        _ = cancelled => Ok(Err(Cancelled)),
+        result = async {
+            let Some(login) = selected(&state, &context, &target).await? else {
+                return Ok(Err(Changed));
+            };
+            if !already_signed_in {
+                let outcome = tokio::select! {
+                    result = login.run() => result,
+                    result = checked => result.map_err(|_| Cancelled),
+                };
+                if let Err(outcome) = outcome {
+                    return Ok(Err(outcome));
+                }
+            }
+            Ok(Ok(login.connection_profile()))
+        } => result,
+    };
+    state.remove_auth_session(&id);
+    if !state.is_latest_connect_generation(generation) {
+        return Ok(Cancelled);
+    }
+    let profile = match result? {
+        Ok(profile) => profile,
+        Err(outcome) => return Ok(outcome),
+    };
+    let info = super::cluster::connect(&state, &app, &context, generation, profile).await?;
+    Ok(CloudLoginResult::Complete {
+        info: Box::new(info),
+    })
+}
 
 /// Cancel an active auth session
 #[tauri::command]
@@ -16,4 +134,39 @@ pub fn cancel_auth_session(session_id: String, state: State<'_, AppState>) -> Re
         });
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::auth::cloud_login::CloudLoginProvider;
+
+    #[test]
+    fn a_late_check_cannot_finish_a_different_sign_in() {
+        let state = AppState::new().unwrap();
+        state.set_current_context(Some("prod".into()));
+        let generation = state.next_connect_generation();
+        let (id, _cancel) = state.create_auth_session("prod", "cloud", true).unwrap();
+        let target = CloudLoginTarget {
+            provider: CloudLoginProvider::AwsSso,
+            identity: Some("ops".into()),
+            configuration: None,
+            project: None,
+        };
+        let (ready, mut checked) = tokio::sync::oneshot::channel();
+        state.auth_sessions.get_mut(&id).unwrap().cloud_wait = Some((target.clone(), ready));
+        complete_wait(&state, "dev", generation, &target);
+        complete_wait(&state, "prod", generation - 1, &target);
+        let other = CloudLoginTarget {
+            identity: Some("other".into()),
+            ..target.clone()
+        };
+        complete_wait(&state, "prod", generation, &other);
+        assert_eq!(
+            checked.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        );
+        complete_wait(&state, "prod", generation, &target);
+        assert_eq!(checked.try_recv(), Ok(()));
+    }
 }

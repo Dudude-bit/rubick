@@ -17,7 +17,7 @@ describe("a list of cloud profiles", () => {
     const retry = vi.fn(async () => undefined);
     render(
       <ProfileSection
-        title="GCP"
+        vendor="gcp"
         addLabel="Add"
         onAdd={() => {}}
         isLoading={false}

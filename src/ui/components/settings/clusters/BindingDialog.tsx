@@ -13,6 +13,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Label } from "@/components/ui/label";
+import { CloudProviderMark } from "@/components/ui/provider-mark";
 import {
   Select,
   SelectContent,
@@ -154,7 +155,10 @@ export function BindingDialog({
           ) : (
             clouds.map((cloud) => (
               <div key={cloud.id} className="space-y-2">
-                <Label>{cloud.label}</Label>
+                <Label className="flex items-center gap-1.5">
+                  <CloudProviderMark vendor={cloud.id} className="size-4" />
+                  {cloud.label}
+                </Label>
                 <Select
                   value={cloud.value || NONE}
                   onValueChange={(value) =>

@@ -5751,8 +5751,58 @@ export const en = {
       "Renewing this session in the background needed a person, so it stopped. Nothing is wrong yet: the current credentials still work, and you will be asked to sign in when they expire.",
     renewalRanOutHint:
       "The credential plugin kept handing back the credentials already in use, so there was nothing newer to put in place before they expire. Nothing is wrong yet, and you will be asked to sign in when they do.",
-    stillRefusedHint:
-      "Still refused? The credential plugin this context uses may need a sign-in of its own first. For GKE that is",
+    loginGoogle: "Sign in with Google Cloud",
+    loginGoogleAdc: "Sign in with Google Cloud ADC",
+    loginAws: "Sign in with AWS SSO",
+    loginAzure: "Sign in with Microsoft Azure",
+    loginBrowser:
+      "Complete sign-in in your browser. Rubick will reconnect automatically.",
+    loginWillOpen:
+      "The CLI will open your browser. Rubick reconnects after sign-in.",
+    loginTerminal: "Open plugin terminal",
+    loginAccount: "Account",
+    loginLast: "Last sign-in",
+    loginChoose: "Choose in browser",
+    loginUseAnother: "Use another account",
+    loginUseLast: "Use last account",
+    loginAwsProfile: "AWS profile",
+    loginLastAws: "Last AWS profile",
+    loginLastTenant: "Last tenant",
+    loginAnyTenant: "Not specified",
+    loginUseAnotherTenant: "Use another tenant",
+    loginUseLastTenant: "Use last tenant",
+    loginRememberTenant:
+      "Sign in with Microsoft. Rubick will remember the tenant you connect with.",
+    loginRememberAws:
+      "Rubick will remember this profile after you connect to the cluster.",
+    loginRemember:
+      "Rubick will remember the email the cluster confirms when you connect.",
+    loginProfile: "Profile",
+    loginProject: "Project",
+    loginTenant: "Tenant",
+    loginChecking: "Checking sign-in settings…",
+    loginCheck: "Check sign-in",
+    loginWatching: "Checking for sign-in every {seconds} seconds.",
+    loginWaiting: "Still signed out. Checking every {seconds} seconds.",
+    loginExisting:
+      "A CLI session is already active. Check again after signing in.",
+    loginVerified: "Signed in. Connecting to the cluster…",
+    loginStopped: "Automatic checks stopped. Check again to resume.",
+    loginCheckTimeout: "The CLI timed out. Retrying in {seconds} seconds.",
+    loginUnavailable:
+      "The cloud CLI could not start. Check its installation and path.",
+    loginFailed: "Sign-in did not finish. Check the CLI profile and try again.",
+    loginAwsFailed:
+      "Sign-in did not finish. Check that this AWS profile has an SSO session configured.",
+    loginChanged:
+      "The sign-in settings changed. Review them before continuing.",
+    loginTimeout:
+      "The browser did not finish signing in within five minutes. Try again.",
+    loginCancelled: "Sign-in cancelled.",
+    loginSetup: "CLI setup",
+    loginCopy: "Copy command",
+    loginCopied: "Sign-in command copied. Paste it into your terminal.",
+    loginCommand: "Terminal command",
     healthy: "Healthy",
     schedulerHeadroom: "Scheduler headroom",
     headroomClusterWide: "cluster-wide, whatever the scope",
@@ -5885,8 +5935,7 @@ export const en = {
     failCredentials:
       "The cluster answered and turned these credentials down. Sign in again, or refresh the token.",
     failSignIn: "Signing in failed before the cluster was asked.",
-    failPlugin:
-      "The credential plugin {plugin} failed, so there was nothing to sign in with.",
+    failPlugin: "The {plugin} plugin could not obtain credentials.",
     backToConnected: "Back to {context}, still connected",
     orPickAnother: "or pick another below",
     server: "Server",

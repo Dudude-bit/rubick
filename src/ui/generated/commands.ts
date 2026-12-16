@@ -26,6 +26,10 @@ import type {
   CheckOutcome,
   CliAvailability,
   CliPathsConfig,
+  CloudLoginCheck,
+  CloudLoginOffer,
+  CloudLoginResult,
+  CloudLoginTarget,
   ClusterInfo,
   ClusterOverview,
   ClusterPreferences,
@@ -2409,4 +2413,34 @@ export async function listCronjobsIn(
   scope: string[] | null
 ): Promise<Scoped<CronJobInfo>> {
   return invoke<Scoped<CronJobInfo>>("list_cronjobs_in", { scope });
+}
+
+export async function cloudLoginTarget(
+  context: string
+): Promise<CloudLoginOffer | null> {
+  return invoke<CloudLoginOffer | null>("cloud_login_target", { context });
+}
+
+export async function cloudLogin(
+  context: string,
+  target: CloudLoginTarget,
+  alreadySignedIn: boolean
+): Promise<CloudLoginResult> {
+  return invoke<CloudLoginResult>("cloud_login", {
+    context,
+    target,
+    alreadySignedIn,
+  });
+}
+
+export async function checkCloudLogin(
+  context: string,
+  target: CloudLoginTarget,
+  resumeBrowser: boolean
+): Promise<CloudLoginCheck> {
+  return invoke<CloudLoginCheck>("check_cloud_login", {
+    context,
+    target,
+    resumeBrowser,
+  });
 }

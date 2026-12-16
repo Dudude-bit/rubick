@@ -32,6 +32,10 @@
   --color-err: hsl(var(--err));
   --color-info: hsl(var(--info));
 
+  --color-brand-google: #4285f4;
+  --color-brand-aws: #ff9900;
+  --color-brand-azure: #22a8ed;
+
   /* The YAML editor's hues, for code quoted outside it. */
   --color-syn-scalar: hsl(258 var(--syn-s) var(--syn-l));
   --color-syn-constant: hsl(316 var(--syn-s) var(--syn-l));

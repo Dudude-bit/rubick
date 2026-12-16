@@ -5,6 +5,7 @@ use std::sync::Arc;
 use tauri::State;
 use tokio::time::{timeout, Duration};
 
+use crate::auth::cloud_login::{account_for, Account, AwsProfile};
 use crate::auth::{prepare_kubeconfig_for_context, AuthMode};
 use crate::client::{
     ClusterInfo, ConnectAttempt, ConnectFailure, ConnectionPath, ContextInfo, K8sClientManager,
@@ -90,7 +91,16 @@ pub async fn connect_cluster(
     state: State<'_, AppState>,
 ) -> Result<ClusterInfo> {
     let generation = begin(&state, &context);
+    connect(&state, &app, &context, generation, None).await
+}
 
+pub(super) async fn connect(
+    state: &AppState,
+    app: &tauri::AppHandle,
+    context: &str,
+    generation: u64,
+    profile: Option<AwsProfile>,
+) -> Result<ClusterInfo> {
     // Load kubeconfig if not already loaded
     state
         .client_manager
@@ -98,16 +108,16 @@ pub async fn connect_cluster(
         .await
         .map_err(|e| crate::error::Error::Config(e.to_string()))?;
 
-    let info = attempt(&state, &context, generation).await?;
+    let info = attempt(state, context, generation, profile).await?;
     // After the landing: one arranged for an attempt that did not land runs
     // the plugin for nobody.
     match info.connected_through {
         ConnectionPath::Direct => crate::auth::renew::schedule(
-            &app,
-            &context,
-            state.client_manager.credential_deadline(&context),
+            app,
+            context,
+            state.client_manager.credential_deadline(context),
         ),
-        ConnectionPath::KubectlProxy => crate::auth::renew::delegated(&app, &context),
+        ConnectionPath::KubectlProxy => crate::auth::renew::delegated(app, context),
     }
     Ok(info)
 }
@@ -119,12 +129,18 @@ struct Reached {
     client: Arc<kube::Client>,
     deadline: Option<chrono::DateTime<chrono::Utc>>,
     proxy: Option<KubectlProxy>,
+    profile: Option<AwsProfile>,
 }
 
 /// One attempt at a context, both ways. It holds what it builds to itself
 /// and installs it only by landing, so one that was abandoned and returns
 /// late has nothing of a newer session's to take down or write over.
-async fn attempt(state: &AppState, context: &str, generation: u64) -> Result<ClusterInfo> {
+async fn attempt(
+    state: &AppState,
+    context: &str,
+    generation: u64,
+    profile: Option<AwsProfile>,
+) -> Result<ClusterInfo> {
     let file = |direct: PathOutcome, proxy: ProxyOutcome| {
         state.client_manager.record_attempt(
             generation,
@@ -136,7 +152,20 @@ async fn attempt(state: &AppState, context: &str, generation: u64) -> Result<Clu
             },
         );
     };
-    let reached = match connect_direct(state, context).await {
+    // Keep the binding from the file used to connect. It may have been
+    // replaced by the time the browser returns.
+    let (account, direct) = match state.client_manager.kubeconfig_clone().await {
+        Ok(mut file) => {
+            if let Some(profile) = &profile {
+                profile.apply(&mut file, context)?;
+            }
+            let mut account = account_for(&file, context);
+            let direct = connect_direct(state, context, file, account.as_mut()).await;
+            (account, direct)
+        }
+        Err(e) => (None, Err((Error::Config(e.to_string()), false))),
+    };
+    let mut reached = match direct {
         Ok(reached) => {
             file(PathOutcome::Ok, ProxyOutcome::NotTried);
             reached
@@ -154,7 +183,7 @@ async fn attempt(state: &AppState, context: &str, generation: u64) -> Result<Clu
                 file(failed, ProxyOutcome::NoKubectl);
                 return Err(direct);
             };
-            match connect_through_proxy(state, context, &kubectl).await {
+            match connect_through_proxy(state, context, &kubectl, profile.as_ref()).await {
                 Ok(reached) => {
                     let port = reached.proxy.as_ref().map_or(0, |proxy| proxy.port);
                     file(failed, ProxyOutcome::Ok { port, kubectl });
@@ -178,16 +207,22 @@ async fn attempt(state: &AppState, context: &str, generation: u64) -> Result<Clu
         }
     };
 
-    land(state, generation, reached).ok_or_else(|| {
+    reached.profile = profile;
+    let client = reached.client.clone();
+    let info = land(state, generation, reached).ok_or_else(|| {
         crate::error::Error::Connection("Connection superseded by a newer attempt.".to_string())
-    })
+    })?;
+    if let Some(account) = account {
+        account.remember(state.client_manager.clone(), client);
+    }
+    Ok(info)
 }
 
 /// The start of a connect: this context's own session is let go for a fresh
 /// one, every other context's is left alone, and the window points at this
 /// one at once. A cluster kept alive for the way back must not answer a read
 /// issued for the one being connected.
-fn begin(state: &AppState, context: &str) -> u64 {
+pub(super) fn begin(state: &AppState, context: &str) -> u64 {
     for session_id in state.cancel_auth_sessions_for_context(context) {
         state.emit(crate::state::AppEvent::AuthFlowCancelled {
             session_id,
@@ -218,8 +253,12 @@ fn land(state: &AppState, generation: u64, reached: Reached) -> Option<ClusterIn
         client,
         deadline,
         proxy,
+        profile,
     } = reached;
     state.client_manager.install(&info.context, client, proxy);
+    if let Some(profile) = profile {
+        state.client_manager.use_aws_profile(&info.context, profile);
+    }
     state
         .client_manager
         .set_credential_deadline(&info.context, deadline);
@@ -350,17 +389,17 @@ fn release(state: &AppState, keep: &[String]) -> Vec<String> {
 async fn connect_direct(
     state: &AppState,
     context: &str,
+    kubeconfig: kube::config::Kubeconfig,
+    account: Option<&mut Account>,
 ) -> std::result::Result<Reached, (Error, bool)> {
     let before = |error: Error| (error, false);
-    let kubeconfig = state
-        .client_manager
-        .kubeconfig_clone()
-        .await
-        .map_err(|e| before(Error::Config(e.to_string())))?;
     let prepared =
         prepare_kubeconfig_for_context(state, kubeconfig, context, AuthMode::Interactive)
             .await
             .map_err(|e| before(prepared_failure(e)))?;
+    if let Some(account) = account {
+        account.read_tenant(&prepared.kubeconfig);
+    }
     let client = K8sClientManager::prepared_client(context, prepared.kubeconfig)
         .await
         .map_err(before)?;
@@ -373,6 +412,7 @@ async fn connect_direct(
         client,
         deadline,
         proxy: None,
+        profile: None,
     })
 }
 
@@ -381,17 +421,19 @@ async fn connect_through_proxy(
     state: &AppState,
     context: &str,
     kubectl: &str,
+    profile: Option<&AwsProfile>,
 ) -> std::result::Result<Reached, crate::client::ProxyFailure> {
     let unstarted = |error: Error| crate::client::ProxyFailure {
         error: error.to_string(),
         stdout: String::new(),
         stderr: String::new(),
     };
-    let target = state
+    let mut target = state
         .client_manager
         .cli_target(context)
         .await
         .map_err(unstarted)?;
+    target.aws_profile = profile.map(|p| p.name.clone());
     let proxy = KubectlProxy::start(kubectl, &target).await?;
     let stderr = proxy.stderr();
     let said = |e: Error, stderr: String| crate::client::ProxyFailure {
@@ -409,6 +451,7 @@ async fn connect_through_proxy(
         client,
         deadline: None,
         proxy: Some(proxy),
+        profile: None,
     })
 }
 
@@ -875,6 +918,7 @@ mod lifecycle_tests {
                 .expect("client"),
             deadline: None,
             proxy: None,
+            profile: None,
         }
     }
 
@@ -1065,14 +1109,18 @@ mod lifecycle_tests {
         let abandoned = begin(&state, "fake");
         let newer = begin(&state, "fake");
         the_cluster_is("reachable", &reachable).await;
-        super::attempt(&state, "fake", newer).await.expect("lands");
+        super::attempt(&state, "fake", newer, None)
+            .await
+            .expect("lands");
         let held = state.client_manager.get_client("fake").expect("connected");
 
         // The abandoned attempt comes back refused, and again answered.
         for (returns, kubeconfig) in [("refused", &unreachable), ("answered", &reachable)] {
             the_cluster_is(returns, kubeconfig).await;
             assert!(
-                super::attempt(&state, "fake", abandoned).await.is_err(),
+                super::attempt(&state, "fake", abandoned, None)
+                    .await
+                    .is_err(),
                 "{returns}: it is not the latest attempt"
             );
             let now = state.client_manager.get_client("fake");
