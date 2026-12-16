@@ -94,9 +94,8 @@ export function isWorthRetrying(error: unknown): boolean {
 /**
  * The code an error carries, read through `cause`: a page that re-throws
  * `new Error(message, { cause })` keeps the backend's code one level down.
- * Only an error with no code anywhere falls back to reading its sentence.
  */
-export function errorCode(error: unknown): ErrorCode {
+export function structuredErrorCode(error: unknown): ErrorCode | undefined {
   for (
     let at: unknown = error, depth = 0;
     at && typeof at === "object" && depth < 5;
@@ -111,6 +110,12 @@ export function errorCode(error: unknown): ErrorCode {
     }
   }
 
+  return undefined;
+}
+
+export function errorCode(error: unknown): ErrorCode {
+  const code = structuredErrorCode(error);
+  if (code !== undefined) return code;
   const message =
     typeof error === "string"
       ? error

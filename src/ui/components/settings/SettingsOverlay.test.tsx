@@ -270,6 +270,12 @@ describe("SettingsOverlay", () => {
       expect(
         screen.getByRole("button", { name: "Clusters, 0 matching" })
       ).toBeInTheDocument();
+      expect(
+        screen.getByRole("button", { name: /Show results in About/ })
+      ).toBeVisible();
+      await user.keyboard("{Enter}");
+      expect(screen.getByRole("heading", { name: "About" })).toBeVisible();
+      expect(searchbox()).toHaveValue("tauri");
     });
 
     it("admits when a query matches nothing in the open section", async () => {

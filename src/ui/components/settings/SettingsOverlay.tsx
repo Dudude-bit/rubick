@@ -16,7 +16,7 @@
 
 import { useEffect, useRef } from "react";
 import * as DialogPrimitive from "@radix-ui/react-dialog";
-import { X } from "lucide-react";
+import { ArrowRight, X } from "lucide-react";
 
 import { Kbd } from "@/components/ui/kbd";
 import { useClusterStore } from "@/stores/clusterStore";
@@ -68,10 +68,18 @@ function SettingsShell() {
     SETTINGS_SECTIONS.find((section) => section.id === activeId) ??
     SETTINGS_SECTIONS[0];
   const matched = counts[active.id] ?? 0;
+  const elsewhere =
+    searching && matched === 0
+      ? SETTINGS_SECTIONS.find((section) => (counts[section.id] ?? 0) > 0)
+      : undefined;
 
   return (
     <div className="flex h-full min-h-0 flex-row">
-      <SettingsNav activeId={active.id} onSelect={openSettings} />
+      <SettingsNav
+        activeId={active.id}
+        onSelect={openSettings}
+        firstMatch={elsewhere?.id}
+      />
 
       <div className="min-w-0 flex-1 overflow-auto scrollbar-lane [scrollbar-gutter:stable] pb-8 pl-5 pt-1">
         {/* Capped, because a row 950px wide puts the control it belongs to
@@ -83,7 +91,20 @@ function SettingsShell() {
             </h1>
             <span className="text-caption text-fg-fnt">
               {searching ? (
-                matched === 0 ? (
+                elsewhere ? (
+                  <button
+                    type="button"
+                    className="inline-flex items-center gap-1.5 text-info hover:underline"
+                    onClick={() => openSettings(elsewhere.id)}
+                  >
+                    <ArrowRight className="size-3" aria-hidden />
+                    {t("settings", "showResultsIn", {
+                      section: t("settings", elsewhere.label),
+                      count: counts[elsewhere.id],
+                    })}
+                    <Kbd shortcut="Enter" />
+                  </button>
+                ) : matched === 0 ? (
                   <>{t("settings", "nothingHereMatches", { query })}</>
                 ) : (
                   <>

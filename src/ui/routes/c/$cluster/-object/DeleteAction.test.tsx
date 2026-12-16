@@ -12,6 +12,7 @@ import { useClusterStore } from "@/stores/clusterStore";
 import { renderWithRouter } from "@/test/render";
 
 const getResourceConnections = vi.hoisted(() => vi.fn());
+const getObjectMetadata = vi.hoisted(() => vi.fn());
 const THREE_PODS: Cascade = {
   takes: [{ kind: "Pod", group: "", plural: "pods", count: 3 }],
   notRead: { kinds: [], groups: [], watched: 40 },
@@ -22,6 +23,7 @@ const cascade = vi.hoisted(() => ({ now: null as unknown as Cascade }));
 vi.mock("@/lib/commands", () => ({
   commands: {
     getResourceConnections,
+    getObjectMetadata,
     objectLineage: () =>
       Promise.resolve({ uid: "d", ancestors: [], others: [], stop: null }),
     previewCascade: () => Promise.resolve(cascade.now),
@@ -41,6 +43,7 @@ beforeEach(() => {
   mutateAsync.mockReset();
   mutateAsync.mockResolvedValue(undefined);
   getResourceConnections.mockReset();
+  getObjectMetadata.mockReset();
   cascade.now = THREE_PODS;
   useClusterStore.setState({ currentContext: "test", isConnected: true });
 });
@@ -124,6 +127,40 @@ describe("Delete on a detail page", () => {
     expect(await screen.findByText("forbidden")).toBeInTheDocument();
     expect(screen.getByRole("alertdialog")).toBeInTheDocument();
   });
+
+  it.each([
+    [
+      new Error("read failed", { cause: { code: "NOT_FOUND" } }),
+      /no longer exists/,
+    ],
+    [new Error("server not found"), /Could not verify/],
+    [{ uid: "new", deleting: false }, /Another object now/],
+    [{ uid: "deployment-uid", deleting: true }, /Deletion is in progress/],
+  ] as const)(
+    "checks the original object after a timeout and blocks another delete for %j",
+    async (answer, words) => {
+      mutateAsync.mockRejectedValue(
+        new Error("timeout", { cause: { code: "TIMEOUT_ERROR" } })
+      );
+      if (answer instanceof Error)
+        getObjectMetadata.mockRejectedValueOnce(answer);
+      else getObjectMetadata.mockResolvedValueOnce(answer);
+      await confirmDelete();
+      fireEvent.click(
+        await screen.findByRole("button", { name: "Check status" })
+      );
+      expect(await screen.findByText(words)).toBeVisible();
+      expect(getObjectMetadata).toHaveBeenCalledWith(
+        "Deployment",
+        "apps/v1",
+        "api",
+        "shop"
+      );
+      const dialog = within(screen.getByRole("alertdialog"));
+      expect(dialog.getByRole("button", { name: "Delete" })).toBeDisabled();
+      expect(mutateAsync).toHaveBeenCalledTimes(1);
+    }
+  );
 
   /** The control: once the delete is done the dialog goes. */
   it("closes once the delete succeeds", async () => {

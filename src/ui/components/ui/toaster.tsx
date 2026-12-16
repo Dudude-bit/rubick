@@ -7,8 +7,10 @@ import {
   ToastViewport,
 } from "@/components/ui/toast";
 import { useToast } from "@/components/ui/use-toast";
+import { useT } from "@/i18n/useT";
 
 export function Toaster() {
+  const t = useT();
   const { toasts } = useToast();
 
   return (
@@ -23,7 +25,7 @@ export function Toaster() {
               )}
             </div>
             {action}
-            <ToastClose />
+            <ToastClose aria-label={t("action", "close")} />
           </Toast>
         );
       })}

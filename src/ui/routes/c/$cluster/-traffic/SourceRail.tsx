@@ -5,6 +5,7 @@
 import { useT } from "@/i18n/useT";
 import type { FlowSource, TrafficReading } from "@/lib/traffic";
 import { cn } from "@/lib/utils";
+import { SourceGuide, SourceName } from "./TrafficSetup";
 import {
   coverageWords,
   MEASURE_WORD,
@@ -52,7 +53,7 @@ export function SourceRail({
         return (
           <section key={source.id} className="flex flex-col gap-0.5">
             <p className="flex items-baseline justify-between gap-2">
-              <span className="font-medium text-fg">{source.name}</span>
+              <SourceName need={source.need} />
               <span
                 className={cn("text-caption", STATE_TONE[source.state.says])}
               >
@@ -85,13 +86,7 @@ export function SourceRail({
               </p>
             )}
             {source.state.says !== "present" && (
-              // A labelsContext list has no space to break at, and is copied whole.
-              <p
-                className="select-text wrap-anywhere text-caption text-fg-fnt"
-                data-testid="source-need"
-              >
-                {t("traffic", source.need)}
-              </p>
+              <SourceGuide need={source.need} />
             )}
           </section>
         );

@@ -1042,7 +1042,7 @@ function AnnotationsTab({ groups }: { groups: NginxHostGroup[] }) {
         description={t("empty", "annotationsDescription")}
       />
       {raw.length > 0 && (
-        <Alert variant="info" className="max-w-[92ch]">
+        <Alert variant="info">
           <Info aria-hidden />
           <p className="text-fg-mut">
             {t("count", "linesShownAsWritten", { n: raw.length })}{" "}

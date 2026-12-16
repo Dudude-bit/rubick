@@ -1844,6 +1844,7 @@ export interface BinaryLocation {
 
 export interface ObjectMetadata {
   uid: string | null;
+  deleting: boolean;
   labels: Record<string, string>;
   annotations: Record<string, string>;
 }

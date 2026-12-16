@@ -12,7 +12,14 @@ import { DeliveryRetry } from "./action-warnings";
 import { CascadePreview } from "./CascadePreview";
 import type { ServedResource } from "./served";
 import { ReasonedAction } from "@/components/object/detail-blocks";
-import { DangerousConfirmDialog } from "@/components/ui/dangerous-confirm-dialog";
+import {
+  DangerousConfirmDialog,
+  type DeletionStatus,
+} from "@/components/ui/dangerous-confirm-dialog";
+import { commands } from "@/lib/commands";
+import { ERROR_CODES, structuredErrorCode } from "@/lib/error-utils";
+import { getApiVersion } from "@/lib/resource-registry";
+import { useClusterStore } from "@/stores/clusterStore";
 import type { DeliveryIntercept } from "@/lib/delivery";
 import type { PodInfo } from "@/generated/types";
 import { uidIn } from "@/hooks/useReadUid";
@@ -33,6 +40,7 @@ export function DeletionDialog({
   detail,
   intercept,
   served,
+  expectedUid,
   restart = false,
   busy = false,
   onConfirm,
@@ -43,6 +51,7 @@ export function DeletionDialog({
   name: string;
   namespace?: string | null;
   detail?: unknown;
+  expectedUid?: string;
   intercept: DeliveryIntercept | null;
   served?: ServedResource | null;
   restart?: boolean;
@@ -51,12 +60,51 @@ export function DeletionDialog({
   onConfirm: () => unknown;
 }) {
   const t = useT();
+  const context = useClusterStore((s) => s.currentContext);
+  const uid = expectedUid ?? uidIn(detail);
+  const version =
+    detail &&
+    typeof detail === "object" &&
+    "apiVersion" in detail &&
+    typeof detail.apiVersion === "string"
+      ? detail.apiVersion
+      : null;
+  const checkDeletion = async (): Promise<DeletionStatus> => {
+    if (
+      !uid ||
+      !context ||
+      useClusterStore.getState().currentContext !== context ||
+      (served && !version)
+    )
+      return "unknown";
+    try {
+      const current = await commands.getObjectMetadata(
+        kind,
+        version ?? getApiVersion(kind),
+        name,
+        namespace ?? null
+      );
+      if (useClusterStore.getState().currentContext !== context || !current.uid)
+        return "unknown";
+      if (current.uid !== uid) return "replaced";
+      return current.deleting ? "deleting" : "present";
+    } catch (error) {
+      // Only a structured missing-object response is proof. A failed
+      // discovery or a refusal must never make Delete available again.
+      return useClusterStore.getState().currentContext === context &&
+        structuredErrorCode(error) === ERROR_CODES.NOT_FOUND
+        ? "gone"
+        : "unknown";
+    }
+  };
   const copy = restart
     ? describePodRestart(name, namespace ?? null, detail, t)
     : describeDeletion(kind, name, namespace ?? null, detail, t);
 
   return (
     <DangerousConfirmDialog
+      key={context}
+      checkDeletion={checkDeletion}
       open={open}
       onOpenChange={onOpenChange}
       title={copy.title}

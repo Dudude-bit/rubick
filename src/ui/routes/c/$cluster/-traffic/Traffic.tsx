@@ -1,5 +1,5 @@
 import { useCallback, useMemo, useRef, useState, type ReactNode } from "react";
-import { Link, useNavigate } from "@tanstack/react-router";
+import { useNavigate } from "@tanstack/react-router";
 import { Maximize } from "lucide-react";
 
 import { ConnectClusterEmptyState } from "@/components/ui/connect-cluster-empty-state";
@@ -14,9 +14,8 @@ import { useNamespaceScope } from "@/hooks/useNamespaceScope";
 import { usePeek } from "@/hooks/usePeek";
 import { useAppSearch, useSetSearch } from "@/hooks/useSearchParam";
 import { useTraffic, type TrafficState } from "@/hooks/useTraffic";
-import { parts } from "@/i18n/parts";
 import { useT } from "@/i18n/useT";
-import { crdInGroup, objectLink, pageLink } from "@/lib/links";
+import { crdInGroup, objectLink } from "@/lib/links";
 import {
   FLOW_WINDOWS,
   LIVE_SOURCE,
@@ -46,6 +45,7 @@ import { drawnColumns, flowColumns } from "./columns";
 import { FlowPanel } from "./FlowPanel";
 import { newFlowMemo, trafficModel } from "./model";
 import { SourceRail } from "./SourceRail";
+import { TrafficSetup } from "./TrafficSetup";
 import { liveSourceOf, liveStopped } from "./live-words";
 import { nothingWords, unreadNotes, WINDOW_WORD } from "./traffic-words";
 
@@ -168,19 +168,9 @@ export function Stopped({
   state: Exclude<TrafficState, { says: "read" }>;
 }) {
   const t = useT();
+  if (state.says === "absent") return <TrafficSetup />;
   const sentence = (() => {
     switch (state.says) {
-      case "absent":
-        return parts(t("traffic", "absent"), {
-          integrations: (
-            <Link
-              {...pageLink("integrations")}
-              className="text-info hover:underline"
-            >
-              {t("traffic", "integrationsLink")}
-            </Link>
-          ),
-        });
       case "checking":
         return t("traffic", "checking");
       case "unreachable":
@@ -211,7 +201,7 @@ export function Stopped({
   return (
     <div className="flex min-h-0 flex-1 gap-2" data-testid="traffic-stopped">
       {sources.length > 0 && <SourceRail sources={sources} reading={null} />}
-      <div className="max-w-[72ch] px-1 py-4 text-xs text-fg-mut">
+      <div className="min-w-0 flex-1 wrap-anywhere px-1 py-4 text-xs text-fg-mut">
         <p
           className={cn(
             (state.says === "unreachable" || state.says === "failed") &&
@@ -220,21 +210,6 @@ export function Stopped({
         >
           {sentence}
         </p>
-        {state.says === "absent" && (
-          <ul className="mt-2 flex list-disc flex-col gap-1 pl-4">
-            {(
-              [
-                "needIstio",
-                "needHubble",
-                "needBeyla",
-                "needCaretta",
-                "needRelay",
-              ] as const
-            ).map((need) => (
-              <li key={need}>{t("traffic", need)}</li>
-            ))}
-          </ul>
-        )}
       </div>
     </div>
   );
@@ -553,7 +528,7 @@ function LiveView({
         <SourceRail sources={[liveSourceOf(live)]} reading={null} />
         <p
           className={cn(
-            "max-w-[72ch] px-1 py-4 text-xs",
+            "min-w-0 flex-1 wrap-anywhere px-1 py-4 text-xs",
             live.phase === "ended" ? "text-err" : "text-fg-mut"
           )}
         >

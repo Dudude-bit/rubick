@@ -12,6 +12,7 @@ import type {
 } from "@/generated/types";
 import { ConnectClusterEmptyState } from "@/components/ui/connect-cluster-empty-state";
 import { DataTable } from "@/components/ui/data-table";
+import { Skeleton } from "@/components/ui/skeleton";
 import type { ColumnDef } from "@/components/ui/table-features";
 import { Section, SectionBody, SectionHeader } from "@/components/ui/section";
 import { Button } from "@/components/ui/button";
@@ -31,6 +32,7 @@ import { useT, type T } from "@/i18n/useT";
 import { cn } from "@/lib/utils";
 import { useClusterStore } from "@/stores/clusterStore";
 import { auditScreenSection, filterWords } from "./audit-share";
+import { anythingUnread } from "./summary-words";
 import { AuditSummaryBlock } from "./AuditSummary";
 import {
   FindingList,
@@ -459,12 +461,18 @@ export function Audit() {
 
   const choose = (patch: Parameters<typeof setSearch>[0]) =>
     setSearch(patch, { replace: true });
-  const empty =
-    page &&
-    page.total === 0 &&
-    (severity || category || (view === "object" && rule))
-      ? t("audit", "nothingMatches")
-      : undefined;
+  const empty = (() => {
+    if (!page || page.total !== 0) return undefined;
+    if (severity || category || (view === "object" && rule))
+      return t("audit", "nothingMatches");
+    const { summary } = page;
+    if (summary.reading) return t("audit", "checkingObjects");
+    if (!summary.checked.some((kind) => kind.objects > 0))
+      return t("audit", "noneChecked");
+    if (anythingUnread(page) || summary.late.length || summary.enforcedUnread)
+      return t("audit", "partialPass");
+    return t("audit", "passed");
+  })();
 
   return (
     <div className="flex flex-col gap-2">
@@ -529,12 +537,24 @@ export function Audit() {
         />
       ) : (
         <>
-          {page && (
+          {page ? (
             <AuditSummaryBlock
               page={page}
               scope={scope.inWords}
               system={system}
             />
+          ) : (
+            <div
+              className="flex flex-col gap-1 px-1.5"
+              data-testid="audit-summary"
+              aria-busy
+            >
+              {["w-3/5", "w-2/5", "w-1/2", "w-1/3"].map((width) => (
+                <div key={width} className="flex h-4 items-center">
+                  <Skeleton className={cn("h-2.5", width)} />
+                </div>
+              ))}
+            </div>
           )}
           <div className="flex flex-wrap items-center gap-2">
             <Filter

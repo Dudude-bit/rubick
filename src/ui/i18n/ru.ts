@@ -650,6 +650,17 @@ export const ru: Catalogue = {
     programmed: "Запрограммирован",
   },
   action: {
+    checkDeletion: "Проверить статус",
+    deleteUnanswered:
+      "Кластер не ответил. Проверьте, началось ли удаление, прежде чем повторять запрос.",
+    deletePresent:
+      "Объект на месте, удаление не началось. Для повтора введите имя ещё раз.",
+    deleteGone: "Объект уже удалён. Можно закрыть окно.",
+    deleteReplaced:
+      "Под этим именем уже другой объект. Закройте окно и обновите список.",
+    deleteStarted: "Удаление уже идёт. Можно закрыть окно.",
+    deleteUnknown:
+      "Не удалось проверить объект. Обновите список или повторите проверку.",
     laneLabelColour: "Цвет дорожки",
     laneLabelShort: "Короткий префикс",
     laneLabelFull: "Полное имя",
@@ -2000,6 +2011,10 @@ export const ru: Catalogue = {
     shareHolds: "Что в ней",
   },
   audit: {
+    passed: "Проверка завершена. В проверенных объектах проблем нет.",
+    noneChecked: "В выбранной области не проверено ни одного объекта.",
+    partialPass: "Проблем пока не найдено. Часть проверок не завершена.",
+    checkingObjects: "Проверяем объекты в выбранной области…",
     title: "Аудит",
     caption:
       "Шаблоны подов и конфигурация, сверенные с Pod Security Standards и общепринятой практикой. Сверяется то, что объявлено: admission-вебхук может изменить то, что запускается. Отсюда в кластере ничего не меняется.",
@@ -2611,9 +2626,11 @@ export const ru: Catalogue = {
     sources: "Источники",
     fit: "Вписать карту",
     searchPlaceholder: "Найти нагрузку…",
-    integrationsLink: "Интеграции › Prometheus",
+    integrationsLink: "Подключить Prometheus",
+    setupWindow: "История трафика через Prometheus",
     absent:
-      "Трафик читается из рядов Istio, Hubble, Beyla или Caretta в Prometheus, подключённом к этому кластеру; Rubick ничего из этого не устанавливает. Подключите его в разделе {integrations}. Что нужно каждому источнику:",
+      "Подключите Prometheus с метриками хотя бы одного из этих источников.",
+    setupLive: "Трафик в реальном времени без Prometheus",
     checking: "Проверяем подключённый Prometheus…",
     unreachable: "Prometheus по адресу {endpoint} не ответил: {reason}",
     looking: "Ищем ряды потоков в {endpoint}…",
@@ -2622,16 +2639,12 @@ export const ru: Catalogue = {
     reading: "Читаем потоки из {endpoint}…",
     failed: "Не удалось прочитать потоки из {endpoint}: {said}",
     lastFailed: "Последнее чтение не удалось ({said}); показано предыдущее.",
-    needIstio:
-      "Istio: стандартные метрики его прокси (istio_requests_total, istio_tcp_sent_bytes_total), которые собирает этот Prometheus.",
-    needHubble:
-      "Hubble: hubble.metrics.enabled с labelsContext=source_namespace,source_workload,source_workload_kind,destination_namespace,destination_workload,destination_workload_kind,traffic_direction.",
-    needBeyla:
-      "Beyla: её сетевые метрики (features: network), которые собирает этот Prometheus.",
-    needCaretta:
-      "Caretta: её DaemonSet, метрики которого собирает этот Prometheus.",
+    needIstio: "Собирайте HTTP-запросы и объём TCP-трафика с прокси Istio.",
+    needHubble: "Включите метрики Hubble в Cilium и добавьте метки нагрузок.",
+    needBeyla: "Включите сетевые метрики в конфигурации Beyla.",
+    needCaretta: "Запустите агент на каждом узле и настройте сбор его метрик.",
     needRelay:
-      "Hubble Relay: Cilium с hubble.relay.enabled, читается вживую через проброс порта; Prometheus не нужен.",
+      "Включите Relay в Cilium. Rubick покажет потоки через проброс порта.",
     modeWindow: "Окно",
     modeLive: "Вживую",
     lastMinute: "последняя минута",
@@ -6650,6 +6663,7 @@ export const ru: Catalogue = {
     attentionPartly: "проверено не всё",
   },
   settings: {
+    showResultsIn: "Показать в разделе «{section}» · {count}",
     installationFailed: "Установка не удалась",
     updateAvailableTitle: "Доступно обновление",
     whatsNew: "Что нового",

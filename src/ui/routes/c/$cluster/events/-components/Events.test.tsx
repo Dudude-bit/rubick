@@ -743,6 +743,7 @@ describe("a feed a watch keeps", () => {
     });
     afterEach(() => {
       vi.mocked(commands.getObjectMetadata).mockResolvedValue({
+        deleting: false,
         uid: null,
         labels: {},
         annotations: {},
@@ -818,6 +819,7 @@ describe("a feed a watch keeps", () => {
       expect(rowAt(0)?.querySelector("[data-past]")).toBeNull();
     } finally {
       vi.mocked(commands.getObjectMetadata).mockResolvedValue({
+        deleting: false,
         uid: null,
         labels: {},
         annotations: {},

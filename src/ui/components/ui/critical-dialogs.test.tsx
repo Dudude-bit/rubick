@@ -16,6 +16,43 @@ beforeEach(() => {
 
 const confirmButton = () => screen.getByRole("button", { name: "Delete" });
 
+it("names an ordinary cluster and checks an unanswered delete before another click or Enter", async () => {
+  const onConfirm = vi
+    .fn()
+    .mockRejectedValue({ code: "TIMEOUT_ERROR", message: "timed out" });
+  const check = vi
+    .fn()
+    .mockResolvedValueOnce("unknown")
+    .mockResolvedValueOnce("present");
+  render(
+    <DangerousConfirmDialog
+      open
+      title="Delete payments?"
+      confirmationText="payments"
+      confirmLabel="Delete"
+      onOpenChange={() => {}}
+      onConfirm={onConfirm}
+      checkDeletion={check}
+    />
+  );
+  expect(screen.getByText(PROD)).toBeVisible();
+  const input = screen.getByRole("textbox");
+  fireEvent.change(input, { target: { value: "payments" } });
+  fireEvent.click(confirmButton());
+  const verify = await screen.findByRole("button", { name: "Check status" });
+  fireEvent.click(confirmButton());
+  fireEvent.keyDown(input, { key: "Enter" });
+  expect(onConfirm).toHaveBeenCalledTimes(1);
+  fireEvent.click(verify);
+  await waitFor(() => expect(verify).toBeEnabled());
+  expect(confirmButton()).toBeDisabled();
+  fireEvent.click(verify);
+  await waitFor(() => expect(input).toHaveValue(""));
+  expect(confirmButton()).toBeDisabled();
+  fireEvent.change(input, { target: { value: "payments" } });
+  expect(confirmButton()).toBeEnabled();
+});
+
 describe("a plain confirmation on critical infrastructure", () => {
   /** Without the gate a deletion on the marked cluster is one click, exactly what the mark exists to stop. */
   it("holds the button until the cluster's name is typed", () => {
