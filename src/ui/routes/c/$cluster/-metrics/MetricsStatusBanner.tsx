@@ -1,5 +1,6 @@
 import { useContext, useEffect, useMemo, useRef, useState } from "react";
 import {
+  notifyManager,
   useIsFetching,
   useQueryClient,
   type QueryClient,
@@ -171,7 +172,12 @@ function useYieldToAnswer(unserved: boolean) {
     if (!unserved) return;
     const look = () => setAnswered(answeredSomewhere(queryClient));
     look();
-    return queryClient.getQueryCache().subscribe(look);
+    // A different screen can add a query during its render.
+    const later = notifyManager.batchCalls(look);
+    return queryClient.getQueryCache().subscribe(({ query, type }) => {
+      if (query.queryKey[0] !== queryKeys.metrics.all()[0]) return;
+      if (type === "added" || type === "updated" || type === "removed") later();
+    });
   }, [queryClient, unserved]);
   useEffect(() => {
     if (!unserved || !answered) return;

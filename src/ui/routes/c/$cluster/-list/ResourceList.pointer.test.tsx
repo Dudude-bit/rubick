@@ -63,6 +63,21 @@ beforeEach(() => {
 });
 
 describe("the answer under the pointer", () => {
+  /** Holding a grouped skeleton's hidden namespace made two identically named pods indistinguishable. */
+  it("shows each pod's namespace when the pointer rests on a skeleton that guessed grouping", async () => {
+    const { rerender } = await renderWithRouter(
+      list({ data: [], isLoading: true }),
+      route
+    );
+    fireEvent.pointerMove(screen.getAllByTestId("skeleton-row")[0]);
+    await rerender(
+      list({ data: [first, { ...second, name: "api", namespace: "ops" }] })
+    );
+    expect(screen.getAllByText("api")).toHaveLength(2);
+    expect(screen.getByText("shop")).toBeVisible();
+    expect(screen.getByText("ops")).toBeVisible();
+  });
+
   it("does not add an extra line for a namespace until its grouping is known", async () => {
     await renderWithRouter(list({ data: [], isLoading: true }), route);
     expect(screen.getAllByTestId("skeleton-row")).toHaveLength(3);

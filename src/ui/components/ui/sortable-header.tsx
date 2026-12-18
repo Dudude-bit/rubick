@@ -15,11 +15,6 @@
 
 import { ArrowDown, ArrowUp, ChevronsUpDown, Info } from "lucide-react";
 import { ABSENCE_SHORT, useMetricsAbsence } from "@/lib/metrics-absence";
-import {
-  Tooltip,
-  TooltipContent,
-  TooltipTrigger,
-} from "@/components/ui/tooltip";
 
 import type { en } from "@/i18n/catalogue";
 import { cn } from "@/lib/utils";
@@ -49,7 +44,7 @@ export function SortableHeader({
   const Mark =
     sorted === "asc" ? ArrowUp : sorted === "desc" ? ArrowDown : ChevronsUpDown;
 
-  const button = (
+  return (
     <button
       type="button"
       onClick={() => column.toggleSorting()}
@@ -62,7 +57,8 @@ export function SortableHeader({
         sorted ? "text-fg" : "text-fg-mut"
       )}
       // A narrow column cuts "Готовность" to "Готов…"; hovering has it whole.
-      title={missing ? undefined : label}
+      title={missing ? `${label} · ${missing}` : label}
+      aria-description={missing ?? undefined}
       aria-label={`${label}: ${t("action", "sortByColumn")}`}
     >
       <span className="min-w-0 truncate">{label}</span>
@@ -78,16 +74,6 @@ export function SortableHeader({
         />
       )}
     </button>
-  );
-  return missing ? (
-    <Tooltip>
-      <TooltipTrigger asChild>{button}</TooltipTrigger>
-      <TooltipContent>
-        {label} · {missing}
-      </TooltipContent>
-    </Tooltip>
-  ) : (
-    button
   );
 }
 

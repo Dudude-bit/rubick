@@ -34,6 +34,8 @@ beforeEach(() => {
   useClusterStore.setState({
     currentContext: "default",
     isConnected: true,
+    isAuthenticating: false,
+    live: ["default"],
     pendingContext: null,
     namespaceScope: [],
     turnedAt: 0,
@@ -47,6 +49,35 @@ function comeBack(view: { rerender: () => void }) {
   act(() => useClusterStore.setState({ turnedAt: 2_000 }));
   view.rerender();
 }
+
+/** A new account may not be able to read totals from the previous session. */
+it("drops totals from every scope when the cluster opens a new session", () => {
+  useClusterStore.setState({ live: ["default", "other"] });
+  const view = renderHook(() => useShellCounts());
+  comeBack(view);
+  act(() => useClusterStore.setState({ live: ["default"] }));
+  expect(view.result.current.heldAt).toBe(1_000);
+  act(() =>
+    useClusterStore.setState({
+      namespaceScope: ["shop"],
+      isConnected: false,
+      isAuthenticating: true,
+      pendingContext: "default",
+      live: [],
+    })
+  );
+  act(() =>
+    useClusterStore.setState({
+      namespaceScope: [],
+      isConnected: true,
+      isAuthenticating: false,
+      pendingContext: null,
+      live: ["default"],
+    })
+  );
+  expect(view.result.current.overview).toBeUndefined();
+  expect(view.result.current.heldAt).toBeNull();
+});
 
 /**
  * The last complete counts of a cluster stand in, marked, while the window

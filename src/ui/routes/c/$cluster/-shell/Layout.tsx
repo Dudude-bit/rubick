@@ -1,5 +1,12 @@
 import { lazy, Suspense, useEffect, useState, type ReactNode } from "react";
-import { TriangleAlert } from "lucide-react";
+import { Menu, TriangleAlert } from "lucide-react";
+import { Button } from "@/components/ui/button";
+import {
+  Sheet,
+  SheetContent,
+  SheetTitle,
+  SheetTrigger,
+} from "@/components/ui/sheet";
 import { Sidebar } from "./Sidebar";
 import { PageArea } from "./PageArea";
 import { ScopeTabs } from "./ScopeTabs";
@@ -7,7 +14,9 @@ import { StatusBar } from "./StatusBar";
 import { CommandPalette } from "./CommandPalette";
 import { PeekPanel } from "../-peek/PeekPanel";
 import { PeekHost, usePeekDock } from "../-peek/peek-dock";
+import { useViewportWidth } from "../-peek/peek-width";
 import { useYamlEditorStore } from "@/stores/yamlEditorStore";
+import { useScopeTabStore } from "@/stores/scopeTabStore";
 import { PageSkeleton } from "@/components/ui/skeleton";
 import { useScopeTabs } from "./useScopeTabs";
 import { useCopyLink } from "./useCopyLink";
@@ -49,6 +58,51 @@ function EditorWhenOpened() {
   );
 }
 
+function Navigation({
+  children,
+  color,
+}: {
+  children: ReactNode;
+  color: string;
+}) {
+  const t = useT();
+  const active = useScopeTabStore((s) => s.activeId);
+  const [openedOn, setOpenedOn] = useState<string | null>(null);
+  if (openedOn !== null && openedOn !== active) setOpenedOn(null);
+  const title = t("action", "paletteNavigation");
+  return (
+    <Sheet
+      open={openedOn === active}
+      onOpenChange={(open) => setOpenedOn(open ? active : null)}
+    >
+      <SheetTrigger asChild>
+        <Button size="icon" variant="ghost" aria-label={title}>
+          <Menu className="size-4" aria-hidden />
+        </Button>
+      </SheetTrigger>
+      <SheetContent
+        side="left"
+        aria-describedby={undefined}
+        style={{ "--cluster": color } as React.CSSProperties}
+        className="flex w-52 flex-col gap-0 p-0 [&>aside]:min-h-0 [&>aside]:flex-1 [&>aside]:border-0"
+        onClick={(event) => {
+          if (
+            (event.target as Element).closest(
+              "a[href],button[aria-haspopup=dialog]"
+            )
+          )
+            setOpenedOn(null);
+        }}
+      >
+        <SheetTitle className="border-b border-hair px-3 py-3 text-xs">
+          {title}
+        </SheetTitle>
+        {children}
+      </SheetContent>
+    </Sheet>
+  );
+}
+
 export function Layout({
   lost,
 }: {
@@ -78,6 +132,8 @@ export function Layout({
   useFollowedOverview(useScopedOverview().data);
   // Asked once for the shell: the page, the rail and the strip say it alike.
   const missing = useScopeMissing();
+  const compact = useViewportWidth() < 576;
+  const sidebar = !lost && <Sidebar missing={missing} compact={compact} />;
   useEffect(holdTitlesOnResize, []);
 
   return (
@@ -124,9 +180,13 @@ export function Layout({
         {t("action", "skipToContent")}
       </a>
       <div className="flex flex-1 overflow-hidden">
-        {!lost && <Sidebar missing={missing} />}
+        {!compact && sidebar}
         <div className="flex flex-1 flex-col overflow-hidden">
-          <ScopeTabs />
+          <ScopeTabs>
+            {compact && sidebar && (
+              <Navigation color={color}>{sidebar}</Navigation>
+            )}
+          </ScopeTabs>
           <div
             ref={setPeekHost}
             className="relative flex min-h-0 flex-1 flex-col overflow-hidden"

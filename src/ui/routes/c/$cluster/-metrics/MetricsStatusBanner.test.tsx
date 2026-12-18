@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import { act, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { QueryClient } from "@tanstack/react-query";
+import { QueryClient, useQuery } from "@tanstack/react-query";
 
 vi.mock("@/lib/commands", () => ({
   commands: {
@@ -398,6 +398,42 @@ describe("MetricsStatusBanner", () => {
     await waitFor(() =>
       expect(commands.recheckMetrics).toHaveBeenCalledTimes(1)
     );
+  });
+
+  /** Opening another scope can deliver its cached metrics while React is drawing the status bar. */
+  it("rechecks a refusal after the other reader has finished rendering", async () => {
+    function OtherScope() {
+      useQuery({
+        queryKey: queryKeys.metrics.pods("ops"),
+        initialData: { status: available, data: [], unread: [] },
+        queryFn: async () => ({ status: available, data: [], unread: [] }),
+        enabled: false,
+      });
+      return null;
+    }
+    const errors = vi.spyOn(console, "error");
+    const banner = (
+      <MetricsStatusBanner status={{ status: "forbidden", message: null }} />
+    );
+    try {
+      const { rerender } = await renderWithRouter(<>{banner}</>);
+      rerender(
+        <>
+          {banner}
+          <OtherScope />
+        </>
+      );
+      await waitFor(() =>
+        expect(commands.recheckMetrics).toHaveBeenCalledOnce()
+      );
+      expect(
+        errors.mock.calls.some(([line]) =>
+          String(line).includes("Cannot update a component")
+        )
+      ).toBe(false);
+    } finally {
+      errors.mockRestore();
+    }
   });
 
   /** Fails if a remembered refusal is asked again with no reader having answered. */

@@ -37,6 +37,7 @@ export interface ShellCounts {
 }
 
 interface Held {
+  context: string;
   overview: ClusterOverview;
   attention: Attention;
   at: number;
@@ -44,6 +45,13 @@ interface Held {
 
 const useHeld = create<Record<string, Held>>(() => ({}));
 keptByName(() => useHeld.setState({}, true));
+useClusterStore.subscribe(({ live }, prev) => {
+  if (live === prev.live) return;
+  const held = Object.entries(useHeld.getState());
+  const kept = held.filter(([, entry]) => live.includes(entry.context));
+  if (kept.length !== held.length)
+    useHeld.setState(Object.fromEntries(kept), true);
+});
 
 /**
  * When the count under `key` on screen was taken: the stores' last answer
@@ -90,11 +98,11 @@ export function useShellCounts(): ShellCounts {
     everyMs !== false && longestInterval(REFRESH_INTERVALS.overview);
 
   useEffect(() => {
-    if (!fresh || !answered || !attention) return;
+    if (!context || !fresh || !answered || !attention) return;
     const was = useHeld.getState()[key];
     if (was?.overview === answered && was.attention === attention) return;
-    useHeld.setState({ [key]: { overview: answered, attention, at } });
-  }, [key, fresh, answered, attention, at]);
+    useHeld.setState({ [key]: { context, overview: answered, attention, at } });
+  }, [key, context, fresh, answered, attention, at]);
 
   const stored = useHeld((s) => s[key]);
   if (fresh)

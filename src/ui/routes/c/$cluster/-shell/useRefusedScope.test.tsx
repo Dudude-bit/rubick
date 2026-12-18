@@ -30,6 +30,7 @@ beforeEach(() => {
     currentContext: "dev",
     namespaceScope: [],
     currentNamespace: "",
+    isConnected: true,
     connectionAttemptId: 1,
   });
 });

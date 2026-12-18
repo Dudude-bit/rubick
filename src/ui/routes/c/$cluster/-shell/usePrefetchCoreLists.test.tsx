@@ -12,6 +12,14 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 
 vi.mock("@/lib/commands", () => ({
   commands: {
+    cloudLogin: vi.fn(async (context: string) => ({
+      status: "complete",
+      info: { context, connected_through: "direct" },
+    })),
+    focusCluster: vi.fn(),
+    listNamespaces: vi.fn(async () => []),
+    releaseClusters: vi.fn(async (keep: string[]) => keep),
+    saveClusterPreferences: vi.fn(async () => undefined),
     listDeploymentsIn: vi.fn(async () => ({ rows: [], unread: [] })),
     listServicesIn: vi.fn(async () => ({ rows: [], unread: [] })),
     // The overview prefetch was added without its mock, so the hook's most
@@ -25,12 +33,16 @@ vi.mock("@/lib/pod-rows", () => ({
 }));
 
 import { commands } from "@/lib/commands";
+import type { ClusterInfo } from "@/generated/types";
+import { useNamespaceList } from "@/hooks/useClusterSummary";
 import { namesRebound } from "@/lib/kept-by-name";
 import { queryKeys } from "@/lib/query-keys";
 import { ResourceType } from "@/lib/resource-registry";
 import { useClusterStore } from "@/stores/clusterStore";
+import { useNamespaceRecencyStore } from "@/stores/namespaceRecencyStore";
 import { useClusterOverview } from "@/hooks/useClusterOverview";
 import { usePrefetchCoreLists } from "./usePrefetchCoreLists";
+import { useRefusedScope } from "./useRefusedScope";
 
 /** A list some page reads and the landing does not warm. */
 const PARKED = queryKeys.resources(ResourceType.ConfigMap, null);
@@ -149,6 +161,84 @@ describe("usePrefetchCoreLists", () => {
       expect(client.getQueryData(PARKED)).toBeUndefined();
     }
   );
+
+  /** Another account in the same context may be unable to read any of the previous account's rows. */
+  it("discards the first account's rows and details before showing a new cloud session", async () => {
+    client.setDefaultOptions({ queries: { retry: false, gcTime: Infinity } });
+    const detail = queryKeys.detail(ResourceType.ConfigMap, "shop", "web");
+    const { result } = renderHook(
+      () => {
+        usePrefetchCoreLists();
+        return useClusterOverview([]);
+      },
+      { wrapper }
+    );
+    await waitFor(() => expect(result.current.data?.counts.pods).toBe(3));
+    vi.mocked(commands.getClusterOverview).mockRejectedValueOnce(
+      new Error("pods is forbidden (code: 403)")
+    );
+    const config = { namespace: "shop", name: "web" };
+    client.setQueryData(PARKED, { rows: [config], unread: [] });
+    client.setQueryData(detail, config);
+    await act(() =>
+      useClusterStore.getState().connect("prod-eu", {
+        login: {
+          binding: "prod-eu",
+          provider: "awsSso",
+          identity: "reader",
+          configuration: null,
+          project: null,
+        },
+      })
+    );
+    expect(useClusterStore.getState().isConnected).toBe(true);
+    expect(client.getQueryData(PARKED)).toBeUndefined();
+    expect(client.getQueryData(detail)).toBeUndefined();
+    await waitFor(() =>
+      expect(result.current.error?.message).toContain("forbidden")
+    );
+    expect(result.current.data).toBeUndefined();
+  });
+
+  /** While focus is in flight, the disabled namespace query still carries the old cluster's refusal. */
+  it("waits for the new cluster to refuse namespaces before narrowing its scope", async () => {
+    useClusterStore.setState({
+      live: ["prod-eu", "stage"],
+      namespaceScope: ["shop"],
+      currentNamespace: "shop",
+    });
+    useNamespaceRecencyStore.getState().record("stage", ["ops"]);
+    vi.mocked(commands.listNamespaces).mockRejectedValueOnce(
+      new Error("namespaces is forbidden (code: 403)")
+    );
+    const { result } = renderHook(
+      () => {
+        usePrefetchCoreLists();
+        useRefusedScope();
+        return useNamespaceList().state;
+      },
+      { wrapper }
+    );
+    await waitFor(() => expect(result.current).toBe("refused"));
+    let finish!: () => void;
+    vi.mocked(commands.focusCluster).mockReturnValueOnce(
+      new Promise((resolve) => {
+        finish = () => resolve({ context: "stage" } as ClusterInfo);
+      })
+    );
+    let switching!: Promise<void>;
+    act(() => {
+      switching = useClusterStore.getState().connect("stage");
+    });
+    const during = useClusterStore.getState().namespaceScope;
+    await act(async () => {
+      finish();
+      await switching;
+    });
+    await waitFor(() => expect(result.current).toBe("listed"));
+    expect(during).toEqual([]);
+    expect(useClusterStore.getState().namespaceScope).toEqual([]);
+  });
 
   it("flushes the cache once per landing, not once per scope", async () => {
     renderHook(() => usePrefetchCoreLists(), { wrapper });

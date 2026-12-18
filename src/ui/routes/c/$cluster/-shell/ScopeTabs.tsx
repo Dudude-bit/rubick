@@ -1,4 +1,8 @@
-import type { RefObject, PointerEvent as ReactPointerEvent } from "react";
+import type {
+  RefObject,
+  ReactNode,
+  PointerEvent as ReactPointerEvent,
+} from "react";
 import {
   Fragment,
   useEffect,
@@ -194,7 +198,7 @@ function useRovingBar(bar: RefObject<HTMLElement | null>) {
   }, [bar]);
 }
 
-export function ScopeTabs() {
+export function ScopeTabs({ children }: { children?: ReactNode }) {
   const t = useT();
   const barRef = useRef<HTMLDivElement>(null);
   useRovingBar(barRef);
@@ -227,7 +231,8 @@ export function ScopeTabs() {
     [tabs, activeId, currentContext, currentNamespace, namespaceScope]
   );
 
-  const multiCluster =
+  const namesCluster =
+    !!children ||
     new Set(shown.map((tab) => tab.context).filter(Boolean)).size > 1;
   const hidden = useHiddenTabs({
     room: roomRef,
@@ -242,6 +247,7 @@ export function ScopeTabs() {
       ref={barRef}
       className="@container flex h-[38px] flex-none select-none items-center gap-1 border-b border-hair px-2.5"
     >
+      {children}
       <NewTabButton />
 
       <div
@@ -260,7 +266,7 @@ export function ScopeTabs() {
               key={tab.id}
               tab={tab}
               active={tab.id === activeId}
-              namesCluster={multiCluster}
+              namesCluster={namesCluster}
               closable={shown.length > 1}
               overflow={hidden[index]}
             />
@@ -270,7 +276,7 @@ export function ScopeTabs() {
           <HiddenScopeTabs
             tabs={shown.filter((_, index) => hidden[index])}
             activeId={activeId}
-            namesCluster={multiCluster}
+            namesCluster={namesCluster}
             buttonRef={menuRef}
           />
         )}

@@ -985,9 +985,15 @@ function DataTableInner<TData extends RowData>({
     columnIds,
     bounds: liveBounds,
     visibility: columnVisibility,
+    groupingActive,
   });
+  // A namespace can stay hidden only as long as a caption still names it.
+  const columnsHeld =
+    pointed &&
+    lastLaidOut.groupingActive === groupingActive &&
+    lastLaidOut.columnIds === columnIds;
   if (
-    !pointed &&
+    !columnsHeld &&
     (lastLaidOut.bounds !== liveBounds ||
       lastLaidOut.visibility !== columnVisibility)
   ) {
@@ -995,9 +1001,9 @@ function DataTableInner<TData extends RowData>({
       columnIds,
       bounds: liveBounds,
       visibility: columnVisibility,
+      groupingActive,
     });
   }
-  const columnsHeld = pointed && lastLaidOut.columnIds === columnIds;
   const measured = columnsHeld ? lastLaidOut.bounds : liveBounds;
   // Give the identifying name up to a quarter of the viewport before
   // optional columns take the last few characters of every replica.

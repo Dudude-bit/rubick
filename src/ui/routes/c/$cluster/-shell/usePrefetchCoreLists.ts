@@ -106,10 +106,12 @@ export function usePrefetchCoreLists(): void {
         prev.lastConnected !== null &&
         state.lastConnected !== prev.lastConnected;
       const landed = state.isConnected && !prev.isConnected;
-      if (!elsewhere && !(landed && rebound)) return;
+      // Signing in again can change accounts without changing context.
+      const signedIn = landed && prev.isAuthenticating;
+      if (!elsewhere && !signedIn && !(landed && rebound)) return;
       const target = state.lastConnected;
       const restore =
-        target && prev.live.includes(target) && !rebound
+        target && prev.live.includes(target) && !rebound && !signedIn
           ? held.get(target)
           : undefined;
       rebound = false;

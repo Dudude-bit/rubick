@@ -11,11 +11,25 @@ import {
 
 import type { ColumnDef } from "@/components/ui/table-features";
 import { renderWithRouter } from "@/test/render";
+import { pageLink } from "@/lib/links";
+import { Plug } from "lucide-react";
+import { useScopeTabStore } from "@/stores/scopeTabStore";
+import { useClusterForwardStore } from "@/stores/clusterForwardStore";
 
 vi.mock("@/lib/commands", () => ({
   commands: new Proxy(
     {},
-    { get: (_, name) => (name === "then" ? undefined : async () => null) }
+    {
+      get: (_, name) =>
+        name === "then"
+          ? undefined
+          : async () =>
+              name === "getThemeConfig"
+                ? { theme: "dark" }
+                : name === "listPortForwards"
+                  ? []
+                  : null,
+    }
   ),
 }));
 
@@ -69,6 +83,7 @@ const Shell = () => (
 
 beforeAll(() => {
   Element.prototype.scrollIntoView ??= () => {};
+  Element.prototype.hasPointerCapture ??= () => false;
 });
 
 beforeEach(() => {
@@ -98,6 +113,120 @@ const label = (el: Element) =>
   `${el.tagName.toLowerCase()} "${(el.getAttribute("aria-label") ?? el.textContent ?? "").trim().slice(0, 40)}"`;
 
 describe("the shell's Tab order", () => {
+  /** A keyboard shortcut can change tabs while the navigation sheet is open. */
+  it("reveals the newly opened tab at high zoom", async () => {
+    vi.stubGlobal("innerWidth", 375);
+    try {
+      const { getByRole, queryByRole } = await renderWithRouter(<Shell />, {
+        at: "/c/prod",
+        route: "/c/$cluster/$",
+      });
+      await userEvent
+        .setup()
+        .click(getByRole("button", { name: "Navigation" }));
+      expect(getByRole("navigation")).toBeVisible();
+      await act(async () =>
+        useScopeTabStore.getState().openTab({ context: "prod" })
+      );
+      expect(queryByRole("navigation")).toBeNull();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  /** A tunnel may fail only after following the integration link has closed the rail. */
+  it("keeps a tunnel failure and retry available after the navigation sheet closes", async () => {
+    vi.stubGlobal("innerWidth", 375);
+    const integrations = await import("@/integrations");
+    const forwards = await import("@/hooks/useClusterForwards");
+    const pages = vi
+      .spyOn(integrations, "useIntegrationPages")
+      .mockReturnValue({
+        reading: false,
+        pending: false,
+        pages: [
+          {
+            id: "sample",
+            name: "Sample",
+            icon: Plug,
+            link: pageLink("integrations"),
+            count: null,
+            scoped: false,
+            counted: false,
+            tone: null,
+            own: true,
+            operator: false,
+            asleep: true,
+            forbidden: false,
+          },
+        ],
+      });
+    let fail!: (error: Error) => void;
+    const wake = vi.spyOn(forwards, "wake").mockImplementation(
+      () =>
+        new Promise((_, reject) => {
+          fail = reject;
+        })
+    );
+    useClusterForwardStore.getState().remember("prod", "sample", {
+      namespace: "shop",
+      service: "metrics",
+      localPort: 8080,
+      remotePort: 80,
+      autoStart: false,
+    });
+    try {
+      const { getByRole, queryByRole, findByText } = await renderWithRouter(
+        <Shell />,
+        {
+          at: "/c/prod",
+          route: "/c/$cluster/$",
+        }
+      );
+      const user = userEvent.setup();
+      await user.click(getByRole("button", { name: "Navigation" }));
+      await user.click(getByRole("link", { name: /Sample/ }));
+      expect(queryByRole("navigation")).toBeNull();
+      expect(wake).toHaveBeenCalledOnce();
+      await act(async () => fail(new Error("Service disappeared")));
+      expect(await findByText("Service disappeared")).toBeVisible();
+      await user.click(getByRole("button", { name: "Retry" }));
+      expect(wake).toHaveBeenCalledTimes(2);
+    } finally {
+      useClusterForwardStore.getState().forget("prod", "sample");
+      wake.mockRestore();
+      pages.mockRestore();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  /** The rail left one letter per line for sign-in at high zoom. */
+  it("keeps navigation within reach without covering the narrow page", async () => {
+    vi.stubGlobal("innerWidth", 375);
+    try {
+      const { getByRole, queryByRole, router } = await renderWithRouter(
+        <Shell />,
+        {
+          at: "/c/prod",
+          route: "/c/$cluster/$",
+        }
+      );
+      const user = userEvent.setup();
+      expect(queryByRole("navigation")).toBeNull();
+      const menu = getByRole("button", { name: "Navigation" });
+      await user.click(menu);
+      expect(getByRole("navigation")).toBeVisible();
+      await user.keyboard("{Escape}");
+      expect(menu).toHaveFocus();
+      await user.click(menu);
+      await user.click(getByRole("link", { name: "Pods" }));
+      expect(router.state.location.pathname).toBe("/c/prod/pods");
+      expect(queryByRole("navigation")).toBeNull();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   /**
    * Dana tabbed off a table onto stops that drew nothing and could not tell
    * where the focus was. Fails if any stop from the rail to the status bar

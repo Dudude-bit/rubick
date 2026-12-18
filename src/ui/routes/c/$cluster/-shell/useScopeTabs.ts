@@ -36,13 +36,14 @@ export function useScopeTabs(): void {
   const pendingHref = useScopeTabStore((s) => s.pendingHref);
   const activeId = useScopeTabStore((s) => s.activeId);
   const contexts = useClusterStore((s) => s.contexts);
+  const context = useClusterStore((s) => s.currentContext);
   const contextSwitches = useClusterStore((s) => s.contextSwitches);
 
   // Router -> store. Every navigation belongs to the tab it happened in,
   // the way a browser tab tracks the page.
   useEffect(() => {
-    useScopeTabStore.getState().recordHref(href);
-  }, [href]);
+    if (pendingHref === null) useScopeTabStore.getState().recordHref(href);
+  }, [href, pendingHref, activeId, context]);
 
   // Store -> router. An activation asks for a route; this delivers it and
   // reports back, which is what re-opens the outlet. Asked once, and settled
@@ -62,12 +63,10 @@ export function useScopeTabs(): void {
       const store = useScopeTabStore.getState();
       if (store.pendingHref !== pendingHref) return;
       store.routeSettled();
-      const { pathname, searchStr } = router.state.location;
-      store.recordHref(`${pathname}${searchStr}`);
     };
     const replace = useScopeTabStore.getState().pendingReplace;
     void navigate({ href: pendingHref, replace }).then(landed, landed);
-  }, [pendingHref, href, navigate, router]);
+  }, [pendingHref, href, navigate]);
 
   // The window keeps one history for every tab. A route pushed is remembered
   // by the tab it was pushed in, and Back, the arrow's or the mouse's, walks
