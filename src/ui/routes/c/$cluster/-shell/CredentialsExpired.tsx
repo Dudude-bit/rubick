@@ -14,19 +14,14 @@
  * and when, gives the API server's own sentence for anyone who has to paste it
  * somewhere, and offers one button.
  *
- * Sign in again re-runs `connect`, the only path that reaches
- * `prepare_kubeconfig_for_context` and therefore the only one that runs the
- * credential plugin: a plugin that can refresh without a human returns
- * silently in a second, one that needs `gcloud auth login` opens the same
- * interactive flow the first connect uses. The button promises no more than
- * "try the thing that worked the first time".
- *
  * `auth::renew` means this screen is no longer the only ending, and the
  * reader is owed which one it was. The sentence comes from a total map; a
  * state with nothing to say says nothing rather than borrow a neighbour's.
  */
 
-import { useState } from "react";
+import { CloudLogin } from "@/components/cluster/CloudLogin";
+import { useCloudLogin } from "@/hooks/useCloudLogin";
+import { ErrorDetails } from "@/components/ui/error-details";
 import { KeyRound } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
@@ -65,7 +60,7 @@ export function CredentialsExpired({
   const isAuthenticating = useClusterStore((state) => state.isAuthenticating);
   const { data: info } = useClusterInfo();
   const renewal = useRenewal();
-  const [tried, setTried] = useState(false);
+  const { data: login, isLoading, retry } = useCloudLogin(context);
 
   // When the plugin named a deadline at connect this is the real one; where it
   // named none, how long ago the refusal arrived is the only honest timing
@@ -85,27 +80,30 @@ export function CredentialsExpired({
         deadline
           ? t("cluster", "credentialsExpiredAgo", { since })
           : t("cluster", "credentialsRefusedAgo", { since })
-      }${t("cluster", WHY[renewal])}${t("cluster", "credentialsExpiredBody")}`}
-      detail={verbatim(expired.reason)}
+      }${login || isLoading ? "" : t("cluster", "credentialsExpiredBody")}`}
     >
-      <Button
-        size="sm"
-        pending={isAuthenticating}
-        onClick={() => {
-          setTried(true);
-          if (context) void connect(context);
-        }}
-      >
-        {isAuthenticating
-          ? t("cluster", "signingIn")
-          : t("cluster", "signInAgain")}
-      </Button>
-      {tried && !isAuthenticating && (
-        <span className="text-caption text-fg-fnt">
-          {t("cluster", "stillRefusedHint")}{" "}
-          <span className="select-text font-mono">gcloud auth login</span>.
-        </span>
+      {context && (login || isLoading || retry) && (
+        <CloudLogin context={context} login={login} retry={retry} />
       )}
+      {!login && !isLoading && (
+        <Button
+          size="sm"
+          pending={isAuthenticating}
+          onClick={() => {
+            if (context) void connect(context);
+          }}
+        >
+          {isAuthenticating
+            ? t("cluster", "signingIn")
+            : t("cluster", "signInAgain")}
+        </Button>
+      )}
+      <ErrorDetails
+        className="mt-1 w-full"
+        text={[t("cluster", WHY[renewal]), verbatim(expired.reason)]
+          .filter(Boolean)
+          .join("\n")}
+      />
     </EmptyPage>
   );
 }

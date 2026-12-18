@@ -25,6 +25,8 @@ import {
 import { ClusterMenu } from "@/components/cluster/ClusterMenu";
 import { ProviderMark } from "@/components/ui/provider-mark";
 import { Button } from "@/components/ui/button";
+import { ToastAction } from "@/components/ui/toast";
+import { toast } from "@/components/ui/use-toast";
 import { Spinner } from "@/components/ui/spinner";
 import { Eyebrow } from "@/components/ui/states";
 import {
@@ -67,6 +69,8 @@ import { listWords } from "@/i18n/say";
 import { ACCESS_KINDS, type AccessKind } from "@/lib/access-kinds";
 import {
   clusterLink,
+  encodedPath,
+  hrefOf,
   listLink,
   pageLink,
   servedListLink,
@@ -79,6 +83,7 @@ import { queryKeys } from "@/lib/query-keys";
 import { boardMark, gatewaysMark } from "@/lib/route-rows";
 import { useClusterMark } from "@/stores/clusterIdentityStore";
 import { useClusterStore } from "@/stores/clusterStore";
+import { useScopeTabStore } from "@/stores/scopeTabStore";
 import { scopeCacheKey } from "@/lib/namespace-scope";
 import { useSettingsStore } from "@/stores/settingsStore";
 import { useUpdaterStore } from "@/stores/updaterStore";
@@ -446,9 +451,11 @@ function useRovingRows(rail: React.RefObject<HTMLElement | null>) {
 
 export function Sidebar({
   missing = NOTHING_MISSING,
+  compact = false,
 }: {
   /** The namespaces of the scope the cluster does not have. */
   missing?: ScopeMissing;
+  compact?: boolean;
 }) {
   const [attachRail, railFade, rowsPast, scrollRail] = useRailFade();
   const railRef = React.useRef<HTMLElement | null>(null);
@@ -495,7 +502,7 @@ export function Sidebar({
                 {group.caption === "network" && <GatewayRows />}
               </div>
             ))}
-            <IntegrationsGroup missing={missing} />
+            <IntegrationsGroup missing={missing} compact={compact} />
           </div>
         </nav>
         <RailMore n={rowsPast} onClick={scrollRail} />
@@ -622,14 +629,19 @@ function GroupCaption({ k, busy = false }: { k: NavKey; busy?: boolean }) {
  * decide their own highlight from the query string rather than letting
  * the router light all of them at once.
  */
-function IntegrationsGroup({ missing }: { missing: ScopeMissing }) {
+function IntegrationsGroup({
+  missing,
+  compact,
+}: {
+  missing: ScopeMissing;
+  compact: boolean;
+}) {
   const t = useT();
   const onCatalog = useRouterState({ select: isCatalogLocation });
   const vendor = useAppSearchValue("vendor") ?? null;
   const { pages, pending, reading } = useIntegrationPages();
   const context = useClusterStore((state) => state.currentContext);
   const scope = useClusterStore((state) => state.namespaceScope);
-  const saved = useClusterForwardStore((state) => state.forwards);
   const queryClient = useQueryClient();
   const [waking, setWaking] = React.useState<string | null>(null);
   const [failed, setFailed] = React.useState<{
@@ -685,8 +697,18 @@ function IntegrationsGroup({ missing }: { missing: ScopeMissing }) {
   // held up for it — the page has its own pending and error states, and a
   // sidebar row that swallowed a click for two seconds would read as broken.
   const press = (id: string) => {
-    const preference = forwardOf(saved, context, id);
-    if (!context || !preference) return;
+    const preference = forwardOf(
+      useClusterForwardStore.getState().forwards,
+      context,
+      id
+    );
+    if (
+      !context ||
+      !preference ||
+      context !== useClusterStore.getState().currentContext
+    )
+      return;
+    const attempt = useClusterStore.getState().connectionAttemptId;
     setWaking(id);
     setFailed(null);
     void wake(id, context, preference)
@@ -695,7 +717,30 @@ function IntegrationsGroup({ missing }: { missing: ScopeMissing }) {
       // the address itself if the forward moved ports. A row that stayed
       // "asleep" after a successful wake is this cache, not the tunnel.
       .then(() => queryClient.invalidateQueries())
-      .catch((error: unknown) => setFailed({ id, words: errorWords(error, t) }))
+      .catch((error: unknown) => {
+        const current = () => {
+          const state = useClusterStore.getState();
+          return (
+            state.currentContext === context &&
+            state.connectionAttemptId === attempt
+          );
+        };
+        if (!current()) return;
+        const words = errorWords(error, t);
+        if (!compact) return setFailed({ id, words });
+        // Following the link has already closed the narrow rail.
+        const retry = t("action", "retry");
+        toast({
+          variant: "destructive",
+          title: t("activity", "startForwardFailed"),
+          description: words,
+          action: (
+            <ToastAction altText={retry} onClick={() => current() && press(id)}>
+              {retry}
+            </ToastAction>
+          ),
+        });
+      })
       .finally(() => setWaking(null));
   };
 
@@ -980,6 +1025,17 @@ function NavRow({
 }) {
   const t = useT();
   const overviewRow = item.labelKey === "overview";
+  const searches = useScopeTabStore(
+    (s) => s.tabs.find((tab) => tab.id === s.activeId)?.searches
+  );
+  const scope = useClusterStore((s) => scopeCacheKey(s.namespaceScope));
+  const path =
+    searches?.length && (item.kind || item.query)
+      ? encodedPath(hrefOf(item.path).split("?")[0])
+      : null;
+  const remembered =
+    path &&
+    searches?.find((each) => each.path === path && each.scope === scope)?.q;
 
   const isOpen = (routerSaysActive: boolean) => active ?? routerSaysActive;
   // A row that decides its own highlight takes nothing from the router's.
@@ -988,6 +1044,14 @@ function NavRow({
   return (
     <Link
       {...item.path}
+      search={
+        remembered
+          ? {
+              ...(typeof item.path.search === "object" ? item.path.search : {}),
+              q: remembered,
+            }
+          : item.path.search
+      }
       activeOptions={{ exact: overviewRow, includeSearch: false }}
       onClick={onPress}
       className={
@@ -1008,7 +1072,7 @@ function NavRow({
           </span>
           {lock && <LockMark lock={lock} reason={deniedReason} />}
           {note !== undefined ? (
-            <span className="ml-auto text-caption text-fg-fnt">{note}</span>
+            <span className="ml-auto text-caption text-fg-mid">{note}</span>
           ) : scopeGone?.whole ? (
             <ScopeMissingMark missing={scopeGone} />
           ) : value === undefined ? (
@@ -1203,7 +1267,7 @@ function NavCount({
   }
   return (
     <span
-      className={cn("ml-auto text-caption text-fg-fnt", behind)}
+      className={cn("ml-auto text-caption text-fg-mid", behind)}
       title={[
         age,
         scoped && missing && missing.missing.length > 0

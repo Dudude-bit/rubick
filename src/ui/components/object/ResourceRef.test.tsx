@@ -848,6 +848,17 @@ describe("a name cut short", () => {
     expect(screen.getByTestId("resource-ref-cut")).toBeInTheDocument();
   });
 
+  it("preserves a pod's distinguishing suffix even outside the Kubernetes hash alphabet", async () => {
+    await wrap(
+      <ResourceRef
+        kind="Pod"
+        name="storefront-77545f55bc-55001"
+        showKind={false}
+      />
+    );
+    expect(screen.getByTestId("resource-ref-end")).toBeInTheDocument();
+  });
+
   /** A ClusterRoleBinding's roleRef and subject ended in an ellipsis in the peek, and the whole name was on the full page only. */
   it("says the whole name on hover", async () => {
     await wrap(

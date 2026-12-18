@@ -18,6 +18,7 @@ import type { StatusRole } from "@/lib/status-role";
 import {
   anythingUnread,
   checkedWords,
+  enforcementGap,
   notCheckedWords,
   upgradeWords,
   usageWords,
@@ -63,9 +64,11 @@ export function filterWords(query: AuditQuery, t: T): string | null {
 /** Everything the screen says was not read, or not read whole, in its words. */
 function unreadWords(page: AuditPage, t: T): string[] {
   const { summary } = page;
+  const enforcement = enforcementGap(page, t);
   const unchecked = summary.rules.filter((rule) => rule.unchecked > 0).length;
   return [
     ...summary.notChecked.map((each) => notCheckedWords(each, t)),
+    ...(enforcement ? [enforcement] : []),
     ...summary.late.map((late) =>
       t("audit", "late", {
         kind: late.kind,

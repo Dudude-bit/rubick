@@ -15,11 +15,14 @@ import { entryOf } from "@/lib/named";
  */
 export function useRefusedScope(): void {
   const { state } = useNamespaceList();
-  const attempt = useClusterStore((s) => s.connectionAttemptId);
+  const attempt = useClusterStore((s) =>
+    s.isConnected ? s.connectionAttemptId : null
+  );
   const handled = useRef<number | null>(null);
 
   useEffect(() => {
-    if (state !== "refused" || handled.current === attempt) return;
+    if (attempt === null || state !== "refused" || handled.current === attempt)
+      return;
     handled.current = attempt;
     const cluster = useClusterStore.getState();
     const context = cluster.currentContext;

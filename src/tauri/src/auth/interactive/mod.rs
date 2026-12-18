@@ -39,14 +39,27 @@ use cred::ExecCredentialStatus;
 /// plugin needing a person fails there, and `Renewal::NeedsYou` says so.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AuthMode {
-    Interactive,
+    Interactive(u64),
     Silent,
+    InteractiveCli(u64),
+    SilentCli,
 }
 
 impl AuthMode {
     /// Whether an event of this flow's may be sent to the frontend.
     pub(crate) fn is_seen(self) -> bool {
-        self == Self::Interactive
+        self.generation().is_some()
+    }
+
+    pub(crate) fn generation(self) -> Option<u64> {
+        match self {
+            Self::Interactive(generation) | Self::InteractiveCli(generation) => Some(generation),
+            Self::Silent | Self::SilentCli => None,
+        }
+    }
+
+    pub(crate) fn selected_cli(self) -> bool {
+        matches!(self, Self::InteractiveCli(_) | Self::SilentCli)
     }
 }
 
@@ -97,9 +110,15 @@ pub async fn prepare_kubeconfig_for_context(
     let auth_info = find_auth_info_mut(&mut kubeconfig, &user_name)?;
 
     if let Some(exec_config) = exec_config {
-        let status =
-            exec::run_exec_auth(state, context_name, &exec_config, exec_cluster, mode).await?;
-        let expires_at = apply_exec_credentials(auth_info, status)?;
+        let expires_at = exec::run_exec_auth(
+            state,
+            context_name,
+            &exec_config,
+            exec_cluster,
+            mode,
+            auth_info,
+        )
+        .await?;
         auth_info.exec = None;
         auth_info.auth_provider = None;
         return Ok(PreparedContext {
@@ -126,7 +145,10 @@ pub async fn prepare_kubeconfig_for_context(
     })
 }
 
-fn resolve_context(kubeconfig: &Kubeconfig, context_name: &str) -> Result<(String, String)> {
+pub(super) fn resolve_context(
+    kubeconfig: &Kubeconfig,
+    context_name: &str,
+) -> Result<(String, String)> {
     let context = kubeconfig
         .contexts
         .iter()
@@ -139,6 +161,24 @@ fn resolve_context(kubeconfig: &Kubeconfig, context_name: &str) -> Result<(Strin
         .clone()
         .ok_or_else(|| Error::Config(format!("Context {context_name} has no user")))?;
     Ok((user, context.cluster.clone()))
+}
+
+pub(super) fn azure_tenant(file: &Kubeconfig, context: &str) -> Option<String> {
+    use secrecy::ExposeSecret;
+    let (user, _) = resolve_context(file, context).ok()?;
+    let token = file
+        .auth_infos
+        .iter()
+        .find(|info| info.name == user)?
+        .auth_info
+        .as_ref()?
+        .token
+        .as_ref()?;
+    let claims = cred::jwt_claims(token.expose_secret()).ok()?;
+    if claims.get("idtyp").and_then(serde_json::Value::as_str) == Some("app") {
+        return None;
+    }
+    Some(claims.get("tid")?.as_str()?.to_owned())
 }
 
 fn find_auth_info_mut<'a>(
@@ -257,6 +297,16 @@ fn apply_exec_credentials(
 ) -> Result<Option<chrono::DateTime<chrono::Utc>>> {
     use base64::Engine;
 
+    let plugin_deadline = status
+        .expiration_timestamp
+        .and_then(|stamp| chrono::DateTime::parse_from_rfc3339(&stamp).ok())
+        .map(|stamp| stamp.with_timezone(&chrono::Utc));
+    if let Some(at) = plugin_deadline.filter(|at| *at <= chrono::Utc::now()) {
+        return Err(Error::Auth(AuthError::Kubeconfig(format!(
+            "The credential plugin returned credentials that expired at {at}."
+        ))));
+    }
+
     // A plugin that names no deadline may still be carrying one inside the
     // token. Reading it there is the difference between the app knowing when
     // the session ends and guessing that it does not.
@@ -281,11 +331,7 @@ fn apply_exec_credentials(
     // A plugin that names no expiry, or names one this cannot parse, leaves
     // the deadline unknown — which is a different thing from "does not
     // expire", and is why the caller gets an `Option` rather than a guess.
-    Ok(status
-        .expiration_timestamp
-        .and_then(|stamp| chrono::DateTime::parse_from_rfc3339(&stamp).ok())
-        .map(|stamp| stamp.with_timezone(&chrono::Utc))
-        .or(jwt_deadline))
+    Ok(plugin_deadline.or(jwt_deadline))
 }
 
 #[cfg(test)]

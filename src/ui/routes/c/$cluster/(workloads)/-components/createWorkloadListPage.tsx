@@ -126,6 +126,7 @@ export function createWorkloadListPage<T extends Workload>(
       read: podsRead,
       error: podsError,
       unread: podsUnread,
+      metricsLoading,
       podStatus,
       podUnread,
       refetchPodMetrics,
@@ -303,6 +304,7 @@ export function createWorkloadListPage<T extends Workload>(
         emptyStateLabel={
           config.emptyStateLabel ?? toPlural(config.resourceType)
         }
+        metricsLoading={metricsLoading}
         metricsNotice={{
           status: podStatus,
           unread: podUnread,

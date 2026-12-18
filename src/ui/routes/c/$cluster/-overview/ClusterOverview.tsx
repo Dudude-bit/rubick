@@ -4,6 +4,7 @@ import { ERROR_CODES, isRefusal } from "@/lib/error-utils";
 import { getDisplayPlural } from "@/lib/resource-registry";
 import { scopeIn, scopeLabel } from "@/lib/namespace-scope";
 import { openNamespacePicker } from "@/lib/read-deadline";
+import { useRefusedAt } from "@/lib/refusals";
 import { useClusterStore } from "@/stores/clusterStore";
 import { useClusterInfo } from "@/hooks";
 import {
@@ -120,10 +121,30 @@ export function ClusterOverview() {
   const { data: overview, error, refetch, freshness } = useScopedOverview();
   const following = useOverviewFollowed(overview);
   const attention = useAttention({ refresh: "slow" });
+  const refused = !!error && isRefusal(error);
+  const refusedAt = useRefusedAt(refused ? error : null);
   // The list pages name where a refused list can be read; the page that
   // tells a reader to open a namespace names the same ones.
   const { readableIn } = useListableIn(
-    namespaceScope.length === 0 && error && isRefusal(error) ? PODS : null
+    namespaceScope.length === 0 && refused ? PODS : null
+  );
+  const question =
+    !error || overview
+      ? null
+      : !refused
+        ? t("empty", "couldNotReadClusterState")
+        : namespaceScope.length === 0
+          ? readableIn.length > 0
+            ? t("empty", "noClusterOverviewAccessIn", {
+                n: readableIn.length,
+                namespaces: readableIn.join(", "),
+              })
+            : t("empty", "noClusterOverviewAccess")
+          : t("empty", "noScopeOverviewAccess", {
+              scope: scopeIn(namespaceScope, t),
+            });
+  useShareCaveat(
+    isConnected && !overview ? (question ?? t("share", "stillReading")) : null
   );
 
   // Not an empty overview but a different screen: with no cluster there
@@ -138,12 +159,50 @@ export function ClusterOverview() {
   // cluster, whose overview is refused and whose home page then held
   // nothing at all.
   const pinned = <MyServices />;
+  const refreshFailing = freshness.stale || !!error;
+  const unchecked = overview ? uncheckedReads(overview, attention) : [];
+  const screen = {
+    title: t("nav", "overview"),
+    icon: LayoutDashboard,
+    scope: namespaceScope,
+    stats: () =>
+      overview && attention
+        ? overviewStats(overview, attention, t, refreshFailing)
+        : [],
+  };
+  const header = (
+    <SectionHeader
+      title={t("nav", "overview")}
+      actions={
+        <div className="flex items-center gap-3">
+          {unchecked.length > 0 && !refreshFailing ? (
+            <PartlyUnread
+              reads={unchecked}
+              note="freshPartlyUnreadChecksNote"
+            />
+          ) : (
+            <DataFreshness
+              pending={!overview && !error}
+              dataUpdatedAt={freshness.dataUpdatedAt}
+              live={following}
+              slowed={freshness.slowed}
+              stale={refreshFailing}
+              refusedAt={refused ? refusedAt : undefined}
+              slowRead={freshness.slowRead}
+            />
+          )}
+          <ShareScreenAction screen={screen} />
+        </div>
+      }
+    />
+  );
 
   // Skeleton only on the first load — a refetch keeps the previous state on
   // screen so the layout never flashes empty while polling.
   if (!overview && !error) {
     return (
       <div className="flex flex-col gap-[22px]">
+        {header}
         {pinned}
         <OverviewSkeleton />
       </div>
@@ -153,26 +212,13 @@ export function ClusterOverview() {
   if (!overview && error) {
     // A refusal is not a failure: point at the fix, since the scoped overview
     // reads each namespace on its own. Rights change, so it may be asked again.
-    const refused = isRefusal(error);
     return (
       <div className="flex flex-col items-start gap-[22px]">
+        {header}
         {pinned}
         <Unknown
           className="w-full"
-          question={
-            !refused
-              ? t("empty", "couldNotReadClusterState")
-              : namespaceScope.length === 0
-                ? readableIn.length > 0
-                  ? t("empty", "noClusterOverviewAccessIn", {
-                      n: readableIn.length,
-                      namespaces: readableIn.join(", "),
-                    })
-                  : t("empty", "noClusterOverviewAccess")
-                : t("empty", "noScopeOverviewAccess", {
-                    scope: scopeIn(namespaceScope, t),
-                  })
-          }
+          question={question}
           error={error}
           onRetry={() => void refetch()}
         />
@@ -188,41 +234,11 @@ export function ClusterOverview() {
   if (!overview) return pinned;
 
   const scope = scopeLabel(namespaceScope, t);
-  const refreshFailing = freshness.stale || !!error;
-  const unchecked = uncheckedReads(overview, attention);
   const nodePods = overview.nodePodsUnread;
-  const screen = {
-    title: t("nav", "overview"),
-    icon: LayoutDashboard,
-    scope: namespaceScope,
-    stats: () =>
-      attention ? overviewStats(overview, attention, t, refreshFailing) : [],
-  };
 
   return (
     <div ref={holdsScroll} className="flex flex-col gap-[22px]">
-      <SectionHeader
-        title={t("nav", "overview")}
-        actions={
-          <div className="flex items-center gap-3">
-            {unchecked.length > 0 && !refreshFailing ? (
-              <PartlyUnread
-                reads={unchecked}
-                note="freshPartlyUnreadChecksNote"
-              />
-            ) : (
-              <DataFreshness
-                dataUpdatedAt={freshness.dataUpdatedAt}
-                live={following}
-                slowed={freshness.slowed}
-                stale={refreshFailing}
-                slowRead={freshness.slowRead}
-              />
-            )}
-            <ShareScreenAction screen={screen} />
-          </div>
-        }
-      />
+      {header}
       {refreshFailing && (
         <StaleRows
           label={t("nav", "overview").toLowerCase()}

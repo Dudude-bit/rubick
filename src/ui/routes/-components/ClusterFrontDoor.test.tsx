@@ -7,7 +7,7 @@
  * disagreed: the screen simply said "42 contexts" over three rows.
  */
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { screen } from "@testing-library/react";
+import { act, screen } from "@testing-library/react";
 import { RouterProvider } from "@tanstack/react-router";
 import userEvent from "@testing-library/user-event";
 import {
@@ -24,7 +24,12 @@ import type { T } from "@/i18n/useT";
 import { useClusterIdentityStore } from "@/stores/clusterIdentityStore";
 import { useClusterRecencyStore } from "@/stores/clusterRecencyStore";
 import { useClusterStore } from "@/stores/clusterStore";
-import type { ContextInfo } from "@/generated/types";
+import { useLocaleStore } from "@/stores/localeStore";
+import type {
+  CloudLoginOffer,
+  ConnectAttempt,
+  ContextInfo,
+} from "@/generated/types";
 import { renderWithRouter, testRouter } from "@/test/render";
 
 vi.mock("@/lib/commands", () => ({
@@ -38,7 +43,10 @@ vi.mock("@/lib/commands", () => ({
       counts: null,
       error: null,
     })),
-    connectionAttempt: vi.fn(async () => ({ proxy: { state: "notTried" } })),
+    cloudLoginTarget: vi.fn(async () => null),
+    cloudLogin: vi.fn(async () => ({ status: "unavailable" })),
+    releaseClusters: vi.fn(async () => []),
+    checkCloudLogin: vi.fn(async () => "waiting"),
   },
 }));
 
@@ -76,13 +84,16 @@ const NAMES = [
 
 beforeEach(() => {
   localStorage.clear();
+  vi.mocked(commands.cloudLoginTarget).mockReset();
   useClusterStore.setState({
     contexts: NAMES.map(context),
     isLoading: false,
     isAuthenticating: false,
     pendingContext: null,
+    pendingLogin: null,
     error: null,
     errorContext: null,
+    failedAttempt: undefined,
   });
   useClusterRecencyStore.setState({ lastUsed: {} });
   useClusterIdentityStore.setState({ marks: {} });
@@ -252,8 +263,118 @@ describe("the heading and the rows, mid-transition", () => {
   });
 });
 
+it("keeps check and cancel available while a browser sign-in is pending", async () => {
+  const user = userEvent.setup();
+  const login = {
+    binding: "original",
+    provider: "google",
+    identity: "ops@example.org",
+    configuration: "work",
+    project: "shop",
+  } as const;
+  useClusterStore.setState({
+    isAuthenticating: true,
+    pendingContext: "acme-prod-eu",
+    pendingLogin: { target: login, alreadySignedIn: false },
+  });
+  await mount();
+  expect(
+    await screen.findByText(t("cluster", "loginWaiting", { seconds: 5 }))
+  ).toBeVisible();
+  expect(screen.getByText("Google Cloud").querySelector("svg")).toHaveAttribute(
+    "data-provider",
+    "gke"
+  );
+  expect(commands.checkCloudLogin).toHaveBeenCalledExactlyOnceWith(
+    "acme-prod-eu",
+    login,
+    false
+  );
+  expect(screen.getByText(t("action", "cancel"))).toBeVisible();
+  vi.mocked(commands.checkCloudLogin).mockResolvedValueOnce("ready");
+  const check = screen.getByRole("button", {
+    name: t("cluster", "loginCheck"),
+  });
+  await user.click(check);
+  expect(commands.checkCloudLogin).toHaveBeenLastCalledWith(
+    "acme-prod-eu",
+    login,
+    true
+  );
+  expect(await screen.findByText(t("cluster", "loginVerified"))).toBeVisible();
+  expect(check).toBeDisabled();
+});
+
+it("keeps the verified AWS profile visible while waiting for the API without polling again", async () => {
+  vi.mocked(commands.checkCloudLogin).mockClear();
+  useClusterStore.setState({
+    isAuthenticating: true,
+    pendingContext: "acme-prod-eu",
+    contexts: [{ ...context("acme-prod-eu"), exec_command: "aws" }],
+    pendingLogin: {
+      target: {
+        binding: "original",
+        provider: "awsSso",
+        identity: "ops",
+        configuration: null,
+        project: null,
+      },
+      alreadySignedIn: true,
+    },
+  });
+  await mount();
+  expect(
+    await screen.findByText(t("cluster", "waitingForApiServer"))
+  ).toBeVisible();
+  expect(screen.getByText("ops")).toBeVisible();
+  expect(screen.getByText("AWS SSO").querySelector("svg")).toHaveAttribute(
+    "data-provider",
+    "eks"
+  );
+  expect(
+    screen.queryByRole("button", { name: t("cluster", "loginCheck") })
+  ).toBeNull();
+  expect(commands.checkCloudLogin).not.toHaveBeenCalled();
+});
+
 describe("a cluster that could not be reached", () => {
-  const attempt = vi.mocked(commands.connectionAttempt);
+  /** A CLI that never started did not run the plugin. Every reader uses the current locale. */
+  it("translates the same cloud failure on the page and in the cluster picker after a language change", async () => {
+    const name = "acme-prod-eu";
+    const previous = useClusterStore.getState();
+    const locale = useLocaleStore.getState().choice;
+    useClusterStore.setState({
+      contexts: [{ ...context(name), exec_command: "aws eks get-token" }],
+      currentContext: name,
+    });
+    await useClusterStore.getState().connect(name, {
+      login: {
+        binding: "original",
+        provider: "awsSso",
+        identity: "ops",
+        configuration: null,
+        project: null,
+      },
+    });
+    const { unmount } = await mount();
+    try {
+      expect(screen.getByText(t("cluster", "loginUnavailable"))).toBeVisible();
+      await act(() => useLocaleStore.getState().setChoice("ru"));
+      const reason = translate("ru", "cluster", "loginUnavailable");
+      expect(screen.getByText(reason)).toBeVisible();
+      expect(screen.getByRole("option")).toHaveAttribute("title", reason);
+      expect(document.body).not.toHaveTextContent(
+        t("cluster", "loginUnavailable")
+      );
+    } finally {
+      unmount();
+      useClusterStore.setState(previous);
+      useLocaleStore.setState({ choice: locale });
+    }
+  });
+
+  const report = (failedAttempt: ConnectAttempt) =>
+    useClusterStore.setState({ failedAttempt });
 
   const fail = (message: string, over: Partial<ContextInfo> = {}) =>
     useClusterStore.setState({
@@ -270,7 +391,7 @@ describe("a cluster that could not be reached", () => {
    * folded details.
    */
   it("leads with the kind of failure and folds the raw error away", async () => {
-    attempt.mockResolvedValueOnce({
+    report({
       context: "acme-prod-eu",
       at: "2026-10-04T08:28:40Z",
       direct: {
@@ -313,9 +434,125 @@ describe("a cluster that could not be reached", () => {
     expect(screen.getByText(t("action", "details"))).toBeVisible();
   });
 
+  /** Trying to read profiles again must not start a new cluster connection. */
+  it("lets a failed connection re-read sign-in settings separately from retrying the connection", async () => {
+    const user = userEvent.setup();
+    report({
+      context: "acme-prod-eu",
+      at: "2026-10-04T08:28:40Z",
+      direct: { state: "failed", error: "Expired", failure: "credentials" },
+      proxy: { state: "notTried" },
+    });
+    vi.mocked(commands.cloudLoginTarget)
+      .mockRejectedValueOnce(new Error("list failed"))
+      .mockResolvedValueOnce({
+        target: {
+          binding: "orders",
+          provider: "awsSso",
+          identity: "ops",
+          configuration: null,
+          project: null,
+        },
+        command: "aws sso login --profile ops",
+        chooseAccountCommand: null,
+        remembered: false,
+        awsProfiles: [],
+      });
+    fail("Expired", { exec_command: "aws" });
+    await mount();
+    expect(
+      await screen.findByText("Could not read the cloud sign-in settings.")
+    ).toBeVisible();
+    expect(screen.getByText("Retry")).toBeVisible();
+    await user.click(
+      screen.getByRole("button", { name: "Read sign-in settings again" })
+    );
+    expect(
+      await screen.findByRole("button", { name: "Sign in with AWS SSO" })
+    ).toBeVisible();
+    expect(
+      screen.queryByText("Could not read the cloud sign-in settings.")
+    ).toBeNull();
+  });
+
+  it("keeps the cluster filter usable while AWS lists profiles", async () => {
+    report({
+      context: "acme-prod-eu",
+      at: "2026-10-04T08:28:40Z",
+      direct: { state: "failed", error: "Expired", failure: "credentials" },
+      proxy: { state: "notTried" },
+    });
+    let provide!: (login: CloudLoginOffer) => void;
+    vi.mocked(commands.cloudLoginTarget).mockReturnValueOnce(
+      new Promise<CloudLoginOffer>((resolve) => {
+        provide = resolve;
+      })
+    );
+    fail("Expired", { exec_command: "aws" });
+    await mount();
+    const checking = await screen.findByText(t("cluster", "loginChecking"));
+    const filter = screen.getByRole("textbox");
+    expect(filter).toBeEnabled();
+    provide({
+      target: {
+        binding: "original",
+        provider: "awsSso",
+        identity: "ops",
+        configuration: null,
+        project: null,
+      },
+      command: "aws sso login --profile ops",
+      remembered: true,
+      awsProfiles: [],
+      chooseAccountCommand: null,
+    });
+    expect(await screen.findByText("Last AWS profile")).toBeVisible();
+    expect(checking).not.toBeInTheDocument();
+    expect(screen.getByRole("textbox")).toBe(filter);
+  });
+
+  /** The CLI can exit before the terminal is ever mounted. */
+  it("offers the GKE account after a failed sign-in without printing the plugin output", async () => {
+    const login = {
+      binding: "original",
+      provider: "google",
+      identity: "ops@example.org",
+      configuration: "work",
+      project: "my-project",
+    } as const;
+    vi.mocked(commands.cloudLoginTarget).mockResolvedValue({
+      target: login,
+      chooseAccountCommand: null,
+      remembered: false,
+      awsProfiles: [],
+      command:
+        "gcloud auth login --force ops@example.org --configuration=work --project=my-project",
+    });
+    report({
+      context: "acme-prod-eu",
+      at: "2026-10-04T08:28:40Z",
+      direct: {
+        state: "failed",
+        error: "long plugin output",
+        failure: "signIn",
+      },
+      proxy: { state: "notTried" },
+    });
+    fail("long plugin output", { exec_command: "gke-gcloud-auth-plugin" });
+    await mount();
+    expect(
+      await screen.findByRole("button", { name: /Sign in with Google/ })
+    ).toBeVisible();
+    expect(
+      screen.getByText("ops@example.org", { selector: "dd" })
+    ).toBeVisible();
+    expect(screen.getByText(/long plugin output/)).not.toBeVisible();
+    vi.mocked(commands.cloudLoginTarget).mockResolvedValue(null);
+  });
+
   /** Fails if a plugin's path in the home directory is printed in the line. */
   it("names a failed credential plugin by its program alone", async () => {
-    attempt.mockResolvedValueOnce({
+    report({
       context: "acme-prod-eu",
       at: "2026-10-04T08:28:40Z",
       direct: {

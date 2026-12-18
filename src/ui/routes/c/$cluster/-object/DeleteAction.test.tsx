@@ -1,5 +1,12 @@
 import type { UseMutationResult } from "@tanstack/react-query";
-import { fireEvent, screen, waitFor, within } from "@testing-library/react";
+import {
+  act,
+  fireEvent,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
+import { useState } from "react";
 import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
 import type {
@@ -12,6 +19,7 @@ import { useClusterStore } from "@/stores/clusterStore";
 import { renderWithRouter } from "@/test/render";
 
 const getResourceConnections = vi.hoisted(() => vi.fn());
+const nameHolder = vi.hoisted(() => vi.fn());
 const THREE_PODS: Cascade = {
   takes: [{ kind: "Pod", group: "", plural: "pods", count: 3 }],
   notRead: { kinds: [], groups: [], watched: 40 },
@@ -22,6 +30,7 @@ const cascade = vi.hoisted(() => ({ now: null as unknown as Cascade }));
 vi.mock("@/lib/commands", () => ({
   commands: {
     getResourceConnections,
+    nameHolder,
     objectLineage: () =>
       Promise.resolve({ uid: "d", ancestors: [], others: [], stop: null }),
     previewCascade: () => Promise.resolve(cascade.now),
@@ -41,6 +50,7 @@ beforeEach(() => {
   mutateAsync.mockReset();
   mutateAsync.mockResolvedValue(undefined);
   getResourceConnections.mockReset();
+  nameHolder.mockReset();
   cascade.now = THREE_PODS;
   useClusterStore.setState({ currentContext: "test", isConnected: true });
 });
@@ -123,6 +133,115 @@ describe("Delete on a detail page", () => {
     await confirmDelete();
     expect(await screen.findByText("forbidden")).toBeInTheDocument();
     expect(screen.getByRole("alertdialog")).toBeInTheDocument();
+  });
+
+  /** A retry is only available after a read confirms the original object is still live. */
+  it.each([
+    [{ held: "nobody" }, /no longer exists/],
+    [new Error("server not found"), /Could not verify/],
+    [{ held: "by", uid: "new", deleting: false }, /Another object now/],
+    [
+      { held: "by", uid: "deployment-uid", deleting: true },
+      /Deletion is in progress/,
+    ],
+  ] as const)(
+    "checks the original object after a timeout and blocks another delete for %j",
+    async (answer, words) => {
+      mutateAsync.mockRejectedValue(
+        new Error("timeout", { cause: { code: "TIMEOUT_ERROR" } })
+      );
+      if (answer instanceof Error) nameHolder.mockRejectedValueOnce(answer);
+      else nameHolder.mockResolvedValueOnce(answer);
+      await confirmDelete();
+      fireEvent.click(
+        await screen.findByRole("button", { name: "Check status" })
+      );
+      expect(await screen.findByText(words)).toBeVisible();
+      expect(nameHolder).toHaveBeenCalledWith(
+        "apps",
+        "Deployment",
+        "api",
+        "shop"
+      );
+      const dialog = within(screen.getByRole("alertdialog"));
+      expect(dialog.getByRole("button", { name: "Delete" })).toBeDisabled();
+      expect(mutateAsync).toHaveBeenCalledTimes(1);
+    }
+  );
+
+  /** A watch can replace the object between checking and retyping its name. */
+  it.each(["during", "after"])(
+    "drops the confirmation if a replacement arrives %s the original UID check",
+    async (when) => {
+      let replace!: () => void;
+      function Detail() {
+        const [uid, setUid] = useState("original");
+        replace = () => setUid("replacement");
+        return (
+          <DeleteAction
+            kind="Deployment"
+            namespace="shop"
+            name="api"
+            detail={{ uid }}
+            intercept={null}
+            mutation={mutation}
+          />
+        );
+      }
+      mutateAsync.mockRejectedValueOnce({
+        code: "NO_ANSWER",
+        message: "no answer",
+      });
+      let answer!: (result: unknown) => void;
+      nameHolder.mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            answer = resolve;
+          })
+      );
+      await renderWithRouter(<Detail />);
+      fireEvent.click(screen.getByRole("button", { name: "Delete" }));
+      const dialog = within(await screen.findByRole("alertdialog"));
+      fireEvent.change(dialog.getByRole("textbox"), {
+        target: { value: "api" },
+      });
+      fireEvent.click(dialog.getByRole("button", { name: "Delete" }));
+      fireEvent.click(
+        await dialog.findByRole("button", { name: "Check status" })
+      );
+      if (when === "after") {
+        await act(async () =>
+          answer({ held: "by", uid: "original", deleting: false })
+        );
+        await dialog.findByText(/same object is still present/);
+      }
+      act(replace);
+      await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+      expect(mutateAsync).toHaveBeenCalledExactlyOnceWith("original");
+      fireEvent.click(screen.getByRole("button", { name: "Delete" }));
+      const next = within(await screen.findByRole("alertdialog"));
+      if (when === "during") await act(async () => answer({ held: "nobody" }));
+      expect(
+        next.queryByText(/no longer exists|same object is still present/)
+      ).toBeNull();
+      expect(next.getByRole("textbox")).toHaveValue("");
+      expect(next.getByRole("button", { name: "Cancel" })).toBeEnabled();
+    }
+  );
+
+  /** Discovery and object GETs can both answer NOT_FOUND. Only one names the missing object. */
+  it("does not call an object gone on a discovery failure", async () => {
+    mutateAsync.mockRejectedValueOnce({
+      code: "NO_ANSWER",
+      message: "no answer",
+    });
+    nameHolder.mockResolvedValueOnce({ held: "notRead" });
+    await confirmDelete();
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Check status" })
+    );
+    expect(await screen.findByText(/Could not verify/)).toBeVisible();
+    expect(screen.queryByText(/no longer exists/)).toBeNull();
   });
 
   /** The control: once the delete is done the dialog goes. */

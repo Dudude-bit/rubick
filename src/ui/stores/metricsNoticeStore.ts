@@ -15,12 +15,24 @@ interface MetricsNoticeState {
   /** Per context, the reasons whose banner the reader put away. */
   hidden: Named<MetricsAbsence[]>;
   hide: (context: string, absence: MetricsAbsence) => void;
+  show: (context: string, absence: MetricsAbsence) => void;
 }
 
 export const useMetricsNoticeStore = create<MetricsNoticeState>()(
   persist(
     (set) => ({
       hidden: named(),
+      show: (context, absence) =>
+        set((state) => {
+          const remaining = (entryOf(state.hidden, context) ?? []).filter(
+            (each) => each !== absence
+          );
+          return {
+            hidden: remaining.length
+              ? withEntry(state.hidden, context, remaining)
+              : withoutEntry(state.hidden, context),
+          };
+        }),
       hide: (context, absence) =>
         set((state) => ({
           hidden: withEntry(state.hidden, context, [

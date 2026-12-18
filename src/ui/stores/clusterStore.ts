@@ -10,10 +10,13 @@
 
 import type {
   ClusterInfo,
+  CloudLoginTarget,
+  ConnectAttempt,
   ConnectFailure,
   ConnectionPath,
 } from "@/generated/types";
 import { translate } from "@/i18n";
+import type { en } from "@/i18n/catalogue";
 import { currentLocale } from "./localeStore";
 import { create } from "zustand";
 
@@ -95,7 +98,10 @@ interface ClusterState {
   isAuthenticating: boolean;
   error: string | null;
   pendingContext: string | null;
+  pendingLogin: { target: CloudLoginTarget; alreadySignedIn: boolean } | null;
+  loginError: LoginError | null;
   errorContext: string | null;
+  failedAttempt: ConnectAttempt | undefined;
   connectionAttemptId: number;
   /**
    * When the in-flight connect started, so the waiting screen can say how
@@ -147,7 +153,11 @@ interface ClusterState {
    */
   connect: (
     context?: string,
-    options?: { keepRoute?: boolean }
+    options?: {
+      keepRoute?: boolean;
+      login?: CloudLoginTarget;
+      alreadySignedIn?: boolean;
+    }
   ) => Promise<void>;
   disconnect: () => Promise<void>;
   /** Disconnect every held cluster nothing on screen uses any longer. */
@@ -168,13 +178,21 @@ interface ClusterState {
   entriesChanged: (changed: string[]) => Promise<void>;
 }
 
-export interface ConnectFailed {
-  kind: ConnectFailure;
-  /** The server's words, for Details and a hover; never a headline. */
-  error: string;
-}
+type LoginError = Extract<keyof typeof en.cluster, `login${string}`>;
+
+export type ConnectFailed =
+  | { kind: ConnectFailure; error: string; loginError?: never }
+  | { kind: "signIn"; loginError: LoginError; error?: never };
+
+const noError = {
+  error: null,
+  errorContext: null,
+  failedAttempt: undefined,
+  loginError: null,
+};
 
 let releases = 0;
+let contextRead = 0;
 /**
  * Held sessions made from a kubeconfig entry that has since changed, until
  * they are let go or the reader connects the name afresh. None is fit to
@@ -227,7 +245,7 @@ export const connectingTo = (s: ClusterState): string | null =>
 
 /** The context the last connect failed for, while its error stands. */
 export const failedAt = (s: ClusterState): string | null =>
-  s.error ? s.errorContext : null;
+  s.error || s.loginError ? s.errorContext : null;
 
 /** The cluster a switch left, while the backend still holds it. */
 export const wayBackTo = (s: ClusterState): string | null =>
@@ -257,9 +275,9 @@ export const useClusterStore = create<ClusterState>((set, get) => ({
   connectedThrough: null,
   isLoading: false,
   isAuthenticating: false,
-  error: null,
+  ...noError,
   pendingContext: null,
-  errorContext: null,
+  pendingLogin: null,
   connectionAttemptId: 0,
   connectStartedAt: null,
   lastConnected: null,
@@ -271,11 +289,13 @@ export const useClusterStore = create<ClusterState>((set, get) => ({
   turnedAt: 0,
 
   loadContexts: async () => {
-    set({ isLoading: true, error: null, errorContext: null });
+    const read = ++contextRead;
+    const opening = get();
+    set({ isLoading: true, ...noError });
     try {
       const contexts = await commands.listContexts();
-      const kubeconfigCurrent = await commands.getCurrentContext();
-      let lastContext: string | null = kubeconfigCurrent;
+      let lastContext = await commands.getCurrentContext();
+      let savedScopes: Named<string[]> | undefined;
 
       // Restore saved cluster preferences
       try {
@@ -293,7 +313,7 @@ export const useClusterStore = create<ClusterState>((set, get) => ({
           // round-trip.
           // The list wins where there is one — `namespaces` only ever holds
           // a single namespace, so a selection of three reads as one there.
-          const savedScopes = named<string[]>([
+          savedScopes = named<string[]>([
             ...entriesOf(named(prefs.namespaces)).map(
               ([context, stored]): [string, string[]] => [
                 context,
@@ -306,16 +326,9 @@ export const useClusterStore = create<ClusterState>((set, get) => ({
                 clampScope(stored),
               ]
             ),
+            // A local choice can be newer than the pending read, including "all".
+            ...entriesOf(get().savedScopes),
           ]);
-          set({ savedScopes });
-
-          const scope = entryOf(savedScopes, prefs.lastContext) ?? [];
-          if (scope.length > 0) {
-            set({
-              namespaceScope: scope,
-              currentNamespace: wireNamespace(scope),
-            });
-          }
           lastContext = prefs.lastContext;
         }
       } catch {
@@ -326,13 +339,32 @@ export const useClusterStore = create<ClusterState>((set, get) => ({
       // the launch's read: Reload or another file picked at the door read
       // the kubeconfig again, and sent the window into a cluster before the
       // list was drawn, the one just left on purpose included.
+      if (read !== contextRead) return;
+      const now = get();
+      const launch =
+        !now.contextsKnown &&
+        now.currentContext === null &&
+        now.connectionAttemptId === opening.connectionAttemptId;
+      const scope =
+        launch &&
+        lastContext &&
+        savedScopes &&
+        now.namespaceScope === opening.namespaceScope
+          ? entryOf(savedScopes, lastContext)
+          : undefined;
       set({
         contexts,
         contextsKnown: true,
-        lastContext: get().contextsKnown ? get().lastContext : lastContext,
+        lastContext: launch ? lastContext : now.lastContext,
+        savedScopes: savedScopes ?? now.savedScopes,
+        ...(scope && {
+          namespaceScope: scope,
+          currentNamespace: wireNamespace(scope),
+        }),
         isLoading: false,
       });
     } catch (error) {
+      if (read !== contextRead) return;
       set({
         error: errorToShow(error),
         isLoading: false,
@@ -346,8 +378,7 @@ export const useClusterStore = create<ClusterState>((set, get) => ({
     set({
       currentContext: context,
       ...scopeFor(get(), context, changed),
-      error: null,
-      errorContext: null,
+      ...noError,
     });
   },
 
@@ -389,25 +420,34 @@ export const useClusterStore = create<ClusterState>((set, get) => ({
     }
   },
 
-  connect: async (context?: string, options?: { keepRoute?: boolean }) => {
+  connect: async (context, options) => {
     const targetContext = context ?? get().currentContext;
     if (!targetContext) {
       set({
+        ...noError,
         error: translate(currentLocale(), "cluster", "noClusterSelected"),
-        errorContext: null,
       });
       return;
     }
 
-    // Prevent multiple concurrent connection attempts to the same context
+    // A user can replace the waiting plugin with a cloud sign-in once.
     const before = get();
-    if (before.pendingContext === targetContext) {
+    const login = options?.login;
+    const alreadySignedIn = options?.alreadySignedIn ?? false;
+    if (
+      before.pendingContext === targetContext &&
+      (!login || before.pendingLogin)
+    ) {
       return;
     }
 
     // A connect still in flight elsewhere is abandoned, and its sign-in
     // modal only closes on the cancel this sends.
-    if (before.isAuthenticating && before.pendingContext !== null) {
+    if (
+      before.isAuthenticating &&
+      before.pendingContext !== null &&
+      before.pendingContext !== targetContext
+    ) {
       commands.disconnectCluster(before.pendingContext).catch(() => {
         // Best-effort cleanup to avoid stale auth sessions.
       });
@@ -418,9 +458,9 @@ export const useClusterStore = create<ClusterState>((set, get) => ({
     const attemptId = before.connectionAttemptId + 1;
     if (changed) leaving(before);
     const moving = {
-      error: null,
-      errorContext: null,
+      ...noError,
       pendingContext: targetContext,
+      pendingLogin: login ? { target: login, alreadySignedIn } : null,
       currentContext: targetContext,
       ...scopeFor(before, targetContext, changed),
       isConnected: false,
@@ -440,6 +480,7 @@ export const useClusterStore = create<ClusterState>((set, get) => ({
         get().lastConnected !== null &&
         get().lastConnected !== connectedContext;
       set({
+        pendingLogin: null,
         lastConnected: connectedContext,
         contextSwitches: get().contextSwitches + (arrived ? 1 : 0),
         currentContext: connectedContext,
@@ -469,7 +510,8 @@ export const useClusterStore = create<ClusterState>((set, get) => ({
 
     // A cluster the backend still holds comes back as it was left: no
     // sign-in, no probe, no waiting screen.
-    if (changed && before.live.includes(targetContext)) {
+    const focusing = !login && changed && before.live.includes(targetContext);
+    if (focusing) {
       set({
         ...moving,
         connectedThrough: entryOf(before.paths, targetContext) ?? null,
@@ -487,14 +529,52 @@ export const useClusterStore = create<ClusterState>((set, get) => ({
 
     outdated.delete(targetContext);
     set({
-      ...moving,
+      // Focus already moved the window. A tab may have set its own scope since.
+      ...(focusing ? { connectedThrough: null } : moving),
       isLoading: true,
       isAuthenticating: true,
       connectStartedAt: Date.now(),
       live: get().live.filter((name) => name !== targetContext),
     });
     try {
-      const info = await commands.connectCluster(targetContext);
+      let info: ClusterInfo;
+      if (login) {
+        const result = await commands.cloudLogin(
+          targetContext,
+          login,
+          alreadySignedIn
+        );
+        if (result.status !== "complete") {
+          if (get().connectionAttemptId !== attemptId) return;
+          const message = {
+            cancelled: "loginCancelled",
+            unavailable: "loginUnavailable",
+            failed:
+              login.provider === "awsSso" ? "loginAwsFailed" : "loginFailed",
+            changed: "loginChanged",
+            timedOut: "loginTimeout",
+          } as const;
+          const loginError = message[result.status];
+          set({
+            pendingLogin: null,
+            pendingContext: null,
+            connectStartedAt: null,
+            loginError,
+            errorContext: targetContext,
+            isLoading: false,
+            isAuthenticating: false,
+            failures: withEntry(get().failures, targetContext, {
+              kind: "signIn",
+              loginError,
+            }),
+          });
+          void get().release();
+          return;
+        }
+        info = result.info;
+      } else {
+        info = await commands.connectCluster(targetContext);
+      }
       if (get().connectionAttemptId !== attemptId) {
         // Landed after the reader moved on, so nothing on screen uses it.
         void get().release();
@@ -524,6 +604,7 @@ export const useClusterStore = create<ClusterState>((set, get) => ({
         // Every reader of this field puts it on screen.
         error: shown,
         errorContext: targetContext,
+        failedAttempt: attempt ?? undefined,
         failures: withEntry(get().failures, targetContext, {
           kind:
             attempt?.direct.state === "failed"
@@ -536,6 +617,7 @@ export const useClusterStore = create<ClusterState>((set, get) => ({
         isConnected: false,
         connectedThrough: null,
         pendingContext: null,
+        pendingLogin: null,
         connectStartedAt: null,
       });
       void get().release();
@@ -553,8 +635,8 @@ export const useClusterStore = create<ClusterState>((set, get) => ({
       // window straight back to it.
       lastContext: null,
       pendingContext: null,
-      error: null,
-      errorContext: null,
+      pendingLogin: null,
+      ...noError,
       isAuthenticating: false,
       isLoading: false,
       connectStartedAt: null,
@@ -577,7 +659,7 @@ export const useClusterStore = create<ClusterState>((set, get) => ({
     const state = get();
     const keep = new Set(
       [state.currentContext, state.wayBack, ...heldClusters()].filter(
-        (name): name is string => name !== null
+        (name): name is string => name !== null && !outdated.has(name)
       )
     );
     const asked = ++releases;
@@ -596,25 +678,43 @@ export const useClusterStore = create<ClusterState>((set, get) => ({
   },
 
   entriesChanged: async (changed: string[]) => {
-    await get().loadContexts();
     // Contexts added or gone, none of them changed: the list is all.
-    if (changed.length === 0) return;
+    if (changed.length === 0) return get().loadContexts();
     namesRebound();
     const moved = new Set(changed);
     const before = get();
+    const { currentContext, pendingContext } = before;
+    const reconnect =
+      currentContext !== null &&
+      moved.has(currentContext) &&
+      (before.isConnected || pendingContext === currentContext);
     const held = before.live.filter(
-      (name) => moved.has(name) && name !== before.currentContext
+      (name) => moved.has(name) && name !== currentContext
     );
+    // Neither a browser answer nor a held tab's focus can land during the re-read.
+    if (reconnect) {
+      outdated.add(currentContext);
+      if (pendingContext === currentContext) held.unshift(currentContext);
+    }
     for (const name of held) outdated.add(name);
     // Out of `live` before the first wait: a switch to one of them meanwhile
     // connects it afresh, where `live` would focus the old entry's client.
     set({
-      live: before.live.filter((name) => !held.includes(name)),
+      ...(reconnect && {
+        connectionAttemptId: before.connectionAttemptId + 1,
+        pendingContext: currentContext,
+        pendingLogin: null,
+        connectedThrough: null,
+        isConnected: false,
+      }),
+      live: before.live.filter((name) => !moved.has(name)),
       wayBack:
         before.wayBack !== null && moved.has(before.wayBack)
           ? null
           : before.wayBack,
     });
+    const attemptId = get().connectionAttemptId;
+    const read = get().loadContexts();
     for (const name of held) {
       // One the reader connected afresh meanwhile is theirs now, on screen
       // or left for another.
@@ -627,18 +727,18 @@ export const useClusterStore = create<ClusterState>((set, get) => ({
         })
         .catch(() => null);
     }
+    await read;
     const now = get();
     // The reader connected elsewhere while those were let go: the window
     // follows them, not the cluster it showed when the file changed.
     if (
-      now.connectionAttemptId !== before.connectionAttemptId ||
-      now.currentContext !== before.currentContext
+      !reconnect ||
+      now.connectionAttemptId !== attemptId ||
+      now.currentContext !== currentContext
     )
       return;
-    const { currentContext, contexts, isConnected, isAuthenticating } = now;
-    if (!currentContext || !moved.has(currentContext)) return;
-    if (!isConnected && !isAuthenticating) return;
-    if (!contexts.some((c) => c.name === currentContext)) {
+    set({ pendingContext: null });
+    if (!now.contexts.some((c) => c.name === currentContext)) {
       await get().disconnect();
       return;
     }
@@ -656,7 +756,12 @@ export const useClusterStore = create<ClusterState>((set, get) => ({
     }
     // A connect in flight was dropped with the rest, so it is not the
     // attempt `connect` would wait on.
-    set({ pendingContext: null, isAuthenticating: false });
+    set({
+      pendingContext: null,
+      pendingLogin: null,
+      ...noError,
+      isAuthenticating: false,
+    });
     await get().connect(currentContext, { keepRoute: true });
   },
 }));

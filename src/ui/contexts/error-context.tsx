@@ -13,7 +13,10 @@
 import React, { useCallback, useEffect, useRef } from "react";
 import { useToast } from "@/components/ui/use-toast";
 import { useClusterStore } from "@/stores/clusterStore";
-import { failureLine } from "@/components/cluster/connect-failure";
+import {
+  failureLine,
+  useConnectionError,
+} from "@/components/cluster/connect-failure";
 import { shownPath } from "@/lib/hide-paths";
 import { useT } from "@/i18n/useT";
 import {
@@ -37,7 +40,7 @@ export function ErrorProvider({ children }: Props) {
   const { toast } = useToast();
   const recentToasts = useRef<Map<string, number>>(new Map());
 
-  const clusterError = useClusterStore((state) => state.error);
+  const clusterError = useConnectionError();
   const clusterErrorContext = useClusterStore((state) => state.errorContext);
 
   // Deduplicated toast emitter
@@ -103,7 +106,7 @@ export function ErrorProvider({ children }: Props) {
       t("cluster", "couldNotConnect", { context: clusterErrorContext }),
       failureLine(
         t,
-        entryOf(failures, clusterErrorContext)?.kind ?? "unknown",
+        entryOf(failures, clusterErrorContext) ?? "unknown",
         clusterErrorContext,
         info?.server,
         info?.exec_command

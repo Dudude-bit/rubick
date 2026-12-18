@@ -36,7 +36,7 @@ export function FrontDoorRoute() {
   }, [target, navigate]);
   if (target) return null;
   return (
-    <div className="h-screen overflow-auto bg-canvas text-fg-mid">
+    <div className="h-window overflow-auto bg-canvas text-fg-mid">
       <ClusterFrontDoor />
     </div>
   );

@@ -12,6 +12,14 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 
 vi.mock("@/lib/commands", () => ({
   commands: {
+    cloudLogin: vi.fn(async (context: string) => ({
+      status: "complete",
+      info: { context, connected_through: "direct" },
+    })),
+    focusCluster: vi.fn(),
+    listNamespaces: vi.fn(async () => []),
+    releaseClusters: vi.fn(async (keep: string[]) => keep),
+    saveClusterPreferences: vi.fn(async () => undefined),
     listDeploymentsIn: vi.fn(async () => ({ rows: [], unread: [] })),
     listServicesIn: vi.fn(async () => ({ rows: [], unread: [] })),
     // The overview prefetch was added without its mock, so the hook's most
@@ -25,12 +33,16 @@ vi.mock("@/lib/pod-rows", () => ({
 }));
 
 import { commands } from "@/lib/commands";
+import type { ClusterInfo } from "@/generated/types";
+import { useNamespaceList } from "@/hooks/useClusterSummary";
 import { namesRebound } from "@/lib/kept-by-name";
 import { queryKeys } from "@/lib/query-keys";
 import { ResourceType } from "@/lib/resource-registry";
 import { useClusterStore } from "@/stores/clusterStore";
+import { useNamespaceRecencyStore } from "@/stores/namespaceRecencyStore";
 import { useClusterOverview } from "@/hooks/useClusterOverview";
 import { usePrefetchCoreLists } from "./usePrefetchCoreLists";
+import { useRefusedScope } from "./useRefusedScope";
 
 /** A list some page reads and the landing does not warm. */
 const PARKED = queryKeys.resources(ResourceType.ConfigMap, null);
@@ -63,11 +75,169 @@ describe("usePrefetchCoreLists", () => {
       currentNamespace: "",
       namespaceScope: [],
       isConnected: true,
+      live: ["prod-eu"],
+      pendingContext: null,
     });
   });
 
   afterEach(() => {
     useClusterStore.setState({ isConnected: false, currentContext: null });
+  });
+
+  function switchTo(context: string) {
+    act(() =>
+      useClusterStore.setState({
+        pendingContext: context,
+        currentContext: context,
+        isConnected: false,
+      })
+    );
+    act(() =>
+      useClusterStore.setState({
+        lastConnected: context,
+        pendingContext: null,
+        isConnected: true,
+        live: ["prod-eu", "staging-eu"],
+      })
+    );
+  }
+
+  it("refreshes the held totals on focus without rereading fresh lists", async () => {
+    client.setDefaultOptions({ queries: { gcTime: Infinity } });
+    const overview = vi.mocked(commands.getClusterOverview);
+    const deployments = vi.mocked(commands.listDeploymentsIn);
+    const key = queryKeys.resources(ResourceType.Deployment, null);
+    renderHook(() => usePrefetchCoreLists(), { wrapper });
+    await waitFor(() => expect(client.getQueryData(key)).toBeDefined());
+    switchTo("staging-eu");
+    await waitFor(() => expect(client.getQueryData(key)).toBeDefined());
+    overview.mockClear();
+    deployments.mockClear();
+    switchTo("prod-eu");
+    expect(client.getQueryData(key)).toBeDefined();
+    expect(deployments).not.toHaveBeenCalled();
+    expect(overview).toHaveBeenCalledTimes(1);
+  });
+
+  it("restores only successful list reads when the backend still holds the session", async () => {
+    client.setDefaultOptions({ queries: { gcTime: Infinity } });
+    renderHook(() => usePrefetchCoreLists(), { wrapper });
+    await waitFor(() =>
+      expect(client.getQueryData(queryKeys.podRows(null))).toBeDefined()
+    );
+    const secret = queryKeys.resources(ResourceType.Secret, null);
+    const detail = queryKeys.detail(ResourceType.Pod, "payments", "app");
+    const stale = queryKeys.resources(ResourceType.ConfigMap, "other");
+    const at = Date.now() - 1500;
+    for (const key of [PARKED, stale, secret, detail])
+      client.setQueryData(key, ["prod"], { updatedAt: at });
+    await client.invalidateQueries({ queryKey: stale });
+    switchTo("staging-eu");
+    expect(client.getQueryData(PARKED)).toBeUndefined();
+    client.setQueryData(PARKED, ["stage"]);
+    switchTo("prod-eu");
+    expect(client.getQueryData(PARKED)).toEqual(["prod"]);
+    expect(client.getQueryState(PARKED)?.dataUpdatedAt).toBe(at);
+    for (const key of [secret, stale, detail])
+      expect(client.getQueryData(key)).toBeUndefined();
+    switchTo("staging-eu");
+    expect(client.getQueryData(PARKED)).toEqual(["stage"]);
+  });
+
+  it.each(["released", "rebound", "expired"])(
+    "does not restore a %s session's list",
+    async (why) => {
+      client.setDefaultOptions({ queries: { gcTime: Infinity } });
+      renderHook(() => usePrefetchCoreLists(), { wrapper });
+      await waitFor(() => expect(invalidate).toHaveBeenCalledTimes(1));
+      client.setQueryData(PARKED, ["prod"], {
+        updatedAt: Date.now() - (why === "expired" ? 60000 : 100),
+      });
+      switchTo("staging-eu");
+      if (why === "rebound") namesRebound();
+      if (why === "released")
+        act(() => useClusterStore.setState({ live: ["staging-eu"] }));
+      switchTo("prod-eu");
+      expect(client.getQueryData(PARKED)).toBeUndefined();
+    }
+  );
+
+  /** Another account in the same context may be unable to read any of the previous account's rows. */
+  it("discards the first account's rows and details before showing a new cloud session", async () => {
+    client.setDefaultOptions({ queries: { retry: false, gcTime: Infinity } });
+    const detail = queryKeys.detail(ResourceType.ConfigMap, "shop", "web");
+    const { result } = renderHook(
+      () => {
+        usePrefetchCoreLists();
+        return useClusterOverview([]);
+      },
+      { wrapper }
+    );
+    await waitFor(() => expect(result.current.data?.counts.pods).toBe(3));
+    vi.mocked(commands.getClusterOverview).mockRejectedValueOnce(
+      new Error("pods is forbidden (code: 403)")
+    );
+    const config = { namespace: "shop", name: "web" };
+    client.setQueryData(PARKED, { rows: [config], unread: [] });
+    client.setQueryData(detail, config);
+    await act(() =>
+      useClusterStore.getState().connect("prod-eu", {
+        login: {
+          binding: "prod-eu",
+          provider: "awsSso",
+          identity: "reader",
+          configuration: null,
+          project: null,
+        },
+      })
+    );
+    expect(useClusterStore.getState().isConnected).toBe(true);
+    expect(client.getQueryData(PARKED)).toBeUndefined();
+    expect(client.getQueryData(detail)).toBeUndefined();
+    await waitFor(() =>
+      expect(result.current.error?.message).toContain("forbidden")
+    );
+    expect(result.current.data).toBeUndefined();
+  });
+
+  /** While focus is in flight, the disabled namespace query still carries the old cluster's refusal. */
+  it("waits for the new cluster to refuse namespaces before narrowing its scope", async () => {
+    useClusterStore.setState({
+      live: ["prod-eu", "stage"],
+      namespaceScope: ["shop"],
+      currentNamespace: "shop",
+    });
+    useNamespaceRecencyStore.getState().record("stage", ["ops"]);
+    vi.mocked(commands.listNamespaces).mockRejectedValueOnce(
+      new Error("namespaces is forbidden (code: 403)")
+    );
+    const { result } = renderHook(
+      () => {
+        usePrefetchCoreLists();
+        useRefusedScope();
+        return useNamespaceList().state;
+      },
+      { wrapper }
+    );
+    await waitFor(() => expect(result.current).toBe("refused"));
+    let finish!: () => void;
+    vi.mocked(commands.focusCluster).mockReturnValueOnce(
+      new Promise((resolve) => {
+        finish = () => resolve({ context: "stage" } as ClusterInfo);
+      })
+    );
+    let switching!: Promise<void>;
+    act(() => {
+      switching = useClusterStore.getState().connect("stage");
+    });
+    const during = useClusterStore.getState().namespaceScope;
+    await act(async () => {
+      finish();
+      await switching;
+    });
+    await waitFor(() => expect(result.current).toBe("listed"));
+    expect(during).toEqual([]);
+    expect(useClusterStore.getState().namespaceScope).toEqual([]);
   });
 
   it("flushes the cache once per landing, not once per scope", async () => {
@@ -185,6 +355,32 @@ describe("usePrefetchCoreLists", () => {
     await waitFor(() => expect(invalidate).toHaveBeenCalledTimes(1));
     rerender();
     expect(invalidate).toHaveBeenCalledTimes(1);
+  });
+
+  it("warms a new namespace without restarting reads for the session", async () => {
+    client.setDefaultOptions({ queries: { retry: false, gcTime: Infinity } });
+    renderHook(() => usePrefetchCoreLists(), { wrapper });
+    await waitFor(() => expect(invalidate).toHaveBeenCalledTimes(1));
+    client.setQueryData(PARKED, { rows: [{ name: "one" }], unread: [] });
+    act(() => useClusterStore.setState({ namespaceScope: ["shop"] }));
+    await waitFor(() =>
+      expect(client.getQueryData(queryKeys.podRows("shop"))).toBeDefined()
+    );
+    expect(client.getQueryState(PARKED)?.isInvalidated).toBe(false);
+    expect(invalidate).toHaveBeenCalledTimes(1);
+  });
+
+  it("serves a quick return from cache but still honors an invalidation", async () => {
+    const get = vi.mocked(commands.getClusterOverview);
+    get.mockClear();
+    const key = queryKeys.clusterOverview("prod-eu");
+    const old = { counts: { pods: 5 } };
+    client.setQueryData(key, old, { updatedAt: Date.now() - 2500 });
+    const { result } = renderHook(() => useClusterOverview([]), { wrapper });
+    expect(result.current.data).toEqual(old);
+    expect(get).not.toHaveBeenCalled();
+    await act(async () => client.invalidateQueries({ queryKey: key }));
+    await waitFor(() => expect(result.current.data?.counts.pods).toBe(3));
   });
 
   /**

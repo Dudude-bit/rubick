@@ -14,6 +14,12 @@ use crate::error::{Error, Result};
 /// drop the first one's change.
 static WRITES: Mutex<()> = Mutex::new(());
 
+/// Keep the final sign-in check and client installation together across a settings change.
+pub(crate) fn with_locked_config<T>(read: impl FnOnce(&AppConfig) -> Result<T>) -> Result<T> {
+    let _guard = WRITES.lock().unwrap_or_else(PoisonError::into_inner);
+    read(&AppConfig::load()?)
+}
+
 fn save_config_to(config_path: &Path, config: &AppConfig) -> Result<()> {
     if let Some(parent) = config_path.parent() {
         std::fs::create_dir_all(parent)

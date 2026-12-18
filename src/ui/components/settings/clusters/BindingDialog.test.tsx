@@ -14,6 +14,7 @@ vi.mock("@/lib/commands", () => ({
     listGcpProfiles: vi.fn(async () => [{ name: "deploy", profile: {} }]),
     listAzureProfiles: vi.fn(async () => []),
     getContextBinding: vi.fn(),
+    cloudLoginTarget: vi.fn(async () => null),
     saveContextBinding: vi.fn(async () => undefined),
     deleteContextBinding: vi.fn(async () => undefined),
     forgetDiscovery: vi.fn(async () => undefined),
@@ -21,6 +22,7 @@ vi.mock("@/lib/commands", () => ({
 }));
 
 import { commands } from "@/lib/commands";
+import { useCloudLogin } from "@/hooks/useCloudLogin";
 import { renderWithProviders } from "@/test/render";
 import { BindingDialog } from "./BindingDialog";
 
@@ -33,6 +35,83 @@ beforeAll(() => {
 beforeEach(() => vi.clearAllMocks());
 
 describe("the profile a context uses", () => {
+  /** A profile name may be the very word the control uses for an unbound context. */
+  it.each([
+    ["gcpProfile", 0],
+    ["azureProfile", 1],
+  ] as const)(
+    "saves a real %s called __none__ instead of clearing it",
+    async (field, index) => {
+      const user = userEvent.setup();
+      vi.mocked(commands.getContextBinding).mockResolvedValue({});
+      vi.mocked(commands.listGcpProfiles).mockResolvedValueOnce([
+        { name: "__none__", profile: { preferNativeAuth: true } },
+      ]);
+      vi.mocked(commands.listAzureProfiles).mockResolvedValueOnce([
+        {
+          name: "__none__",
+          profile: { preferNativeAuth: true, useCliFallback: true },
+        },
+      ]);
+      renderWithProviders(
+        <BindingDialog context="shop" onOpenChange={() => {}} />
+      );
+      await user.click((await screen.findAllByRole("combobox"))[index]!);
+      await user.click(await screen.findByRole("option", { name: "__none__" }));
+      await user.click(screen.getByRole("button", { name: "Save" }));
+      expect(commands.deleteContextBinding).not.toHaveBeenCalled();
+      expect(commands.saveContextBinding).toHaveBeenCalledWith("shop", {
+        [field]: "__none__",
+      });
+    }
+  );
+
+  /** The page under Settings stays mounted, including the account in its copyable command. */
+  it("refreshes the open sign-in when its context binding is removed", async () => {
+    const user = userEvent.setup();
+    vi.mocked(commands.getContextBinding).mockResolvedValue({
+      gcpProfile: "deploy",
+    });
+    const offer = (project: string) => ({
+      target: {
+        binding: project,
+        provider: "google" as const,
+        identity: null,
+        configuration: null,
+        project,
+      },
+      command: `gcloud auth login --force --project=${project}`,
+      chooseAccountCommand: null,
+      remembered: false,
+      awsProfiles: [],
+    });
+    vi.mocked(commands.cloudLoginTarget)
+      .mockResolvedValueOnce(offer("shop"))
+      .mockResolvedValueOnce(offer("sandbox"));
+    function Preview() {
+      return <code>{useCloudLogin("gke-shop").data?.command}</code>;
+    }
+    renderWithProviders(
+      <>
+        <Preview />
+        <BindingDialog context="gke-shop" onOpenChange={() => {}} />
+      </>
+    );
+    await screen.findByText(offer("shop").command);
+    await screen.findByText("deploy");
+    await user.click(screen.getAllByRole("combobox")[0]!);
+    await user.click(
+      await screen.findByRole("option", {
+        name: "Use Application Default Credentials",
+      })
+    );
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    expect(commands.deleteContextBinding).toHaveBeenCalledWith("gke-shop");
+    expect(
+      await screen.findByText(offer("sandbox").command)
+    ).toBeInTheDocument();
+  });
+
   /** A cancelled removal must not take precedence over the binding read on the next opening. */
   it("discards a cancelled choice when the same context is reopened", async () => {
     vi.mocked(commands.getContextBinding).mockResolvedValue({

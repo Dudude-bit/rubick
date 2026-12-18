@@ -29,22 +29,28 @@ import {
 } from "@/stores/clusterForwardStore";
 import { useClusterStore } from "@/stores/clusterStore";
 
-/**
- * The cluster whose tunnel this app has listening on a local port, if any.
- * Every cluster's tunnels are listed, and a parked tab keeps its cluster's
- * up: one on this cluster's saved address answers this cluster's queries
- * with another cluster's data.
- */
-export function holderOf(
-  sessions: readonly PortForwardSessionInfo[],
-  localPort: number
-): string | null {
-  return sessions.find((s) => s.localPort === localPort)?.context ?? null;
+function sameTarget(
+  session: PortForwardSessionInfo,
+  context: string,
+  preference: ForwardPreference
+): boolean {
+  return (
+    session.context === context &&
+    session.namespace === preference.namespace &&
+    session.via.kind === "service" &&
+    session.via.name === preference.service &&
+    session.via.port === preference.remotePort
+  );
 }
 
-async function holder(localPort: number): Promise<string | null> {
-  const sessions = await commands.listPortForwards().catch(() => []);
-  return holderOf(sessions, localPort);
+function holderOf(
+  sessions: readonly PortForwardSessionInfo[],
+  context: string,
+  preference: ForwardPreference
+) {
+  const held = sessions.find((s) => s.localPort === preference.localPort);
+  if (!held) return "free";
+  return sameTarget(held, context, preference) ? "own" : "other";
 }
 
 /**
@@ -56,7 +62,13 @@ async function holder(localPort: number): Promise<string | null> {
 async function serviceOf(
   preference: ForwardPreference
 ): Promise<ServiceInfo | null> {
-  const services = await commands.listServices(null).catch(() => []);
+  const services = await commands.listServices({
+    namespace: preference.namespace,
+    fieldSelector: `metadata.name=${preference.service}`,
+    labelSelector: null,
+    serviceType: null,
+    limit: null,
+  });
   return (
     services.find(
       (service) =>
@@ -84,24 +96,10 @@ export function orphansIn(
 ): string[] {
   return sessions
     .filter(
-      ({ context: of, via, namespace, localPort }) =>
-        of === context &&
-        via.kind === "service" &&
-        via.name === preference.service &&
-        via.port === preference.remotePort &&
-        namespace === preference.namespace &&
-        localPort !== keep
+      (session) =>
+        sameTarget(session, context, preference) && session.localPort !== keep
     )
     .map((session) => session.id);
-}
-
-async function orphansOf(
-  context: string,
-  preference: ForwardPreference,
-  keep: number | null
-): Promise<string[]> {
-  const sessions = await commands.listPortForwards().catch(() => []);
-  return orphansIn(sessions, context, preference, keep);
 }
 
 function asSaved(preference: ForwardPreference): Forwarded {
@@ -111,6 +109,41 @@ function asSaved(preference: ForwardPreference): Forwarded {
     subpath,
     url: `http://localhost:${preference.localPort}${subpath}`,
   };
+}
+
+function addressOf(preference: ForwardPreference) {
+  const { namespace, service, remotePort, localPort, subpath } = preference;
+  return JSON.stringify([
+    namespace,
+    service,
+    remotePort,
+    localPort,
+    normalisedSubpath(subpath),
+  ]);
+}
+
+// The navigation row and the page it opens can ask for the same tunnel at once.
+const waking = new Map<string, Promise<Forwarded>>();
+
+export function wake(
+  vendorId: string,
+  context: string,
+  preference: ForwardPreference
+): Promise<Forwarded> {
+  const attempt = useClusterStore.getState().connectionAttemptId;
+  const key = JSON.stringify([
+    attempt,
+    context,
+    vendorId,
+    addressOf(preference),
+  ]);
+  const pending = waking.get(key);
+  if (pending) return pending;
+  const result = resume(vendorId, context, preference, attempt).finally(() => {
+    waking.delete(key);
+  });
+  waking.set(key, result);
+  return result;
 }
 
 /**
@@ -123,29 +156,34 @@ function asSaved(preference: ForwardPreference): Forwarded {
  * address is rewritten to match**. The token and the TLS setting are
  * untouched, since saving without a token keeps the stored one.
  */
-export async function wake(
+async function resume(
   vendorId: string,
   context: string,
-  preference: ForwardPreference
+  preference: ForwardPreference,
+  attempt: number
 ): Promise<Forwarded> {
-  if ((await holder(preference.localPort)) === context) {
-    for (const id of await orphansOf(
-      context,
-      preference,
-      preference.localPort
-    )) {
-      await commands.stopPortForward(id).catch(() => undefined);
-    }
-    return asSaved(preference);
-  }
-
-  // Every call below goes to the window's cluster. Once it has moved on they
-  // would look for the Service, open the tunnel and read the connection on
-  // the other one, and file the result as this cluster's address.
-  const left = () => useClusterStore.getState().currentContext !== context;
-  const service = await serviceOf(preference);
+  const latest = () =>
+    forwardOf(useClusterForwardStore.getState().forwards, context, vendorId);
+  const original = latest();
+  const address = addressOf(preference);
+  const replaced = () => {
+    const now = latest();
+    return now ? addressOf(now) !== address : original !== undefined;
+  };
+  const left = () => {
+    const now = useClusterStore.getState();
+    return (
+      now.currentContext !== context ||
+      now.connectionAttemptId !== attempt ||
+      replaced()
+    );
+  };
+  const sessions = await commands.listPortForwards();
   if (left()) return asSaved(preference);
-  if (!service) {
+  const open = holderOf(sessions, context, preference) === "own";
+  const service = open ? null : await serviceOf(preference);
+  if (left()) return asSaved(preference);
+  if (!open && !service) {
     throw new SaidError(
       {
         key: "forwardServiceGone",
@@ -155,11 +193,16 @@ export async function wake(
     );
   }
 
-  // Anything already tunnelling to this Service is from a previous address.
-  for (const id of await orphansOf(context, preference, null)) {
-    await commands.stopPortForward(id).catch(() => undefined);
+  for (const id of orphansIn(
+    sessions,
+    context,
+    preference,
+    open ? preference.localPort : null
+  )) {
+    await commands.stopPortForward(id);
+    if (left()) return asSaved(preference);
   }
-
+  if (!service) return asSaved(preference);
   const found = await forward(
     context,
     service,
@@ -167,42 +210,39 @@ export async function wake(
     preference.localPort,
     preference.subpath
   );
-  if (found.localPort !== preference.localPort && !left()) {
-    await moveAddress(vendorId, context, preference, found.localPort);
+  let keep = false;
+  try {
+    if (left()) return asSaved(preference);
+    if (found.localPort !== preference.localPort) {
+      const connect = connectOf(vendorId);
+      if (connect) {
+        const saved = await connect.read();
+        if (left()) return asSaved(preference);
+        await connect.save(context, {
+          url: `http://localhost:${found.localPort}${normalisedSubpath(preference.subpath)}`,
+          authType: saved?.authType ?? "none",
+          token: "",
+          insecureTls: saved?.insecureTls ?? false,
+        });
+      }
+    }
+    // The save above names the original cluster, even after a tab switch.
+    if (replaced()) return asSaved(preference);
+    if (
+      found.localPort !== preference.localPort ||
+      found.remotePort !== preference.remotePort
+    ) {
+      useClusterForwardStore.getState().remember(context, vendorId, {
+        ...(latest() ?? preference),
+        localPort: found.localPort,
+        remotePort: found.remotePort,
+      });
+    }
+    keep = true;
+    return found;
+  } finally {
+    if (!keep) await commands.stopPortForward(found.sessionId);
   }
-  return found;
-}
-
-/**
- * Follow the forward to its new port, in the store and in the connection.
- *
- * Both, or the app disagrees with itself: the store decides which port to try
- * next time and the saved connection is what every query actually goes to.
- */
-async function moveAddress(
-  vendorId: string,
-  context: string,
-  preference: ForwardPreference,
-  localPort: number
-): Promise<void> {
-  useClusterForwardStore.getState().remember(context, vendorId, {
-    ...preference,
-    localPort,
-  });
-
-  const connect = connectOf(vendorId);
-  if (!connect) return;
-  const saved = await connect.read().catch(() => null);
-  await connect
-    .save(context, {
-      url: `http://localhost:${localPort}${normalisedSubpath(preference.subpath)}`,
-      authType: saved?.authType ?? "none",
-      // Empty, never null: the backend keeps the stored one when nothing is
-      // sent, and the token has never been in this window to send back.
-      token: "",
-      insecureTls: saved?.insecureTls ?? false,
-    })
-    .catch(() => undefined);
 }
 
 /**
@@ -226,7 +266,8 @@ export function useWakeOnVisit(vendorId: string): void {
     if (!preference) return;
     tried.current = true;
     void (async () => {
-      if ((await holder(preference.localPort)) === context) return;
+      const sessions = await commands.listPortForwards();
+      if (holderOf(sessions, context, preference) === "own") return;
       await wake(vendorId, context, preference);
       // Everything asked before the tunnel came up was answered by a dead
       // socket — including the verdict this page opened onto.
@@ -260,12 +301,10 @@ export function useClusterForwards(): void {
     let left = false;
     void commands
       .listPortForwards()
-      .catch(() => [])
       .then((sessions) => {
         if (left) return;
         for (const [vendorId, preference] of saved) {
-          const held = holderOf(sessions, preference.localPort);
-          const borrowed = held !== null && held !== context;
+          const borrowed = holderOf(sessions, context, preference) === "other";
           const key = `${context}/${vendorId}`;
           if (!borrowed && (!preference.autoStart || tried.current.has(key)))
             continue;
@@ -277,7 +316,8 @@ export function useClusterForwards(): void {
             .then(() => queryClient.invalidateQueries())
             .catch(() => undefined);
         }
-      });
+      })
+      .catch(() => undefined);
     return () => {
       left = true;
     };

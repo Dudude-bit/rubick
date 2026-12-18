@@ -70,6 +70,8 @@ export interface DataFreshnessProps {
   refusedAt?: number | null;
   /** Hold the widest reading's width; off where nothing sits after the mark. */
   reserve?: boolean;
+  /** Keep that space before the first answer too, without announcing a reading. */
+  pending?: boolean;
   className?: string;
 }
 
@@ -170,6 +172,7 @@ export const DataFreshness = memo(function DataFreshness({
   slowRead = false,
   refusedAt,
   reserve = true,
+  pending = false,
   className,
 }: DataFreshnessProps) {
   const t = useT();
@@ -180,7 +183,17 @@ export const DataFreshness = memo(function DataFreshness({
   // Nothing has arrived yet, so there is no freshness to report — the
   // screen's own loading state is saying it, unless the read already failed.
   const neverRead = !dataUpdatedAt;
-  if (neverRead && (!(stale || refused) || !isConnected)) return null;
+  const slot = cn(
+    "inline-grid shrink-0 justify-items-end whitespace-nowrap text-caption text-fg-fnt",
+    className
+  );
+  if (neverRead && (!(stale || refused) || !isConnected)) {
+    return pending && reserve && !folded ? (
+      <div aria-hidden className={slot}>
+        <Reserve />
+      </div>
+    ) : null;
+  }
 
   const state = !isConnected
     ? "offline"
@@ -203,12 +216,7 @@ export const DataFreshness = memo(function DataFreshness({
   return (
     <Tooltip>
       <TooltipTrigger asChild>
-        <div
-          className={cn(
-            "inline-grid shrink-0 justify-items-end whitespace-nowrap text-caption text-fg-fnt",
-            className
-          )}
-        >
+        <div className={slot}>
           {reserve && !folded && <Reserve />}
           <span className="col-start-1 row-start-1 inline-flex items-center gap-1.5">
             {dot === null ? (

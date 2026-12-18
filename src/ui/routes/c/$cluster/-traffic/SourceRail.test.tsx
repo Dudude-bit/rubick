@@ -2,6 +2,7 @@ import { render, screen } from "@testing-library/react";
 import { describe, expect, it } from "vite-plus/test";
 
 import type { FlowSource } from "@/lib/traffic";
+import { TooltipProvider } from "@/components/ui/tooltip";
 import { SourceRail } from "./SourceRail";
 
 const HUBBLE: FlowSource = {
@@ -24,7 +25,11 @@ describe("the sources rail", () => {
    * anywhere, can be selected to copy, and the rail never scrolls sideways.
    */
   it("breaks a source's instruction anywhere, lets it be copied, and never scrolls sideways", () => {
-    render(<SourceRail sources={[HUBBLE]} reading={null} />);
+    render(
+      <TooltipProvider>
+        <SourceRail sources={[HUBBLE]} reading={null} />
+      </TooltipProvider>
+    );
     const need = screen.getByTestId("source-need");
     expect(need.textContent).toContain(
       "labelsContext=source_namespace,source_workload"

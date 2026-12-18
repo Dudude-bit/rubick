@@ -7,7 +7,11 @@ import {
   it,
   vi,
 } from "vite-plus/test";
-import { createMemoryHistory, createRouter } from "@tanstack/react-router";
+import {
+  createMemoryHistory,
+  createRouter,
+  defaultStringifySearch,
+} from "@tanstack/react-router";
 import { QueryClient } from "@tanstack/react-query";
 
 vi.mock("@/lib/commands", () => ({
@@ -17,6 +21,7 @@ vi.mock("@/lib/commands", () => ({
     focusCluster: vi.fn(async () => null),
     releaseClusters: vi.fn(async () => []),
     saveClusterPreferences: vi.fn(async () => undefined),
+    getThemeConfig: vi.fn(async () => ({ theme: "dark" })),
   },
 }));
 
@@ -24,6 +29,7 @@ import { routeTree } from "@/generated/routeTree.gen";
 import { commands } from "@/lib/commands";
 import { hrefOf, listLink, objectLink, setRouter } from "@/lib/links";
 import { SCOPE_LIMIT } from "@/lib/namespace-scope";
+import { namesRebound } from "@/lib/kept-by-name";
 import { RESOURCE_REGISTRY } from "@/lib/resource-registry";
 import type { ClusterInfo } from "@/generated/types";
 import { hasSession, useClusterStore } from "./clusterStore";
@@ -83,6 +89,74 @@ beforeEach(() => {
 });
 
 describe("a tab holds a route", () => {
+  /** Router locations and built links can spell a non-ASCII cluster differently. */
+  it("stores just the latest selection for encoded and decoded addresses", () => {
+    live("кластер");
+    state().recordHref("/c/кластер/pods?q=web");
+    state().recordHref("/c/" + encodeURIComponent("кластер") + "/pods?q=api");
+    expect(state().tabs[0].searches?.map(({ q }) => q)).toEqual(["api"]);
+  });
+
+  /** A router-quoted string gained a layer of quotes each time the list reopened. */
+  it.each(["123", "true", '"two words"', "null"])(
+    "remembers the literal filter %s when returning from another page",
+    (q) => {
+      live("prod");
+      state().recordHref("/c/prod/pods" + defaultStringifySearch({ q }));
+      state().recordHref("/c/prod/nodes");
+      expect(state().tabs[0].searches?.map((each) => each.q)).toEqual([q]);
+    }
+  );
+
+  /** The next kubeconfig may point prod to a different cluster. */
+  it("forgets list filters in both the current tab and parked tabs when names change", async () => {
+    live("prod");
+    seed([
+      tab({ id: "a", context: "prod" }),
+      tab({ id: "b", context: "prod" }),
+    ]);
+    state().recordHref("/c/prod/pods?q=web");
+    await state().activateTab("b");
+    state().routeSettled();
+    state().recordHref("/c/prod/pods?q=worker");
+    expect(state().tabs.map((tab) => tab.searches?.[0]?.q)).toEqual([
+      "web",
+      "worker",
+    ]);
+    namesRebound();
+    expect(state().tabs.flatMap((tab) => tab.searches ?? [])).toEqual([]);
+  });
+
+  it("keeps a sidebar search with its list, cluster, namespace and tab only, until cleared", () => {
+    seed(
+      [tab({ id: "a", context: "prod" }), tab({ id: "b", context: "prod" })],
+      "a"
+    );
+    liveScope("prod", ["shop"]);
+    state().recordHref("/c/prod/configmaps?q=storefront");
+    state().recordHref("/c/prod/pods?q=Crash");
+    expect(state().tabs[0].searches).toHaveLength(2);
+    expect(state().tabs[1].searches).toBeUndefined();
+    liveScope("prod", ["ops"]);
+    state().recordHref("/c/prod/configmaps");
+    expect(state().tabs[0].searches).toHaveLength(2);
+    liveScope("prod", ["shop"]);
+    state().recordHref("/c/prod/configmaps?q=storefront");
+    state().recordHref("/c/prod/configmaps");
+    expect(state().tabs[0].searches?.map((each) => each.q)).toEqual(["Crash"]);
+  });
+  /** A retry in the active tab must not revive the scope from its last parking. */
+  it("uses the current scope for a navigation during a reconnect", async () => {
+    seed([tab({ context: "prod", namespace: "shop", href: "/c/prod" })]);
+    live("prod", "ops");
+    const reconnecting = useClusterStore.getState().connect("prod");
+    state().recordHref("/c/prod/pods?q=worker");
+    await reconnecting;
+    expect(state().tabs[0].searches).toEqual([
+      { path: "/c/prod/pods", scope: "ops", q: "worker" },
+    ]);
+  });
+
   it("records every navigation onto the active tab", () => {
     seed([tab({ id: "a" }), tab({ id: "b" })], "a");
     state().recordHref("/c/prod/pods?peek=pods%2Fdefault%2Fapi-1");
@@ -517,6 +591,68 @@ describe("an activation the reader moved on from", () => {
     expect(cluster.currentContext).toBe("prod");
     expect(cluster.namespaceScope).toEqual(["prod-ns"]);
     expect(entryOf(cluster.savedScopes, "prod")).toEqual(["prod-ns"]);
+  });
+
+  /** Queries starting at the first connected event must read this tab's namespaces. */
+  it("lands on the tab's scope before a subscriber can read the cluster", async () => {
+    const seen: string[][] = [];
+    const stop = useClusterStore.subscribe((current, previous) => {
+      if (current.isConnected && !previous.isConnected)
+        seen.push(current.namespaceScope);
+    });
+    try {
+      const slow = state().activateTab("b");
+      answer();
+      await slow;
+    } finally {
+      stop();
+    }
+    expect(seen).toEqual([["qa-ns"]]);
+  });
+
+  /** The reader can change the namespace again before the connection answers. */
+  it("keeps a namespace and filter picked while the tab is connecting", async () => {
+    const slow = state().activateTab("b");
+    state().routeSettled();
+    await useClusterStore.getState().setNamespaceScope(["ops"]);
+    state().recordHref("/c/qa/pods?q=worker");
+    answer();
+    await slow;
+    expect(useClusterStore.getState().namespaceScope).toEqual(["ops"]);
+    expect(state().tabs[1].searches).toEqual([
+      { path: "/c/qa/pods", scope: "ops", q: "worker" },
+    ]);
+  });
+
+  /** Parking before focus answered used the cluster's previous scope instead of the tab's. */
+  it("keeps a filtered tab's namespace when the reader moves on during connect", async () => {
+    const slow = state().activateTab("b", "/c/qa/pods?q=web");
+    state().routeSettled();
+    state().recordHref("/c/qa/pods?q=web");
+    await state().activateTab("d");
+    answer();
+    await slow;
+    await state().activateTab("b");
+    expect(useClusterStore.getState().namespaceScope).toEqual(["qa-ns"]);
+    expect(state().tabs[1].searches).toEqual([
+      { path: "/c/qa/pods", scope: "qa-ns", q: "web" },
+    ]);
+  });
+
+  /** The first visit must not win when a second visit changes scope during the same connect. */
+  it("keeps a new selection after returning before the first connect finishes", async () => {
+    const slow = state().activateTab("b");
+    await state().activateTab("d");
+    await state().activateTab("b");
+    state().routeSettled();
+    await useClusterStore.getState().setNamespaceScope(["ops"]);
+    state().recordHref("/c/qa/pods?q=worker");
+    answer();
+    await slow;
+    expect(useClusterStore.getState().namespaceScope).toEqual(["ops"]);
+    expect(state().tabs[1].searches).toEqual([
+      { path: "/c/qa/pods", scope: "ops", q: "worker" },
+    ]);
   });
 
   /** Fails if a later tab on the same cluster loses its scope to the earlier one's connect. */

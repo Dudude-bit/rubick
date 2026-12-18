@@ -18,7 +18,11 @@ export function useCopyToClipboard() {
   const t = useT();
 
   return useCallback(
-    async (text: string, successMessage = t("action", "copiedToClipboard")) => {
+    async (
+      text: string,
+      successMessage = t("action", "copiedToClipboard"),
+      onCopied?: () => void
+    ) => {
       try {
         await navigator.clipboard.writeText(text);
         toast({
@@ -27,7 +31,9 @@ export function useCopyToClipboard() {
         });
       } catch (error) {
         toastError(t("action", "copyFailed"), error);
+        return;
       }
+      onCopied?.();
     },
     [toast, t]
   );

@@ -160,7 +160,19 @@ export function PrintedList({
   );
 }
 
-const NO_PRINTED_COLUMNS: ColumnDef<PrintedRow>[] = [];
+// Discovery and the first table response can be separate network trips.
+const NAME_COLUMN: ColumnDef<PrintedRow>[] = [
+  {
+    id: "printed-0",
+    size: 320,
+    header: columnHeader("columns", "name"),
+    meta: { floor: nameFloorPx, ideal: nameCellPx },
+  },
+];
+const NAMESPACED_COLUMNS = [
+  ...NAME_COLUMN,
+  createNamespaceColumn<PrintedRow>(),
+];
 
 /**
  * The list as every list waits, while discovery says what the address names:
@@ -179,7 +191,7 @@ function ReadingKinds({ resource }: { resource: string }) {
       isLoading
       waitingSince={since}
       narrowingHelps={false}
-      columns={NO_PRINTED_COLUMNS}
+      columns={NAME_COLUMN}
       emptyStateLabel={title}
     />
   );
@@ -252,9 +264,14 @@ function PrintedTable({
     [entry]
   );
   const showNamespace = entry.namespaced && wire?.length !== 1;
-  const serverColumns = printed.data?.columns ?? NO_COLUMNS;
+  const serverColumns = printed.data?.columns;
   const columns = useMemo(
-    () => columnsOf(serverColumns, showNamespace, targetOf),
+    () =>
+      serverColumns
+        ? columnsOf(serverColumns, showNamespace, targetOf)
+        : showNamespace
+          ? NAMESPACED_COLUMNS
+          : NAME_COLUMN,
     [serverColumns, showNamespace, targetOf]
   );
   const rows = printed.data?.rows;

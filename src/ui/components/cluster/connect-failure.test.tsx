@@ -1,5 +1,5 @@
 import { screen, within } from "@testing-library/react";
-import { afterEach, beforeAll, describe, expect, it } from "vite-plus/test";
+import { afterEach, beforeAll, describe, expect, it, vi } from "vite-plus/test";
 
 import { ContextRow } from "@/components/settings/clusters/ContextRow";
 import type { ContextInfo } from "@/generated/types";
@@ -10,7 +10,8 @@ import { useLocaleStore } from "@/stores/localeStore";
 import { StatusBar } from "@/routes/c/$cluster/-shell/StatusBar";
 
 import { ClusterList } from "./ClusterList";
-import { named } from "@/lib/named";
+import { entryOf, named } from "@/lib/named";
+import { commands } from "@/lib/commands";
 
 const PROD = "acme-prod-eu";
 
@@ -74,6 +75,44 @@ function afterFailedConnect(locale: Locale) {
 }
 
 describe("a failed connect", () => {
+  /** The context settings must not attribute an unfinished browser login to the plugin. */
+  it("shows a cloud sign-in failure on its settings row without duplicating it", async () => {
+    const previous = useClusterStore.getState();
+    const login = vi
+      .spyOn(commands, "cloudLogin")
+      .mockResolvedValue({ status: "failed" });
+    const release = vi.spyOn(commands, "releaseClusters").mockResolvedValue([]);
+    useClusterStore.setState({ currentContext: PROD, pendingContext: null });
+    try {
+      await useClusterStore.getState().connect(PROD, {
+        login: {
+          binding: "original",
+          provider: "awsSso",
+          identity: "ops",
+          configuration: null,
+          project: null,
+        },
+      });
+      renderWithProviders(
+        <ContextRow
+          context={{ ...context, exec_command: "aws eks get-token" }}
+          binding={undefined}
+          binaries={new Map()}
+          connected={false}
+          failure={entryOf(useClusterStore.getState().failures, PROD)}
+          onBind={() => {}}
+        />
+      );
+      expect(screen.getByTestId("context-status")).toHaveAttribute(
+        "title",
+        translate("en", "cluster", "loginAwsFailed")
+      );
+    } finally {
+      login.mockRestore();
+      release.mockRestore();
+      useClusterStore.setState(previous);
+    }
+  });
   /**
    * Live round 26: one failed connect read "failed" in the picker,
    * "connection failed, retry" in the status bar and "connect failed" in

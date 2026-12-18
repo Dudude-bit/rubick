@@ -87,6 +87,18 @@ async function withHelm() {
   return rendered;
 }
 
+it("keeps the releases toolbar in place without counting releases before the first read", async () => {
+  listReleases.mockReturnValue(new Promise(() => {}));
+  const { container } = await renderWithRouter(<Helm />, {
+    at: "/c/prod/helm",
+    route: "/c/$cluster/helm",
+  });
+  await screen.findByRole("tab", { name: "Releases" });
+  expect(screen.queryByText("0 releases")).toBeNull();
+  expect(container.querySelector("[data-text]")).not.toBeNull();
+  expect(screen.getByRole("textbox")).toBeInTheDocument();
+});
+
 describe("Helm releases whose re-read fails", () => {
   /** A background failure must not throw away the values the user was still typing. */
   it("keeps an upgrade draft but blocks its submission after a release read fails", async () => {

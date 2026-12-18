@@ -145,7 +145,7 @@ beforeEach(() => {
         return { installed: false, kinds: [] };
       if (command === "get_cluster_overview")
         return { counts: { pods: 1 }, unread: [], warningsShort: [] };
-      if (command === "cli_kubeconfig") return "config.yaml";
+      if (command === "cli_kubeconfig") return { files: "config.yaml" };
       return null;
     });
 });

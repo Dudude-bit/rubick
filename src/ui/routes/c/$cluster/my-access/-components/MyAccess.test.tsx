@@ -19,7 +19,7 @@ const answers = vi.hoisted(() => ({
 vi.mock("@/lib/commands", () => ({
   commands: {
     cliKubeconfig: (context: string) =>
-      Promise.resolve(`/home/me/.kube/${context}.yaml`),
+      Promise.resolve({ files: `/home/me/.kube/${context}.yaml` }),
     reviewOwnRules: (namespace: string) => {
       answers.asked.push(namespace);
       return answers.review(namespace);

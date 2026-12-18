@@ -270,8 +270,8 @@ export const queryKeys = {
 
   /**
    * The cluster overview for one scope: the namespaces it adds up, or none
-   * for the whole cluster. The context is the second element because
-   * `ofSameCluster` reads it from there.
+   * for the whole cluster. Held sessions check the context in position two
+   * before restoring a cached overview.
    */
   clusterOverview: (
     context: string | null,
@@ -358,12 +358,11 @@ export const queryKeys = {
   kubeconfigPath: (): string[] => ["kubeconfig-path"],
   kubeconfigPaths: (): string[] => ["kubeconfig-paths"],
   kubeconfigSource: (): string[] => ["kubeconfig-source"],
+  cloudLoginTarget: (...context: [] | [string | null]) =>
+    ["kubeconfig-source", "cloud-login", ...context] as const,
   // Under the source, so a change on disk reads it again.
-  cliKubeconfig: (context: string | null): (string | null)[] => [
-    "kubeconfig-source",
-    "cli",
-    context,
-  ],
+  cliKubeconfig: (context: string | null, connection: number) =>
+    ["kubeconfig-source", "cli", context, connection] as const,
   contextBindings: (): string[] => ["context-bindings"],
   contextBinding: (context: string | null): (string | null)[] => [
     "context-bindings",

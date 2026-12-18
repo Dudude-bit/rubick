@@ -1,6 +1,11 @@
-import type { QueryClient } from "@tanstack/react-query";
-import type { ResourceCounts, Scoped } from "@/generated/types";
-import { ResourceType, type ResourceKind } from "@/lib/resource-registry";
+import { scopeCacheKey } from "@/lib/namespace-scope";
+import type { ResourceCounts, Scoped, NamespaceLoad } from "@/generated/types";
+import { shouldGroup, type RowGrouping } from "@/components/ui/row-grouping";
+import {
+  ResourceType,
+  listQueryFor,
+  type ResourceKind,
+} from "@/lib/resource-registry";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 
 import { readOverview } from "@/hooks/useClusterOverview";
@@ -26,28 +31,33 @@ const COUNT_KEY: Partial<Record<ResourceKind, keyof ResourceCounts>> = {
   [ResourceType.Secret]: "secrets",
 };
 
-/** The row count of the newest list of this kind the cache holds, in whatever scope it was read. */
-function lastAnsweredCount(
-  queryClient: QueryClient,
-  kind: ResourceKind | null | undefined
-): number | null {
-  if (!kind) return null;
-  let newest = 0;
-  let count: number | null = null;
-  for (const query of queryClient
-    .getQueryCache()
-    .findAll({ queryKey: queryKeys.lists(kind) })) {
-    const rows = (query.state.data as Scoped<unknown> | undefined)?.rows;
-    if (Array.isArray(rows) && query.state.dataUpdatedAt > newest) {
-      newest = query.state.dataUpdatedAt;
-      count = rows.length;
-    }
-  }
-  return count;
+function podCaptions<T>(
+  namespaces: NamespaceLoad[] | undefined,
+  total: number | null,
+  grouping: RowGrouping<T>
+) {
+  // Keep the grouped column layout on a cold start, without inventing a
+  // separate caption line. A cluster with just one group will have none.
+  if (!namespaces?.length) return total === null ? [] : undefined;
+  const sizes = namespaces
+    .filter((ns) => ns.podCount)
+    .sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }))
+    .map((ns) => ns.podCount ?? 0);
+  if (!shouldGroup(sizes, grouping)) return undefined;
+  let row = 0;
+  const captions = sizes.map((size) => {
+    const start = row;
+    row += size;
+    return start;
+  });
+  return row === total ? captions : undefined;
 }
 
-/** The count the sidebar holds for this list's kind, else the last list of it that was read; never asked for here. */
-export function useKnownCount(kind: ResourceKind | null | undefined) {
+/** Only the selected scope can tell us how many rows to hold. */
+export function useListEstimate<T>(
+  kind: ResourceKind | null | undefined,
+  grouping?: RowGrouping<T>
+) {
   const queryClient = useQueryClient();
   const context = useClusterStore((s) => s.currentContext);
   const scope = useClusterStore((s) => s.namespaceScope);
@@ -56,9 +66,29 @@ export function useKnownCount(kind: ResourceKind | null | undefined) {
     queryKey: queryKeys.clusterOverview(context, scope),
     queryFn: () => readOverview(scope),
     enabled: false,
-    select: (overview) => (key ? overview.counts[key] : null),
+    select: (overview) => ({
+      count: key ? overview.counts[key] : null,
+      namespaces:
+        kind === ResourceType.Pod && grouping ? overview.namespaces : undefined,
+    }),
   });
-  return data ?? lastAnsweredCount(queryClient, kind);
+  let count = data?.count ?? null;
+  if (count === null && kind) {
+    const namespace = listQueryFor(kind).namespaced
+      ? scopeCacheKey(scope)
+      : null;
+    const list =
+      kind === ResourceType.Pod
+        ? queryKeys.podRows(namespace)
+        : queryKeys.resources(kind, namespace);
+    const answer = queryClient.getQueryData<Scoped<unknown>>(list);
+    count = answer?.rows?.length ?? null;
+  }
+  const captions =
+    kind === ResourceType.Pod && grouping && scope.length !== 1
+      ? podCaptions(data?.namespaces, count, grouping)
+      : undefined;
+  return { count, captions };
 }
 
 /**

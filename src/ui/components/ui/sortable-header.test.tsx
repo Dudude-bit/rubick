@@ -3,10 +3,30 @@ import { render, screen } from "@testing-library/react";
 
 import { Button } from "./button";
 import { SortableHeader } from "./sortable-header";
+import { TooltipProvider } from "./tooltip";
+import { MetricsAbsenceContext } from "@/lib/metrics-absence";
 
 const column = { getIsSorted: () => false as const, toggleSorting: () => {} };
 
 describe("a sortable column header", () => {
+  /** A late answer about metrics replaced the button under the pointer. */
+  it("keeps keyboard focus as a metrics read is refused and recovers", () => {
+    const header = (absence: "forbidden" | null) => (
+      <TooltipProvider>
+        <MetricsAbsenceContext value={absence}>
+          <SortableHeader column={column} k="cpu" />
+        </MetricsAbsenceContext>
+      </TooltipProvider>
+    );
+    const { rerender } = render(header(null));
+    const cpu = screen.getByRole("button", { name: /^CPU/ });
+    cpu.focus();
+    rerender(header("forbidden"));
+    expect(cpu).toHaveFocus();
+    rerender(header(null));
+    expect(cpu).toHaveFocus();
+  });
+
   /**
    * Focus on a header was a faint grey fill while every other control drew
    * the blue ring, so a keyboard reader lost their place in the table. Fails

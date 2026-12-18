@@ -650,6 +650,17 @@ export const ru: Catalogue = {
     programmed: "Запрограммирован",
   },
   action: {
+    checkDeletion: "Проверить статус",
+    deleteUnanswered:
+      "Кластер не ответил. Проверьте, началось ли удаление, прежде чем повторять запрос.",
+    deletePresent:
+      "Объект на месте, удаление не началось. Для повтора введите имя ещё раз.",
+    deleteGone: "Объект уже удалён. Можно закрыть окно.",
+    deleteReplaced:
+      "Под этим именем уже другой объект. Закройте окно и обновите список.",
+    deleteStarted: "Удаление уже идёт. Можно закрыть окно.",
+    deleteUnknown:
+      "Не удалось проверить объект. Обновите список или повторите проверку.",
     laneLabelColour: "Цвет дорожки",
     laneLabelShort: "Короткий префикс",
     laneLabelFull: "Полное имя",
@@ -1074,6 +1085,8 @@ export const ru: Catalogue = {
     openInPanel: "Открыть в боковой панели",
     copyQualifiedName: "Копировать имя с пространством имён",
     copyKubectlGet: "Копировать команду kubectl get",
+    cannotCopyContext:
+      "PowerShell 5.1 искажает это имя контекста. Переименуйте контекст перед копированием команды.",
     learnMore: "Подробнее",
     recentChanges: "Недавние изменения",
     nativeHelmRelease: "Собственный релиз Helm",
@@ -2000,6 +2013,10 @@ export const ru: Catalogue = {
     shareHolds: "Что в ней",
   },
   audit: {
+    passed: "Проверка завершена. В проверенных объектах проблем нет.",
+    noneChecked: "В выбранной области не проверено ни одного объекта.",
+    partialPass: "Проблем пока не найдено. Часть проверок не завершена.",
+    checkingObjects: "Проверяем объекты в выбранной области…",
     title: "Аудит",
     caption:
       "Шаблоны подов и конфигурация, сверенные с Pod Security Standards и общепринятой практикой. Сверяется то, что объявлено: admission-вебхук может изменить то, что запускается. Отсюда в кластере ничего не меняется.",
@@ -2611,9 +2628,11 @@ export const ru: Catalogue = {
     sources: "Источники",
     fit: "Вписать карту",
     searchPlaceholder: "Найти нагрузку…",
-    integrationsLink: "Интеграции › Prometheus",
+    integrationsLink: "Подключить Prometheus",
+    setupWindow: "История трафика через Prometheus",
     absent:
-      "Трафик читается из рядов Istio, Hubble, Beyla или Caretta в Prometheus, подключённом к этому кластеру; Rubick ничего из этого не устанавливает. Подключите его в разделе {integrations}. Что нужно каждому источнику:",
+      "Подключите Prometheus с метриками хотя бы одного из этих источников.",
+    setupLive: "Трафик в реальном времени без Prometheus",
     checking: "Проверяем подключённый Prometheus…",
     unreachable: "Prometheus по адресу {endpoint} не ответил: {reason}",
     looking: "Ищем ряды потоков в {endpoint}…",
@@ -2622,16 +2641,12 @@ export const ru: Catalogue = {
     reading: "Читаем потоки из {endpoint}…",
     failed: "Не удалось прочитать потоки из {endpoint}: {said}",
     lastFailed: "Последнее чтение не удалось ({said}); показано предыдущее.",
-    needIstio:
-      "Istio: стандартные метрики его прокси (istio_requests_total, istio_tcp_sent_bytes_total), которые собирает этот Prometheus.",
-    needHubble:
-      "Hubble: hubble.metrics.enabled с labelsContext=source_namespace,source_workload,source_workload_kind,destination_namespace,destination_workload,destination_workload_kind,traffic_direction.",
-    needBeyla:
-      "Beyla: её сетевые метрики (features: network), которые собирает этот Prometheus.",
-    needCaretta:
-      "Caretta: её DaemonSet, метрики которого собирает этот Prometheus.",
+    needIstio: "Собирайте HTTP-запросы и объём TCP-трафика с прокси Istio.",
+    needHubble: "Включите метрики Hubble в Cilium и добавьте метки нагрузок.",
+    needBeyla: "Включите сетевые метрики в конфигурации Beyla.",
+    needCaretta: "Запустите агент на каждом узле и настройте сбор его метрик.",
     needRelay:
-      "Hubble Relay: Cilium с hubble.relay.enabled, читается вживую через проброс порта; Prometheus не нужен.",
+      "Включите Relay в Cilium. Rubick покажет потоки через проброс порта.",
     modeWindow: "Окно",
     modeLive: "Вживую",
     lastMinute: "последняя минута",
@@ -6213,6 +6228,8 @@ export const ru: Catalogue = {
       "Выбирают ли эти политики этот под, вычислить нельзя: {names}",
   },
   cluster: {
+    metricsRestore: "Показать статус метрик",
+    metricsHidden: "Подсказка о метриках скрыта для {context}",
     integrationsHint:
       "Что есть у этого кластера из того, чем приложение умеет пользоваться. Большая часть определяется по наличию CRD; всё, у чего есть собственный адрес, настраивается здесь, отдельно для каждого кластера.",
     configuredGroup: "Настроены: адрес для каждого кластера",
@@ -6379,8 +6396,63 @@ export const ru: Catalogue = {
       "Фоновое обновление этой сессии потребовало человека и остановилось. Пока всё работает: текущие учётные данные ещё принимают, а войти попросят, когда они истекут.",
     renewalRanOutHint:
       "Плагин учётных данных каждый раз отдавал те же данные, что уже используются, поэтому подставить до истечения было нечего. Пока всё работает, а войти попросят, когда они истекут.",
-    stillRefusedHint:
-      "Всё ещё отказ? Возможно, плагину учётных данных этого контекста сначала нужен свой вход. Для GKE это",
+    loginGoogle: "Войти через Google Cloud",
+    loginGoogleAdc: "Войти через Google Cloud ADC",
+    loginAws: "Войти через AWS SSO",
+    loginAzure: "Войти через Microsoft Azure",
+    loginBrowser:
+      "Завершите вход в браузере. Rubick сам подключится к кластеру.",
+    loginWillOpen: "После входа в браузере Rubick подключится к кластеру.",
+    loginTerminal: "Открыть терминал плагина",
+    loginAccount: "Аккаунт",
+    loginLast: "Последний вход",
+    loginChoose: "Выбрать в браузере",
+    loginUseAnother: "Другой аккаунт",
+    loginUseLast: "Вернуть прежний",
+    loginAwsProfile: "Профиль AWS",
+    loginPickAws: "Выберите профиль AWS",
+    loginNoAws: "Профилей AWS нет. Для входа настройте AWS SSO.",
+    loginLastAws: "Последний профиль AWS",
+    loginLastTenant: "Последний тенант",
+    loginAnyTenant: "Не задан",
+    loginUseAnotherTenant: "Другой тенант",
+    loginUseLastTenant: "Вернуть прежний",
+    loginRememberTenant:
+      "Войдите через Microsoft. После подключения Rubick запомнит тенант.",
+    loginRememberAws:
+      "Rubick запомнит этот профиль после подключения к кластеру.",
+    loginRemember:
+      "Rubick запомнит email, если кластер подтвердит его при подключении.",
+    loginProfile: "Профиль",
+    loginProject: "Проект",
+    loginTenant: "Тенант",
+    loginChecking: "Проверяем настройки входа…",
+    loginReadFailed: "Не удалось прочитать настройки входа в облако.",
+    loginReadAgain: "Перечитать настройки входа",
+    loginCheck: "Проверить",
+    loginWatching: "Проверяем вход каждые {seconds} с.",
+    loginWaiting: "Вход пока не подтверждён. Проверяем каждые {seconds} с.",
+    loginCheckUnknown: "Не удалось проверить вход. Повторим через {seconds} с.",
+    loginExisting: "В CLI уже есть сессия. После входа нажмите «Проверить».",
+    loginVerified: "Вход подтверждён. Подключаемся к кластеру…",
+    loginStopped:
+      "Автопроверка остановлена. Нажмите «Проверить», чтобы продолжить.",
+    loginCheckTimeout: "CLI не ответила. Повторим через {seconds} с.",
+    loginUnavailable:
+      "Не удалось запустить облачную CLI. Проверьте установку и путь к ней.",
+    loginFailed:
+      "Вход не завершён. Проверьте профиль CLI и попробуйте ещё раз.",
+    loginAwsFailed:
+      "Вход не завершён. Проверьте, настроен ли SSO для этого профиля AWS.",
+    loginChanged:
+      "Настройки входа изменились. Проверьте их перед повторной попыткой.",
+    loginTimeout:
+      "Вход в браузере занял больше пяти минут. Попробуйте ещё раз.",
+    loginCancelled: "Вход отменён.",
+    loginSetup: "Настройка CLI",
+    loginCopy: "Скопировать команду",
+    loginCopied: "Команда входа скопирована. Вставьте её в терминал.",
+    loginCommand: "Команда для терминала",
     healthy: "В порядке",
     schedulerHeadroom: "Запас планировщика",
     undated: "без даты",
@@ -6542,8 +6614,7 @@ export const ru: Catalogue = {
     failCredentials:
       "Кластер ответил и отклонил эти учётные данные. Войдите заново или обновите токен.",
     failSignIn: "Вход не удался ещё до обращения к кластеру.",
-    failPlugin:
-      "Плагин учётных данных {plugin} завершился с ошибкой, поэтому войти было нечем.",
+    failPlugin: "Плагин {plugin} не смог получить учётные данные.",
     backToConnected: "Вернуться к {context}, он всё ещё подключён",
     orPickAnother: "или выберите другой ниже",
     server: "Сервер",
@@ -6648,6 +6719,7 @@ export const ru: Catalogue = {
     attentionPartly: "проверено не всё",
   },
   settings: {
+    showResultsIn: "Показать в разделе «{section}» · {count}",
     installationFailed: "Установка не удалась",
     updateAvailableTitle: "Доступно обновление",
     whatsNew: "Что нового",

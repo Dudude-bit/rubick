@@ -46,6 +46,7 @@ import { useTriggerTooltip } from "@/components/ui/use-trigger-tooltip";
 
 import { Skeleton } from "@/components/ui/skeleton";
 import { DataFreshness } from "@/components/ui/realtime";
+import { HeaderFolded } from "@/components/ui/header-folded";
 import { EVENT_ROW } from "@/components/object/detail-blocks";
 import { EventsTable } from "./EventsTable";
 import { StoryCard } from "./StoryCard";
@@ -741,7 +742,14 @@ export function Events() {
         }
         countYields
         count={
-          showSkeleton || nothingRead ? undefined : (
+          nothingRead ? undefined : showSkeleton ? (
+            <span
+              ref={setCount}
+              data-events-count
+              aria-hidden
+              className="inline-block h-2.5 w-40 rounded bg-hover motion-safe:animate-pulse"
+            />
+          ) : (
             <HeaderCount
               measure={setCount}
               wrap={narrow}
@@ -873,28 +881,31 @@ export function Events() {
                 )}
               </>
             )}
-            <DataFreshness
-              dataUpdatedAt={
-                warm
-                  ? probed
-                    ? probe.freshness.dataUpdatedAt
-                    : freshList.since
-                  : freshness.dataUpdatedAt
-              }
-              live={watching && !watch.resyncing && !warm}
-              slowed={!fromWatch && freshness.slowed}
-              slowRead={!fromWatch && freshness.slowRead}
-              stale={stale || !!warm || (nothingRead && !isRefusal(failed))}
-              refusedAt={
-                refused
-                  ? refusedAt
-                  : warm && isRefusal(warm)
+            <HeaderFolded.Provider value={narrow}>
+              <DataFreshness
+                pending={showSkeleton}
+                dataUpdatedAt={
+                  warm
                     ? probed
-                      ? probeRefusedAt
-                      : freshList.since || undefined
-                    : undefined
-              }
-            />
+                      ? probe.freshness.dataUpdatedAt
+                      : freshList.since
+                    : freshness.dataUpdatedAt
+                }
+                live={watching && !watch.resyncing && !warm}
+                slowed={!fromWatch && freshness.slowed}
+                slowRead={!fromWatch && freshness.slowRead}
+                stale={stale || !!warm || (nothingRead && !isRefusal(failed))}
+                refusedAt={
+                  refused
+                    ? refusedAt
+                    : warm && isRefusal(warm)
+                      ? probed
+                        ? probeRefusedAt
+                        : freshList.since || undefined
+                      : undefined
+                }
+              />
+            </HeaderFolded.Provider>
             <ShareScreenAction
               screen={{ title: "Events", scope: scope.scope }}
             />
@@ -1165,7 +1176,13 @@ function HeaderCount({
                 {formatCount(part.n)}
               </span>
             ) : (
-              <span className="whitespace-nowrap">{part.words}</span>
+              <span
+                className={
+                  wrap ? "inline-block max-w-full" : "whitespace-nowrap"
+                }
+              >
+                {part.words}
+              </span>
             )}
           </Fragment>
         ))}

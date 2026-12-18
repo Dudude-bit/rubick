@@ -17,7 +17,8 @@ import { DataTable } from "@/components/ui/data-table";
 import { byNamespace, type RowGrouping } from "@/components/ui/row-grouping";
 import { useToast } from "@/components/ui/use-toast";
 import { ResourceListHeader } from "./ResourceListHeader";
-import { useCountedAt, useKnownCount } from "./known-count";
+import { MetricsLoadingContext } from "@/lib/metrics-absence";
+import { useCountedAt, useListEstimate } from "./known-count";
 import { useOverviewUnreadOf } from "./overview-unread";
 import { Unknown } from "@/components/ui/unknown";
 import { useResource } from "@/hooks/useResource";
@@ -256,6 +257,7 @@ export interface ResourceListProps<
   /** Optional content rendered between header and table */
   headerContent?: ReactNode;
   metricsNotice?: ComponentProps<typeof MetricsStatusBanner>;
+  metricsLoading?: boolean;
   /**
    * How the caller narrowed the rows it hands in, in the words of the
    * notice it draws for that: the shared file's reader sees no notice.
@@ -359,6 +361,7 @@ export function ResourceList<
   headerActions,
   headerContent,
   metricsNotice,
+  metricsLoading = false,
   narrowed = null,
   embedded = false,
   searchPlaceholder,
@@ -382,7 +385,10 @@ export function ResourceList<
     [noun, emptyStateLabel]
   );
   const namespaceGroups = useMemo(() => byNamespace<Row>(counted), [counted]);
-  const knownCount = useKnownCount(listKind);
+  const { count: knownCount, captions } = useListEstimate(
+    listKind,
+    isLoading && grouping === undefined ? namespaceGroups : undefined
+  );
   const screen = useMemo(
     () => ({
       title,
@@ -911,8 +917,7 @@ export function ResourceList<
   } = shown;
   const deliveryControl = useMemo(
     () =>
-      showFilter &&
-      !showSkeleton && (
+      showFilter && (
         <DeliveryFilterControl
           value={deliveryFilter}
           onChange={setDeliveryFilter}
@@ -925,7 +930,6 @@ export function ResourceList<
       ),
     [
       showFilter,
-      showSkeleton,
       deliveryFilter,
       setDeliveryFilter,
       shownResources,
@@ -1002,16 +1006,7 @@ export function ResourceList<
         signature={noticesSignature}
         onWaiting={setNoticesWaiting}
       >
-        <ListNoticeRetries.Provider
-          value={(stale && !!retry) || (warm && !!freshList.unread)}
-        >
-          <ListUnread.Provider value={!!unreadError && resources.length === 0}>
-            <ListEmpty.Provider value={resources.length === 0 && !nothingRead}>
-              {headerContent}
-              {metricsNotice && <MetricsStatusBanner {...metricsNotice} />}
-            </ListEmpty.Provider>
-          </ListUnread.Provider>
-        </ListNoticeRetries.Provider>
+        {headerContent}
         {hasDelivery && deliveries.error && (
           <Unknown
             className={cn("mb-2", LIST_NOTICE_WIDTH)}
@@ -1054,48 +1049,6 @@ export function ResourceList<
       </HeldWhilePointed>
       {!embedded && !aboutBelowAlert && aboutLine}
       {deliveryControl}
-      {showSkeleton && !slow && (
-        <div data-testid="reading-list" className="relative h-0">
-          {noticed && (
-            <div className="absolute left-44 top-0 flex h-7 items-center">
-              <Reading>{readWords.stillReading}</Reading>
-            </div>
-          )}
-        </div>
-      )}
-      {slow && (
-        <Alert
-          variant="warn"
-          role="status"
-          data-testid="slow-read"
-          className={cn("mb-2", LIST_NOTICE_WIDTH)}
-        >
-          <p className="flex items-baseline gap-2 text-fg">
-            <span>{readWords.stillReading}</span>
-            <span className="font-mono tabular-nums text-warn">
-              {t("count", "secondsShort", {
-                n: Math.round(waitedMs / 1000),
-              })}
-            </span>
-          </p>
-          {narrowingHelps && (scope.isAll || scope.several) && (
-            <>
-              <p className="mt-0.5 text-fg-mut">
-                {t("empty", "narrowerIsFaster")}
-              </p>
-              <div className="mt-1.5 flex gap-2">
-                <Button
-                  size="sm"
-                  variant="outline"
-                  onClick={openNamespacePicker}
-                >
-                  {t("action", "pickOneNamespace")}
-                </Button>
-              </div>
-            </>
-          )}
-        </Alert>
-      )}
       {deadlineShown ? (
         <>
           <Alert
@@ -1166,14 +1119,7 @@ export function ResourceList<
           isLoading={showSkeleton}
           onMatched={setMatched}
           loadingRows={knownCount ?? UNKNOWN_COUNT_ROWS}
-          loadingGrouped={
-            grouping === undefined
-              ? !!listKind &&
-                listQueryFor(listKind).namespaced &&
-                namespaceScope.length !== 1 &&
-                (knownCount ?? 0) >= 6
-              : false
-          }
+          loadingCaptions={captions}
           searchParam={embedded ? undefined : "q"}
           searchPlaceholder={searchPlaceholder}
           getRowHref={getRowHref}
@@ -1241,6 +1187,51 @@ export function ResourceList<
           }
         />
       )}
+      {showSkeleton && !slow && (
+        <div data-testid="reading-list" className="relative h-0 -mt-4">
+          {noticed && (
+            <div className="absolute left-0 top-0 flex h-7 max-w-full items-center">
+              <Reading>{readWords.stillReading}</Reading>
+            </div>
+          )}
+        </div>
+      )}
+      {slow && (
+        <Alert
+          variant="warn"
+          role="status"
+          data-testid="slow-read"
+          className={cn("mb-2", LIST_NOTICE_WIDTH)}
+        >
+          <p className="flex items-baseline gap-2 text-fg">
+            <span>{readWords.stillReading}</span>
+            <span className="font-mono tabular-nums text-warn">
+              {t("count", "secondsShort", {
+                n: Math.round(waitedMs / 1000),
+              })}
+            </span>
+          </p>
+          {narrowingHelps && (scope.isAll || scope.several) && (
+            <>
+              <p className="mt-0.5 text-fg-mut">
+                {t("empty", "narrowerIsFaster")}
+              </p>
+              <div className="mt-1.5 flex gap-2">
+                <Button
+                  size="sm"
+                  variant="outline"
+                  onClick={openNamespacePicker}
+                >
+                  {t("action", "pickOneNamespace")}
+                </Button>
+              </div>
+            </>
+          )}
+        </Alert>
+      )}
+      <HeldWhilePointed tableId={pointerId}>
+        {metricsNotice && <MetricsStatusBanner {...metricsNotice} />}
+      </HeldWhilePointed>
       {rowMenu.element(resolvedQuickActions ?? [])}
       {deleteConfig && (
         <ConfirmDialog
@@ -1275,7 +1266,17 @@ export function ResourceList<
 
   const wrapped = (
     <DeliveryRowsProvider reading={shown.reading}>
-      {content}
+      <ListNoticeRetries.Provider
+        value={(stale && !!retry) || (warm && !!freshList.unread)}
+      >
+        <ListUnread.Provider value={!!unreadError && resources.length === 0}>
+          <ListEmpty.Provider value={resources.length === 0 && !nothingRead}>
+            <MetricsLoadingContext.Provider value={metricsLoading}>
+              {content}
+            </MetricsLoadingContext.Provider>
+          </ListEmpty.Provider>
+        </ListUnread.Provider>
+      </ListNoticeRetries.Provider>
     </DeliveryRowsProvider>
   );
 

@@ -197,10 +197,29 @@ describe("the Traffic page", () => {
     traffic.mockReturnValue({ says: "absent" });
     await open();
     expect(screen.getByTestId("traffic-stopped").textContent).toContain(
-      "Rubick installs none of them"
+      "Connect Prometheus with metrics"
     );
-    expect(screen.getByText(/^Hubble: hubble\.metrics\.enabled/)).toBeTruthy();
+    expect(screen.getByText("hubble.metrics.enabled")).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: /^labelsContext/ }));
+    expect(screen.getByText("destination_workload_kind")).toBeVisible();
     expect(stream.opened).toBe(0);
+  });
+
+  /** The old paragraph sent people to a list of vendors and cut off the Hubble labels. */
+  it("links straight to the connection and lets the reader copy all the Hubble labels", async () => {
+    traffic.mockReturnValue({ says: "absent" });
+    await open();
+    expect(
+      screen.getByRole("link", { name: /Connect Prometheus/ })
+    ).toHaveAttribute("href", expect.stringContaining("prometheus"));
+    expect(screen.getByRole("link", { name: /Hubble Relay/ })).toHaveAttribute(
+      "href",
+      expect.stringContaining("docs.cilium.io")
+    );
+    expect(
+      screen.getByRole("button", { name: /Copy labelsContext/ })
+    ).toBeVisible();
+    expect(screen.getByText("istio_requests_total").tagName).toBe("CODE");
   });
 
   /**
@@ -463,7 +482,7 @@ describe("the Traffic page, live", () => {
     expect(
       screen.getByText(/Live from Hubble Relay kube-system\/hubble-relay/)
     ).toBeTruthy();
-    expect(screen.queryByText(/Rubick installs none of them/)).toBeNull();
+    expect(screen.queryByTestId("traffic-stopped")).toBeNull();
   });
 
   /**

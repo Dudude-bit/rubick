@@ -13,6 +13,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Label } from "@/components/ui/label";
+import { CloudProviderMark } from "@/components/ui/provider-mark";
 import {
   Select,
   SelectContent,
@@ -28,6 +29,7 @@ import { useT } from "@/i18n/useT";
 import { toastWriteError } from "@/lib/toast-error";
 
 const NONE = "__none__";
+const profileOption = (name: string) => `:${name}`;
 const EMPTY: ContextBinding = {
   gcpProfile: undefined,
   azureProfile: undefined,
@@ -87,6 +89,9 @@ export function BindingDialog({
 
   const done = (title: string) => {
     queryClient.invalidateQueries({ queryKey: queryKeys.contextBindings() });
+    void queryClient.resetQueries({
+      queryKey: queryKeys.cloudLoginTarget(context),
+    });
     onOpenChange(false);
     toast({ title });
   };
@@ -154,11 +159,14 @@ export function BindingDialog({
           ) : (
             clouds.map((cloud) => (
               <div key={cloud.id} className="space-y-2">
-                <Label>{cloud.label}</Label>
+                <Label className="flex items-center gap-1.5">
+                  <CloudProviderMark vendor={cloud.id} className="size-4" />
+                  {cloud.label}
+                </Label>
                 <Select
-                  value={cloud.value || NONE}
+                  value={cloud.value ? profileOption(cloud.value) : NONE}
                   onValueChange={(value) =>
-                    cloud.set(value === NONE ? undefined : value)
+                    cloud.set(value === NONE ? undefined : value.slice(1))
                   }
                 >
                   <SelectTrigger>
@@ -167,7 +175,10 @@ export function BindingDialog({
                   <SelectContent>
                     <SelectItem value={NONE}>{cloud.fallback}</SelectItem>
                     {cloud.query.data?.map((profile) => (
-                      <SelectItem key={profile.name} value={profile.name}>
+                      <SelectItem
+                        key={profile.name}
+                        value={profileOption(profile.name)}
+                      >
                         {profile.name}
                       </SelectItem>
                     ))}

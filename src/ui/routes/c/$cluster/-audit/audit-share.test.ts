@@ -50,6 +50,47 @@ const page: AuditPage = {
 };
 
 describe("Audit in a shared file", () => {
+  /** A refused Pod Security read is part of the evidence even without findings. */
+  it("includes the unread namespace enforcement in an otherwise empty report", () => {
+    const section = auditScreenSection(
+      {
+        ...page,
+        total: 0,
+        rows: [],
+        summary: {
+          ...page.summary,
+          findings: 0,
+          notChecked: [],
+          enforcedUnread: {
+            says: "refused",
+            message: "namespaces is forbidden",
+          },
+        },
+      },
+      "rule",
+      t
+    );
+    expect(section.notRead).toEqual([
+      "Which namespaces enforce Pod Security was not read: refused: namespaces is forbidden",
+    ]);
+    expect(section.count).toBeNull();
+  });
+
+  /** The report should not leave a blank 'Checked:' caption over an empty scope. */
+  it("says that nothing was checked when the scope contained no objects", () => {
+    const section = auditScreenSection(
+      {
+        ...page,
+        total: 0,
+        rows: [],
+        summary: { ...page.summary, findings: 0, notChecked: [], checked: [] },
+      },
+      "rule",
+      t
+    );
+    expect(section.caption).toBe("No objects were checked in this scope.");
+  });
+
   /**
    * A file of a filtered page holds only the filtered rows. Fails if it
    * does not say so, which reads three High rules as the cluster's findings.

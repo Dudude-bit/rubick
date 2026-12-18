@@ -484,18 +484,13 @@ async fn renew_once(
         .load_kubeconfig_resolved(crate::commands::cluster::read_kubeconfig_overrides())
         .await
         .map_err(|e| crate::error::Error::Config(e.to_string()))?;
-    let kubeconfig = state
+    let (kubeconfig, mode) = state
         .client_manager
-        .kubeconfig_clone()
+        .renewal_config(context)
         .await
         .map_err(|e| crate::error::Error::Config(e.to_string()))?;
-    let prepared = crate::auth::prepare_kubeconfig_for_context(
-        &state,
-        kubeconfig,
-        context,
-        crate::auth::AuthMode::Silent,
-    )
-    .await?;
+    let prepared =
+        crate::auth::prepare_kubeconfig_for_context(&state, kubeconfig, context, mode).await?;
     replace(&state, context, before, prepared, stop_rx).await
 }
 

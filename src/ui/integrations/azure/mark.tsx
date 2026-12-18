@@ -1,2 +1,16 @@
-/** Azure's triangular A. */
-export const mark = <path d="M11 3 4 18h5l5-11 3 11h3L14 3z" />;
+export const mark = (
+  <g stroke="none">
+    <path
+      fill="#0674C5"
+      d="M7.7 2.5h7.2L9 20.7a1.2 1.2 0 0 1-1.1.8H1.5a1 1 0 0 1-1-1.4L6.6 3.3a1.2 1.2 0 0 1 1.1-.8Z"
+    />
+    <path
+      fill="#0078D4"
+      d="m8.6 14.5 7.7 6.7c.2.2.5.3.8.3h5.2L19 13.6H9a.5.5 0 0 0-.4.9Z"
+    />
+    <path
+      className="fill-brand-azure"
+      d="M7.7 2.5h8.4c.5 0 .9.3 1.1.8l6.3 16.8a1 1 0 0 1-1 1.4h-5.3c-.5 0-.9-.3-1.1-.8L9 3.4c-.2-.6-.7-.9-1.3-.9Z"
+    />
+  </g>
+);

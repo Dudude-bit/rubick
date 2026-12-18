@@ -1,8 +1,20 @@
-/** A hexagon with the node dot GKE's own console draws. */
 export const mark = (
-  <>
-    <path d="M12 2.5 21 7.5v9L12 21.5 3 16.5v-9z" />
-    <path d="M12 12v9.5" />
-    <circle cx="12" cy="7.6" r="2.2" />
-  </>
+  <g stroke="none">
+    <path
+      fill="#EA4335"
+      d="M3.7 8.6A8.8 8.8 0 0 1 18 5.5l-2.8 2.8A4.9 4.9 0 0 0 8 8.6Z"
+    />
+    <path
+      className="fill-brand-google"
+      d="M15.2 8.3 18 5.5a8.8 8.8 0 0 1 2.4 4.2A6.2 6.2 0 0 1 17.3 21H12v-3.9h5.3a2.3 2.3 0 1 0 0-4.6h-.6a4.9 4.9 0 0 0-1.5-4.2Z"
+    />
+    <path
+      fill="#34A853"
+      d="M12 21H6.7a6.3 6.3 0 0 1-4.1-1.5l2.8-2.8c.4.3.8.4 1.3.4H12Z"
+    />
+    <path
+      fill="#FBBC04"
+      d="M2.6 19.5A6.3 6.3 0 0 1 3.7 8.6a6.7 6.7 0 0 1 8 1.6l-2.8 2.9a2.6 2.6 0 0 0-3.5 3.6Z"
+    />
+  </g>
 );

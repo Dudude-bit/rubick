@@ -1,5 +1,6 @@
 import { useContext, useEffect, useMemo, useRef, useState } from "react";
 import {
+  notifyManager,
   useIsFetching,
   useQueryClient,
   type QueryClient,
@@ -7,6 +8,8 @@ import {
 import { Info, Lock, TriangleAlert, X } from "lucide-react";
 
 import { ErrorDetails } from "@/components/ui/error-details";
+import { ToastAction } from "@/components/ui/toast";
+import { toast } from "@/components/ui/use-toast";
 import { ReadAgain } from "@/components/ui/read-again";
 import { CopyRule } from "@/components/ui/unknown";
 import { parseRefusal } from "@/lib/refusal";
@@ -169,7 +172,12 @@ function useYieldToAnswer(unserved: boolean) {
     if (!unserved) return;
     const look = () => setAnswered(answeredSomewhere(queryClient));
     look();
-    return queryClient.getQueryCache().subscribe(look);
+    // A different screen can add a query during its render.
+    const later = notifyManager.batchCalls(look);
+    return queryClient.getQueryCache().subscribe(({ query, type }) => {
+      if (query.queryKey[0] !== queryKeys.metrics.all()[0]) return;
+      if (type === "added" || type === "updated" || type === "removed") later();
+    });
   }, [queryClient, unserved]);
   useEffect(() => {
     if (!unserved || !answered) return;
@@ -197,6 +205,7 @@ export function MetricsStatusBanner({
       context ? entryOf(s.hidden, context) : undefined
     ) ?? NONE_HIDDEN;
   const hide = useMetricsNoticeStore((s) => s.hide);
+  const show = useMetricsNoticeStore((s) => s.show);
   const absence = absenceOf(status);
   const [settled, setSettled] = useState(false);
   const absent = !!status && absence !== null;
@@ -232,8 +241,19 @@ export function MetricsStatusBanner({
     );
   }
   if (absence === null || listEmpty) return null;
-  if (absence === "notInstalled" && hidden.includes(absence)) return null;
   if (!settled) return null;
+  if (context && absence === "notInstalled" && hidden.includes(absence)) {
+    return (
+      <button
+        type="button"
+        className="mb-1 inline-flex items-center gap-1 py-1 text-caption text-fg-mut hover:text-fg"
+        onClick={() => show(context, absence)}
+      >
+        <Info className="size-3" aria-hidden />
+        {t("cluster", "metricsRestore")}
+      </button>
+    );
+  }
 
   const { title, body, since: sinceWords, glyph: Glyph } = NOTICE[absence];
   const information = absence === "notInstalled";
@@ -243,7 +263,7 @@ export function MetricsStatusBanner({
       role="status"
       data-read={information ? undefined : absence}
       className={cn(
-        "mb-2 flex items-start gap-2 rounded-md border border-hair px-3 py-2 text-xs",
+        "@container mb-2 flex items-start gap-2 rounded-md border border-hair px-3 py-2 text-xs",
         LIST_NOTICE_WIDTH,
         !information && "border-dashed",
         className
@@ -257,8 +277,6 @@ export function MetricsStatusBanner({
         aria-hidden="true"
       />
       <div className="flex min-w-0 flex-1 flex-col gap-1.5">
-        {/* Above a list, so a peek opening beside it must not wrap them
-              onto more lines and move the rows under the pointer. */}
         <div>
           <p className="text-fg">
             <HeldLines>{t("cluster", title)}</HeldLines>
@@ -272,21 +290,41 @@ export function MetricsStatusBanner({
             </p>
           )}
         </div>
-        <div className="flex flex-wrap items-start gap-1.5">
-          {said && !retriedAbove && (
-            <ReadAgain error={said} onRetry={() => recheck(queryClient)} />
-          )}
-          {rule && <CopyRule refusal={rule} />}
-          {details && <ErrorDetails text={details} />}
-        </div>
+        {(rule || details) && (
+          <div className="flex flex-wrap items-start gap-1.5">
+            {rule && <CopyRule refusal={rule} />}
+            {details && <ErrorDetails text={details} className="min-w-0" />}
+          </div>
+        )}
       </div>
+      {said && !retriedAbove && (
+        <ReadAgain
+          error={said}
+          onRetry={() => recheck(queryClient)}
+          collapseLabel
+          className="flex-none self-center"
+        />
+      )}
       {context && information && (
         <button
           type="button"
           aria-label={t("cluster", "metricsHideForCluster")}
           title={t("cluster", "metricsHideForCluster")}
-          onClick={() => hide(context, absence)}
-          className="flex-none rounded p-0.5 text-fg-fnt transition-colors hover:bg-hover hover:text-fg"
+          onClick={() => {
+            hide(context, absence);
+            toast({
+              title: t("cluster", "metricsHidden", { context }),
+              action: (
+                <ToastAction
+                  altText={t("cluster", "metricsRestore")}
+                  onClick={() => show(context, absence)}
+                >
+                  {t("action", "undo")}
+                </ToastAction>
+              ),
+            });
+          }}
+          className="flex size-6 flex-none items-center justify-center self-center rounded text-fg-mut transition-colors hover:bg-hover hover:text-fg focus-visible:outline-hidden focus-visible:ring-1 focus-visible:ring-info"
         >
           <X className="h-3.5 w-3.5" aria-hidden="true" />
         </button>

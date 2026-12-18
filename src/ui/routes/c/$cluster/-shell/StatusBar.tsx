@@ -23,6 +23,7 @@ import { scopeLabel } from "@/lib/namespace-scope";
 import { formatShortcut } from "@/lib/platform";
 import { cn, formatWhen } from "@/lib/utils";
 import { useShownPath } from "@/lib/hide-paths";
+import { useConnectionError } from "@/components/cluster/connect-failure";
 import { useClusterStore } from "@/stores/clusterStore";
 import { useThemeStore } from "@/stores/themeStore";
 import { podTotal } from "../-overview/health-share";
@@ -95,7 +96,7 @@ export function StatusBar({
   const connectedThrough = useClusterStore((s) => s.connectedThrough);
   const isLoading = useClusterStore((s) => s.isLoading);
   const isAuthenticating = useClusterStore((s) => s.isAuthenticating);
-  const error = useClusterStore((s) => s.error);
+  const error = useConnectionError();
   const errorContext = useClusterStore((s) => s.errorContext);
   const pendingContext = useClusterStore((s) => s.pendingContext);
   const connect = useClusterStore((s) => s.connect);

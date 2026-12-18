@@ -17,7 +17,7 @@ import {
 } from "vite-plus/test";
 
 import { ConnectClusterEmptyState } from "@/components/ui/connect-cluster-empty-state";
-import type { ContextInfo } from "@/generated/types";
+import type { ConnectAttempt, ContextInfo } from "@/generated/types";
 import { translate } from "@/i18n";
 import type { T } from "@/i18n/useT";
 import { appSearch } from "@/lib/app-search";
@@ -38,18 +38,19 @@ vi.mock("@/lib/commands", () => ({
       counts: null,
       error: null,
     })),
-    connectionAttempt: vi.fn(async () => ({
-      context: "acme-prod-eu",
-      at: "2026-10-05T17:31:17Z",
-      direct: {
-        state: "failed",
-        error: "Connection error: deadline has elapsed",
-        failure: "timeout",
-      },
-      proxy: { state: "notTried" },
-    })),
   },
 }));
+
+const failedAttempt: ConnectAttempt = {
+  context: "acme-prod-eu",
+  at: "2026-10-05T17:31:17Z",
+  direct: {
+    state: "failed",
+    error: "Connection error: deadline has elapsed",
+    failure: "timeout",
+  },
+  proxy: { state: "notTried" },
+};
 
 const { PageArea } = await import("./PageArea");
 
@@ -88,6 +89,7 @@ beforeEach(() => {
     connectStartedAt: null,
     error: null,
     errorContext: null,
+    failedAttempt: undefined,
     live: [],
     wayBack: null,
     failures: named({}),
@@ -137,6 +139,7 @@ describe("a page under a cluster that is not connected yet", () => {
       error:
         "Connection error: Failed to get server version: ServiceError: client error (Connect): deadline has elapsed",
       errorContext: "acme-prod-eu",
+      failedAttempt,
     });
 
     await mountDeployments();
@@ -203,6 +206,7 @@ describe("a switch to a cluster that did not answer", () => {
     useClusterStore.setState({
       error: "Connection error: deadline has elapsed",
       errorContext: "acme-prod-eu",
+      failedAttempt,
       wayBack: "acme-staging",
       live,
     });

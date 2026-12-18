@@ -3,9 +3,11 @@ import { Plus, TestTube, Trash2 } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
+import { CloudProviderMark } from "@/components/ui/provider-mark";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Unknown } from "@/components/ui/unknown";
 import { useT } from "@/i18n/useT";
+import { VENDOR_LABEL, type ProfileVendor } from "../clusters/context-reading";
 
 /**
  * The GCP and Azure profile lists are the same screen with different
@@ -14,7 +16,7 @@ import { useT } from "@/i18n/useT";
  * card: a list of five profiles was a stack of five boxes.
  */
 export function ProfileSection({
-  title,
+  vendor,
   addLabel,
   onAdd,
   isLoading,
@@ -24,7 +26,7 @@ export function ProfileSection({
   emptyMessage,
   children,
 }: {
-  title: string;
+  vendor: ProfileVendor;
   addLabel: string;
   onAdd: () => void;
   isLoading: boolean;
@@ -39,7 +41,10 @@ export function ProfileSection({
   return (
     <div className="border-b border-hair py-2 last:border-b-0">
       <div className="flex items-center justify-between gap-4">
-        <h3 className="text-xs font-medium text-fg-mid">{title}</h3>
+        <h3 className="flex items-center gap-1.5 text-xs font-medium text-fg-mid">
+          <CloudProviderMark vendor={vendor} className="size-4" />
+          {VENDOR_LABEL[vendor]}
+        </h3>
         <Button variant="ghost" size="sm" onClick={onAdd}>
           <Plus className="mr-1.5 h-3 w-3" aria-hidden="true" />
           {addLabel}

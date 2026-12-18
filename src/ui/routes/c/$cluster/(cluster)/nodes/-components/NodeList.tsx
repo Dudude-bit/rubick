@@ -286,7 +286,7 @@ export function NodeList() {
 
   // Not while the Utilisation view is up: nothing there reads a live
   // metrics-server figure, and this polls every two seconds.
-  const { nodeMetrics, nodeStatus } = useMetrics({
+  const { nodeMetrics, nodeStatus, nodeMetricsLoading } = useMetrics({
     includePods: false,
     enabled: isConnected && view === "table",
   });
@@ -440,6 +440,7 @@ export function NodeList() {
         live={live}
         resyncing={resyncing}
         headerActions={viewToggle}
+        metricsLoading={nodeMetricsLoading}
         metricsNotice={
           nodeStatus?.status !== "available"
             ? { status: nodeStatus }

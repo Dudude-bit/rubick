@@ -1242,7 +1242,7 @@ function PlainEntryPointNote({ controller }: { controller: ControllerInfo }) {
   if (plain.length === 0) return null;
 
   return (
-    <Alert variant="warn" className="max-w-[92ch]">
+    <Alert variant="warn">
       <TriangleAlert aria-hidden />
       <p className="text-fg-mut">
         <span className="text-fg">

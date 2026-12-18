@@ -20,9 +20,11 @@ const ITEM_ATTR = "data-settings-nav-item";
 export function SettingsNav({
   activeId,
   onSelect,
+  firstMatch,
 }: {
   activeId: string;
   onSelect: (id: string) => void;
+  firstMatch?: string;
 }) {
   const { query, setQuery, terms, counts } = useSettingsSearch();
   const t = useT();
@@ -74,6 +76,16 @@ export function SettingsNav({
           placeholder={t("settings", "searchSettings")}
           value={query}
           onChange={(event) => setQuery(event.target.value)}
+          onKeyDown={(event) => {
+            if (
+              event.key === "Enter" &&
+              firstMatch &&
+              !event.nativeEvent.isComposing
+            ) {
+              event.preventDefault();
+              onSelect(firstMatch);
+            }
+          }}
           // No Escape handler here. It was written when Settings was a page,
           // and against a Radix layer it cannot run first: Radix listens on
           // the document in the capture phase, so `stopPropagation` from a

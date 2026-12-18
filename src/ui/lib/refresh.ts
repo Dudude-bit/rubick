@@ -97,9 +97,11 @@ export type RefreshRate = keyof typeof REFRESH_INTERVALS;
 export const RECORDED: ReadonlySet<RefreshRate> = new Set(["metrics"]);
 
 export const STALE_TIMES = {
-  resourceList: 1000,
-  metrics: 1000,
-  overview: 1000,
+  // Share recent answers between screens. Watches, polling and explicit
+  // invalidations still update a visible list at their own cadence.
+  resourceList: 5000,
+  metrics: 5000,
+  overview: REFRESH_INTERVALS.overview,
   resourceDetail: 1000,
   fast: 500,
   slow: 6000,

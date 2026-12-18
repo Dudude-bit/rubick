@@ -10,7 +10,8 @@ import {
 } from "lucide-react";
 
 import type { ConnectFailure } from "@/generated/types";
-import type { T } from "@/i18n/useT";
+import { useT, type T } from "@/i18n/useT";
+import { useClusterStore, type ConnectFailed } from "@/stores/clusterStore";
 
 /** What the screen leads with for each kind of failure, as a total map. */
 export const FAILURE: Record<
@@ -61,13 +62,24 @@ function pluginOf(command: string | null | undefined): string | null {
   return program ? (program.split(/[\\/]/).pop() ?? null) : null;
 }
 
+export function useConnectionError() {
+  const t = useT();
+  return useClusterStore((s) =>
+    s.loginError ? t("cluster", s.loginError) : s.error
+  );
+}
+
 export function failureLine(
   t: T,
-  failure: ConnectFailure,
+  failure: ConnectFailure | ConnectFailed,
   context: string,
   server: string | null | undefined,
   exec: string | null | undefined
 ): string {
+  if (typeof failure !== "string") {
+    if (failure.loginError) return t("cluster", failure.loginError);
+    failure = failure.kind;
+  }
   const host = hostOf(server) ?? context;
   if (failure === "signIn") {
     const plugin = pluginOf(exec);

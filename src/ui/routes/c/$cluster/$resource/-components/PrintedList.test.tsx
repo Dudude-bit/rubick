@@ -1,4 +1,4 @@
-import { act, fireEvent, screen } from "@testing-library/react";
+import { act, fireEvent, screen, waitFor } from "@testing-library/react";
 import {
   afterEach,
   beforeEach,
@@ -123,6 +123,19 @@ const open = () =>
   renderWithRouter(<PrintedList resource="leases.coordination.k8s.io" />);
 
 describe("a printed list moved to another kind", () => {
+  it("holds the name and namespace columns while the server is choosing its columns", async () => {
+    answers.table = () => new Promise(() => {});
+    await open();
+    await waitFor(() => expect(answers.pages).toHaveLength(1));
+    expect(screen.getByRole("columnheader", { name: "Name" })).toBeVisible();
+    expect(
+      screen.getByRole("columnheader", { name: /Namespace/ })
+    ).toBeVisible();
+    expect(
+      screen.getAllByTestId("skeleton-row")[0].querySelectorAll("td").length
+    ).toBeGreaterThanOrEqual(2);
+  });
+
   /**
    * The route keeps the list mounted between two kinds, and the table held
    * the last answer while the next was read: the Leases stood under the
@@ -646,7 +659,8 @@ describe("an access kind on the generic list", () => {
           ]
         )
       );
-      const name = await screen.findByText("Имя");
+      await screen.findByText("hello-web");
+      const name = screen.getByText("Имя");
       const px = (parseFloat(name.closest("th")!.style.width) / 100) * 300;
       expect(px).toBeGreaterThanOrEqual(
         Math.ceil("hello-web".length * 7.2 + 2 * (14 + 4) + 20)

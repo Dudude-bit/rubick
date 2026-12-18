@@ -1,4 +1,8 @@
-import type { RefObject, PointerEvent as ReactPointerEvent } from "react";
+import type {
+  RefObject,
+  ReactNode,
+  PointerEvent as ReactPointerEvent,
+} from "react";
 import {
   Fragment,
   useEffect,
@@ -194,7 +198,7 @@ function useRovingBar(bar: RefObject<HTMLElement | null>) {
   }, [bar]);
 }
 
-export function ScopeTabs() {
+export function ScopeTabs({ children }: { children?: ReactNode }) {
   const t = useT();
   const barRef = useRef<HTMLDivElement>(null);
   useRovingBar(barRef);
@@ -227,7 +231,8 @@ export function ScopeTabs() {
     [tabs, activeId, currentContext, currentNamespace, namespaceScope]
   );
 
-  const multiCluster =
+  const namesCluster =
+    !!children ||
     new Set(shown.map((tab) => tab.context).filter(Boolean)).size > 1;
   const hidden = useHiddenTabs({
     room: roomRef,
@@ -242,6 +247,7 @@ export function ScopeTabs() {
       ref={barRef}
       className="@container flex h-[38px] flex-none select-none items-center gap-1 border-b border-hair px-2.5"
     >
+      {children}
       <NewTabButton />
 
       <div
@@ -251,7 +257,7 @@ export function ScopeTabs() {
       >
         <div
           ref={stripRef}
-          role="tablist"
+          role="toolbar"
           aria-label={t("action", "openScopes")}
           className="relative flex min-w-0 flex-1 items-center gap-1 overflow-hidden"
         >
@@ -260,7 +266,7 @@ export function ScopeTabs() {
               key={tab.id}
               tab={tab}
               active={tab.id === activeId}
-              namesCluster={multiCluster}
+              namesCluster={namesCluster}
               closable={shown.length > 1}
               overflow={hidden[index]}
             />
@@ -270,7 +276,7 @@ export function ScopeTabs() {
           <HiddenScopeTabs
             tabs={shown.filter((_, index) => hidden[index])}
             activeId={activeId}
-            namesCluster={multiCluster}
+            namesCluster={namesCluster}
             buttonRef={menuRef}
           />
         )}
@@ -761,8 +767,6 @@ function ScopeTabItem({
   if (!context && !tab.missing) {
     return (
       <div
-        role="tab"
-        aria-selected={active}
         data-active={active}
         data-scope-tab
         data-overflow={overflow || undefined}
@@ -787,6 +791,7 @@ function ScopeTabItem({
         >
           <button
             type="button"
+            aria-pressed={active}
             className={cn(
               segClass(open === "ctx"),
               "text-info ring-1 ring-inset ring-info/45 hover:bg-info/10",
@@ -821,9 +826,6 @@ function ScopeTabItem({
     <Tooltip {...tip.tooltip}>
       <TooltipTrigger asChild>
         <div
-          role="tab"
-          aria-selected={active}
-          aria-label={keepsShell ? `${title}. ${keepsShell}` : title}
           data-active={active}
           data-scope-tab
           data-overflow={overflow || undefined}
@@ -858,13 +860,11 @@ function ScopeTabItem({
                 <button
                   type="button"
                   aria-haspopup="menu"
+                  aria-label={`${t("cluster", "chooseCluster")}, ${context ?? t("cluster", "noCluster")}`}
                   className={cn(segClass(open === "ctx"), "flex-none")}
                 >
-                  {/* Only the dot carries the cluster colour here, and the mark
-                    stays at text contrast so the tab reads as one label and
-                    the colour signal has a single owner. A cluster that is
-                    not connected keeps its hue as a ring, and one the
-                    kubeconfig has lost loses the hue too. */}
+                  {/* The dot keeps the cluster hue as a ring while disconnected.
+                    A context missing from kubeconfig loses the hue too. */}
                   <span
                     data-connected={connected}
                     data-window-cluster={active ? "dot" : undefined}
@@ -942,10 +942,17 @@ function ScopeTabItem({
                 aria-hidden="true"
               />
             )}
-            <RouteName
-              name={route}
-              className={active ? "text-fg" : "text-fg-mut"}
-            />
+            <button
+              type="button"
+              aria-pressed={active}
+              aria-label={keepsShell ? `${title}. ${keepsShell}` : title}
+              className="flex min-w-0 items-center rounded-sm focus-visible:outline-offset-[-1px]"
+            >
+              <RouteName
+                name={route}
+                className={active ? "text-fg" : "text-fg-mut"}
+              />
+            </button>
           </span>
 
           <button

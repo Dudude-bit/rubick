@@ -6,18 +6,27 @@ import {
   it,
   vi,
 } from "vite-plus/test";
-import { fireEvent, screen, within } from "@testing-library/react";
+import { act, fireEvent, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { Eye, Trash2 } from "lucide-react";
 import type { ColumnDef } from "@/components/ui/table-features";
-import type { ObjectRef, ResourceConnections } from "@/generated/types";
+import type {
+  CliKubeconfig,
+  ObjectRef,
+  ResourceConnections,
+} from "@/generated/types";
 
 const getStatefulset = vi.hoisted(() => vi.fn());
 const getDeployment = vi.hoisted(() => vi.fn());
 const getResourceConnections = vi.hoisted(() => vi.fn());
 const restartDeployment = vi.hoisted(() => vi.fn());
 const cliKubeconfig = vi.hoisted(() =>
-  vi.fn(async (context: string) => `/home/me/.kube/${context}.yaml`)
+  vi.fn(async (context: string): Promise<CliKubeconfig> => ({
+    files: `/home/me/.kube/${context}.yaml`,
+    awsProfile: null,
+    googleAccount: null,
+    azureTenant: null,
+  }))
 );
 vi.mock("@/lib/commands", async (original) => {
   const real = await original<typeof import("@/lib/commands")>();
@@ -37,6 +46,7 @@ import { ResourceList } from "./ResourceList";
 import { translate } from "@/i18n";
 import type { T } from "@/i18n/useT";
 import { hrefOf, objectLink } from "@/lib/links";
+import { setHostOs } from "@/lib/platform";
 import { RESOURCE_REGISTRY } from "@/lib/resource-registry";
 import { planPeekActions } from "../-peek/peek-actions";
 import { useClusterStore } from "@/stores/clusterStore";
@@ -426,6 +436,111 @@ describe("a list row's right-click menu", () => {
     expect(writeText).toHaveBeenCalledWith(
       "KUBECONFIG=/home/me/.kube/default.yaml kubectl --context default get deployment web -n shop"
     );
+  });
+
+  /** Before the files and profile arrive, the line would run with an unverified target. */
+  it("only copies a kubectl command once the profile and files are known", async () => {
+    const user = userEvent.setup();
+    useClusterStore.setState({ currentContext: "default" });
+    const writeText = vi.fn(async () => {});
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText },
+    });
+    const target = {
+      files: "/work/config",
+      awsProfile: "shop",
+      googleAccount: null,
+      azureTenant: null,
+    };
+    let loaded!: (value: typeof target) => void;
+    cliKubeconfig.mockImplementationOnce(
+      () =>
+        new Promise<typeof target>((resolve) => {
+          loaded = resolve;
+        })
+    );
+    await draw();
+    openMenu();
+    const action = () =>
+      screen.getByRole("menuitem", { name: "Copy kubectl get command" });
+    expect(action()).toHaveAttribute("aria-disabled", "true");
+    await user.click(action());
+    expect(writeText).not.toHaveBeenCalled();
+    loaded(target);
+    await vi.waitFor(() =>
+      expect(action()).not.toHaveAttribute("aria-disabled", "true")
+    );
+    await user.click(action());
+    expect(writeText).toHaveBeenCalledWith(
+      "KUBECONFIG=/work/config AWS_PROFILE=shop AWS_DEFAULT_PROFILE=shop kubectl --context default get deployment web -n shop"
+    );
+  });
+
+  /** Reopening the menu after signing in again must not reuse the previous profile. */
+  it("copies the profile of the new connection when its context has the same name", async () => {
+    const user = userEvent.setup();
+    const start = useClusterStore.getState().connectionAttemptId;
+    const writeText = vi.fn(async () => {});
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText },
+    });
+    const previous = {
+      files: "/config",
+      awsProfile: "shop",
+      googleAccount: null,
+      azureTenant: null,
+    };
+    cliKubeconfig
+      .mockResolvedValueOnce(previous)
+      .mockResolvedValueOnce({ ...previous, awsProfile: "ops" });
+    useClusterStore.setState({ currentContext: "default" });
+    const { unmount } = await draw();
+    try {
+      openMenu();
+      const item = () =>
+        screen.getByRole("menuitem", { name: "Copy kubectl get command" });
+      await vi.waitFor(() =>
+        expect(item()).not.toHaveAttribute("aria-disabled", "true")
+      );
+      act(() => useClusterStore.setState({ connectionAttemptId: start + 1 }));
+      expect(screen.queryByRole("menu")).toBeNull();
+      openMenu();
+      await vi.waitFor(() =>
+        expect(item()).not.toHaveAttribute("aria-disabled", "true")
+      );
+      await user.click(item());
+      expect(writeText).toHaveBeenCalledWith(
+        "KUBECONFIG=/config AWS_PROFILE=ops AWS_DEFAULT_PROFILE=ops kubectl --context default get deployment web -n shop"
+      );
+    } finally {
+      unmount();
+      useClusterStore.setState({ connectionAttemptId: start });
+      cliKubeconfig.mockReset();
+    }
+  });
+
+  /** The PowerShell placeholder CONTEXT may name an unrelated cluster. */
+  it("does not copy a command with an unrepresentable PowerShell context", async () => {
+    setHostOs("windows");
+    try {
+      useClusterStore.setState({ currentContext: 'ops"blue"' });
+      await draw();
+      openMenu();
+      await vi.waitFor(() =>
+        expect(cliKubeconfig).toHaveBeenCalledWith('ops"blue"')
+      );
+      await vi.waitFor(() =>
+        expect(
+          screen.getByRole("menuitem", {
+            name: /Copy kubectl get command.*PowerShell/,
+          })
+        ).toHaveAttribute("aria-disabled", "true")
+      );
+    } finally {
+      setHostOs("linux");
+    }
   });
 
   /** Open in side panel is the click's peek; Open is the page. */

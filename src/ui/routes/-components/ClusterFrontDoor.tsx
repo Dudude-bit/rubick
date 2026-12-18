@@ -1,17 +1,23 @@
 import { ClusterList } from "@/components/cluster/ClusterList";
+import {
+  CloudLogin,
+  LoginCheck,
+  LoginFields,
+  LoginProvider,
+} from "@/components/cluster/CloudLogin";
+import { useCloudLoginCheck } from "@/hooks/useCloudLoginCheck";
+import { useCloudLogin } from "@/hooks/useCloudLogin";
 import { ErrorDetails } from "@/components/ui/error-details";
 import { Spinner } from "@/components/ui/spinner";
 import { Eyebrow, Reading } from "@/components/ui/states";
 import { Unknown } from "@/components/ui/unknown";
 import { useState } from "react";
-import { useQuery } from "@tanstack/react-query";
 import { CircleCheck } from "lucide-react";
 
 import { useClusterFilter, type ClusterFilter } from "@/hooks/useClusterFilter";
 import { useKubeconfigPath } from "@/hooks/useKubeconfigPath";
 import { useOpenCluster } from "@/hooks/useOpenCluster";
 import { useShownPath } from "@/lib/hide-paths";
-import { commands } from "@/lib/commands";
 import { useRealtimeAge } from "@/hooks/useRealtimeAge";
 import {
   connectingTo,
@@ -26,7 +32,11 @@ import type {
   ConnectFailure,
   KubeconfigSource,
 } from "@/generated/types";
-import { FAILURE, failureLine } from "@/components/cluster/connect-failure";
+import {
+  FAILURE,
+  failureLine,
+  useConnectionError,
+} from "@/components/cluster/connect-failure";
 import { useT, type T } from "@/i18n/useT";
 
 /**
@@ -56,7 +66,7 @@ export function ClusterFrontDoor() {
   const failed = useClusterStore(failedAt);
   const connectStartedAt = useClusterStore((s) => s.connectStartedAt);
   const isLoading = useClusterStore((s) => s.isLoading);
-  const error = useClusterStore((s) => s.error);
+  const error = useConnectionError();
   const openCluster = useOpenCluster();
   const disconnect = useClusterStore((s) => s.disconnect);
   const wayBack = useClusterStore(wayBackTo);
@@ -183,8 +193,8 @@ function subheading(t: ReturnType<typeof useT>, cluster: ClusterFilter) {
  */
 function Door({ children }: { children: React.ReactNode }) {
   return (
-    <div className="flex h-full justify-center">
-      <div className="w-full max-w-[560px] pb-10 pt-[clamp(2rem,16vh,10rem)] animate-in fade-in duration-200">
+    <div className="flex h-full justify-center px-4">
+      <div className="w-full min-w-0 max-w-[560px] pb-10 pt-[clamp(2rem,16vh,10rem)] animate-in fade-in duration-200">
         {children}
       </div>
     </div>
@@ -193,7 +203,7 @@ function Door({ children }: { children: React.ReactNode }) {
 
 function Heading({ title, sub }: { title: string; sub?: React.ReactNode }) {
   return (
-    <div className="flex flex-col gap-[3px]">
+    <div className="flex min-w-0 flex-col gap-[3px] wrap-anywhere">
       <h1 className="text-title font-semibold tracking-tight text-fg">
         {title}
       </h1>
@@ -465,6 +475,9 @@ function Connecting({
   const elapsed = useRealtimeAge(
     startedAt ? new Date(startedAt).toISOString() : null
   );
+  const login = useClusterStore((s) => s.pendingLogin);
+  const browser = login?.alreadySignedIn ? undefined : login?.target;
+  const check = useCloudLoginCheck(context, browser, true);
   const info = useClusterStore((s) =>
     s.contexts.find((ctx) => ctx.name === context)
   );
@@ -478,32 +491,42 @@ function Connecting({
         <Heading
           title={t("cluster", "connectingTo", { context })}
           sub={
-            info?.exec_command
-              ? t("cluster", "authPrompt")
-              : t("cluster", "waitingForApiServer")
+            browser && check.status !== "ready"
+              ? t("cluster", "loginBrowser")
+              : !login && info?.exec_command
+                ? t("cluster", "authPrompt")
+                : t("cluster", "waitingForApiServer")
           }
         />
       </div>
-      <div className="mt-4 flex flex-wrap items-baseline gap-x-3 text-caption text-fg-fnt">
+      <div className="mt-4 flex flex-wrap items-center gap-x-3 gap-y-1 text-caption text-fg-fnt">
+        {login && <LoginProvider login={login.target} />}
         <Act onClick={onCancel}>{t("action", "cancel")}</Act>
         {startedAt && <span className="font-mono">{elapsed}</span>}
       </div>
       {/* Either fact is the machine's own; neither is invented, and when
           the kubeconfig carries neither, nothing is printed. */}
-      {(info?.exec_command || info?.server) && (
-        <Machine>
-          {info.exec_command ? (
-            <>
-              <span>{t("cluster", "runningCommand")}</span>
-              <Mono>{show(info.exec_command)}</Mono>
-            </>
-          ) : (
-            <>
-              <span>{t("cluster", "reaching")}</span>
-              <Mono>{info.server}</Mono>
-            </>
-          )}
-        </Machine>
+      {login ? (
+        <div className="mt-4 space-y-3">
+          <LoginFields login={login.target} />
+          {browser && <LoginCheck check={check} />}
+        </div>
+      ) : (
+        (info?.exec_command || info?.server) && (
+          <Machine>
+            {info.exec_command ? (
+              <>
+                <span>{t("cluster", "runningCommand")}</span>
+                <Mono>{show(info.exec_command)}</Mono>
+              </>
+            ) : (
+              <>
+                <span>{t("cluster", "reaching")}</span>
+                <Mono>{info.server}</Mono>
+              </>
+            )}
+          </Machine>
+        )
       )}
     </>
   );
@@ -545,16 +568,20 @@ function Failed({
   const info = useClusterStore((s) =>
     s.contexts.find((ctx) => ctx.name === context)
   );
-  // Keyed on the message too: the same context failing again is a new
-  // attempt, and the record behind it has moved on.
-  const { data } = useQuery({
-    queryKey: ["connection-attempt", context, message],
-    queryFn: () => commands.connectionAttempt(context),
-    staleTime: Infinity,
-  });
-  const attempt = data ?? undefined;
-  const failure: ConnectFailure =
-    attempt?.direct.state === "failed" ? attempt.direct.failure : "unknown";
+  const attempt = useClusterStore((s) => s.failedAttempt);
+  const loginError = useClusterStore((s) => s.loginError);
+  const failure: ConnectFailure = loginError
+    ? "signIn"
+    : attempt?.direct.state === "failed"
+      ? attempt.direct.failure
+      : "unknown";
+  const {
+    data: login,
+    isLoading,
+    retry,
+  } = useCloudLogin(
+    failure === "credentials" || failure === "signIn" ? context : null
+  );
   const { icon: Icon, title } = FAILURE[failure];
 
   return (
@@ -566,15 +593,24 @@ function Failed({
         />
         <Heading
           title={t("cluster", title, { context })}
-          sub={failureLine(
-            t,
-            failure,
-            context,
-            info?.server,
-            info?.exec_command
-          )}
+          sub={
+            loginError
+              ? message
+              : failureLine(
+                  t,
+                  failure,
+                  context,
+                  info?.server,
+                  info?.exec_command
+                )
+          }
         />
       </div>
+      {(login || isLoading || retry) && (
+        <div className="mt-4">
+          <CloudLogin context={context} login={login} retry={retry} />
+        </div>
+      )}
       <div className="mt-4 flex flex-wrap items-baseline gap-x-3 text-caption text-fg-fnt">
         <Act onClick={onRetry}>{t("action", "retry")}</Act>
         {wayBack && (

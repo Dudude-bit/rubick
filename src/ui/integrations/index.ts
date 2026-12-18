@@ -579,6 +579,15 @@ function answeredAt(vendor: Vendor, key: CapabilityKey): AppLink | null {
   return vendorLink(vendor.id, Object.fromEntries(new URLSearchParams(suffix)));
 }
 
+export function connectionFor(key: CapabilityKey) {
+  const vendor = VENDORS.find(
+    (entry) => entry.connect && entry.provides?.[key]
+  );
+  return vendor
+    ? vendorLink(vendor.id, { tab: "connection" })
+    : pageLink("integrations");
+}
+
 /**
  * Every installed vendor that supplies a capability, in registry order.
  *

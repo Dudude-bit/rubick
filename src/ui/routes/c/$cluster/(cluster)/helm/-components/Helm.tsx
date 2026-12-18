@@ -6,6 +6,7 @@ import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import { ConnectClusterEmptyState } from "@/components/ui/connect-cluster-empty-state";
 import { DangerousConfirmDialog } from "@/components/ui/dangerous-confirm-dialog";
 import { SectionHeader } from "@/components/ui/section";
+import { Skeleton } from "@/components/ui/skeleton";
 import { DataFreshness } from "@/components/ui/realtime";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { useToast } from "@/components/ui/use-toast";
@@ -359,9 +360,12 @@ export function Helm() {
           // opposite of the tab's "no access". The tab reads the same error.
           // Nor beside an unread namespace, where it is not the total.
           count={
-            (releasesError && releases.length === 0) || unread.length > 0
-              ? undefined
-              : t("count", "releases", { n: releases.length })
+            isLoading ? (
+              <Skeleton aria-hidden className="inline-block h-2.5 w-16" />
+            ) : (releasesError && releases.length === 0) ||
+              unread.length > 0 ? undefined : (
+              t("count", "releases", { n: releases.length })
+            )
           }
           actions={
             <>
@@ -392,6 +396,7 @@ export function Helm() {
                 </TabsTrigger>
               </TabsList>
               <DataFreshness
+                pending={isLoading}
                 dataUpdatedAt={freshness.dataUpdatedAt}
                 slowed={freshness.slowed}
                 stale={freshness.stale}

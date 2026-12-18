@@ -60,6 +60,7 @@ export function AzureProfilesSection() {
     },
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: queryKeys.azureProfiles() });
+      void queryClient.resetQueries({ queryKey: queryKeys.cloudLoginTarget() });
       setDialogOpen(false);
       toast({ title: t("settings", "azureProfileSaved") });
     },
@@ -72,6 +73,7 @@ export function AzureProfilesSection() {
     mutationFn: commands.deleteAzureProfile,
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: queryKeys.azureProfiles() });
+      void queryClient.resetQueries({ queryKey: queryKeys.cloudLoginTarget() });
       queryClient.invalidateQueries({
         queryKey: queryKeys.contextBindings(),
       });
@@ -113,7 +115,7 @@ export function AzureProfilesSection() {
   return (
     <>
       <ProfileSection
-        title="Azure"
+        vendor="azure"
         addLabel={t("settings", "addProfile")}
         onAdd={openCreateDialog}
         isLoading={isLoading}

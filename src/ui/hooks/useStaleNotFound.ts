@@ -29,7 +29,8 @@ export function useStaleNotFound(
   const listedAt = watched.dataUpdatedAt;
   if (!read.error || errorCode(read.error) !== ERROR_CODES.NOT_FOUND)
     return false;
-  if (read.isFetching && read.errorUpdatedAt < openedAt) return true;
+  // A millisecond tie cannot prove the cached error belongs to this visit.
+  if (read.isFetching && read.errorUpdatedAt <= openedAt) return true;
   return listed > 0 && listedAt > read.errorUpdatedAt;
 }
 
@@ -48,6 +49,6 @@ export function asksAgainOnMount(
     !!state?.error &&
     state.dataUpdatedAt === 0 &&
     errorCode(state.error) === ERROR_CODES.NOT_FOUND &&
-    state.errorUpdatedAt >= openedAtFor();
+    state.errorUpdatedAt > openedAtFor();
   return !goneSinceOpening;
 }

@@ -1,7 +1,13 @@
 import { describe, expect, it } from "vite-plus/test";
 import { render, screen } from "@testing-library/react";
 
-import { TableSkeleton } from "./skeleton";
+import { PageSkeleton, TableSkeleton } from "./skeleton";
+
+it("does not invent a table while the router is still choosing the screen", () => {
+  render(<PageSkeleton />);
+  expect(screen.queryAllByTestId("skeleton-row")).toHaveLength(0);
+  expect(screen.getByRole("status")).toHaveAttribute("aria-busy", "true");
+});
 
 describe("TableSkeleton", () => {
   /** A list nobody had counted drew eight bars for two rows. Fails if the unknown default grows back past a short list. */

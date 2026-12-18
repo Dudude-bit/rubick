@@ -61,6 +61,7 @@ export function GcpProfilesSection() {
     },
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: queryKeys.gcpProfiles() });
+      void queryClient.resetQueries({ queryKey: queryKeys.cloudLoginTarget() });
       setDialogOpen(false);
       toast({ title: t("settings", "gcpProfileSaved") });
     },
@@ -73,6 +74,7 @@ export function GcpProfilesSection() {
     mutationFn: commands.deleteGcpProfile,
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: queryKeys.gcpProfiles() });
+      void queryClient.resetQueries({ queryKey: queryKeys.cloudLoginTarget() });
       queryClient.invalidateQueries({
         queryKey: queryKeys.contextBindings(),
       });
@@ -129,7 +131,7 @@ export function GcpProfilesSection() {
   return (
     <>
       <ProfileSection
-        title="GCP"
+        vendor="gcp"
         addLabel={t("settings", "addProfile")}
         onAdd={openCreateDialog}
         isLoading={isLoading}

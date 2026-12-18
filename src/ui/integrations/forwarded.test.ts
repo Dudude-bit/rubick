@@ -14,6 +14,7 @@ vi.mock("@/lib/commands", () => ({
     portForwardPod: vi.fn(),
     portForwardService: vi.fn(),
     portForwardSubscribed: vi.fn(async () => undefined),
+    stopPortForward: vi.fn(async () => undefined),
   },
 }));
 
@@ -331,6 +332,29 @@ describe("choosing between the Services one chart installs", () => {
 
 describe("keeping the address a connection was saved under", () => {
   const svc = () => service("prom", "mon", [9090]);
+
+  /** A missed subscription leaves the first listener pending. Changing port cannot fix that. */
+  it("closes only the new listener when subscribing fails", async () => {
+    const failure = new Error("Bridge stopped");
+    vi.mocked(commands.portForwardSubscribed).mockRejectedValueOnce(failure);
+    await expect(forward("prod", svc(), [9090], 20500)).rejects.toBe(failure);
+    expect(commands.portForwardService).toHaveBeenCalledOnce();
+    expect(commands.stopPortForward).toHaveBeenCalledWith("pf-20500");
+  });
+
+  /** A promised address cannot safely be given to a different integration. */
+  it.each(["listPortForwards", "listPortForwardConfigs"] as const)(
+    "keeps the existing address when %s cannot check the fallback port",
+    async (command) => {
+      vi.mocked(commands.portForwardService).mockRejectedValueOnce(
+        new Error("Port busy")
+      );
+      const error = new Error("Port inventory unavailable");
+      vi.mocked(commands[command]).mockRejectedValueOnce(error);
+      await expect(forward("prod", svc(), [9090], 20500)).rejects.toBe(error);
+      expect(commands.portForwardService).toHaveBeenCalledOnce();
+    }
+  );
 
   /** The saved address is `http://localhost:<port>`, so the port is tried first. */
   it("keeps the wanted port when the machine will give it", async () => {

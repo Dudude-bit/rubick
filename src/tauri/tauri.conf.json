@@ -22,7 +22,9 @@
         "center": true,
         "decorations": true,
         "transparent": false,
-        "titleBarStyle": "Visible",
+        "titleBarStyle": "Overlay",
+        "hiddenTitle": true,
+        "trafficLightPosition": { "x": 14, "y": 22 },
         "backgroundColor": "#1e2024"
       }
     ],

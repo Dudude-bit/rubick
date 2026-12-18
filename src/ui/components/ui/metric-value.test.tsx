@@ -1,15 +1,31 @@
 import { describe, expect, it } from "vite-plus/test";
 import { render, screen } from "@testing-library/react";
 
-import { MetricsAbsenceContext } from "@/lib/metrics-absence";
+import {
+  MetricsAbsenceContext,
+  MetricsLoadingContext,
+} from "@/lib/metrics-absence";
 import { MetricValue } from "./metric-value";
 
 describe("a metric cell with no sample", () => {
+  it("only shows a placeholder until the metrics API answers", () => {
+    const cell = (pending: boolean) => (
+      <MetricsLoadingContext.Provider value={pending}>
+        <MetricValue used={null} type="cpu" />
+      </MetricsLoadingContext.Provider>
+    );
+    const { rerender } = render(cell(true));
+    expect(screen.queryByTitle("no sample yet")).toBeNull();
+    expect(screen.getByRole("img", { name: "Reading…" })).toBeVisible();
+    rerender(cell(false));
+    expect(screen.getByTitle("no sample yet")).toBeVisible();
+  });
+
   /**
    * A bare "-" under every CPU column looked like a value. Fails if a cell
    * stops saying it is not available, or stops saying why.
    */
-  it("draws the could-not-look lock, with the reason, where the API was not served", () => {
+  it("states a shared absence without repeating a warning icon on every row", () => {
     render(
       <MetricsAbsenceContext.Provider value="forbidden">
         <MetricValue used={null} type="cpu" />
@@ -22,7 +38,7 @@ describe("a metric cell with no sample", () => {
       "title",
       "metrics not readable with this access"
     );
-    expect(cell.querySelector("svg")).toHaveClass("lucide-lock");
+    expect(cell.querySelector("svg")).toBeNull();
   });
 
   /** Fails if a pod not scraped yet is blamed on the metrics API. */

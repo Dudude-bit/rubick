@@ -22,7 +22,7 @@ vi.mock("@/lib/commands", async (original) => ({
     restartDeployment,
     detectInClusterExtensions: async () => [],
     detectGatewayApi: async () => ({ installed: false, kinds: [] }),
-    cliKubeconfig: async () => "config.yaml",
+    cliKubeconfig: async () => ({ files: "config.yaml" }),
     getClusterInfo: async () => ({}),
   },
 }));

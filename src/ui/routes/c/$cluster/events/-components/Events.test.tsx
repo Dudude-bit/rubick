@@ -836,8 +836,8 @@ describe("a feed a watch keeps", () => {
     layOutRows();
     const held: Record<string, Holder> = {
       gone: { held: "nobody" },
-      remade: { held: "by", uid: "another" },
-      live: { held: "by", uid: "uid-live" },
+      remade: { held: "by", uid: "another", deleting: false },
+      live: { held: "by", uid: "uid-live", deleting: false },
       blind: { held: "notRead" },
     };
     vi.mocked(commands.nameHolder).mockImplementation(
@@ -2502,6 +2502,16 @@ describe("a feed beside a peek", () => {
     }
   }
 
+  it("allows room for the count before the feed answers", async () => {
+    pageOf(750, 620, 150);
+    listEvents.mockReturnValue(new Promise(() => {}));
+    await renderWithRouter(<Events />, eventsAt("list"));
+    expect(
+      await screen.findByRole("button", { name: "Feed settings" })
+    ).toBeVisible();
+    expect(screen.getByRole("textbox")).toBeVisible();
+  });
+
   /**
    * Lena at 1024 with a peek open: the toolbar stacked six rows deep and left
    * eleven rows of events. Fails if the type and the limit stay laid out in a
@@ -2735,6 +2745,11 @@ describe("a feed beside a peek", () => {
     const count = document.querySelector("[data-events-count]");
     expect(count).not.toHaveClass("truncate");
     expect(count).toHaveAttribute("data-wrapped");
+    // At 1024 in Russian, reserving the longest freshness label left 10px.
+    const bar = document.querySelector("[data-events-bar]");
+    expect(bar?.querySelector("[data-text]")).toBeNull();
+    expect(bar?.querySelector(".inline-grid .sr-only")).toBeInTheDocument();
+    expect(count?.querySelector(".whitespace-nowrap")).toBeNull();
   });
 
   /** Fails if a page with room loses its row of type buttons to the menu. */

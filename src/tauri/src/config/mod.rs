@@ -55,6 +55,13 @@ pub struct AppConfig {
     /// Cloud provider configuration
     #[serde(default)]
     pub cloud: CloudConfig,
+    /// Google account, AWS profile or Azure tenant used for a successful connection.
+    #[serde(
+        default,
+        alias = "last_gke_accounts",
+        skip_serializing_if = "std::collections::BTreeMap::is_empty"
+    )]
+    pub(crate) last_cloud_logins: std::collections::BTreeMap<String, String>,
     /// Port-forward configuration
     #[serde(default)]
     pub port_forward: PortForwardConfigStore,

@@ -23,6 +23,7 @@
  */
 
 import type { T } from "@/i18n/useT";
+import { defaultParseSearch } from "@tanstack/react-router";
 import { create } from "zustand";
 import { persist } from "zustand/middleware";
 
@@ -30,6 +31,7 @@ import {
   clampScope,
   decodeScope,
   sameScope,
+  scopeCacheKey,
   scopeShowing,
   wireNamespace,
 } from "@/lib/namespace-scope";
@@ -37,6 +39,7 @@ import { ACCESS_KINDS, segmentOf } from "@/lib/access-kinds";
 import { vendorName } from "@/integrations";
 import {
   clusterOf,
+  encodedPath,
   namespaceShownBy,
   retargetHref,
   sameAddress,
@@ -49,6 +52,8 @@ import {
 import { scopeFor, useClusterStore } from "./clusterStore";
 import { holdClusters } from "./heldClusters";
 import { entryOf, named as namedRecord } from "@/lib/named";
+import { appSearch } from "@/lib/app-search";
+import { keptByName } from "@/lib/kept-by-name";
 
 /** The front door: no cluster yet, and a tab's address before it has one. */
 const HOME = "/";
@@ -88,6 +93,8 @@ export interface ScopeTab {
    * has one history for every tab, and Back in it walked into the others.
    */
   back?: string[];
+  /** Sidebar navigation restores only the list filter, never a peek or selection. */
+  searches?: { path: string; scope: string | null; q: string }[];
 }
 
 interface ScopeTabState {
@@ -153,7 +160,27 @@ const makeId = () => `scope-${++nextId}`;
 const BACK_LIMIT = 50;
 
 /** A tab as it is written to disk: its Back belongs to this session. */
-const withoutHistory = ({ back: _back, ...tab }: ScopeTab): ScopeTab => tab;
+const withoutHistory = ({
+  back: _back,
+  searches: _searches,
+  ...tab
+}: ScopeTab): ScopeTab => tab;
+
+function rememberSearch(tab: ScopeTab, href: string): ScopeTab {
+  const [pathname, ...query] = href.split("?");
+  const routed = tab.href === href ? tab : { ...tab, href };
+  const { currentContext, namespaceScope } = useClusterStore.getState();
+  if (!currentContext || clusterOf(pathname) !== currentContext) return routed;
+  const path = encodedPath(pathname);
+  const scope = scopeCacheKey(namespaceScope);
+  const { q } = appSearch(defaultParseSearch(query.join("?")));
+  const here = (each: NonNullable<ScopeTab["searches"]>[number]) =>
+    each.path === path && each.scope === scope;
+  if (tab.searches?.find(here)?.q === q) return routed;
+  const searches = (tab.searches ?? []).filter((each) => !here(each));
+  if (q) searches.push({ path, scope, q });
+  return { ...tab, href, searches: searches.slice(-BACK_LIMIT) };
+}
 
 function makeTab(init: Partial<ScopeTab> = {}): ScopeTab {
   return {
@@ -204,27 +231,21 @@ async function applyScope(tab: ScopeTab) {
     return;
   }
   if (!tab.context) return;
-  if (tab.context !== cluster.currentContext) {
-    // connect() clears the namespace when the context changes, so the
-    // tab's namespace has to be re-applied after it resolves.
-    //
-    // `keepRoute`: this tab is already delivering a route of its own, and
-    // the `pendingHref` guard alone cannot protect it — the router can
-    // settle that route before this connect resolves.
-    await cluster.connect(tab.context, { keepRoute: true });
-  }
+  // connect selects the cluster synchronously. Apply the tab's scope before
+  // its route can arrive, and never overwrite a later choice when focus returns.
+  const connecting =
+    tab.context !== cluster.currentContext
+      ? cluster.connect(tab.context, { keepRoute: true })
+      : undefined;
   const live = useClusterStore.getState();
-  // A connect the reader moved on from returns quietly, and this tab's scope
-  // would land on whichever tab and cluster are on screen by then.
-  if (
-    useScopeTabStore.getState().activeId !== tab.id ||
-    live.currentContext !== tab.context
-  )
-    return;
   const scope = tabScope(tab);
-  if (!sameScope(live.namespaceScope, scope)) {
+  if (
+    live.currentContext === tab.context &&
+    useScopeTabStore.getState().activeId === tab.id &&
+    !sameScope(live.namespaceScope, scope)
+  )
     await live.setNamespaceScope(scope);
-  }
+  await connecting;
 }
 
 /**
@@ -474,11 +495,11 @@ export const useScopeTabStore = create<ScopeTabState>()(
           // are arriving at.
           if (state.pendingHref !== null) return state;
           const active = state.tabs.find((tab) => tab.id === state.activeId);
-          if (!active || active.href === href) return state;
+          if (!active) return state;
+          const next = rememberSearch(active, href);
+          if (next === active) return state;
           return {
-            tabs: state.tabs.map((tab) =>
-              tab.id === state.activeId ? { ...tab, href } : tab
-            ),
+            tabs: state.tabs.map((tab) => (tab === active ? next : tab)),
           };
         }),
 
@@ -620,6 +641,14 @@ export const useScopeTabStore = create<ScopeTabState>()(
     }
   )
 );
+
+keptByName(() => {
+  useScopeTabStore.setState(({ tabs }) => ({
+    tabs: tabs.map((tab) =>
+      tab.searches ? { ...tab, searches: undefined } : tab
+    ),
+  }));
+});
 
 /**
  * Back as a page's own control means it: in the tab, not in the window. The

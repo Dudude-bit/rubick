@@ -14,7 +14,7 @@ const ToastViewport = React.forwardRef<
     ref={ref}
     // bottom-6 clears the status bar, which is h-6.
     className={cn(
-      "fixed top-0 z-100 flex max-h-screen w-full flex-col-reverse p-4 sm:bottom-6 sm:right-0 sm:top-auto sm:flex-col md:max-w-[420px]",
+      "fixed top-(--titlebar-height) z-100 flex max-h-[calc(100vh-var(--titlebar-height)-1.5rem)] w-full flex-col-reverse p-4 sm:bottom-6 sm:right-0 sm:top-auto sm:flex-col md:max-w-[420px]",
       className
     )}
     {...props}
@@ -109,7 +109,10 @@ const ToastDescription = React.forwardRef<
 >(({ className, ...props }, ref) => (
   <ToastPrimitives.Description
     ref={ref}
-    className={cn("text-xs whitespace-pre-line opacity-80", className)}
+    className={cn(
+      "max-h-[50vh] overflow-y-auto text-xs whitespace-pre-line opacity-80",
+      className
+    )}
     {...props}
   />
 ));

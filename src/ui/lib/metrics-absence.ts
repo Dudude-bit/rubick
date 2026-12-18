@@ -40,6 +40,7 @@ export const ABSENCE_SHORT = {
  * module level that cannot be handed the page's status as a prop.
  */
 export const MetricsAbsenceContext = createContext<MetricsAbsence | null>(null);
+export const MetricsLoadingContext = createContext(false);
 
 export function useMetricsAbsence(): MetricsAbsence | null {
   return useContext(MetricsAbsenceContext);

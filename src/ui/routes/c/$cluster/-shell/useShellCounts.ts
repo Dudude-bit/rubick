@@ -37,6 +37,7 @@ export interface ShellCounts {
 }
 
 interface Held {
+  context: string;
   overview: ClusterOverview;
   attention: Attention;
   at: number;
@@ -44,6 +45,13 @@ interface Held {
 
 const useHeld = create<Record<string, Held>>(() => ({}));
 keptByName(() => useHeld.setState({}, true));
+useClusterStore.subscribe(({ live }, prev) => {
+  if (live === prev.live) return;
+  const held = Object.entries(useHeld.getState());
+  const kept = held.filter(([, entry]) => live.includes(entry.context));
+  if (kept.length !== held.length)
+    useHeld.setState(Object.fromEntries(kept), true);
+});
 
 /**
  * When the count under `key` on screen was taken: the stores' last answer
@@ -66,8 +74,8 @@ const WATCHED: ReadonlySet<keyof ResourceCounts> = new Set(
 
 /**
  * The counts the sidebar and the status bar draw for the window's scope.
- * A tab switch empties the cache, so a held cluster's last complete counts
- * stand in, marked, until its own answer lands.
+ * A held cluster's last complete counts stand in, marked, until its
+ * connection has answered again. Every namespace selection has its own key.
  */
 export function useShellCounts(): ShellCounts {
   const { context, live } = useWindowCluster();
@@ -90,11 +98,11 @@ export function useShellCounts(): ShellCounts {
     everyMs !== false && longestInterval(REFRESH_INTERVALS.overview);
 
   useEffect(() => {
-    if (!fresh || !answered || !attention) return;
+    if (!context || !fresh || !answered || !attention) return;
     const was = useHeld.getState()[key];
     if (was?.overview === answered && was.attention === attention) return;
-    useHeld.setState({ [key]: { overview: answered, attention, at } });
-  }, [key, fresh, answered, attention, at]);
+    useHeld.setState({ [key]: { context, overview: answered, attention, at } });
+  }, [key, context, fresh, answered, attention, at]);
 
   const stored = useHeld((s) => s[key]);
   if (fresh)
@@ -113,7 +121,6 @@ export function useShellCounts(): ShellCounts {
     answered && attention && (!stored || at > stored.at)
       ? { overview: answered, attention, at }
       : stored;
-  // A placeholder is a narrower question in flight here, not a switch.
   if (live && held && !scoped.isPlaceholderData)
     return {
       overview: held.overview,

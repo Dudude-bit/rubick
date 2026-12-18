@@ -38,6 +38,16 @@ export interface RowGrouping<TData> {
   minRowsPerGroup?: number;
 }
 
+export function shouldGroup<TData>(
+  sizes: number[],
+  grouping: RowGrouping<TData>
+) {
+  const full = sizes.filter(
+    (size) => size >= (grouping.minRowsPerGroup ?? 1)
+  ).length;
+  return sizes.length >= (grouping.minGroups ?? 1) && full * 2 > sizes.length;
+}
+
 /** Namespaces are the one grouping key every namespaced resource shares. */
 export function byNamespace<TData>(noun: KindNoun): RowGrouping<TData> {
   return {

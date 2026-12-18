@@ -13,6 +13,7 @@ import { PricesDialog } from "@/components/cost/PricesDialog";
 import { formatMoney } from "@/lib/cost";
 import { useCostPrices } from "@/stores/costPricesStore";
 import { Checkbox } from "@/components/ui/checkbox";
+import { CloudProviderMark } from "@/components/ui/provider-mark";
 import { clusterColor, clusterNameParts } from "@/lib/cluster-identity";
 import { criticalityOf } from "@/lib/critical";
 import { useShownPath } from "@/lib/hide-paths";
@@ -155,6 +156,12 @@ export function ContextRow({
           </div>
         )}
         <div className="mt-1 text-caption text-fg-mut">
+          {reading.vendor && (
+            <CloudProviderMark
+              vendor={reading.vendor}
+              className="mr-1 inline size-3.5 align-text-bottom"
+            />
+          )}
           {reading.how}
           {reading.bound && (
             <button
@@ -238,7 +245,18 @@ export function ContextRow({
         data-testid="context-status"
         title={
           reading.status === "connect failed" && failure
-            ? `${failureLine(t, failure.kind, context.name, context.server, context.exec_command)}\n\n${verbatim(failure.error)}`
+            ? [
+                failureLine(
+                  t,
+                  failure,
+                  context.name,
+                  context.server,
+                  context.exec_command
+                ),
+                failure.error && verbatim(failure.error),
+              ]
+                .filter(Boolean)
+                .join("\n\n")
             : undefined
         }
         className={cn(

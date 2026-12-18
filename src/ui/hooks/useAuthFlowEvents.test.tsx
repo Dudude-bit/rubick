@@ -30,7 +30,8 @@ vi.mock("@tauri-apps/api/webviewWindow", () => ({
   },
 }));
 
-vi.mock("@tauri-apps/plugin-shell", () => ({ open: vi.fn(async () => {}) }));
+const openBrowser = vi.hoisted(() => vi.fn(async (_url: string) => {}));
+vi.mock("@tauri-apps/plugin-shell", () => ({ open: openBrowser }));
 
 const subscribed: string[] = [];
 vi.mock("@/lib/commands", () => ({
@@ -42,8 +43,9 @@ vi.mock("@/lib/commands", () => ({
   },
 }));
 
+const showToast = vi.hoisted(() => vi.fn(() => ({ id: "t" })));
 vi.mock("@/components/ui/use-toast", () => ({
-  useToast: () => ({ toast: () => ({ id: "t" }), dismiss: () => {} }),
+  useToast: () => ({ toast: showToast, dismiss: () => {} }),
 }));
 
 import { useAuthFlowEvents } from "./useAuthFlowEvents";
@@ -65,11 +67,59 @@ describe("the sign-in pane nobody should have to see", () => {
   beforeEach(() => {
     for (const key of Object.keys(handlers)) delete handlers[key];
     subscribed.length = 0;
+    openBrowser.mockClear();
+    showToast.mockClear();
     vi.useFakeTimers({ shouldAdvanceTime: true });
   });
 
   afterEach(() => {
     vi.useRealTimers();
+  });
+
+  const request = {
+    session_id: "auth-1",
+    context: "prod",
+    url: "https://login.example.org/",
+  };
+  const supersede = () =>
+    emit("auth-flow-cancelled", { ...request, why: { says: "superseded" } });
+
+  /** A superseded plugin must not open its browser behind the cloud sign-in. */
+  it("only opens a sign-in still active after window cleanup", async () => {
+    renderHook(() => useAuthFlowEvents());
+    await waitFor(() =>
+      expect(handlers["auth-flow-cancelled"]).toHaveLength(1)
+    );
+    emit("auth-url-requested", request);
+    supersede();
+    await act(() => vi.advanceTimersByTimeAsync(200));
+    expect(openBrowser).not.toHaveBeenCalled();
+    expect(showToast).not.toHaveBeenCalled();
+    emit("auth-url-requested", { ...request, session_id: "auth-2" });
+    await act(() => vi.advanceTimersByTimeAsync(200));
+    expect(openBrowser).toHaveBeenCalledExactlyOnceWith(request.url);
+    expect(showToast).toHaveBeenCalledTimes(1);
+  });
+
+  /** The operating system can acknowledge opening the browser after the request ended. */
+  it("does not offer to cancel a completed sign-in when the browser answers late", async () => {
+    let opened!: () => void;
+    openBrowser.mockImplementationOnce(
+      () =>
+        new Promise<void>((resolve) => {
+          opened = resolve;
+        })
+    );
+    renderHook(() => useAuthFlowEvents());
+    await waitFor(() =>
+      expect(handlers["auth-flow-cancelled"]).toHaveLength(1)
+    );
+    emit("auth-url-requested", request);
+    await act(() => vi.advanceTimersByTimeAsync(200));
+    expect(openBrowser).toHaveBeenCalledOnce();
+    supersede();
+    await act(async () => opened());
+    expect(showToast).not.toHaveBeenCalled();
   });
 
   /**

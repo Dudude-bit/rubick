@@ -68,7 +68,7 @@ export interface FlowSource {
   /** The metric names it found, for the rail, each with the end label it is read by (`{source_pod}`) where that differs by metric. */
   found: readonly string[];
   /** What it needs to have series here. */
-  need: TrafficWord;
+  need: Extract<TrafficWord, `need${string}`>;
   /** It sees only pods it marks, and the answer says how many it marks. */
   marks: boolean;
   /** It sees only the nodes its agent runs on, which nothing here can tell. */

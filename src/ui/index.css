@@ -32,6 +32,10 @@
   --color-err: hsl(var(--err));
   --color-info: hsl(var(--info));
 
+  --color-brand-google: #4285f4;
+  --color-brand-aws: #ff9900;
+  --color-brand-azure: #22a8ed;
+
   /* The YAML editor's hues, for code quoted outside it. */
   --color-syn-scalar: hsl(258 var(--syn-s) var(--syn-l));
   --color-syn-constant: hsl(316 var(--syn-s) var(--syn-l));
@@ -197,6 +201,7 @@
 @layer base {
   :root {
     --radius: 0.5rem;
+    --titlebar-height: 0px;
 
     /* ============================================
      * Role tokens (one flat canvas). Same role names as .dark below,
@@ -296,6 +301,10 @@
     --animation-very-slow: 500ms;
   }
 
+  :root[data-platform="macos"] {
+    --titlebar-height: 36px;
+  }
+
   .dark {
     /* Role tokens (one flat canvas).
      *
@@ -350,6 +359,29 @@
     --syn-l: 78%;
     --raise: 220 7% 18%;
     --pop-shadow: 0 16px 40px -12px hsl(0 0% 0% / 0.7);
+  }
+}
+
+@utility h-window {
+  height: calc(100vh - var(--titlebar-height));
+}
+
+@layer components {
+  .window-title::before,
+  .window-title::after {
+    content: "";
+    width: 4rem;
+    height: 15px;
+    margin-inline-end: 0.375rem;
+    background: radial-gradient(circle, currentColor 1px, transparent 1.25px)
+      center / 5px 5px;
+    mask-image: linear-gradient(to left, currentColor, transparent);
+    opacity: 0.22;
+  }
+
+  .window-title::after {
+    margin-inline: 0.375rem 0;
+    transform: scaleX(-1);
   }
 }
 

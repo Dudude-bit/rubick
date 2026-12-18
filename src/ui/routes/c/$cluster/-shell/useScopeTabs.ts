@@ -36,13 +36,14 @@ export function useScopeTabs(): void {
   const pendingHref = useScopeTabStore((s) => s.pendingHref);
   const activeId = useScopeTabStore((s) => s.activeId);
   const contexts = useClusterStore((s) => s.contexts);
+  const context = useClusterStore((s) => s.currentContext);
   const contextSwitches = useClusterStore((s) => s.contextSwitches);
 
   // Router -> store. Every navigation belongs to the tab it happened in,
   // the way a browser tab tracks the page.
   useEffect(() => {
-    useScopeTabStore.getState().recordHref(href);
-  }, [href]);
+    if (pendingHref === null) useScopeTabStore.getState().recordHref(href);
+  }, [href, pendingHref, activeId, context]);
 
   // Store -> router. An activation asks for a route; this delivers it and
   // reports back, which is what re-opens the outlet. Asked once, and settled
@@ -62,12 +63,10 @@ export function useScopeTabs(): void {
       const store = useScopeTabStore.getState();
       if (store.pendingHref !== pendingHref) return;
       store.routeSettled();
-      const { pathname, searchStr } = router.state.location;
-      store.recordHref(`${pathname}${searchStr}`);
     };
     const replace = useScopeTabStore.getState().pendingReplace;
     void navigate({ href: pendingHref, replace }).then(landed, landed);
-  }, [pendingHref, href, navigate, router]);
+  }, [pendingHref, href, navigate]);
 
   // The window keeps one history for every tab. A route pushed is remembered
   // by the tab it was pushed in, and Back, the arrow's or the mouse's, walks
@@ -142,22 +141,27 @@ export function useScopeTabs(): void {
     });
   }, []);
 
-  // Everything cached belonged to the connection the parked tab no longer
-  // has, so none of it may be shown as live. Resource query keys do not
-  // carry the context either — `["pods","default"]` is the same entry in
-  // every cluster — so a filtered eviction would be a guess. Dropping the
-  // lot costs a refetch and buys the guarantee that the numbers on screen
-  // came from the cluster the tab names. The outlet is shut while this
-  // runs, so the pages that reappear mount against an empty cache and show
-  // their own loading state rather than a minutes-old count. Reset rather
-  // than removed: the shell never unmounts, and its counts would go on
-  // polling an evicted entry on their own schedule beside a fresh list.
-  const firstRender = useRef(true);
+  // Namespace scopes have their own keys. Only a change of connection
+  // makes the answers under those keys belong to a different cluster.
+  const previousTab = useRef(activeId);
   useEffect(() => {
-    if (firstRender.current) {
-      firstRender.current = false;
+    if (previousTab.current === activeId) return;
+    previousTab.current = activeId;
+    const active = useScopeTabStore
+      .getState()
+      .tabs.find((tab) => tab.id === activeId);
+    const { isConnected, currentContext, pendingContext } =
+      useClusterStore.getState();
+    // The connection's landing owns eviction and restoration. Resetting here
+    // starts reads against the old session before focusCluster has returned.
+    if (pendingContext) return;
+    if (
+      isConnected &&
+      currentContext &&
+      active?.context === currentContext &&
+      !active.missing
+    )
       return;
-    }
     void queryClient.resetQueries();
   }, [activeId, queryClient]);
 

@@ -33,12 +33,12 @@ const sheetVariants = cva(
   {
     variants: {
       side: {
-        top: "inset-x-0 top-0 border-b border-hair data-[state=closed]:slide-out-to-top data-[state=open]:slide-in-from-top",
+        top: "inset-x-0 border-b border-hair data-[state=closed]:slide-out-to-top data-[state=open]:slide-in-from-top",
         bottom:
           "inset-x-0 bottom-0 border-t border-hair data-[state=closed]:slide-out-to-bottom data-[state=open]:slide-in-from-bottom",
-        left: "inset-y-0 left-0 h-full w-3/4 border-r border-hair data-[state=closed]:slide-out-to-left data-[state=open]:slide-in-from-left sm:max-w-sm",
+        left: "bottom-0 left-0 w-3/4 border-r border-hair data-[state=closed]:slide-out-to-left data-[state=open]:slide-in-from-left sm:w-96",
         right:
-          "inset-y-0 right-0 h-full w-3/4 border-l border-hair data-[state=closed]:slide-out-to-right data-[state=open]:slide-in-from-right sm:max-w-sm",
+          "bottom-0 right-0 w-3/4 border-l border-hair data-[state=closed]:slide-out-to-right data-[state=open]:slide-in-from-right sm:w-96",
       },
     },
     defaultVariants: {
@@ -81,7 +81,12 @@ const SheetContent = React.forwardRef<
         {showOverlay && <SheetOverlay />}
         <SheetPrimitive.Content
           ref={ref}
-          className={cn(sheetVariants({ side }), className)}
+          className={cn(
+            sheetVariants({ side }),
+            side !== "bottom" &&
+              (container ? "top-0" : "top-(--titlebar-height)"),
+            className
+          )}
           {...props}
         >
           <SheetPrimitive.Close className="absolute right-3 top-3 rounded p-0.5 text-fg-fnt transition-colors hover:bg-hover hover:text-fg focus-visible:outline-hidden focus-visible:ring-1 focus-visible:ring-info disabled:pointer-events-none">

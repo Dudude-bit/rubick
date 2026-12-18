@@ -17,7 +17,7 @@ describe("a list nobody could read", () => {
     render(<UnreadList error={new Error("forbidden")} words="Refused" />);
     const block = screen.getByTestId("unread-list");
     expect(block.className).not.toMatch(/\bp[ty]-\d/);
-    expect(block).toHaveClass("pb-8");
+    expect(block).toHaveClass("pb-8", "w-full", "min-w-0");
   });
 
   /**

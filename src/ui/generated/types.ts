@@ -464,6 +464,13 @@ export interface KubeconfigCandidate {
   contexts: string[];
 }
 
+export interface CliKubeconfig {
+  files: string;
+  awsProfile: string | null;
+  googleAccount: string | null;
+  azureTenant: string | null;
+}
+
 export interface ConnectAttempt {
   context: string;
   at: string;
@@ -1822,6 +1829,27 @@ export interface CommandTimes {
   p95: number;
   max: number;
   maxApiCalls: number;
+}
+
+export interface CloudLoginTarget {
+  binding: string;
+  provider: CloudLoginProvider;
+  identity: string | null;
+  configuration: string | null;
+  project: string | null;
+}
+
+export interface CloudLoginOffer {
+  target: CloudLoginTarget;
+  command: string;
+  chooseAccountCommand: string | null;
+  remembered: boolean;
+  awsProfiles: AwsLoginProfile[];
+}
+
+export interface AwsLoginProfile {
+  name: string;
+  command: string;
 }
 
 export interface BatchLogResult {
@@ -3840,7 +3868,7 @@ export type WithheldPart =
   | { says: "unread" };
 
 export type Holder =
-  | { held: "by"; uid: string }
+  | { held: "by"; uid: string; deleting: boolean }
   | { held: "nobody" }
   | { held: "notRead" };
 
@@ -4003,6 +4031,24 @@ export type Reading =
   | { says: "unlistable" }
   | { says: "unwatchable" }
   | { says: "skipped" };
+
+export type CloudLoginResult =
+  | { status: "complete"; info: ClusterInfo }
+  | { status: "changed" }
+  | { status: "cancelled" }
+  | { status: "unavailable" }
+  | { status: "timedOut" }
+  | { status: "failed" };
+
+export type CloudLoginCheck =
+  | "ready"
+  | "waiting"
+  | "unknown"
+  | "changed"
+  | "unavailable"
+  | "timedOut";
+
+export type CloudLoginProvider = "google" | "googleAdc" | "awsSso" | "azure";
 
 export type DryRunOutcome =
   | { says: "created" }

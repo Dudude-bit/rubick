@@ -9,6 +9,7 @@ import { renderWithRouter } from "@/test/render";
 const asked: AuditQuery[] = [];
 const moreRules: AuditPage["rows"] = [];
 let failing = false;
+let pending = false;
 let paged: { total: number; next: number } | null = null;
 const summary: AuditPage["summary"] = {
   findings: 1,
@@ -35,6 +36,19 @@ vi.mock("@/lib/commands", () => ({
       query: AuditQuery
     ): Promise<AuditPage> => {
       asked.push(query);
+      if (paged?.total === 0)
+        return Promise.resolve({
+          revision: 1,
+          summary: {
+            ...summary,
+            findings: 0,
+            system: { ...summary.system, findings: 0 },
+          },
+          rows: [],
+          total: 0,
+          next: null,
+        });
+      if (pending) return new Promise(() => {});
       if (failing && query.rule === undefined)
         return Promise.reject(new Error("the API server did not answer"));
       if (query.by === "object")
@@ -123,6 +137,7 @@ beforeEach(() => {
   asked.length = 0;
   moreRules.length = 0;
   failing = false;
+  pending = false;
   paged = null;
   useClusterStore.setState({
     currentContext: "prod",
@@ -132,6 +147,30 @@ beforeEach(() => {
 });
 
 describe("the Audit page", () => {
+  it("says that the checked objects passed instead of saying the cluster is empty", async () => {
+    paged = { total: 0, next: 0 };
+    await renderWithRouter(<Audit />, {
+      at: "/c/prod/audit",
+      route: "/c/$cluster/audit",
+    });
+    expect(
+      await screen.findByText(/No findings in the checked objects/)
+    ).toBeVisible();
+  });
+  it("reserves the summary above the filters while the results load", async () => {
+    pending = true;
+    await renderWithRouter(<Audit />, {
+      at: "/c/prod/audit",
+      route: "/c/$cluster/audit",
+    });
+    expect(screen.getByTestId("audit-summary")).toHaveAttribute(
+      "aria-busy",
+      "true"
+    );
+    expect(screen.getByRole("textbox")).toBeVisible();
+    expect(screen.getByRole("button", { name: "By object" })).toBeVisible();
+  });
+
   /**
    * An object a rule could not answer for is listed under the rule as not
    * checked, with the refusal. Fails if it is dropped from the rule's

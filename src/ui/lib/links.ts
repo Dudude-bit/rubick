@@ -409,6 +409,10 @@ const respelled = (segment: string) => {
   }
 };
 
+/** A stable lookup key whether a route came from the router or a built link. */
+export const encodedPath = (path: string) =>
+  path.split("/").map(respelled).join("/");
+
 /**
  * Whether two addresses are one place. The router hands a path back with its
  * spaces and non-ASCII letters decoded and a built one keeps them encoded,
@@ -418,7 +422,7 @@ const respelled = (segment: string) => {
 export function sameAddress(a: string, b: string): boolean {
   const spelled = (href: string) => {
     const [path, ...query] = href.split("?");
-    return [path.split("/").map(respelled).join("/"), ...query].join("?");
+    return [encodedPath(path), ...query].join("?");
   };
   return spelled(a) === spelled(b);
 }

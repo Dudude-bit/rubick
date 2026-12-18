@@ -7,7 +7,8 @@
  * the number when a limit is known, so "is this close to the edge" is
  * answered without reading a percentage.
  */
-import { Lock, TriangleAlert } from "lucide-react";
+import { useContext } from "react";
+import { TriangleAlert } from "lucide-react";
 
 import { cn } from "@/lib/utils";
 import {
@@ -17,7 +18,11 @@ import {
   type UsageRole,
 } from "@/lib/metric-format";
 import { useT } from "@/i18n/useT";
-import { ABSENCE_SHORT, useMetricsAbsence } from "@/lib/metrics-absence";
+import {
+  ABSENCE_SHORT,
+  MetricsLoadingContext,
+  useMetricsAbsence,
+} from "@/lib/metrics-absence";
 
 const BAR_ROLE: Record<UsageRole, string> = {
   ok: "bg-ok",
@@ -68,8 +73,8 @@ function UsageBar({ ratio, className }: UsageBarProps) {
 }
 
 /**
- * A metric nobody could read, drawn one way wherever it is missing: the
- * could-not-look glyph, with the reason on hover. A refusal is the lock.
+ * A shared failure is explained at the column header. Keep the warning
+ * glyph for an individual sample that needs attention.
  */
 export function UnreadMetric({
   className,
@@ -80,7 +85,19 @@ export function UnreadMetric({
 }) {
   const t = useT();
   const absence = useMetricsAbsence();
-  const Glyph = absence === "forbidden" ? Lock : TriangleAlert;
+  const loading = useContext(MetricsLoadingContext);
+  if (loading && !given && !absence) {
+    return (
+      <span
+        role="img"
+        aria-label={t("action", "readingEllipsis")}
+        className={cn(
+          "inline-block h-2.5 w-8 max-w-full rounded bg-hover align-middle motion-safe:animate-pulse",
+          className
+        )}
+      />
+    );
+  }
   const reason =
     given ??
     t(
@@ -92,9 +109,18 @@ export function UnreadMetric({
       role="img"
       aria-label={reason}
       title={reason}
-      className={cn("inline-flex items-center text-fg-fnt", className)}
+      className={cn(
+        "inline-flex items-center align-middle text-fg-fnt",
+        className
+      )}
     >
-      <Glyph className="h-3.5 w-3.5" aria-hidden="true" />
+      {absence && !given ? (
+        <span aria-hidden className="font-mono text-caption">
+          ···
+        </span>
+      ) : (
+        <TriangleAlert className="h-3.5 w-3.5" aria-hidden="true" />
+      )}
     </span>
   );
 }

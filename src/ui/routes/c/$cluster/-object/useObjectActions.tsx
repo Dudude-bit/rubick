@@ -524,6 +524,7 @@ export function useObjectActions({
         name={name}
         namespace={namespace}
         detail={detail}
+        expectedUid={openedOn?.uid}
         intercept={intercept("Delete")}
         busy={remove.isPending}
         onConfirm={() => remove.mutateAsync(openedOn?.uid)}
@@ -538,6 +539,7 @@ export function useObjectActions({
           name={name}
           namespace={namespace}
           detail={detail}
+          expectedUid={openedOn?.uid}
           intercept={intercept("Restart")}
           busy={restart.isPending}
           onConfirm={() => restart.mutateAsync(openedOn?.uid)}

@@ -105,6 +105,7 @@ export function useMetrics(options?: UseMetricsOptions) {
   return {
     podMetrics: podMetricsQuery.data?.data ?? NO_POD_METRICS,
     podStatus: podMetricsQuery.data?.status ?? null,
+    podMetricsLoading: podMetricsQuery.isLoading,
     // The last scope's unread namespaces are not this one's.
     podUnread: podMetricsQuery.isPlaceholderData
       ? NOTHING_UNREAD
@@ -112,6 +113,7 @@ export function useMetrics(options?: UseMetricsOptions) {
     refetchPodMetrics: podMetricsQuery.refetch,
     nodeMetrics: nodeMetricsQuery.data?.data ?? NO_NODE_METRICS,
     nodeStatus: nodeMetricsQuery.data?.status ?? null,
+    nodeMetricsLoading: nodeMetricsQuery.isLoading,
     // When the cluster last answered. The usage history stamps its samples
     // with this rather than with `Date.now()`, so one poll reaching several
     // readers is recognised as one reading instead of several.

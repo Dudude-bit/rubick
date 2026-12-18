@@ -99,6 +99,20 @@ beforeEach(() => {
 });
 
 describe("a scope naming a namespace the cluster does not have", () => {
+  it("keeps the outlet mounted for another tab in the same scope, but never under another cluster", async () => {
+    useClusterStore.setState({ namespaceScope: [], currentNamespace: "" });
+    await mountAt("/c/acme-staging/events");
+    const page = await screen.findByText(QUIET);
+    act(() =>
+      useScopeTabStore.setState({ pendingHref: "/c/acme-staging/nodes" })
+    );
+    expect(screen.getByText(QUIET)).toBe(page);
+    act(() =>
+      useScopeTabStore.setState({ pendingHref: "/c/acme-other/nodes" })
+    );
+    expect(screen.queryByText(QUIET)).toBeNull();
+  });
+
   /**
    * Lena typed "lena": every page read back empty and said nothing had
    * happened, a quiet namespace where there is none. Fails if a page that

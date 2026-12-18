@@ -32,12 +32,7 @@ import type {
 } from "@/generated/types";
 import { commands } from "@/lib/commands";
 import { errorToShow } from "@/lib/error-utils";
-import type {
-  FlowSource,
-  FlowWindow,
-  TrafficReading,
-  TrafficWord,
-} from "@/lib/traffic";
+import type { FlowSource, FlowWindow, TrafficReading } from "@/lib/traffic";
 import { escapeLabel, escapeRegex } from "./queries";
 
 interface Ask {
@@ -107,7 +102,7 @@ const sameReporterAs = (
 interface Definition {
   id: string;
   name: string;
-  need: TrafficWord;
+  need: FlowSource["need"];
   marks: boolean;
   nodeAgent: boolean;
   grpcErrors: boolean;

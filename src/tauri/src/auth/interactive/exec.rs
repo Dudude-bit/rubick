@@ -9,7 +9,7 @@
 use crate::commands::kubectl::kubectl_manager;
 use crate::error::{AuthError, Error, Result};
 use crate::state::{AppEvent, AppState, AuthOutcome};
-use kube::config::{ExecAuthCluster, ExecConfig, ExecInteractiveMode};
+use kube::config::{AuthInfo, ExecAuthCluster, ExecConfig, ExecInteractiveMode};
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::path::PathBuf;
@@ -50,6 +50,16 @@ fn should_inject_kubelogin_timeout(command: &str, args: &[String]) -> bool {
         .and_then(|s| s.to_str())
         .unwrap_or(command);
 
+    if basename == "kubelogin"
+        && args.iter().any(|arg| {
+            matches!(
+                arg.split('=').next(),
+                Some("-l" | "--login" | "--server-id")
+            )
+        })
+    {
+        return false;
+    }
     let is_kubelogin_family = matches!(basename, "kubelogin" | "kubectl-oidc_login")
         || (basename == "kubectl"
             && args.first().map(std::string::String::as_str) == Some("oidc-login"));
@@ -94,7 +104,7 @@ pub(crate) const SILENT_FLOW_TIMEOUT_SECS: u64 = 30;
 /// a toast, a browser tab — for a reader who asked for none of it.
 fn announce(state: &AppState, mode: AuthMode, event: AppEvent) {
     if mode.is_seen() {
-        state.emit(event);
+        state.announce_auth(event);
     }
 }
 
@@ -104,7 +114,8 @@ pub(super) async fn run_exec_auth(
     exec: &ExecConfig,
     exec_cluster: Option<ExecAuthCluster>,
     mode: AuthMode,
-) -> Result<ExecCredentialStatus> {
+    auth_info: &mut AuthInfo,
+) -> Result<Option<chrono::DateTime<chrono::Utc>>> {
     // Create the auth session BEFORE attempting native auth so a
     // concurrent `disconnect_cluster` (or any caller of
     // `cancel_auth_sessions_for_context`) can interrupt this attempt.
@@ -114,7 +125,7 @@ pub(super) async fn run_exec_auth(
     // user to switch contexts first, and `AuthTerminalSessionCreated` then
     // lands as an orphan modal over whatever cluster they landed on.
     let Some((session_id, mut cancel_rx)) =
-        state.create_auth_session(context, "exec", mode.is_seen())
+        state.create_auth_session(context, "exec", mode.generation())
     else {
         return Err(Error::Auth(AuthError::Kubeconfig(
             "Authentication cancelled".to_string(),
@@ -124,18 +135,18 @@ pub(super) async fn run_exec_auth(
     // Race native cloud auth against the cancel signal. Dropping the
     // native_auth future at the select branch aborts gcp_auth's HTTP
     // retries at the next .await point — no orphan task left running.
-    let native_result = tokio::select! {
-        result = try_native_cloud_auth(exec, context) => result,
-        _ = &mut cancel_rx => {
-            state.remove_auth_session(&session_id);
-            announce(state, mode, AppEvent::AuthFlowCancelled {
-                session_id: session_id.clone(),
-                context: context.to_string(),
-                why: None,
-            });
-            return Err(Error::Auth(AuthError::Kubeconfig(
-                "Authentication cancelled".to_string(),
-            )));
+    let native_result = if mode.selected_cli() {
+        // A successful ADC or service principal may be a different user.
+        None
+    } else {
+        tokio::select! {
+            biased;
+            _ = &mut cancel_rx => {
+                return Err(Error::Auth(AuthError::Kubeconfig(
+                    "Authentication cancelled".to_string(),
+                )));
+            }
+            result = try_native_cloud_auth(exec, context) => result,
         }
     };
 
@@ -143,7 +154,7 @@ pub(super) async fn run_exec_auth(
         // Native auth succeeded — drop the holding session, no terminal
         // ever spawned, no event sent to the frontend.
         state.remove_auth_session(&session_id);
-        return result;
+        return super::apply_exec_credentials(auth_info, result?);
     }
 
     // Native skipped/failed → fall through to spawned exec terminal.
@@ -155,17 +166,30 @@ pub(super) async fn run_exec_auth(
         }
     };
 
-    let params =
-        match build_exec_terminal_params(exec, &browser_script, &url_file, &bin_dir, exec_cluster)
-            .await
-        {
-            Ok(params) => params,
-            Err(err) => {
-                cleanup_auth_artifacts(&browser_script, &url_file, &bin_dir);
-                state.remove_auth_session(&session_id);
-                return Err(err);
-            }
-        };
+    let params = match build_exec_terminal_params(
+        exec,
+        &browser_script,
+        &url_file,
+        &bin_dir,
+        exec_cluster,
+        mode,
+    )
+    .await
+    {
+        Ok(params) => params,
+        Err(err) => {
+            cleanup_auth_artifacts(&browser_script, &url_file, &bin_dir);
+            state.remove_auth_session(&session_id);
+            return Err(err);
+        }
+    };
+
+    if !state.auth_sessions.contains_key(&session_id) {
+        cleanup_auth_artifacts(&browser_script, &url_file, &bin_dir);
+        return Err(Error::Auth(AuthError::Kubeconfig(
+            "Authentication cancelled".into(),
+        )));
+    }
 
     // A missing kubectl plugin is caught here rather than left to
     // kubectl, whose own message names neither the file it wanted nor
@@ -218,9 +242,12 @@ pub(super) async fn run_exec_auth(
     // event went out, so no pane will ever call `terminal_subscribed`.
     // Without this the plugin's output is read by nobody until the timeout.
     if !mode.is_seen() {
-        state
-            .terminal_manager
-            .mark_subscribed(&terminal_session_id)?;
+        if let Err(error) = state.terminal_manager.mark_subscribed(&terminal_session_id) {
+            let _ = state.terminal_manager.close_session(&terminal_session_id);
+            cleanup_auth_artifacts(&browser_script, &url_file, &bin_dir);
+            state.remove_auth_session(&session_id);
+            return Err(error);
+        }
     }
 
     let ceiling = if mode.is_seen() {
@@ -236,6 +263,12 @@ pub(super) async fn run_exec_auth(
     // Wait for terminal session to complete
     loop {
         tokio::select! {
+            biased;
+            _ = &mut cancel_rx => {
+                let _ = state.terminal_manager.close_session(&terminal_session_id);
+                cleanup_auth_artifacts(&browser_script, &url_file, &bin_dir);
+                return Err(Error::Auth(AuthError::Kubeconfig("Authentication cancelled".to_string())));
+            }
             Ok(event) = event_rx.recv() => {
                 if let AppEvent::TerminalClosed { session_id: sid, .. } = event {
                     if sid == terminal_session_id {
@@ -279,42 +312,104 @@ pub(super) async fn run_exec_auth(
                     }
                 }
             }
-            _ = &mut cancel_rx => {
-                state.terminal_manager.close_session(&terminal_session_id)?;
-                cleanup_auth_artifacts(&browser_script, &url_file, &bin_dir);
-                state.remove_auth_session(&session_id);
-                announce(state, mode, AppEvent::AuthFlowCancelled {
-                    session_id,
-                    context: context.to_string(),
-                    why: None,
-                });
-                return Err(Error::Auth(AuthError::Kubeconfig("Authentication cancelled".to_string())));
-            }
         }
         if started.elapsed() > Duration::from_secs(ceiling) {
-            state.terminal_manager.close_session(&terminal_session_id)?;
+            let _ = state.terminal_manager.close_session(&terminal_session_id);
             cleanup_auth_artifacts(&browser_script, &url_file, &bin_dir);
-            state.remove_auth_session(&session_id);
-            announce(
+            return complete_terminal(
                 state,
                 mode,
-                AppEvent::AuthFlowCompleted {
-                    session_id,
-                    context: context.to_string(),
-                    success: false,
-                    why: Some(AuthOutcome::TimedOut),
-                },
+                session_id,
+                context,
+                auth_info,
+                Err(Error::Timeout("Authentication timed out".into())),
             );
-            return Err(Error::Timeout("Authentication timed out".to_string()));
         }
     }
 
     cleanup_auth_artifacts(&browser_script, &url_file, &bin_dir);
-    state.remove_auth_session(&session_id);
+    let stdout = collected_stdout.lock();
+    let exit_status = *last_exit_status.lock();
+    finish_terminal(
+        state,
+        mode,
+        session_id,
+        context,
+        auth_info,
+        &stdout,
+        exit_status,
+    )
+}
 
-    // Read collected stdout from terminal session
-    let stdout_data = collected_stdout.lock();
+fn finish_terminal(
+    state: &AppState,
+    mode: AuthMode,
+    session_id: String,
+    context: &str,
+    auth_info: &mut AuthInfo,
+    stdout_data: &[u8],
+    exit_status: Option<i32>,
+) -> Result<Option<chrono::DateTime<chrono::Utc>>> {
+    complete_terminal(
+        state,
+        mode,
+        session_id,
+        context,
+        auth_info,
+        read_terminal(stdout_data, exit_status),
+    )
+}
 
+fn complete_terminal(
+    state: &AppState,
+    mode: AuthMode,
+    session_id: String,
+    context: &str,
+    auth_info: &mut AuthInfo,
+    result: Result<ExecCredentialStatus>,
+) -> Result<Option<chrono::DateTime<chrono::Utc>>> {
+    if state.remove_auth_session(&session_id).is_none() {
+        return Err(Error::Auth(AuthError::Kubeconfig(
+            "Authentication cancelled".into(),
+        )));
+    }
+    let (result, why) = match result {
+        Ok(status)
+            if status.token.is_none()
+                && (status
+                    .client_certificate_data
+                    .as_ref()
+                    .is_none_or(|cert| cert.trim().is_empty())
+                    || status
+                        .client_key_data
+                        .as_ref()
+                        .is_none_or(|key| key.trim().is_empty())) =>
+        {
+            (
+                Err(Error::Auth(AuthError::Kubeconfig(
+                    "Exec credentials missing token".into(),
+                ))),
+                Some(AuthOutcome::NoTokenInCredential),
+            )
+        }
+        Err(error @ Error::Timeout(_)) => (Err(error), Some(AuthOutcome::TimedOut)),
+        other => (other, None),
+    };
+    let result = result.and_then(|status| super::apply_exec_credentials(auth_info, status));
+    announce(
+        state,
+        mode,
+        AppEvent::AuthFlowCompleted {
+            session_id,
+            context: context.to_string(),
+            success: result.is_ok(),
+            why,
+        },
+    );
+    result
+}
+
+fn read_terminal(stdout_data: &[u8], exit_status: Option<i32>) -> Result<ExecCredentialStatus> {
     if stdout_data.is_empty() {
         // An interactive OIDC plugin (kubectl-oidc_login / kubelogin)
         // under a PTY stays completely silent while it waits for the
@@ -328,16 +423,6 @@ pub(super) async fn run_exec_auth(
              waiting for you to finish signing in through the browser. Make \
              sure the authentication URL opened and you completed the login."
             .to_string();
-        announce(
-            state,
-            mode,
-            AppEvent::AuthFlowCompleted {
-                session_id,
-                context: context.to_string(),
-                success: false,
-                why: Some(AuthOutcome::Said { text: msg.clone() }),
-            },
-        );
         return Err(Error::Auth(AuthError::Kubeconfig(msg)));
     }
 
@@ -351,12 +436,12 @@ pub(super) async fn run_exec_auth(
     // told apart from "exited 0 with whitespace", "exited 1 with an error
     // string", or "printed something the extractor chokes on".
     let creds: ExecCredential =
-        crate::auth::interactive::cred::extract_exec_credential(&stdout_data).map_err(|msg| {
-            let exit_str = match *last_exit_status.lock() {
+        crate::auth::interactive::cred::extract_exec_credential(stdout_data).map_err(|msg| {
+            let exit_str = match exit_status {
                 Some(code) => format!("exit code {code}"),
                 None => "exit code unknown".to_string(),
             };
-            let preview = preview_bytes(&stdout_data, 200);
+            let preview = preview_bytes(stdout_data, 200);
             Error::Auth(AuthError::Kubeconfig(format!(
                 "Invalid exec credentials ({exit_str}): {msg}. Stdout preview: {preview}"
             )))
@@ -367,46 +452,22 @@ pub(super) async fn run_exec_auth(
     // fragment". Say what was actually there, or the next report is another
     // bare "missing status" with nothing to work from (#106).
     let status = creds.status.ok_or_else(|| {
-        let exit_str = match *last_exit_status.lock() {
+        let exit_str = match exit_status {
             Some(code) => format!("exit code {code}"),
             None => "exit code unknown".to_string(),
         };
-        let preview = preview_bytes(&stdout_data, 200);
+        let preview = preview_bytes(stdout_data, 200);
         Error::Auth(AuthError::Kubeconfig(format!(
             "Exec credentials missing status ({exit_str}, {} bytes of stdout). \
              Stdout preview: {preview}",
             stdout_data.len()
         )))
     })?;
-    if status.token.is_none()
-        && (status.client_certificate_data.is_none() || status.client_key_data.is_none())
-    {
-        announce(
-            state,
-            mode,
-            AppEvent::AuthFlowCompleted {
-                session_id,
-                context: context.to_string(),
-                success: false,
-                why: Some(AuthOutcome::NoTokenInCredential),
-            },
-        );
-        return Err(Error::Auth(AuthError::Kubeconfig(
-            "Exec credentials missing token".to_string(),
-        )));
+    if let Some(code) = exit_status.filter(|code| *code != 0) {
+        return Err(Error::Auth(AuthError::Kubeconfig(format!(
+            "The authentication plugin exited with code {code}."
+        ))));
     }
-
-    announce(
-        state,
-        mode,
-        AppEvent::AuthFlowCompleted {
-            session_id,
-            context: context.to_string(),
-            success: true,
-            why: None,
-        },
-    );
-
     Ok(status)
 }
 
@@ -416,6 +477,7 @@ async fn build_exec_terminal_params(
     url_file: &std::path::Path,
     bin_dir: &std::path::Path,
     exec_cluster: Option<ExecAuthCluster>,
+    mode: AuthMode,
 ) -> Result<ExecTerminalParams> {
     let command = exec
         .command
@@ -487,9 +549,24 @@ async fn build_exec_terminal_params(
         .ok()
         .and_then(|p| p.parent().map(|d| d.to_string_lossy().to_string()));
 
-    // Prepend our bin directory and kubectl directory to PATH
-    // Use shell-resolved PATH to include homebrew and user paths
-    let current_path = crate::shell::get_user_path();
+    // Let the selected SDK win even when another copy lives beside kubectl.
+    let selected_path = mode.selected_cli().then(|| env.remove("PATH")).flatten();
+    let new_path = terminal_path(bin_dir, kubectl_dir, selected_path.as_deref());
+    env.insert("PATH".to_string(), new_path);
+
+    Ok(ExecTerminalParams {
+        command: resolved_command,
+        args,
+        env,
+    })
+}
+
+fn terminal_path(
+    bin_dir: &std::path::Path,
+    kubectl_dir: Option<String>,
+    selected_path: Option<&str>,
+) -> String {
+    let current_path = selected_path.unwrap_or_else(|| crate::shell::get_user_path());
     let current_path = if current_path.is_empty() {
         std::env::var("PATH").unwrap_or_default()
     } else {
@@ -498,17 +575,13 @@ async fn build_exec_terminal_params(
 
     // Use OS-agnostic path separator (';' on Windows, ':' on Unix)
     let sep = crate::cli::PathResolver::separator();
-    let new_path = match kubectl_dir {
+    match kubectl_dir {
+        Some(kdir) if selected_path.is_some() => {
+            format!("{}{sep}{current_path}{sep}{kdir}", bin_dir.display())
+        }
         Some(kdir) => format!("{}{sep}{kdir}{sep}{current_path}", bin_dir.display()),
         None => format!("{}{sep}{current_path}", bin_dir.display()),
-    };
-    env.insert("PATH".to_string(), new_path);
-
-    Ok(ExecTerminalParams {
-        command: resolved_command,
-        args,
-        env,
-    })
+    }
 }
 
 async fn read_auth_url(path: &PathBuf) -> Result<String> {
@@ -663,11 +736,229 @@ fn cleanup_auth_artifacts(script_path: &PathBuf, url_file: &PathBuf, bin_dir: &P
 }
 
 #[cfg(test)]
+mod terminal_tests {
+    use super::*;
+
+    /// An async path lookup or browser URL read can finish after Superseded.
+    #[tokio::test]
+    async fn a_cloud_login_cannot_reopen_the_previous_terminal_or_url() {
+        let state = AppState::new().unwrap();
+        state.set_current_context(Some("prod".into()));
+        let mut events = state.subscribe();
+        let (id, _cancel) = state.create_auth_session("prod", "exec", Some(0)).unwrap();
+        let show = || {
+            announce(
+                &state,
+                AuthMode::Interactive(0),
+                AppEvent::AuthTerminalSessionCreated {
+                    auth_session_id: id.clone(),
+                    terminal_session_id: "terminal".into(),
+                    context: "prod".into(),
+                    command: "aws".into(),
+                },
+            );
+            announce(
+                &state,
+                AuthMode::Interactive(0),
+                AppEvent::AuthUrlRequested {
+                    context: "prod".into(),
+                    url: "https://example.org/login".into(),
+                    flow: "exec".into(),
+                    session_id: Some(id.clone()),
+                    redirect_uri: None,
+                },
+            );
+        };
+        show();
+        assert!(matches!(
+            events.try_recv(),
+            Ok(AppEvent::AuthTerminalSessionCreated { .. })
+        ));
+        assert!(matches!(
+            events.try_recv(),
+            Ok(AppEvent::AuthUrlRequested { .. })
+        ));
+        state.cancel_auth_sessions_for_context("prod");
+        let _next = state.create_auth_session("prod", "cloud", Some(0)).unwrap();
+        show();
+        assert!(events.try_recv().is_err(), "the previous flow came back");
+    }
+
+    /// A second SDK alongside kubectl cannot take over a configured cloud login.
+    #[test]
+    fn a_plugin_reply_uses_the_selected_sdk_before_the_one_beside_kubectl() {
+        use std::{env, path::Path};
+        let selected = env::join_paths(["/chosen", "/system"])
+            .unwrap()
+            .into_string()
+            .unwrap();
+        let shim = Path::new("/browser");
+        let from = |path: String| env::split_paths(&path).take(2).collect::<Vec<_>>();
+        let chosen = terminal_path(shim, Some("/other".into()), Some(&selected));
+        assert_eq!(from(chosen), [shim, Path::new("/chosen")]);
+        let ordinary = terminal_path(shim, Some("/other".into()), None);
+        assert_eq!(from(ordinary), [shim, Path::new("/other")]);
+    }
+
+    fn replied(answer: &serde_json::Value, exit: i32) -> (bool, bool) {
+        let state = AppState::new().unwrap();
+        state.set_current_context(Some("prod".into()));
+        let mut events = state.subscribe();
+        let (id, _cancel) = state.create_auth_session("prod", "exec", Some(0)).unwrap();
+        let mut auth_info = AuthInfo::default();
+        let result = finish_terminal(
+            &state,
+            AuthMode::InteractiveCli(0),
+            id.clone(),
+            "prod",
+            &mut auth_info,
+            &serde_json::to_vec(answer).unwrap(),
+            Some(exit),
+        );
+        let AppEvent::AuthFlowCompleted {
+            session_id,
+            success,
+            ..
+        } = events.try_recv().expect("completion")
+        else {
+            panic!("a terminal reply must finish the sign-in");
+        };
+        assert_eq!(session_id, id);
+        assert!(events.try_recv().is_err());
+        assert!(state.auth_sessions.is_empty());
+        assert_eq!(auth_info.token.is_some(), result.is_ok());
+        (result.is_ok(), success)
+    }
+
+    /// The toast must carry the same verdict as the credentials used for the connection.
+    #[tokio::test]
+    async fn a_plugin_reply_is_validated_before_the_success_event() {
+        use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+        let header = URL_SAFE_NO_PAD.encode(br#"{"alg":"RS256"}"#);
+        let past = URL_SAFE_NO_PAD.encode(br#"{"exp":1}"#);
+        for token in [
+            "",
+            "  ",
+            "broken\u{7f}",
+            &format!("{header}.!.x"),
+            &format!("{header}.{past}.x"),
+        ] {
+            assert_eq!(
+                replied(&serde_json::json!({"status":{"token":token}}), 0),
+                (false, false)
+            );
+        }
+        assert_eq!(
+            replied(&serde_json::json!({"status":{"token":"console padded"}}), 0),
+            (true, true)
+        );
+    }
+
+    /// A command that exits with failure cannot authenticate by printing a previous status first.
+    #[tokio::test]
+    async fn a_plugin_reply_from_a_failed_process_never_reports_success() {
+        assert_eq!(
+            replied(&serde_json::json!({"status":{"token":"opaque"}}), 1),
+            (false, false)
+        );
+    }
+
+    /// An expired external deadline matters even if the token itself is opaque.
+    #[tokio::test]
+    async fn a_plugin_reply_with_a_past_expiration_cannot_start_a_session() {
+        assert_eq!(
+            replied(
+                &serde_json::json!({"status":{"token":"opaque", "expirationTimestamp":"2001-01-01T00:00:00Z"}}),
+                0
+            ),
+            (false, false)
+        );
+    }
+
+    /// A failed reply must dismiss the plug-in pane before a fallback can open.
+    #[tokio::test]
+    async fn a_cloud_login_always_finishes_a_visible_plugin_even_with_a_broken_answer() {
+        let state = AppState::new().unwrap();
+        state.set_current_context(Some("prod".into()));
+        let mut events = state.subscribe();
+        for answer in [
+            "provider unavailable",
+            r#"{"kind":"ExecCredential"}"#,
+            "",
+            r#"{"status":{}}"#,
+            r#"{"status":{"clientCertificateData":" ", "clientKeyData":" "}}"#,
+        ] {
+            let (id, _cancel) = state.create_auth_session("prod", "exec", Some(0)).unwrap();
+            let result = finish_terminal(
+                &state,
+                AuthMode::InteractiveCli(0),
+                id.clone(),
+                "prod",
+                &mut AuthInfo::default(),
+                answer.as_bytes(),
+                Some(0),
+            );
+            assert!(result.is_err());
+            assert!(state.auth_sessions.is_empty());
+            assert!(
+                matches!(events.try_recv(), Ok(AppEvent::AuthFlowCompleted { session_id, context, success: false, .. })
+                if session_id == id && context == "prod"),
+                "missing completion for {answer:?}"
+            );
+            assert!(events.try_recv().is_err(), "more than one completion");
+        }
+    }
+
+    /// The caller that cancelled an attempt has already told the window.
+    #[tokio::test]
+    async fn a_cloud_login_ignores_late_plugin_output_after_cancellation_and_during_renewal() {
+        let state = AppState::new().unwrap();
+        state.set_current_context(Some("prod".into()));
+        let mut events = state.subscribe();
+        for mode in [AuthMode::InteractiveCli(0), AuthMode::SilentCli] {
+            let (id, _cancel) = state
+                .create_auth_session("prod", "exec", mode.generation())
+                .unwrap();
+            if mode.is_seen() {
+                assert_eq!(
+                    state.cancel_auth_sessions_for_context("prod"),
+                    std::slice::from_ref(&id)
+                );
+            }
+            assert!(finish_terminal(
+                &state,
+                mode,
+                id,
+                "prod",
+                &mut AuthInfo::default(),
+                b"unreadable",
+                Some(1)
+            )
+            .is_err());
+            assert!(events.try_recv().is_err());
+            assert!(state.auth_sessions.is_empty());
+        }
+    }
+}
+
+#[cfg(test)]
 mod inject_tests {
     use super::should_inject_kubelogin_timeout;
 
     fn args(strs: &[&str]) -> Vec<String> {
         strs.iter().map(std::string::ToString::to_string).collect()
+    }
+
+    /// The Azure executable shares its name with the OIDC plug-in but rejects its flags.
+    #[test]
+    fn a_cloud_login_does_not_pass_oidc_timeout_to_azure_kubelogin() {
+        for options in [
+            args(&["get-token", "-l", "azurecli"]),
+            args(&["get-token", "--login=azurecli"]),
+            args(&["get-token", "--server-id", "aks"]),
+        ] {
+            assert!(!should_inject_kubelogin_timeout("kubelogin", &options));
+        }
     }
 
     #[test]

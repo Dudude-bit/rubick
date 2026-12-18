@@ -121,39 +121,43 @@ fn decode_segment(segment: &str) -> Option<Vec<u8>> {
 /// drew the token twice leaves exactly that, and it is as whitespace-free as
 /// the real thing, so [`mend_bearer_token`] finds nothing to mend.
 pub(super) fn read_jwt(token: &str) -> TokenReading {
-    let mut parts = token.split('.');
-    let (Some(header), Some(payload), Some(_signature), None) =
-        (parts.next(), parts.next(), parts.next(), parts.next())
-    else {
-        return TokenReading::Opaque;
+    let claims = match jwt_claims(token) {
+        Ok(claims) => claims,
+        Err(reading) => return reading,
     };
-
-    let Some(header_json) = decode_segment(header)
-        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-    else {
-        return TokenReading::Opaque;
-    };
-    if header_json.get("alg").is_none() {
-        return TokenReading::Opaque;
-    }
-
-    let Some(bytes) = decode_segment(payload) else {
-        return TokenReading::Damaged {
-            why: "its payload is not the base64url a JWT carries".to_string(),
-        };
-    };
-    let Ok(claims) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
-        return TokenReading::Damaged {
-            why: "its payload decodes to something that is not the JSON of a claim set".to_string(),
-        };
-    };
-
     TokenReading::Jwt {
         expires_at: claims
             .get("exp")
             .and_then(serde_json::Value::as_i64)
             .and_then(|secs| chrono::DateTime::from_timestamp(secs, 0)),
     }
+}
+
+pub(super) fn jwt_claims(token: &str) -> Result<serde_json::Value, TokenReading> {
+    let mut parts = token.split('.');
+    let (Some(header), Some(payload), Some(_signature), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return Err(TokenReading::Opaque);
+    };
+
+    let Some(header_json) = decode_segment(header)
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+    else {
+        return Err(TokenReading::Opaque);
+    };
+    if header_json.get("alg").is_none() {
+        return Err(TokenReading::Opaque);
+    }
+
+    let Some(bytes) = decode_segment(payload) else {
+        return Err(TokenReading::Damaged {
+            why: "its payload is not the base64url a JWT carries".to_string(),
+        });
+    };
+    serde_json::from_slice(&bytes).map_err(|_| TokenReading::Damaged {
+        why: "its payload decodes to something that is not the JSON of a claim set".to_string(),
+    })
 }
 
 /// Extract an `ExecCredential` JSON object from a (possibly noisy)

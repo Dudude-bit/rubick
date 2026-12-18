@@ -293,6 +293,26 @@ impl AppState {
         let _ = self.event_tx.send(event);
     }
 
+    /// Keep the session live through the synchronous send, so cancellation is always last.
+    pub(crate) fn announce_auth(&self, event: AppEvent) {
+        let (AppEvent::AuthTerminalSessionCreated {
+            auth_session_id: id,
+            ..
+        }
+        | AppEvent::AuthUrlRequested {
+            session_id: Some(id),
+            ..
+        }) = &event
+        else {
+            return self.emit(event);
+        };
+        if let Some(session) = self.auth_sessions.get(id) {
+            if session.seen {
+                self.emit(event);
+            }
+        }
+    }
+
     /// Create a new auth session. `None` for a sign-in somebody would be
     /// shown when the window does not point at `context`: the connect it is
     /// for was let go of before it got this far, when there was no session
@@ -301,12 +321,16 @@ impl AppState {
         &self,
         context: &str,
         flow: &str,
-        seen: bool,
+        generation: Option<u64>,
     ) -> Option<(String, tokio::sync::oneshot::Receiver<()>)> {
+        let seen = generation.is_some();
         // With a disconnect, which cancels what is here and then moves the
         // window: one that began between the two would be missed by both.
         let _lifecycle = self.cluster_lifecycle.lock();
-        if seen && self.get_current_context().as_deref() != Some(context) {
+        if generation.is_some_and(|generation| {
+            !self.is_latest_connect_generation(generation)
+                || self.get_current_context().as_deref() != Some(context)
+        }) {
             return None;
         }
         let session_id = Uuid::new_v4().to_string();
@@ -316,6 +340,7 @@ impl AppState {
             flow: flow.to_string(),
             seen,
             cancel_tx,
+            cloud_wait: None,
         };
         self.auth_sessions.insert(session_id.clone(), session);
         Some((session_id, cancel_rx))
@@ -380,9 +405,7 @@ impl AppState {
     /// the context's.
     #[must_use]
     pub fn still_holds(&self, context: &str, client: &Arc<kube::Client>) -> bool {
-        self.client_manager
-            .get_client(context)
-            .is_some_and(|held| Arc::ptr_eq(&held, client))
+        self.client_manager.still_holds(context, client)
     }
 
     /// Where `plural` in `group` is served on the current cluster; `None`
