@@ -19,8 +19,18 @@ export function notCheckedWords(each: NotChecked, t: T): string {
       });
 }
 
+export const anyChecked = (page: AuditPage) =>
+  page.summary.checked.some((kind) => kind.objects > 0);
+
+export function enforcementGap(page: AuditPage, t: T): string | null {
+  const why = page.summary.enforcedUnread;
+  return why ? t("audit", "enforcedUnread", { why: whyWords(why, t) }) : null;
+}
+
 /** "Deployment 120, StatefulSet 4, ConfigMap 380": what was judged, by kind. */
 export function checkedWords(page: AuditPage, t: T): string {
+  if (!anyChecked(page))
+    return t("audit", page.summary.reading ? "checkingObjects" : "noneChecked");
   return t("audit", "checked", {
     list: page.summary.checked
       .map((kind) =>
@@ -36,6 +46,8 @@ export function checkedWords(page: AuditPage, t: T): string {
 /** Whether anything in the scope went unread, so "nothing found" is not the whole answer. */
 export const anythingUnread = (page: AuditPage) =>
   page.summary.notChecked.length > 0 ||
+  page.summary.late.length > 0 ||
+  page.summary.enforcedUnread !== null ||
   page.summary.reading > 0 ||
   page.summary.unattributed > 0 ||
   page.summary.upgrade.read === null ||

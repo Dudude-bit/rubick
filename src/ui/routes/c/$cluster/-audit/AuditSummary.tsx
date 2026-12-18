@@ -6,10 +6,12 @@ import { useT } from "@/i18n/useT";
 import { commands } from "@/lib/commands";
 import { AskAgain } from "../-supplier/AskAgain";
 import { formatWhen } from "@/lib/utils";
-import { CATEGORY_WORDS, RULE_IDS, ruleTitle, whyWords } from "./rules";
+import { CATEGORY_WORDS, RULE_IDS, ruleTitle } from "./rules";
 import {
+  anyChecked,
   anythingUnread,
   checkedWords,
+  enforcementGap,
   notCheckedWords,
   upgradeWords,
   usageWords,
@@ -78,9 +80,7 @@ export function AuditSummaryBlock({
             .join(" · ")}
         </p>
       )}
-      {summary.checked.length > 0 && (
-        <p className="text-fg-mut">{checkedWords(page, t)}</p>
-      )}
+      <p className="text-fg-mut">{checkedWords(page, t)}</p>
       <p
         className={summary.upgrade.read === null ? "text-warn" : "text-fg-fnt"}
         data-testid="audit-upgrade-read"
@@ -160,9 +160,7 @@ export function AuditSummaryBlock({
           data-testid="audit-enforced-unread"
         >
           <EyeOff className="h-3 w-3" aria-hidden />
-          {t("audit", "enforcedUnread", {
-            why: whyWords(summary.enforcedUnread, t),
-          })}
+          {enforcementGap(page, t)}
         </p>
       )}
       {summary.enforced.map((each) => (
@@ -177,7 +175,7 @@ export function AuditSummaryBlock({
           })}
         </p>
       ))}
-      {!system && summary.findings === 0 && (
+      {!system && summary.findings === 0 && anyChecked(page) && (
         <p
           className="flex items-center gap-1 text-fg"
           data-testid="audit-nothing"

@@ -32,7 +32,7 @@ import { useT, type T } from "@/i18n/useT";
 import { cn } from "@/lib/utils";
 import { useClusterStore } from "@/stores/clusterStore";
 import { auditScreenSection, filterWords } from "./audit-share";
-import { anythingUnread } from "./summary-words";
+import { anyChecked, anythingUnread } from "./summary-words";
 import { AuditSummaryBlock } from "./AuditSummary";
 import {
   FindingList,
@@ -467,10 +467,8 @@ export function Audit() {
       return t("audit", "nothingMatches");
     const { summary } = page;
     if (summary.reading) return t("audit", "checkingObjects");
-    if (!summary.checked.some((kind) => kind.objects > 0))
-      return t("audit", "noneChecked");
-    if (anythingUnread(page) || summary.late.length || summary.enforcedUnread)
-      return t("audit", "partialPass");
+    if (!anyChecked(page)) return t("audit", "noneChecked");
+    if (anythingUnread(page)) return t("audit", "partialPass");
     return t("audit", "passed");
   })();
 

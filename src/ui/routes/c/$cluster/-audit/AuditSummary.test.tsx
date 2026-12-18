@@ -94,6 +94,42 @@ describe("Audit's summary of a scope", () => {
     expect(screen.getByTestId("audit-enforced-unread")).toHaveTextContent(
       "Which namespaces enforce Pod Security was not read: refused: namespaces is forbidden"
     );
+    expect(screen.getByTestId("audit-nothing")).toHaveTextContent(
+      /Nothing found in what could be read/
+    );
+  });
+
+  /** A failed watch leaves the last observations on screen, not a current clean bill. */
+  it("calls a pass partial while a watch is late", () => {
+    render(
+      <AuditSummaryBlock
+        page={page({
+          late: [
+            { kind: "Pod", namespace: "shop", since: "2026-11-14T10:00:00Z" },
+          ],
+        })}
+        scope="shop"
+        system={false}
+      />
+    );
+    expect(screen.getByTestId("audit-nothing")).toHaveTextContent(
+      /Nothing found in what could be read/
+    );
+  });
+
+  /** An empty scope has no basis for claiming the checks passed. */
+  it("says when no object was checked", () => {
+    render(
+      <AuditSummaryBlock
+        page={page({ checked: [] })}
+        scope="shop"
+        system={false}
+      />
+    );
+    expect(
+      screen.getByText("No objects were checked in this scope.")
+    ).toBeVisible();
+    expect(screen.queryByText(/Nothing to report/)).toBeNull();
   });
 
   it("does not call a scope clean while pods are still being read", () => {

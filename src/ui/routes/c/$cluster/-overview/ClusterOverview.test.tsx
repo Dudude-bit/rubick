@@ -81,6 +81,8 @@ describe("what the overview does when the read is refused", () => {
     expect(
       screen.getByRole("button", { name: "Try the read again" })
     ).toBeInTheDocument();
+    expect(screen.getByText("refused")).toBeVisible();
+    expect(screen.queryByText("read failing")).toBeNull();
     // The fault headline is the wrong words for a refusal.
     expect(
       screen.queryByText("Could not read cluster state")
@@ -159,6 +161,8 @@ describe("what the overview does when the read is refused", () => {
     expect(
       screen.queryByText(/do not have permission to read the whole cluster/i)
     ).not.toBeInTheDocument();
+    expect(screen.getByText("read failing")).toBeVisible();
+    expect(screen.queryByText("refused")).toBeNull();
   });
 });
 
@@ -169,7 +173,7 @@ describe("what stands when the cluster-wide read does not", () => {
    * the one whose token reads their own workloads and not the cluster —
    * opened a home page with the refusal on it and nothing else.
    */
-  it("keeps the pinned services on screen when the overview is refused", async () => {
+  it("keeps the pinned services on screen and the overview refusal in Share", async () => {
     usePinnedServicesStore.setState({
       pins: [
         {
@@ -186,7 +190,7 @@ describe("what stands when the cluster-wide read does not", () => {
       'pods is forbidden: User "kc" cannot list resource "pods" (code: 403)'
     );
 
-    await mount();
+    const { sections, caveats } = await shareRegistry();
 
     // The refusal first, so this asserts about the refused screen and not
     // about the skeleton that precedes it.
@@ -196,6 +200,10 @@ describe("what stands when the cluster-wide read does not", () => {
       ).toBeInTheDocument()
     );
     expect(screen.getByText("payments")).toBeVisible();
+    expect(sections().some((part) => part.id.startsWith("pin:"))).toBe(true);
+    expect(caveats().join(" ")).toMatch(
+      /do not have permission to read the whole cluster/i
+    );
   });
 });
 
@@ -292,7 +300,7 @@ describe("the pods Needs attention does not name", () => {
   });
 });
 
-async function sharedOverview(client = testQueryClient()) {
+async function shareRegistry(client = testQueryClient()) {
   let sections: ReturnType<typeof useScreenSections> = null;
   let caveats: ReturnType<typeof useScreenCaveats> = null;
   function Probe() {
@@ -307,13 +315,40 @@ async function sharedOverview(client = testQueryClient()) {
     </ScreenShareProvider>,
     client
   );
-  await waitFor(() =>
-    expect(sections?.().some((s) => s.id === "overview-problems")).toBe(true)
-  );
   return { client, sections: () => sections!(), caveats: () => caveats!() };
 }
 
+async function sharedOverview(client = testQueryClient()) {
+  const registry = await shareRegistry(client);
+  await waitFor(() =>
+    expect(registry.sections().some((s) => s.id === "overview-problems")).toBe(
+      true
+    )
+  );
+  return registry;
+}
+
 describe("what the overview offers Share", () => {
+  /** A service card can be read before the cluster answers, or even if it never does. */
+  it("carries a pending or failed first overview into Share until it answers", async () => {
+    let fail!: (reason: Error) => void;
+    getClusterOverview.mockReturnValueOnce(
+      new Promise((_, reject) => {
+        fail = reject;
+      })
+    );
+    const { client, caveats } = await shareRegistry();
+    expect(caveats().join(" ")).toContain(
+      "Still being read when the report was made."
+    );
+    fail(new Error("network down"));
+    await screen.findByText("Could not read cluster state");
+    expect(caveats()).toEqual(["Could not read cluster state"]);
+    getClusterOverview.mockResolvedValue(FULL_OVERVIEW);
+    await act(() => client.invalidateQueries());
+    await waitFor(() => expect(caveats()).toEqual([]));
+  });
+
   /** A report made over a failed refresh used to declare the last good reading complete and healthy. */
   it("marks a failed overview refresh in the shared count, summary and unread list until recovery", async () => {
     useClusterStore.setState({ currentContext: "prod" });

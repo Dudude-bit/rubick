@@ -4,6 +4,7 @@ import { ERROR_CODES, isRefusal } from "@/lib/error-utils";
 import { getDisplayPlural } from "@/lib/resource-registry";
 import { scopeIn, scopeLabel } from "@/lib/namespace-scope";
 import { openNamespacePicker } from "@/lib/read-deadline";
+import { useRefusedAt } from "@/lib/refusals";
 import { useClusterStore } from "@/stores/clusterStore";
 import { useClusterInfo } from "@/hooks";
 import {
@@ -120,10 +121,30 @@ export function ClusterOverview() {
   const { data: overview, error, refetch, freshness } = useScopedOverview();
   const following = useOverviewFollowed(overview);
   const attention = useAttention({ refresh: "slow" });
+  const refused = !!error && isRefusal(error);
+  const refusedAt = useRefusedAt(refused ? error : null);
   // The list pages name where a refused list can be read; the page that
   // tells a reader to open a namespace names the same ones.
   const { readableIn } = useListableIn(
-    namespaceScope.length === 0 && error && isRefusal(error) ? PODS : null
+    namespaceScope.length === 0 && refused ? PODS : null
+  );
+  const question =
+    !error || overview
+      ? null
+      : !refused
+        ? t("empty", "couldNotReadClusterState")
+        : namespaceScope.length === 0
+          ? readableIn.length > 0
+            ? t("empty", "noClusterOverviewAccessIn", {
+                n: readableIn.length,
+                namespaces: readableIn.join(", "),
+              })
+            : t("empty", "noClusterOverviewAccess")
+          : t("empty", "noScopeOverviewAccess", {
+              scope: scopeIn(namespaceScope, t),
+            });
+  useShareCaveat(
+    isConnected && !overview ? (question ?? t("share", "stillReading")) : null
   );
 
   // Not an empty overview but a different screen: with no cluster there
@@ -166,6 +187,7 @@ export function ClusterOverview() {
               live={following}
               slowed={freshness.slowed}
               stale={refreshFailing}
+              refusedAt={refused ? refusedAt : undefined}
               slowRead={freshness.slowRead}
             />
           )}
@@ -190,27 +212,13 @@ export function ClusterOverview() {
   if (!overview && error) {
     // A refusal is not a failure: point at the fix, since the scoped overview
     // reads each namespace on its own. Rights change, so it may be asked again.
-    const refused = isRefusal(error);
     return (
       <div className="flex flex-col items-start gap-[22px]">
         {header}
         {pinned}
         <Unknown
           className="w-full"
-          question={
-            !refused
-              ? t("empty", "couldNotReadClusterState")
-              : namespaceScope.length === 0
-                ? readableIn.length > 0
-                  ? t("empty", "noClusterOverviewAccessIn", {
-                      n: readableIn.length,
-                      namespaces: readableIn.join(", "),
-                    })
-                  : t("empty", "noClusterOverviewAccess")
-                : t("empty", "noScopeOverviewAccess", {
-                    scope: scopeIn(namespaceScope, t),
-                  })
-          }
+          question={question}
           error={error}
           onRetry={() => void refetch()}
         />
