@@ -121,12 +121,33 @@ fn differences(whole: &ClusterOverview, parts: &[ClusterOverview]) -> Vec<String
     if warnings(&[whole]) != warnings(&parts_refs) {
         wrong.push("warning counts differ".to_string());
     }
-    if !whole.namespaces.is_empty() {
-        wrong.push("a scope carried a namespace breakdown".to_string());
+    if parts.iter().any(|part| !part.namespaces.is_empty()) {
+        wrong.push("one namespace carried its own breakdown".to_string());
+    }
+    if whole.namespaces.len() != SCOPE.len() {
+        wrong.push("the picker did not get one row per selected namespace".to_string());
+    }
+    for (name, part) in SCOPE.iter().zip(parts) {
+        let Some(row) = whole.namespaces.iter().find(|row| row.name == *name) else {
+            wrong.push(format!("missing namespace {name}"));
+            continue;
+        };
+        if row.pod_count != part.counts.pods {
+            wrong.push(format!("pod count differs for {name}"));
+        }
+        let problems = part
+            .problems
+            .iter()
+            .filter(|p| p.namespace.as_deref() == Some(*name))
+            .count();
+        if part.problems_truncated == 0 && row.problem_count != problems {
+            wrong.push(format!("problem count differs for {name}"));
+        }
     }
     wrong
 }
 
+/// The picker needs each selected namespace's counts, including a confirmed zero.
 #[tokio::test]
 #[ignore = "needs a cluster"]
 async fn a_scope_is_the_sum_of_its_namespaces_asked_one_at_a_time() {
