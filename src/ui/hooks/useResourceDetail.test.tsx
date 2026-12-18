@@ -378,26 +378,42 @@ describe("a detail page whose object is made again under its name", () => {
    * from the deletion before. Fails if a NotFound answered before the page
    * opened is drawn while the page's own read is on its way.
    */
-  it("draws no NotFound from before it opened while its own read is on its way", async () => {
-    const client = testQueryClient();
-    client.setQueryData(KEY, { name: "api-7bcd" });
-    await client
-      .fetchQuery({ queryKey: KEY, queryFn: () => Promise.reject(NOT_FOUND) })
-      .catch(() => undefined);
-    let release: (pod: Pod) => void = () => {};
-    const fetch = vi
-      .fn<(name: string) => Promise<Pod>>()
-      .mockReturnValueOnce(new Promise<Pod>((resolve) => (release = resolve)));
+  it.each([
+    { delay: 0, held: true },
+    { delay: 0, held: false },
+    { delay: 1, held: true },
+  ])(
+    "hides a cached NotFound while the next read is in flight (delay $delay ms, held $held)",
+    async ({ delay, held }) => {
+      const client = testQueryClient();
+      if (held) client.setQueryData(KEY, { name: "api-7bcd" });
+      await client
+        .fetchQuery({ queryKey: KEY, queryFn: () => Promise.reject(NOT_FOUND) })
+        .catch(() => undefined);
+      let release: (pod: Pod) => void = () => {};
+      const fetch = vi
+        .fn<(name: string) => Promise<Pod>>()
+        .mockReturnValueOnce(
+          new Promise<Pod>((resolve) => (release = resolve))
+        );
 
-    const { result } = await detail(fetch, client);
-    await waitFor(() => expect(fetch).toHaveBeenCalledTimes(1));
-    expect(result.current.error).toBeNull();
-    expect(result.current.isLoading).toBe(true);
-    expect(result.current.resource).toBeUndefined();
+      const previous = client.getQueryState(KEY);
+      expect(previous?.error).toBe(NOT_FOUND);
+      markNavigation(previous!.errorUpdatedAt + delay);
+      try {
+        const { result } = await detail(fetch, client);
+        await waitFor(() => expect(fetch).toHaveBeenCalledTimes(1));
+        expect(result.current.error).toBeNull();
+        expect(result.current.isLoading).toBe(true);
+        expect(result.current.resource).toBeUndefined();
 
-    await act(async () => release({ name: "api-7bcd" }));
-    await waitFor(() => expect(result.current.resource).toBeDefined());
-  });
+        await act(async () => release({ name: "api-7bcd" }));
+        await waitFor(() => expect(result.current.resource).toBeDefined());
+      } finally {
+        markNavigation(0);
+      }
+    }
+  );
 
   /**
    * The route's loader reads the object when the navigation starts and the
