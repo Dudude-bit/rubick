@@ -32,7 +32,11 @@ import type {
   ConnectFailure,
   KubeconfigSource,
 } from "@/generated/types";
-import { FAILURE, failureLine } from "@/components/cluster/connect-failure";
+import {
+  FAILURE,
+  failureLine,
+  useConnectionError,
+} from "@/components/cluster/connect-failure";
 import { useT, type T } from "@/i18n/useT";
 
 /**
@@ -62,7 +66,7 @@ export function ClusterFrontDoor() {
   const failed = useClusterStore(failedAt);
   const connectStartedAt = useClusterStore((s) => s.connectStartedAt);
   const isLoading = useClusterStore((s) => s.isLoading);
-  const error = useClusterStore((s) => s.error);
+  const error = useConnectionError();
   const openCluster = useOpenCluster();
   const disconnect = useClusterStore((s) => s.disconnect);
   const wayBack = useClusterStore(wayBackTo);
@@ -571,7 +575,11 @@ function Failed({
     : attempt?.direct.state === "failed"
       ? attempt.direct.failure
       : "unknown";
-  const { data: login, isLoading } = useCloudLogin(
+  const {
+    data: login,
+    isLoading,
+    retry,
+  } = useCloudLogin(
     failure === "credentials" || failure === "signIn" ? context : null
   );
   const { icon: Icon, title } = FAILURE[failure];
@@ -586,14 +594,21 @@ function Failed({
         <Heading
           title={t("cluster", title, { context })}
           sub={
-            loginError ??
-            failureLine(t, failure, context, info?.server, info?.exec_command)
+            loginError
+              ? message
+              : failureLine(
+                  t,
+                  failure,
+                  context,
+                  info?.server,
+                  info?.exec_command
+                )
           }
         />
       </div>
-      {(login || isLoading) && (
+      {(login || isLoading || retry) && (
         <div className="mt-4">
-          <CloudLogin context={context} login={login} />
+          <CloudLogin context={context} login={login} retry={retry} />
         </div>
       )}
       <div className="mt-4 flex flex-wrap items-baseline gap-x-3 text-caption text-fg-fnt">

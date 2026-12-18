@@ -358,12 +358,11 @@ export const queryKeys = {
   kubeconfigPath: (): string[] => ["kubeconfig-path"],
   kubeconfigPaths: (): string[] => ["kubeconfig-paths"],
   kubeconfigSource: (): string[] => ["kubeconfig-source"],
+  cloudLoginTarget: (...context: [] | [string | null]) =>
+    ["kubeconfig-source", "cloud-login", ...context] as const,
   // Under the source, so a change on disk reads it again.
-  cliKubeconfig: (context: string | null): (string | null)[] => [
-    "kubeconfig-source",
-    "cli",
-    context,
-  ],
+  cliKubeconfig: (context: string | null, connection: number) =>
+    ["kubeconfig-source", "cli", context, connection] as const,
   contextBindings: (): string[] => ["context-bindings"],
   contextBinding: (context: string | null): (string | null)[] => [
     "context-bindings",

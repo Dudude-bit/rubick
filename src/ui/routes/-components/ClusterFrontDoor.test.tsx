@@ -7,7 +7,7 @@
  * disagreed: the screen simply said "42 contexts" over three rows.
  */
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { screen } from "@testing-library/react";
+import { act, screen } from "@testing-library/react";
 import { RouterProvider } from "@tanstack/react-router";
 import userEvent from "@testing-library/user-event";
 import {
@@ -24,6 +24,7 @@ import type { T } from "@/i18n/useT";
 import { useClusterIdentityStore } from "@/stores/clusterIdentityStore";
 import { useClusterRecencyStore } from "@/stores/clusterRecencyStore";
 import { useClusterStore } from "@/stores/clusterStore";
+import { useLocaleStore } from "@/stores/localeStore";
 import type {
   CloudLoginOffer,
   ConnectAttempt,
@@ -43,6 +44,8 @@ vi.mock("@/lib/commands", () => ({
       error: null,
     })),
     cloudLoginTarget: vi.fn(async () => null),
+    cloudLogin: vi.fn(async () => ({ status: "unavailable" })),
+    releaseClusters: vi.fn(async () => []),
     checkCloudLogin: vi.fn(async () => "waiting"),
   },
 }));
@@ -81,6 +84,7 @@ const NAMES = [
 
 beforeEach(() => {
   localStorage.clear();
+  vi.mocked(commands.cloudLoginTarget).mockReset();
   useClusterStore.setState({
     contexts: NAMES.map(context),
     isLoading: false,
@@ -262,6 +266,7 @@ describe("the heading and the rows, mid-transition", () => {
 it("keeps check and cancel available while a browser sign-in is pending", async () => {
   const user = userEvent.setup();
   const login = {
+    binding: "original",
     provider: "google",
     identity: "ops@example.org",
     configuration: "work",
@@ -308,6 +313,7 @@ it("keeps the verified AWS profile visible while waiting for the API without pol
     contexts: [{ ...context("acme-prod-eu"), exec_command: "aws" }],
     pendingLogin: {
       target: {
+        binding: "original",
         provider: "awsSso",
         identity: "ops",
         configuration: null,
@@ -332,6 +338,41 @@ it("keeps the verified AWS profile visible while waiting for the API without pol
 });
 
 describe("a cluster that could not be reached", () => {
+  /** A CLI that never started did not run the plugin. Every reader uses the current locale. */
+  it("translates the same cloud failure on the page and in the cluster picker after a language change", async () => {
+    const name = "acme-prod-eu";
+    const previous = useClusterStore.getState();
+    const locale = useLocaleStore.getState().choice;
+    useClusterStore.setState({
+      contexts: [{ ...context(name), exec_command: "aws eks get-token" }],
+      currentContext: name,
+    });
+    await useClusterStore.getState().connect(name, {
+      login: {
+        binding: "original",
+        provider: "awsSso",
+        identity: "ops",
+        configuration: null,
+        project: null,
+      },
+    });
+    const { unmount } = await mount();
+    try {
+      expect(screen.getByText(t("cluster", "loginUnavailable"))).toBeVisible();
+      await act(() => useLocaleStore.getState().setChoice("ru"));
+      const reason = translate("ru", "cluster", "loginUnavailable");
+      expect(screen.getByText(reason)).toBeVisible();
+      expect(screen.getByRole("option")).toHaveAttribute("title", reason);
+      expect(document.body).not.toHaveTextContent(
+        t("cluster", "loginUnavailable")
+      );
+    } finally {
+      unmount();
+      useClusterStore.setState(previous);
+      useLocaleStore.setState({ choice: locale });
+    }
+  });
+
   const report = (failedAttempt: ConnectAttempt) =>
     useClusterStore.setState({ failedAttempt });
 
@@ -393,6 +434,47 @@ describe("a cluster that could not be reached", () => {
     expect(screen.getByText(t("action", "details"))).toBeVisible();
   });
 
+  /** Trying to read profiles again must not start a new cluster connection. */
+  it("lets a failed connection re-read sign-in settings separately from retrying the connection", async () => {
+    const user = userEvent.setup();
+    report({
+      context: "acme-prod-eu",
+      at: "2026-10-04T08:28:40Z",
+      direct: { state: "failed", error: "Expired", failure: "credentials" },
+      proxy: { state: "notTried" },
+    });
+    vi.mocked(commands.cloudLoginTarget)
+      .mockRejectedValueOnce(new Error("list failed"))
+      .mockResolvedValueOnce({
+        target: {
+          binding: "orders",
+          provider: "awsSso",
+          identity: "ops",
+          configuration: null,
+          project: null,
+        },
+        command: "aws sso login --profile ops",
+        chooseAccountCommand: null,
+        remembered: false,
+        awsProfiles: [],
+      });
+    fail("Expired", { exec_command: "aws" });
+    await mount();
+    expect(
+      await screen.findByText("Could not read the cloud sign-in settings.")
+    ).toBeVisible();
+    expect(screen.getByText("Retry")).toBeVisible();
+    await user.click(
+      screen.getByRole("button", { name: "Read sign-in settings again" })
+    );
+    expect(
+      await screen.findByRole("button", { name: "Sign in with AWS SSO" })
+    ).toBeVisible();
+    expect(
+      screen.queryByText("Could not read the cloud sign-in settings.")
+    ).toBeNull();
+  });
+
   it("keeps the cluster filter usable while AWS lists profiles", async () => {
     report({
       context: "acme-prod-eu",
@@ -413,6 +495,7 @@ describe("a cluster that could not be reached", () => {
     expect(filter).toBeEnabled();
     provide({
       target: {
+        binding: "original",
         provider: "awsSso",
         identity: "ops",
         configuration: null,
@@ -431,6 +514,7 @@ describe("a cluster that could not be reached", () => {
   /** The CLI can exit before the terminal is ever mounted. */
   it("offers the GKE account after a failed sign-in without printing the plugin output", async () => {
     const login = {
+      binding: "original",
       provider: "google",
       identity: "ops@example.org",
       configuration: "work",

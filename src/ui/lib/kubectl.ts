@@ -2,6 +2,7 @@ import { useMemo } from "react";
 import { useQuery } from "@tanstack/react-query";
 
 import { commands } from "@/lib/commands";
+import type { CliKubeconfig } from "@/generated/types";
 import { errorToShow } from "@/lib/error-utils";
 import { queryKeys } from "@/lib/query-keys";
 import { kindFacts } from "@/lib/resource-registry";
@@ -13,7 +14,7 @@ import { useClusterStore } from "@/stores/clusterStore";
  * kubeconfig files the app read it from. `null` where that is not known;
  * the line then carries a stand-in the reader has to fill.
  */
-export interface CliTarget {
+export interface CliTarget extends Partial<Omit<CliKubeconfig, "files">> {
   context: string | null;
   files: string | null;
   /** Why the files could not be named, where the last ask failed. */
@@ -38,6 +39,11 @@ const psWord = (text: string) =>
 /** The shell a line is written for: Windows opens PowerShell. */
 export type Shell = "posix" | "powershell";
 const hostShell = (): Shell => (isWindows() ? "powershell" : "posix");
+
+const losesContext = (context: string) => /"|\s.*\\$/.test(context);
+
+export const cannotCopyContext = (at: CliTarget) =>
+  isWindows() && !!at.context && losesContext(at.context);
 
 type Step = readonly [tool: "kubectl" | "helm", args: string];
 
@@ -76,42 +82,74 @@ export function cliPipe(
 ): string {
   const files = at.files ?? "FILES";
   const context = at.context ?? "CONTEXT";
-  if (shell === "posix")
+  const selection: [string, string][] = [];
+  if (at.awsProfile) {
+    selection.push(
+      ["AWS_PROFILE", at.awsProfile],
+      ["AWS_DEFAULT_PROFILE", at.awsProfile]
+    );
+  }
+  if (at.googleAccount)
+    selection.push(["CLOUDSDK_CORE_ACCOUNT", at.googleAccount]);
+  if (at.azureTenant) selection.push(["AZURE_TENANT_ID", at.azureTenant]);
+  if (shell === "posix") {
+    const env = selection
+      .map(([key, value]) => ` ${key}=${word(value)}`)
+      .join("");
     return steps
-      .map((step) => `KUBECONFIG=${word(files)} ${run(step, word(context))}`)
+      .map(
+        (step) => `KUBECONFIG=${word(files)}${env} ${run(step, word(context))}`
+      )
       .join(" | ");
+  }
   // Windows PowerShell 5.1 drops a double quote inside an argument it hands
   // a program, and one ending a spaced argument in a backslash is read as a
   // quote: `ops"blue"` reaches kubectl as `opsblue`, another context. Such a
   // name gets the stand-in, which no kubeconfig resolves, never a neighbour.
-  const carried = /"|\s.*\\$/.test(context) ? "CONTEXT" : context;
+  const carried = losesContext(context) ? "CONTEXT" : context;
   const pipe = steps.map((step) => run(step, psWord(carried))).join(" | ");
+  const save = selection.map(([key]) => `$was_${key} = $env:${key}; `).join("");
+  const set = selection
+    .map(([key, value]) => `$env:${key} = ${psWord(value)}; `)
+    .join("");
+  const restore = selection
+    .map(([key]) => `$env:${key} = $was_${key}; `)
+    .join("");
   if (steps.length === 1)
-    return `& { $was = $env:KUBECONFIG; $env:KUBECONFIG = ${psWord(files)}; try { ${pipe} } finally { $env:KUBECONFIG = $was } }`;
+    return `& { $was = $env:KUBECONFIG; ${save}$env:KUBECONFIG = ${psWord(files)}; try { ${set}${pipe} } finally { ${restore}$env:KUBECONFIG = $was } }`;
   // Windows PowerShell 5.1 carries a pipe between two programs as text: it
   // reads the first's bytes in the console's code page and writes them to
   // the second as ASCII, so a café in an object read back is written to the
   // cluster as caf?. UTF-8 both ways, inside the try so a host that refuses
   // it runs nothing; the console's own is put back.
-  return `& { $was = $env:KUBECONFIG; $console = [Console]::OutputEncoding; try { $env:KUBECONFIG = ${psWord(files)}; $OutputEncoding = [Console]::OutputEncoding = New-Object Text.UTF8Encoding $false; ${pipe} } finally { $env:KUBECONFIG = $was; [Console]::OutputEncoding = $console } }`;
+  return `& { $was = $env:KUBECONFIG; ${save}$console = [Console]::OutputEncoding; try { $env:KUBECONFIG = ${psWord(files)}; ${set}$OutputEncoding = [Console]::OutputEncoding = New-Object Text.UTF8Encoding $false; ${pipe} } finally { ${restore}$env:KUBECONFIG = $was; [Console]::OutputEncoding = $console } }`;
 }
 
 /** The cluster on screen and the files it was read from, for {@link cliLine}. */
 export function useCliTarget(): CliTarget {
   const context = useClusterStore((s) => s.currentContext);
+  const connection = useClusterStore((s) => s.connectionAttemptId);
+  const connecting = useClusterStore((s) => s.isAuthenticating);
   const files = useQuery({
-    queryKey: queryKeys.cliKubeconfig(context),
+    queryKey: queryKeys.cliKubeconfig(context, connection),
     queryFn: () => commands.cliKubeconfig(context!),
-    enabled: context !== null,
+    enabled: context !== null && !connecting,
     staleTime: Infinity,
   });
   // After a failed ask the last answer is held still, and may name files
   // the app no longer reads the context from: no files, and why.
-  const read = files.isError ? null : (files.data ?? null);
+  const read =
+    files.isError || files.isFetching || connecting ? null : files.data;
   const why = files.isError ? errorToShow(files.error) : null;
   const { refetch } = files;
   return useMemo(
-    () => ({ context, files: read, why, retry: () => void refetch() }),
+    () => ({
+      ...read,
+      context,
+      files: read?.files ?? null,
+      why,
+      retry: () => void refetch(),
+    }),
     [context, read, why, refetch]
   );
 }

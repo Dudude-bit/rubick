@@ -1,7 +1,8 @@
 //! Authentication commands
 
 use crate::auth::cloud_login::{
-    plan, selected, CloudLoginCheck, CloudLoginOffer, CloudLoginResult, CloudLoginTarget,
+    plan, selected, still_configured, CloudLoginCheck, CloudLoginOffer, CloudLoginResult,
+    CloudLoginTarget,
 };
 use crate::error::Result;
 use crate::state::AppState;
@@ -32,10 +33,10 @@ pub async fn check_cloud_login(
     let generation = state
         .connect_generation
         .load(std::sync::atomic::Ordering::SeqCst);
-    let Some(login) = selected(&state, &context, &target).await? else {
-        return Ok(Changed);
+    let status = match selected(&state, &context, &target).await {
+        Ok(login) => login.check().await,
+        Err(status) => status,
     };
-    let status = login.check().await;
     if !state.is_latest_connect_generation(generation)
         || state.get_current_context().as_deref() != Some(&context)
     {
@@ -78,11 +79,11 @@ pub async fn cloud_login(
     state: State<'_, AppState>,
 ) -> Result<CloudLoginResult> {
     use CloudLoginResult::{Cancelled, Changed};
-    if state.get_current_context().as_deref() != Some(&context) {
+    let Some(generation) = super::cluster::begin_cloud(&state, &context) else {
         return Ok(Cancelled);
-    }
-    let generation = super::cluster::begin(&state, &context);
-    let Some((id, cancelled)) = state.create_auth_session(&context, "cloud", true) else {
+    };
+    let Some((id, cancelled)) = state.create_auth_session(&context, "cloud", Some(generation))
+    else {
         return Ok(Cancelled);
     };
     let (ready, checked) = tokio::sync::oneshot::channel();
@@ -93,8 +94,11 @@ pub async fn cloud_login(
         biased;
         _ = cancelled => Ok(Err(Cancelled)),
         result = async {
-            let Some(login) = selected(&state, &context, &target).await? else {
-                return Ok(Err(Changed));
+            let login = match selected(&state, &context, &target).await {
+                Ok(login) => login,
+                Err(CloudLoginCheck::Changed) => return Ok(Err(Changed)),
+                Err(CloudLoginCheck::Unavailable) => return Ok(Err(CloudLoginResult::Unavailable)),
+                Err(_) => return Ok(Err(CloudLoginResult::Failed)),
             };
             if !already_signed_in {
                 let outcome = tokio::select! {
@@ -105,7 +109,14 @@ pub async fn cloud_login(
                     return Ok(Err(outcome));
                 }
             }
-            Ok(Ok(login.connection_profile()))
+            let profile = match login.connection_profile().await {
+                Ok(profile) => profile,
+                Err(status) => return Ok(Err(status)),
+            };
+            if !still_configured(&state, &context, &target).await? {
+                return Ok(Err(Changed));
+            }
+            Ok(Ok(profile))
         } => result,
     };
     state.remove_auth_session(&id);
@@ -116,7 +127,17 @@ pub async fn cloud_login(
         Ok(profile) => profile,
         Err(outcome) => return Ok(outcome),
     };
-    let info = super::cluster::connect(&state, &app, &context, generation, profile).await?;
+    let info =
+        match super::cluster::connect(&state, &app, &context, generation, Some(profile)).await {
+            Ok(info) => info,
+            Err(_) if !state.is_latest_connect_generation(generation) => return Ok(Cancelled),
+            Err(error) => {
+                if !still_configured(&state, &context, &target).await? {
+                    return Ok(Changed);
+                }
+                return Err(error);
+            }
+        };
     Ok(CloudLoginResult::Complete {
         info: Box::new(info),
     })
@@ -146,8 +167,11 @@ mod tests {
         let state = AppState::new().unwrap();
         state.set_current_context(Some("prod".into()));
         let generation = state.next_connect_generation();
-        let (id, _cancel) = state.create_auth_session("prod", "cloud", true).unwrap();
+        let (id, _cancel) = state
+            .create_auth_session("prod", "cloud", Some(generation))
+            .unwrap();
         let target = CloudLoginTarget {
+            binding: "store".into(),
             provider: CloudLoginProvider::AwsSso,
             identity: Some("ops".into()),
             configuration: None,

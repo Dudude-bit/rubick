@@ -1,10 +1,12 @@
-import { Fragment, type Ref, useMemo, useState } from "react";
+import { Fragment, type Ref, useEffect, useMemo, useState } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import {
   ArrowLeftRight,
   ChevronRight,
   Copy,
   ExternalLink,
   RefreshCw,
+  TriangleAlert,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { OutLink } from "@/components/ui/out-link";
@@ -24,6 +26,7 @@ import {
 } from "@/hooks/useCloudLoginCheck";
 import { useCopyToClipboard } from "@/hooks/useCopyToClipboard";
 import { useT } from "@/i18n/useT";
+import { queryKeys } from "@/lib/query-keys";
 import { cn } from "@/lib/utils";
 import { useClusterStore } from "@/stores/clusterStore";
 
@@ -86,21 +89,23 @@ export function LoginFields({
   switchAccount,
   profiles,
   selectProfile,
+  profileRef,
   remembered,
 }: {
   login: CloudLoginTarget;
   switchAccount?: () => void;
   profiles?: CloudLoginOffer["awsProfiles"];
   selectProfile?: (name: string) => void;
+  profileRef?: Ref<HTMLButtonElement>;
   remembered?: boolean;
 }) {
   const t = useT();
   const provider = providers[login.provider];
   const azure = login.provider === "azure";
   const browser = (login.provider === "google" || azure) && !login.identity;
-  if (login.provider === "awsSso" && login.identity) {
+  if (login.provider === "awsSso") {
     const label = t("cluster", remembered ? "loginLastAws" : "loginAwsProfile");
-    const selectable = profiles && profiles.length > 1 && selectProfile;
+    const selectable = profiles && profiles.length > 0 && selectProfile;
     return (
       <dl className="@container flex w-full min-w-0 flex-wrap items-center gap-x-3 gap-y-1 text-xs">
         <dt className={cn("text-fg-mut", selectable && "w-full @[24rem]:w-40")}>
@@ -108,17 +113,19 @@ export function LoginFields({
         </dt>
         <dd className="min-w-0 flex-1 wrap-anywhere font-mono text-fg select-text">
           {selectable ? (
-            <Select value={login.identity} onValueChange={selectProfile}>
+            <Select value={login.identity ?? ""} onValueChange={selectProfile}>
               <SelectTrigger
+                ref={profileRef}
+                data-autofocus={profileRef ? "" : undefined}
                 aria-label={label}
-                title={login.identity}
+                title={login.identity ?? undefined}
                 className="h-auto min-h-7 py-1 text-left text-fg [&>span]:line-clamp-none [&>span]:min-w-0 [&>span]:wrap-anywhere"
               >
                 <span
                   data-widest={longestProfile(profiles).name}
                   className="grid! flex-1 items-center after:invisible after:col-start-1 after:row-start-1 after:content-[attr(data-widest)] [&>span]:col-start-1 [&>span]:row-start-1"
                 >
-                  <SelectValue />
+                  <SelectValue placeholder={t("cluster", "loginPickAws")} />
                 </span>
               </SelectTrigger>
               <SelectContent className="max-w-[calc(100vw-2rem)]">
@@ -240,11 +247,15 @@ export function LoginCheck({
     stopped: "loginStopped",
     unavailable: "loginUnavailable",
     timedOut: "loginCheckTimeout",
+    unknown: "loginCheckUnknown",
     changed: "loginChanged",
   } as const;
   return (
-    <div className="flex min-h-[2lh] w-full items-center justify-between gap-3 text-xs max-[28rem]:min-h-[4lh]">
-      <p className="text-fg-mut" role="status">
+    <div className="flex min-h-[2lh] w-full flex-wrap items-center justify-between gap-x-3 gap-y-1 text-xs max-[28rem]:min-h-[4lh]">
+      <p
+        className="min-w-0 flex-[1_1_12rem] wrap-anywhere text-fg-mut"
+        role="status"
+      >
         {check.status === "idle"
           ? hint
           : t("cluster", messages[check.status], {
@@ -275,27 +286,30 @@ export function LoginCheck({
 export function CloudLogin({
   context,
   login,
+  retry,
   onStart,
   buttonRef,
 }: {
   context: string;
   login: CloudLoginOffer | null | undefined;
+  retry?: () => unknown;
   onStart?: () => void;
   buttonRef?: Ref<HTMLButtonElement>;
 }) {
   const t = useT();
   const copy = useCopyToClipboard();
+  const client = useQueryClient();
   const connect = useClusterStore((s) => s.connect);
   const [choosingFor, setChoosingFor] = useState<string | null>(null);
-  const [aws, setAws] = useState<{ context: string; name: string } | null>(
+  const [aws, setAws] = useState<{ binding: string; name: string } | null>(
     null
   );
   const profile =
-    aws?.context === context
-      ? login?.awsProfiles.find(({ name }) => name === aws.name)
+    aws && aws.binding === login?.target.binding
+      ? login.awsProfiles.find(({ name }) => name === aws.name)
       : undefined;
   const otherCommand =
-    choosingFor === context ? login?.chooseAccountCommand : null;
+    choosingFor === login?.target.binding ? login.chooseAccountCommand : null;
   const target = useMemo(
     () =>
       login && (profile || otherCommand)
@@ -304,10 +318,43 @@ export function CloudLogin({
     [login, profile, otherCommand]
   );
   const check = useCloudLoginCheck(context, target, false, onStart);
+  useEffect(() => {
+    if (check.status === "changed")
+      void client.resetQueries({
+        queryKey: queryKeys.cloudLoginTarget(context),
+      });
+  }, [check.status, client, context]);
   // Keep the controls below the form in place while the CLI lists its
   // profiles. The sign-in and copy actions stack in narrow windows.
   const panel =
     "flex min-h-62 w-full min-w-0 flex-col items-start gap-3 text-xs min-[28rem]:min-h-50 min-[30rem]:min-h-40";
+  if (retry) {
+    return (
+      <div className="flex w-full min-w-0 flex-wrap items-center gap-2 text-xs">
+        <p
+          role="status"
+          className="flex min-w-0 items-start gap-1.5 wrap-anywhere text-fg"
+        >
+          <TriangleAlert
+            className="mt-0.5 size-3.5 flex-none text-warn"
+            aria-hidden
+          />
+          {t("cluster", "loginReadFailed")}
+        </p>
+        <Button
+          ref={buttonRef}
+          data-autofocus={buttonRef ? "" : undefined}
+          size="sm"
+          variant="outline"
+          className="h-auto min-h-6 gap-1.5 whitespace-normal text-left"
+          onClick={() => void retry()}
+        >
+          <RefreshCw className="size-3.5 flex-none" aria-hidden />
+          {t("cluster", "loginReadAgain")}
+        </Button>
+      </div>
+    );
+  }
   if (!login || !target) {
     return (
       <div className={panel}>
@@ -320,21 +367,54 @@ export function CloudLogin({
   }
   const command = profile?.command ?? otherCommand ?? login.command;
   const provider = providers[target.provider];
+  const needsProfile = target.provider === "awsSso" && !target.identity;
+  const fields = (
+    <LoginFields
+      login={target}
+      profiles={login.awsProfiles}
+      profileRef={needsProfile ? buttonRef : undefined}
+      remembered={login.remembered && target.identity === login.target.identity}
+      selectProfile={(name) => setAws({ binding: target.binding, name })}
+      switchAccount={
+        login.chooseAccountCommand
+          ? () => setChoosingFor(otherCommand ? null : target.binding)
+          : undefined
+      }
+    />
+  );
+  if (needsProfile) {
+    return (
+      <div className={panel}>
+        {login.awsProfiles.length ? (
+          fields
+        ) : (
+          <p role="status">{t("cluster", "loginNoAws")}</p>
+        )}
+        <OutLink
+          site={provider.site}
+          href={provider.docs}
+          className="text-info underline"
+        >
+          {t("cluster", "loginSetup")}
+        </OutLink>
+        <Button
+          ref={login.awsProfiles.length ? undefined : buttonRef}
+          size="sm"
+          variant="outline"
+          onClick={() =>
+            void client.resetQueries({
+              queryKey: queryKeys.cloudLoginTarget(context),
+            })
+          }
+        >
+          {t("cluster", "loginReadAgain")}
+        </Button>
+      </div>
+    );
+  }
   return (
     <div className={panel}>
-      <LoginFields
-        login={target}
-        profiles={login.awsProfiles}
-        remembered={
-          login.remembered && target.identity === login.target.identity
-        }
-        selectProfile={(name) => setAws({ context, name })}
-        switchAccount={
-          login.chooseAccountCommand
-            ? () => setChoosingFor(otherCommand ? null : context)
-            : undefined
-        }
-      />
+      {fields}
       <div className="flex flex-wrap items-center gap-2">
         <Button
           ref={buttonRef}
@@ -374,7 +454,7 @@ export function CloudLogin({
                 : "loginWillOpen"
         )}
       />
-      <div className="relative w-full min-w-0 text-caption">
+      <div className="@container relative w-full min-w-0 text-caption">
         <details className="group min-w-0">
           <summary className="flex w-fit cursor-pointer list-none items-center gap-1 text-fg-mid hover:text-fg">
             <ChevronRight className="size-3 group-open:rotate-90" aria-hidden />
@@ -408,7 +488,7 @@ export function CloudLogin({
         <OutLink
           site={provider.site}
           href={provider.docs}
-          className="absolute right-0 top-0 text-fg-mid underline decoration-dotted underline-offset-2 hover:text-fg"
+          className="mt-1 text-fg-mid underline decoration-dotted underline-offset-2 hover:text-fg @[20rem]:absolute @[20rem]:right-0 @[20rem]:top-0 @[20rem]:mt-0"
         >
           {t("cluster", "loginSetup")}
         </OutLink>
@@ -422,7 +502,9 @@ function LoginCommand({
   identity,
 }: Pick<CloudLoginOffer, "command"> & Pick<CloudLoginTarget, "identity">) {
   return command.split(" ").map((word, i) => {
-    const [flag, value] = word.split("=");
+    const equals = word.startsWith("--") ? word.indexOf("=") : -1;
+    const flag = equals < 0 ? word : word.slice(0, equals);
+    const value = equals < 0 ? undefined : word.slice(equals + 1);
     return (
       <Fragment key={i}>
         {i > 0 && " "}

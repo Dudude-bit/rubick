@@ -299,13 +299,7 @@ function ClusterListRow({
         data-cluster-row
         title={
           failed
-            ? failureLine(
-                t,
-                failure.kind,
-                context,
-                info.server,
-                info.exec_command
-              )
+            ? failureLine(t, failure, context, info.server, info.exec_command)
             : undefined
         }
         onClick={() => onSelect(context)}

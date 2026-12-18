@@ -743,7 +743,6 @@ describe("a feed a watch keeps", () => {
     });
     afterEach(() => {
       vi.mocked(commands.getObjectMetadata).mockResolvedValue({
-        deleting: false,
         uid: null,
         labels: {},
         annotations: {},
@@ -819,7 +818,6 @@ describe("a feed a watch keeps", () => {
       expect(rowAt(0)?.querySelector("[data-past]")).toBeNull();
     } finally {
       vi.mocked(commands.getObjectMetadata).mockResolvedValue({
-        deleting: false,
         uid: null,
         labels: {},
         annotations: {},
@@ -838,8 +836,8 @@ describe("a feed a watch keeps", () => {
     layOutRows();
     const held: Record<string, Holder> = {
       gone: { held: "nobody" },
-      remade: { held: "by", uid: "another" },
-      live: { held: "by", uid: "uid-live" },
+      remade: { held: "by", uid: "another", deleting: false },
+      live: { held: "by", uid: "uid-live", deleting: false },
       blind: { held: "notRead" },
     };
     vi.mocked(commands.nameHolder).mockImplementation(

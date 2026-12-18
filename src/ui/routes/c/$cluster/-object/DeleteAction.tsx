@@ -17,8 +17,8 @@ import {
   type DeletionStatus,
 } from "@/components/ui/dangerous-confirm-dialog";
 import { commands } from "@/lib/commands";
-import { ERROR_CODES, structuredErrorCode } from "@/lib/error-utils";
-import { getApiVersion } from "@/lib/resource-registry";
+import { currentConnection } from "@/lib/refusals";
+import { servedOfKind } from "./ownership";
 import { useClusterStore } from "@/stores/clusterStore";
 import type { DeliveryIntercept } from "@/lib/delivery";
 import type { PodInfo } from "@/generated/types";
@@ -62,40 +62,33 @@ export function DeletionDialog({
   const t = useT();
   const context = useClusterStore((s) => s.currentContext);
   const uid = expectedUid ?? uidIn(detail);
-  const version =
-    detail &&
-    typeof detail === "object" &&
-    "apiVersion" in detail &&
-    typeof detail.apiVersion === "string"
-      ? detail.apiVersion
-      : null;
+  const connection = currentConnection();
   const checkDeletion = async (): Promise<DeletionStatus> => {
-    if (
-      !uid ||
-      !context ||
-      useClusterStore.getState().currentContext !== context ||
-      (served && !version)
-    )
+    const sameConnection = () =>
+      useClusterStore.getState().currentContext === context &&
+      currentConnection() === connection;
+    const subject = served ?? servedOfKind(kind);
+    // A custom resource's dialog title includes the group. Discovery needs the actual kind.
+    const resourceKind = served
+      ? typeof detail === "object" &&
+        detail !== null &&
+        "kind" in detail &&
+        typeof detail.kind === "string" &&
+        detail.kind
+      : kind;
+    if (!uid || !context || !subject || !resourceKind || !sameConnection())
       return "unknown";
-    try {
-      const current = await commands.getObjectMetadata(
-        kind,
-        version ?? getApiVersion(kind),
-        name,
-        namespace ?? null
-      );
-      if (useClusterStore.getState().currentContext !== context || !current.uid)
-        return "unknown";
-      if (current.uid !== uid) return "replaced";
-      return current.deleting ? "deleting" : "present";
-    } catch (error) {
-      // Only a structured missing-object response is proof. A failed
-      // discovery or a refusal must never make Delete available again.
-      return useClusterStore.getState().currentContext === context &&
-        structuredErrorCode(error) === ERROR_CODES.NOT_FOUND
-        ? "gone"
-        : "unknown";
-    }
+    const current = await commands.nameHolder(
+      subject.group,
+      resourceKind,
+      name,
+      namespace ?? null
+    );
+    if (!sameConnection() || current.held === "notRead") return "unknown";
+    if (current.held === "nobody") return "gone";
+    if (!current.uid) return "unknown";
+    if (current.uid !== uid) return "replaced";
+    return current.deleting ? "deleting" : "present";
   };
   const copy = restart
     ? describePodRestart(name, namespace ?? null, detail, t)
@@ -103,7 +96,7 @@ export function DeletionDialog({
 
   return (
     <DangerousConfirmDialog
-      key={context}
+      key={JSON.stringify([context, connection, kind, namespace, name, uid])}
       checkDeletion={checkDeletion}
       open={open}
       onOpenChange={onOpenChange}
@@ -157,7 +150,19 @@ export function DeleteAction({
   restart?: boolean;
 }) {
   const t = useT();
-  const [open, setOpen] = useState(false);
+  const context = useClusterStore((s) => s.currentContext);
+  const connection = useClusterStore((s) => s.connectionAttemptId);
+  const uid = uidIn(detail);
+  const subject = JSON.stringify([
+    context,
+    connection,
+    kind,
+    namespace,
+    name,
+    uid,
+  ]);
+  const [openedOn, setOpenedOn] = useState<string | null>(null);
+  if (openedOn !== null && openedOn !== subject) setOpenedOn(null);
   const guarded: Guarded | null = served
     ? {
         group: served.group,
@@ -177,14 +182,14 @@ export function DeleteAction({
       <ReasonedAction
         label={action.label}
         icon={action.icon}
-        onClick={() => setOpen(true)}
+        onClick={() => setOpenedOn(subject)}
         disabled={disabled}
         busy={mutation.isPending}
         reason={denied}
       />
       <DeletionDialog
-        open={open}
-        onOpenChange={setOpen}
+        open={openedOn === subject}
+        onOpenChange={(open) => setOpenedOn(open ? subject : null)}
         kind={kind}
         name={name}
         namespace={namespace}
@@ -194,7 +199,7 @@ export function DeleteAction({
         restart={restart}
         busy={mutation.isPending}
         onConfirm={() =>
-          mutation.mutateAsync(uidIn(detail)).catch((error: unknown) => {
+          mutation.mutateAsync(uid).catch((error: unknown) => {
             noteDenied("delete", guarded, error);
             throw error;
           })

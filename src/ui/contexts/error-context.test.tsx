@@ -6,6 +6,7 @@ vi.mock("@/components/ui/use-toast", () => ({ useToast: () => ({ toast }) }));
 vi.mock("@/lib/logger", () => ({ logError: vi.fn() }));
 
 import { useClusterStore } from "@/stores/clusterStore";
+import { commands } from "@/lib/commands";
 import { ErrorProvider } from "./error-context";
 import { named } from "@/lib/named";
 
@@ -48,6 +49,47 @@ describe("the toast for a failure nobody caught", () => {
 });
 
 describe("the toast for a cluster that could not be reached", () => {
+  /** Sign-in can fail before the plugin runs, so blaming that plugin sends the reader the wrong way. */
+  it("reports the cloud CLI failure even when the context also has an exec plugin", async () => {
+    const previous = useClusterStore.getState();
+    const login = vi
+      .spyOn(commands, "cloudLogin")
+      .mockResolvedValue({ status: "unavailable" });
+    const release = vi.spyOn(commands, "releaseClusters").mockResolvedValue([]);
+    useClusterStore.setState({
+      contexts: [
+        { name: "dev", exec_command: "gke-gcloud-auth-plugin" },
+      ] as never,
+      currentContext: "dev",
+    });
+    const { unmount } = render(
+      <ErrorProvider>
+        <span />
+      </ErrorProvider>
+    );
+    try {
+      await act(() =>
+        useClusterStore.getState().connect("dev", {
+          login: {
+            binding: "original",
+            provider: "google",
+            identity: null,
+            configuration: null,
+            project: null,
+          },
+        })
+      );
+      expect(toast.mock.calls[0][0].description).toBe(
+        "The cloud CLI could not start. Check its installation and path."
+      );
+    } finally {
+      unmount();
+      login.mockRestore();
+      release.mockRestore();
+      useClusterStore.setState(previous);
+    }
+  });
+
   /**
    * Dana's toast read "Network error / Connection error: Failed to get
    * server version: ServiceError: client error (Connect): deadline has

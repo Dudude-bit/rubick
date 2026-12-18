@@ -72,6 +72,8 @@ function renderDialog(overrides: Partial<typeof baseProps> = {}) {
 describe("AuthTerminal", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    vi.mocked(commands.cloudLoginTarget).mockReset();
+    vi.mocked(commands.checkCloudLogin).mockReset();
   });
 
   it("renders the Authentication Required dialog when open", () => {
@@ -87,9 +89,276 @@ describe("AuthTerminal", () => {
     expect(screen.getByText("production-eks")).toBeInTheDocument();
   });
 
+  /** An unreadable provider leaves the original plugin available and must not imply "no provider". */
+  it("can open the original plugin when cloud settings cannot be read", async () => {
+    const user = userEvent.setup();
+    vi.mocked(commands.cloudLoginTarget).mockRejectedValueOnce(
+      new Error("could not list profiles")
+    );
+    renderDialog({ command: "aws eks get-token" });
+    expect(
+      await screen.findByText("Could not read the cloud sign-in settings.")
+    ).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Copy command" })).toBeNull();
+    await user.click(
+      screen.getByRole("button", { name: "Open plugin terminal" })
+    );
+    expect(await screen.findByText("aws eks get-token")).toBeVisible();
+    expect(commands.cancelAuthSession).not.toHaveBeenCalled();
+  });
+
+  /** After an unsuccessful refresh, a copy must only be possible from a new answer. */
+  it("offers a fresh read instead of the stale command when the changed profile is unreadable", async () => {
+    const user = userEvent.setup();
+    const offer = (name: string) => ({
+      target: {
+        binding: name,
+        provider: "awsSso" as const,
+        identity: name,
+        configuration: null,
+        project: null,
+      },
+      command: `aws sso login --profile ${name}`,
+      chooseAccountCommand: null,
+      awsProfiles: [],
+      remembered: false,
+    });
+    vi.mocked(commands.cloudLoginTarget)
+      .mockResolvedValueOnce(offer("staging"))
+      .mockRejectedValueOnce(new Error("list failed"))
+      .mockResolvedValueOnce(offer("dev"));
+    vi.mocked(commands.checkCloudLogin).mockResolvedValueOnce("changed");
+    renderDialog({ command: "aws eks get-token" });
+    await user.click(
+      await screen.findByRole("button", { name: "Check sign-in" })
+    );
+    const retry = await screen.findByRole("button", {
+      name: "Read sign-in settings again",
+    });
+    expect(screen.queryByText("staging")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Copy command" })).toBeNull();
+    await user.click(retry);
+    await user.click(
+      await screen.findByRole("button", { name: "Copy command" })
+    );
+    expect(await navigator.clipboard.readText()).toBe(offer("dev").command);
+  });
+
+  /** An AWS configuration can have named profiles without any default. */
+  it("waits for a profile before offering a command when AWS has no default", async () => {
+    const user = userEvent.setup();
+    const command = "aws sso login --profile team";
+    vi.mocked(commands.cloudLoginTarget).mockResolvedValueOnce({
+      target: {
+        binding: "no-default",
+        provider: "awsSso",
+        identity: null,
+        configuration: null,
+        project: null,
+      },
+      command: "",
+      chooseAccountCommand: null,
+      remembered: false,
+      awsProfiles: [{ name: "team", command }],
+    });
+    renderDialog({ command: "aws eks get-token" });
+    const select = await screen.findByRole("combobox", { name: "AWS profile" });
+    expect(screen.queryByRole("button", { name: "Copy command" })).toBeNull();
+    expect(
+      screen.queryByRole("button", { name: "Sign in with AWS SSO" })
+    ).toBeNull();
+    expect(screen.queryByRole("button", { name: "Check sign-in" })).toBeNull();
+    select.focus();
+    await user.keyboard("{Enter}{Home}{Enter}");
+    await user.click(
+      await screen.findByRole("button", { name: "Copy command" })
+    );
+    expect(await navigator.clipboard.readText()).toBe(command);
+    expect(
+      screen.getByRole("button", { name: "Sign in with AWS SSO" })
+    ).toBeEnabled();
+  });
+
+  /** An empty list is different from a failed read or a configured default. */
+  it("offers setup when the AWS CLI has no profiles to sign in with", async () => {
+    vi.mocked(commands.cloudLoginTarget).mockResolvedValueOnce({
+      target: {
+        binding: "no-profiles",
+        provider: "awsSso",
+        identity: null,
+        configuration: null,
+        project: null,
+      },
+      command: "",
+      chooseAccountCommand: null,
+      remembered: false,
+      awsProfiles: [],
+    });
+    renderDialog({ command: "aws eks get-token" });
+    expect(
+      await screen.findByText(
+        "No AWS profiles found. Configure AWS SSO to sign in."
+      )
+    ).toBeVisible();
+    expect(screen.getByRole("link", { name: /CLI setup/ })).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Copy command" })).toBeNull();
+  });
+
+  /** A temporary check error says nothing about the profile chosen by the reader. */
+  it("keeps the selected AWS profile across unavailable and inconclusive checks", async () => {
+    const user = userEvent.setup();
+    const profiles = ["platform", "dev"].map((name) => ({
+      name,
+      command: `aws sso login --profile ${name}`,
+    }));
+    vi.mocked(commands.cloudLoginTarget).mockResolvedValueOnce({
+      target: {
+        binding: "original",
+        provider: "awsSso",
+        identity: "platform",
+        configuration: null,
+        project: null,
+      },
+      command: profiles[0].command,
+      chooseAccountCommand: null,
+      remembered: false,
+      awsProfiles: profiles,
+    });
+    vi.mocked(commands.checkCloudLogin)
+      .mockResolvedValueOnce("unknown")
+      .mockResolvedValueOnce("unavailable");
+    renderDialog({ command: "aws eks get-token" });
+    const select = await screen.findByRole("combobox");
+    select.focus();
+    await user.keyboard("{Enter}{End}{Enter}");
+    const check = screen.getByRole("button", { name: "Check sign-in" });
+    await user.click(check);
+    expect(await screen.findByText(/Could not verify sign-in/)).toBeVisible();
+    expect(select).toHaveAttribute("title", "dev");
+    await user.click(check);
+    expect(
+      await screen.findByText(/The cloud CLI could not start/)
+    ).toBeVisible();
+    expect(select).toHaveAttribute("title", "dev");
+    await user.click(screen.getByRole("button", { name: "Copy command" }));
+    expect(await navigator.clipboard.readText()).toBe(profiles[1].command);
+  });
+
+  /** A configured CLI path can contain both spaces and equals signs. */
+  it.each([
+    "'/Applications/GCP=SDK stable --bin=a=b/gcloud'",
+    "& 'C:\\Tools\\GCP=SDK stable\\gcloud.cmd'",
+  ])("shows exactly the command copied for %s", async (program) => {
+    const user = userEvent.setup();
+    const command = `${program} auth login --force --configuration=work`;
+    vi.mocked(commands.cloudLoginTarget).mockResolvedValueOnce({
+      target: {
+        binding: "original",
+        provider: "google",
+        identity: null,
+        configuration: "work",
+        project: null,
+      },
+      command,
+      chooseAccountCommand: null,
+      awsProfiles: [],
+      remembered: false,
+    });
+    renderDialog();
+    const summary = await screen.findByText("Terminal command");
+    await user.click(summary);
+    await user.click(screen.getByRole("button", { name: "Copy command" }));
+    expect(await navigator.clipboard.readText()).toBe(command);
+    expect(summary.parentElement?.querySelector("code")?.textContent).toBe(
+      command
+    );
+  });
+
+  /** The plugin can still need input after the cloud step has already completed. */
+  it("opens the waiting plugin directly during a cloud reconnect", async () => {
+    const target = {
+      binding: "original",
+      provider: "awsSso",
+      identity: "ops",
+      configuration: null,
+      project: null,
+    } as const;
+    vi.mocked(commands.cloudLoginTarget).mockResolvedValue({
+      target,
+      command: "aws sso login --profile ops",
+      chooseAccountCommand: null,
+      awsProfiles: [],
+      remembered: false,
+    });
+    useClusterStore.setState({
+      pendingContext: baseProps.context,
+      pendingLogin: { target, alreadySignedIn: false },
+    });
+    const { unmount } = renderDialog({ command: "aws eks get-token" });
+    try {
+      expect(await screen.findByText("aws eks get-token")).toBeVisible();
+      expect(
+        screen.queryByRole("button", { name: "Sign in with AWS SSO" })
+      ).toBeNull();
+      expect(commands.cloudLoginTarget).not.toHaveBeenCalled();
+    } finally {
+      unmount();
+      useClusterStore.setState({ pendingContext: null, pendingLogin: null });
+      vi.mocked(commands.cloudLoginTarget).mockResolvedValue(null);
+    }
+  });
+
+  /** A fresh binding can have the same visible fields, but a different account choice. */
+  it("drops the old command and account choice when a check reports a changed binding", async () => {
+    const user = userEvent.setup();
+    const offer = {
+      command: "gcloud auth login --force ops@example.org",
+      chooseAccountCommand: "gcloud auth login --force",
+      remembered: true,
+      awsProfiles: [],
+      target: {
+        binding: "original",
+        provider: "google" as const,
+        identity: "ops@example.org",
+        configuration: null,
+        project: null,
+      },
+    };
+    const next = { ...offer, target: { ...offer.target, binding: "replaced" } };
+    let provide!: () => void;
+    vi.mocked(commands.cloudLoginTarget)
+      .mockResolvedValueOnce(offer)
+      .mockReturnValueOnce(
+        new Promise((resolve) => {
+          provide = () => resolve(next);
+        })
+      );
+    vi.mocked(commands.checkCloudLogin).mockResolvedValueOnce("changed");
+    renderDialog();
+    await user.click(
+      await screen.findByRole("button", { name: "Use another account" })
+    );
+    await user.click(screen.getByRole("button", { name: "Check sign-in" }));
+    expect(await screen.findByText("Checking sign-in settings…")).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Copy command" })).toBeNull();
+    await act(async () => provide());
+    expect(
+      await screen.findByText("ops@example.org", {
+        selector: "[aria-live=polite]",
+      })
+    ).toBeVisible();
+    await user.click(screen.getByRole("button", { name: "Check sign-in" }));
+    expect(commands.checkCloudLogin).toHaveBeenLastCalledWith(
+      baseProps.context,
+      next.target,
+      false
+    );
+  });
+
   it("checks a copied command quietly and reconnects once without starting another browser", async () => {
     userEvent.setup();
     const target = {
+      binding: "original",
       provider: "awsSso",
       identity: "platform",
       configuration: null,
@@ -141,6 +410,7 @@ describe("AuthTerminal", () => {
   it("ignores a check for the previous tenant and never overlaps manual checks", async () => {
     const user = userEvent.setup();
     const target = {
+      binding: "original",
       provider: "azure",
       identity: "example.org",
       configuration: null,
@@ -205,8 +475,9 @@ describe("AuthTerminal", () => {
     async (provider, mark, name) => {
       vi.mocked(commands.cloudLoginTarget).mockResolvedValueOnce({
         target: {
+          binding: "original",
           provider,
-          identity: null,
+          identity: provider === "awsSso" ? "team" : null,
           configuration: null,
           project: null,
         },
@@ -240,6 +511,7 @@ describe("AuthTerminal", () => {
       remembered: true,
       awsProfiles: [],
       target: {
+        binding: "original",
         provider: "google",
         identity: "dev@example.org",
         configuration: "work",
@@ -272,6 +544,7 @@ describe("AuthTerminal", () => {
       command: `aws sso login --profile ${name}`,
     }));
     const target = {
+      binding: "original",
       provider: "awsSso",
       identity: "platform",
       configuration: null,
@@ -322,6 +595,7 @@ describe("AuthTerminal", () => {
       remembered: true,
       awsProfiles: [],
       target: {
+        binding: "original",
         provider: "azure",
         identity: tenant,
         configuration: null,
@@ -351,6 +625,7 @@ describe("AuthTerminal", () => {
       remembered: false,
       awsProfiles: [],
       target: {
+        binding: "original",
         provider: "azure",
         identity: "example.org",
         configuration: null,

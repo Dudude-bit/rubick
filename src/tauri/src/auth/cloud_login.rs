@@ -8,10 +8,13 @@ use crate::shell::{ShellCommand, ShellError};
 use crate::state::AppState;
 use kube::config::{ExecConfig, Kubeconfig};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::time::Duration;
 use CloudLoginProvider::{AwsSso, Azure, Google, GoogleAdc};
 
+mod cli_config;
 mod last_account;
+pub(crate) use cli_config::CliFiles;
 pub(crate) use last_account::{account_for, Account};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -26,6 +29,7 @@ pub enum CloudLoginProvider {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CloudLoginTarget {
+    pub binding: String,
     pub provider: CloudLoginProvider,
     pub identity: Option<String>,
     pub configuration: Option<String>,
@@ -48,7 +52,7 @@ pub struct AwsLoginProfile {
     pub command: String,
 }
 
-#[derive(Serialize)]
+#[derive(Debug, Serialize)]
 #[serde(tag = "status", rename_all = "camelCase")]
 pub enum CloudLoginResult {
     Complete { info: Box<ClusterInfo> },
@@ -64,27 +68,46 @@ pub enum CloudLoginResult {
 pub enum CloudLoginCheck {
     Ready,
     Waiting,
+    Unknown,
     Changed,
     Unavailable,
     TimedOut,
 }
 
-fn target(exec: &ExecConfig) -> Option<CloudLoginTarget> {
+fn executable(exec: &ExecConfig) -> Option<&str> {
     let exe = exec.command.as_deref()?.rsplit(['/', '\\']).next()?;
-    let exe = exe
-        .strip_suffix(".exe")
-        .or_else(|| exe.strip_suffix(".cmd"))
-        .unwrap_or(exe);
+    Some(
+        exe.strip_suffix(".exe")
+            .or_else(|| exe.strip_suffix(".cmd"))
+            .unwrap_or(exe),
+    )
+}
+
+fn flag(args: &[String], names: &[&str]) -> Option<String> {
+    args.iter().enumerate().rev().find_map(|(i, arg)| {
+        if names.contains(&arg.as_str()) {
+            return Some(args.get(i + 1).cloned().unwrap_or_default());
+        }
+        let (key, value) = arg.split_once('=')?;
+        names.contains(&key).then(|| value.to_string())
+    })
+}
+
+fn azure_tenant_variable(args: &[String]) -> Option<&'static str> {
+    let enabled = |name| args.iter().any(|arg| arg.trim_end_matches("=true") == name);
+    if enabled("--disable-environment-override") {
+        None
+    } else if enabled("--use-azurerm-env-vars") {
+        Some("ARM_TENANT_ID")
+    } else {
+        Some("AZURE_TENANT_ID")
+    }
+}
+
+fn target(exec: &ExecConfig) -> Option<CloudLoginTarget> {
+    let exe = executable(exec)?;
     let args = exec.args.as_deref().unwrap_or_default();
-    let flag = |names: &[&str]| {
-        args.iter().enumerate().rev().find_map(|(i, arg)| {
-            if names.contains(&arg.as_str()) {
-                return Some(args.get(i + 1).cloned().unwrap_or_default());
-            }
-            let (key, value) = arg.split_once('=')?;
-            names.contains(&key).then(|| value.to_string())
-        })
-    };
+    let flag = |names: &[&str]| flag(args, names);
     let configured = |key: &str| {
         exec.env
             .as_deref()?
@@ -101,9 +124,9 @@ fn target(exec: &ExecConfig) -> Option<CloudLoginTarget> {
     // Login CLIs run from the user's PATH or the app's settings. Never inherit
     // a kubeconfig's paths, browser, proxy, or other executable overrides.
     let (provider, identity) = match exe {
-        "gke-gcloud-auth-plugin" | "gcloud"
-            if (exe != "gcloud" || subcommand("config", "config-helper"))
-                && configured("CLOUDSDK_CONFIG").is_none() =>
+        "gke-gcloud-auth-plugin"
+            if configured("CLOUDSDK_CONFIG").is_none()
+                && setting("CLOUDSDK_AUTH_ACCESS_TOKEN").is_none() =>
         {
             if args.iter().any(|arg| {
                 matches!(
@@ -142,26 +165,33 @@ fn target(exec: &ExecConfig) -> Option<CloudLoginTarget> {
             (
                 AwsSso,
                 profile
+                    .or_else(|| configured("AWS_DEFAULT_PROFILE"))
+                    .or_else(|| configured("AWS_PROFILE"))
                     .or_else(|| setting("AWS_DEFAULT_PROFILE"))
                     .or_else(|| setting("AWS_PROFILE")),
             )
         }
-        "kubelogin" | "az"
-            if ((exe == "kubelogin"
-                && args.first().is_some_and(|arg| arg == "get-token")
-                && flag(&["-l", "--login"]).as_deref() == Some("azurecli"))
-                || (exe == "az" && subcommand("account", "get-access-token")))
+        "kubelogin"
+            if args.first().is_some_and(|arg| arg == "get-token")
+                && flag(&["-l", "--login"]).as_deref() == Some("azurecli")
                 && configured("AZURE_CONFIG_DIR").is_none() =>
         {
-            (
-                Azure,
-                flag(&["--tenant-id", "--tenant", "-t"]).or_else(|| setting("AZURE_TENANT_ID")),
-            )
+            let variable = azure_tenant_variable(args);
+            let explicit = flag(&["--tenant-id", "-t"]);
+            if explicit.as_ref().is_some_and(|id| {
+                variable
+                    .and_then(configured)
+                    .is_some_and(|value| &value != id)
+            }) {
+                return None;
+            }
+            (Azure, explicit.or_else(|| variable.and_then(setting)))
         }
         _ => return None,
     };
     let google = matches!(provider, Google | GoogleAdc);
     let login = CloudLoginTarget {
+        binding: String::new(),
         provider,
         identity,
         configuration: google
@@ -176,9 +206,14 @@ fn target(exec: &ExecConfig) -> Option<CloudLoginTarget> {
 
 pub(crate) struct Login {
     target: CloudLoginTarget,
+    subscription: Option<String>,
+    file_binding: String,
     program: Option<String>,
+    kubelogin_path: Option<String>,
+    custom_program: bool,
     remembered: bool,
-    aws_binding: Option<String>,
+    replacing: Option<String>,
+    can_choose_profile: bool,
     profiles: Vec<String>,
 }
 
@@ -238,7 +273,7 @@ impl CloudLoginTarget {
         }
     }
 
-    fn check_arguments(&self) -> Vec<String> {
+    fn check_arguments(&self, subscription: Option<&str>) -> Vec<String> {
         let mut args: Vec<String> = match self.provider {
             Google | GoogleAdc => {
                 let mut args = vec!["auth".into()];
@@ -266,7 +301,9 @@ impl CloudLoginTarget {
                     "--output".into(),
                     "none".into(),
                 ];
-                if let Some(tenant) = &self.identity {
+                if let Some(subscription) = subscription {
+                    args.extend(["--subscription".into(), subscription.to_owned()]);
+                } else if let Some(tenant) = &self.identity {
                     args.extend(["--tenant".into(), tenant.clone()]);
                 }
                 args
@@ -299,38 +336,65 @@ impl Login {
         }
     }
 
-    async fn list_profiles(&mut self) {
-        let Some(program) = self.program.as_ref().filter(|_| self.aws_binding.is_some()) else {
-            return;
-        };
-        // Only ask the local CLI for names. It knows custom config locations
-        // and never has to resolve credentials to list its profiles.
-        let Ok(names) = ShellCommand::new(program)
+    async fn list_profiles(&mut self) -> std::result::Result<(), CloudLoginCheck> {
+        if !self.can_choose_profile {
+            return Ok(());
+        }
+        let program = self.program.as_ref().ok_or(CloudLoginCheck::Unavailable)?;
+        let names = ShellCommand::new(program)
             .args(["configure", "list-profiles"])
             .env("AWS_PAGER", "")
+            .env("AWS_CLI_AUTO_PROMPT", "off")
             .timeout(Duration::from_secs(3))
             .run_success()
             .await
-        else {
-            return;
-        };
+            .map_err(|error| probe_failure(&error))?;
         self.profiles = names
             .lines()
             .filter(|name| hint(name))
             .map(str::to_owned)
             .collect();
-        if let Some(current) = &self.target.identity {
-            self.profiles.push(current.clone());
+        if self
+            .target
+            .identity
+            .as_ref()
+            .is_some_and(|name| !self.profiles.contains(name))
+        {
+            self.target.identity = None;
+            self.remembered = false;
         }
         self.profiles.sort();
         self.profiles.dedup();
+        Ok(())
     }
 
     pub(crate) fn offer(&self) -> CloudLoginOffer {
+        let command = |target: &CloudLoginTarget| {
+            let Some(path) = self.program.as_ref().filter(|_| self.custom_program) else {
+                return target.command();
+            };
+            let executable = if cfg!(windows) {
+                let mut quoted = String::new();
+                for c in path.chars() {
+                    if matches!(c, '\'' | '\u{2018}'..='\u{201b}') {
+                        quoted.push(c);
+                    }
+                    quoted.push(c);
+                }
+                format!("& '{quoted}'")
+            } else {
+                format!("'{}'", path.replace('\'', r"'\''"))
+            };
+            format!("{executable} {}", target.arguments().join(" "))
+        };
         CloudLoginOffer {
             target: self.target.clone(),
-            command: self.target.command(),
-            choose_account_command: self.choose_account().map(|t| t.command()),
+            command: if self.target.provider == AwsSso && self.target.identity.is_none() {
+                String::new()
+            } else {
+                command(&self.target)
+            },
+            choose_account_command: self.choose_account().as_ref().map(command),
             remembered: self.remembered,
             aws_profiles: self
                 .profiles
@@ -346,7 +410,13 @@ impl Login {
     /// Rebuild the choices from the current configuration. A stale window
     /// cannot drop an explicit setting or supply an arbitrary profile.
     pub(crate) fn select(mut self, selection: &CloudLoginTarget) -> Option<Self> {
+        if selection.provider == AwsSso && selection.identity.is_none() {
+            return None;
+        }
         if self.target != *selection {
+            if selection.identity.is_none() {
+                self.replacing.clone_from(&self.target.identity);
+            }
             self.target = self
                 .choose_account()
                 .into_iter()
@@ -356,71 +426,159 @@ impl Login {
         Some(self)
     }
 
-    // A login remembered by Rubick is not pinned in kubeconfig. Asking for
-    // its token can succeed while the plugin would use another CLI account.
-    fn active_identity(&self) -> Option<(&str, Vec<String>)> {
-        if !self.remembered {
-            return None;
-        }
-        let expected = self.target.identity.as_deref()?;
+    async fn probe(&self, args: Vec<String>) -> std::result::Result<String, CloudLoginCheck> {
+        let program = self.program.as_ref().ok_or(CloudLoginCheck::Unavailable)?;
+        ShellCommand::new(program)
+            .args(args)
+            .env("AWS_PAGER", "")
+            .env("AWS_CLI_AUTO_PROMPT", "off")
+            .env("CLOUDSDK_CORE_DISABLE_PROMPTS", "1")
+            .timeout(Duration::from_secs(10))
+            .run_success()
+            .await
+            .map_err(|error| probe_failure(&error))
+    }
+
+    async fn active_identity(&self) -> std::result::Result<String, CloudLoginCheck> {
+        use CloudLoginCheck::{Unknown, Waiting};
+        let domain = self
+            .subscription
+            .as_deref()
+            .zip(self.target.identity.as_deref())
+            .filter(|(_, value)| value.contains('.'));
         let mut args = match self.target.provider {
             Google => vec!["config", "get-value", "account", "--quiet"],
+            Azure if domain.is_some() => vec![
+                "account",
+                "show",
+                "--query",
+                "[tenantId,tenantDefaultDomain]",
+                "--output",
+                "json",
+            ],
             Azure => vec!["account", "show", "--query", "tenantId", "--output", "tsv"],
-            AwsSso | GoogleAdc => return None,
+            AwsSso | GoogleAdc => return Err(Unknown),
         }
         .into_iter()
         .map(str::to_owned)
         .collect();
         self.target.add_configuration(&mut args);
-        Some((expected, args))
+        if let Some(subscription) = &self.subscription {
+            args.extend(["--subscription".into(), subscription.clone()]);
+        }
+        let answer = self.probe(args).await?;
+        if let Some((subscription, expected)) = domain {
+            let (id, name): (String, Option<String>) =
+                serde_json::from_str(&answer).map_err(|_| Unknown)?;
+            if !Account::valid_for(&Azure, &id) {
+                return Err(Unknown);
+            }
+            if name.is_some_and(|name| name.eq_ignore_ascii_case(expected)) {
+                return Ok(id);
+            }
+            // The local profile only records the primary domain. A tenant can own several.
+            let answer = self
+                .probe(vec![
+                    "rest".into(),
+                    "--method".into(),
+                    "get".into(),
+                    "--url".into(),
+                    "/tenants?api-version=2022-12-01".into(),
+                    "--subscription".into(),
+                    subscription.into(),
+                    "--query".into(),
+                    "value[].[tenantId,domains]".into(),
+                    "--output".into(),
+                    "json".into(),
+                ])
+                .await?;
+            let tenants: Vec<(String, Option<Vec<String>>)> =
+                serde_json::from_str(&answer).map_err(|_| Unknown)?;
+            let domains = tenants
+                .into_iter()
+                .find(|(tenant, _)| tenant.eq_ignore_ascii_case(&id))
+                .and_then(|(_, domains)| domains)
+                .filter(|names| !names.is_empty())
+                .ok_or(Unknown)?;
+            return domains
+                .iter()
+                .any(|name| name.eq_ignore_ascii_case(expected))
+                .then_some(id)
+                .ok_or(Waiting);
+        }
+        let active = answer.trim();
+        if active.is_empty() {
+            return Err(Unknown);
+        }
+        if self
+            .replacing
+            .as_ref()
+            .is_some_and(|old| active.eq_ignore_ascii_case(old))
+            || self
+                .target
+                .identity
+                .as_ref()
+                .is_some_and(|expected| !active.eq_ignore_ascii_case(expected))
+        {
+            return Err(Waiting);
+        }
+        Ok(active.to_owned())
     }
 
-    /// Only the status crosses the command boundary. The CLI's output may
-    /// contain credentials, even when it fails.
+    /// Only a positive answer about a different account proves a mismatch.
+    /// A failed probe may be a temporary CLI or network failure.
     pub(crate) async fn check(&self) -> CloudLoginCheck {
-        use CloudLoginCheck::{Ready, TimedOut, Unavailable, Waiting};
-        let Some(program) = &self.program else {
-            return Unavailable;
-        };
-        let probe = |args| {
-            ShellCommand::new(program)
-                .args(args)
-                .env("AWS_PAGER", "")
-                .env("AWS_CLI_AUTO_PROMPT", "off")
-                .env("CLOUDSDK_CORE_DISABLE_PROMPTS", "1")
-                .timeout(Duration::from_secs(10))
-                .run()
-        };
-        let failure = |error| match error {
-            ShellError::Failed { .. } => Waiting,
-            ShellError::Timeout(_) => TimedOut,
-            ShellError::Exec(_) => Unavailable,
-        };
-        if let Some((expected, args)) = self.active_identity() {
-            match probe(args).await {
-                Ok(output)
-                    if output.success() && output.stdout.trim().eq_ignore_ascii_case(expected) => {}
-                Ok(_) => return Waiting,
-                Err(error) => return failure(error),
+        use CloudLoginCheck::{Ready, Unknown};
+        if self.subscription.is_some()
+            || self.remembered && matches!(self.target.provider, Google | Azure)
+        {
+            if let Err(status) = self.active_identity().await {
+                return status;
             }
         }
-        match probe(self.target.check_arguments()).await {
-            Ok(output)
-                if output.success()
-                    && (!matches!(self.target.provider, Google | GoogleAdc)
-                        || !output.stdout.trim().is_empty()) =>
+        match self
+            .probe(self.target.check_arguments(self.subscription.as_deref()))
+            .await
+        {
+            Ok(answer)
+                if matches!(self.target.provider, Google | GoogleAdc)
+                    && answer.trim().is_empty() =>
             {
-                Ready
+                Unknown
             }
-            Ok(_) => Waiting,
-            Err(error) => failure(error),
+            Ok(_) => Ready,
+            Err(status) => status,
         }
     }
 
-    pub(crate) fn connection_profile(self) -> Option<AwsProfile> {
-        self.aws_binding
-            .zip(self.target.identity)
-            .map(|(key, name)| AwsProfile { key, name })
+    pub(crate) async fn connection_profile(
+        mut self,
+    ) -> std::result::Result<CloudSession, CloudLoginResult> {
+        // After "choose another" it is the CLI, not the old hint, that knows who won.
+        if self.subscription.is_some()
+            || self.target.identity.is_none() && matches!(self.target.provider, Google | Azure)
+        {
+            let active = self
+                .active_identity()
+                .await
+                .map_err(|status| match status {
+                    CloudLoginCheck::TimedOut => CloudLoginResult::TimedOut,
+                    CloudLoginCheck::Unavailable => CloudLoginResult::Unavailable,
+                    _ => CloudLoginResult::Failed,
+                })?;
+            if !Account::valid_for(&self.target.provider, &active) {
+                return Err(CloudLoginResult::Failed);
+            }
+            self.target.identity = Some(active);
+        }
+        Ok(CloudSession {
+            target: self.target,
+            subscription: self.subscription,
+            file_binding: self.file_binding,
+            program: self.program.filter(|_| self.custom_program),
+            kubelogin_path: self.kubelogin_path,
+            cli_config: std::sync::OnceLock::new(),
+        })
     }
 
     pub(crate) async fn run(&self) -> std::result::Result<(), CloudLoginResult> {
@@ -444,6 +602,14 @@ impl Login {
     }
 }
 
+fn probe_failure(error: &ShellError) -> CloudLoginCheck {
+    match error {
+        ShellError::Failed { .. } => CloudLoginCheck::Unknown,
+        ShellError::Timeout(_) => CloudLoginCheck::TimedOut,
+        ShellError::Exec(_) => CloudLoginCheck::Unavailable,
+    }
+}
+
 async fn configured(state: &AppState, context: &str) -> Result<Option<Login>> {
     let file = state.client_manager.kubeconfig_clone().await?;
     configured_login(&file, context, &AppConfig::load()?)
@@ -452,36 +618,69 @@ async fn configured(state: &AppState, context: &str) -> Result<Option<Login>> {
 pub(crate) async fn plan(state: &AppState, context: &str) -> Result<Option<Login>> {
     let mut login = configured(state, context).await?;
     if let Some(login) = &mut login {
-        login.list_profiles().await;
+        login.list_profiles().await.map_err(|_| {
+            crate::error::Error::Config("Could not read the AWS CLI profiles".into())
+        })?;
     }
     Ok(login)
+}
+
+pub(crate) async fn still_configured(
+    state: &AppState,
+    context: &str,
+    target: &CloudLoginTarget,
+) -> Result<bool> {
+    Ok(configured(state, context)
+        .await?
+        .is_some_and(|login| login.target.binding == target.binding))
 }
 
 pub(crate) async fn selected(
     state: &AppState,
     context: &str,
     target: &CloudLoginTarget,
-) -> Result<Option<Login>> {
-    let Some(mut login) = configured(state, context).await? else {
-        return Ok(None);
-    };
-    // Only an alternate AWS profile needs a fresh list from the CLI.
-    if login.target != *target && login.aws_binding.is_some() {
-        login.list_profiles().await;
+) -> std::result::Result<Login, CloudLoginCheck> {
+    let login = configured(state, context)
+        .await
+        .map_err(|_| CloudLoginCheck::Unknown)?
+        .ok_or(CloudLoginCheck::Changed)?;
+    recheck(login, target).await
+}
+
+async fn recheck(
+    mut login: Login,
+    target: &CloudLoginTarget,
+) -> std::result::Result<Login, CloudLoginCheck> {
+    if login.target.binding != target.binding {
+        return Err(CloudLoginCheck::Changed);
     }
-    Ok(login.select(target))
+    if login.can_choose_profile {
+        login.list_profiles().await?;
+    }
+    login.select(target).ok_or(CloudLoginCheck::Changed)
+}
+
+fn exec_for<'a>(file: &'a Kubeconfig, user: &str) -> Result<&'a ExecConfig> {
+    file.auth_infos
+        .iter()
+        .find(|info| info.name == user)
+        .and_then(|entry| entry.auth_info.as_ref()?.exec.as_ref())
+        .ok_or_else(|| crate::error::Error::Config("Missing cloud credential plugin".into()))
 }
 
 fn configured_login(file: &Kubeconfig, context: &str, config: &AppConfig) -> Result<Option<Login>> {
     let Some((mut target, account)) = last_account::for_context(file, context)? else {
         return Ok(None);
     };
-    let aws_binding = account
-        .as_ref()
-        .filter(|_| target.provider == AwsSso && target.identity.is_none())
-        .map(|a| a.key.clone());
+    let can_choose_profile = target.provider == AwsSso && target.identity.is_none();
+    let mut custom_program = false;
+    let mut kubelogin_path = None;
+    let mut subscription = None;
+    let binding = config.cloud.context_bindings.get(context);
+    let mut profile_name = None;
     let program = match target.provider {
         Google | GoogleAdc => {
+            profile_name = binding.and_then(|b| b.gcp_profile.as_deref());
             let profile = config.cloud.get_gcp_profile_for_context(context);
             if profile.is_some_and(|p| p.prefer_native_auth && p.service_account_key_path.is_some())
             {
@@ -495,21 +694,58 @@ fn configured_login(file: &Kubeconfig, context: &str, config: &AppConfig) -> Res
             {
                 return Ok(None);
             }
-            profile
-                .and_then(|p| p.gcloud_path.clone())
-                .or_else(|| locate_on_user_path("gcloud"))
-                .or_else(|| locate_on_user_path("~/google-cloud-sdk/bin/gcloud"))
+            let path = profile.and_then(|p| p.gcloud_path.clone());
+            custom_program = path.is_some();
+            path.or_else(|| locate_on_user_path("gcloud")).or_else(|| {
+                custom_program = true;
+                locate_on_user_path("~/google-cloud-sdk/bin/gcloud")
+            })
         }
         AwsSso => locate_on_user_path("aws"),
         Azure => {
+            profile_name = binding.and_then(|b| b.azure_profile.as_deref());
             let profile = config.cloud.get_azure_profile_for_context(context);
+            let (user, _) = crate::auth::interactive::resolve_context(file, context)?;
+            let exec = exec_for(file, &user)?;
+            let args = exec.args.as_deref().unwrap_or_default();
+            subscription = flag(args, &["--subscription", "-s"]);
+            if flag(args, &["--tenant-id", "-t"]).is_some() {
+                // Azure CLI rejects a token request with both arguments.
+                if subscription.is_some() {
+                    return Ok(None);
+                }
+            } else if subscription.is_none() && target.identity.is_none() {
+                subscription = profile.and_then(|p| p.default_subscription.clone());
+            }
+            if subscription.as_ref().is_some_and(|s| {
+                s.trim().is_empty() || s.starts_with('-') || s.chars().any(char::is_control)
+            }) {
+                return Ok(None);
+            }
+            kubelogin_path = profile.and_then(|p| p.kubelogin_path.clone());
             target.identity = target.identity.or_else(|| profile?.tenant_id.clone());
-            profile
-                .and_then(|p| p.az_path.clone())
-                .or_else(|| locate_on_user_path("az"))
+            let path = profile.and_then(|p| p.az_path.clone());
+            custom_program = path.is_some();
+            path.or_else(|| locate_on_user_path("az"))
         }
     };
-    let saved = account.and_then(|a| a.saved(config));
+    let file_binding = target.binding.clone();
+    target.binding = format!(
+        "{:x}",
+        Sha256::digest(serde_json::to_vec(&(
+            &file_binding,
+            profile_name,
+            program.as_ref().filter(|_| custom_program),
+            &kubelogin_path,
+            &subscription,
+            &target.project,
+            &target.identity,
+        ))?)
+    );
+    // Let the selected subscription identify its tenant, even if a different one was used last time.
+    let saved = account
+        .filter(|_| subscription.is_none())
+        .and_then(|a| a.saved(config));
     let remembered = target.identity.is_none() && saved.is_some();
     target.identity = target.identity.or(saved);
     if target.provider == AwsSso {
@@ -517,43 +753,188 @@ fn configured_login(file: &Kubeconfig, context: &str, config: &AppConfig) -> Res
     }
     Ok(target.valid().then_some(Login {
         target,
+        subscription,
+        file_binding,
         program,
+        kubelogin_path,
+        custom_program,
         remembered,
-        aws_binding,
+        replacing: None,
+        can_choose_profile,
         profiles: Vec::new(),
     }))
 }
 
-/// A choice in Rubick belongs to one EKS connection. The aws sso login
-/// command fills a cache but does not change what eks get-token will use.
-pub(crate) struct AwsProfile {
-    key: String,
-    pub(crate) name: String,
+/// A sign-in belongs to one version of one context, including on renewal.
+pub(crate) struct CloudSession {
+    pub(crate) target: CloudLoginTarget,
+    subscription: Option<String>,
+    file_binding: String,
+    program: Option<String>,
+    kubelogin_path: Option<String>,
+    cli_config: std::sync::OnceLock<tempfile::TempPath>,
 }
 
-impl AwsProfile {
+impl CloudSession {
+    pub(crate) fn matches_settings(
+        &self,
+        file: &Kubeconfig,
+        context: &str,
+        config: &AppConfig,
+    ) -> Result<bool> {
+        Ok(configured_login(file, context, config)?
+            .is_some_and(|login| login.target.binding == self.target.binding))
+    }
+
     pub(crate) fn matches(&self, file: &Kubeconfig, context: &str) -> bool {
         matches!(last_account::for_context(file, context),
-            Ok(Some((target, Some(account)))) if target.provider == AwsSso
-                && target.identity.is_none() && account.key == self.key)
+            Ok(Some((target, _))) if target.binding == self.file_binding && target.provider == self.target.provider)
+    }
+
+    fn user(&self, file: &Kubeconfig, context: &str) -> Result<String> {
+        if !self.matches(file, context) {
+            return Err(crate::error::Error::Config(
+                "The cloud context changed. Reconnect before continuing.".into(),
+            ));
+        }
+        Ok(crate::auth::interactive::resolve_context(file, context)?.0)
     }
 
     pub(crate) fn apply(&self, file: &mut Kubeconfig, context: &str) -> Result<()> {
-        if !self.matches(file, context) {
-            return Err(crate::error::Error::Config(
-                "The AWS context changed during sign-in".into(),
-            ));
-        }
-        let (user, _) = crate::auth::interactive::resolve_context(file, context)?;
+        let user = self.user(file, context)?;
         let exec = file
             .auth_infos
             .iter_mut()
             .find(|info| info.name == user)
             .and_then(|entry| entry.auth_info.as_mut()?.exec.as_mut())
-            .ok_or_else(|| crate::error::Error::Config("Missing EKS credential plugin".into()))?;
-        exec.args
-            .get_or_insert_default()
-            .extend(["--profile".into(), self.name.clone()]);
+            .ok_or_else(|| crate::error::Error::Config("Missing cloud credential plugin".into()))?;
+        let azure_plugin = self.target.provider == Azure;
+        if azure_plugin && self.kubelogin_path.is_some() {
+            exec.command.clone_from(&self.kubelogin_path);
+        }
+        // The plugin calls gcloud or az by name. Its PATH comes from Rubick,
+        // never from the kubeconfig's exec environment.
+        if let Some(env) = &mut exec.env {
+            env.retain(|pair| {
+                pair.get("name")
+                    .is_none_or(|key| !key.eq_ignore_ascii_case("PATH"))
+            });
+        }
+        if let Some(program) = &self.program {
+            if self.target.provider == AwsSso {
+                exec.command = Some(program.clone());
+            } else if let Some(dir) = std::path::Path::new(program)
+                .parent()
+                .filter(|dir| !dir.as_os_str().is_empty())
+            {
+                let path = std::env::join_paths(
+                    std::iter::once(dir.to_path_buf())
+                        .chain(crate::commands::binaries::search_directories()),
+                )
+                .map_err(|error| crate::error::Error::Config(error.to_string()))?;
+                let path = path
+                    .into_string()
+                    .map_err(|_| crate::error::Error::Config("The CLI path is not text".into()))?;
+                exec.env.get_or_insert_default().push(
+                    [
+                        ("name".to_string(), "PATH".to_string()),
+                        ("value".to_string(), path),
+                    ]
+                    .into(),
+                );
+            }
+        }
+        let args = exec.args.get_or_insert_default();
+        if let Some((names, value)) = self.project_or_subscription() {
+            if flag(args, names).is_none() {
+                args.extend([names[0].into(), value.to_owned()]);
+            }
+        }
+        if self.subscription.is_some() {
+            // The subscription has already been checked against the tenant.
+            if azure_tenant_variable(args).is_some() {
+                args.push("--disable-environment-override".into());
+            }
+            return Ok(());
+        }
+        let Some(identity) = &self.target.identity else {
+            return Ok(());
+        };
+        let names: &[&str] = match self.target.provider {
+            AwsSso => &["--profile"],
+            Google => &["--account"],
+            Azure => &["--tenant-id", "-t"],
+            GoogleAdc => return Ok(()),
+        };
+        if flag(args, names).is_none() {
+            args.extend([names[0].into(), identity.clone()]);
+        }
+        if azure_plugin {
+            if let Some(key) = azure_tenant_variable(args) {
+                let env = exec.env.get_or_insert_default();
+                if !env
+                    .iter()
+                    .any(|pair| pair.get("name").is_some_and(|name| name == key))
+                {
+                    env.push(
+                        [
+                            ("name".to_string(), key.to_owned()),
+                            ("value".to_string(), identity.clone()),
+                        ]
+                        .into(),
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn project_or_subscription(&self) -> Option<(&'static [&'static str], &str)> {
+        match self.target.provider {
+            Google => Some((&["--project"], self.target.project.as_deref()?)),
+            Azure => Some((&["--subscription", "-s"], self.subscription.as_deref()?)),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn aim(
+        &self,
+        file: &Kubeconfig,
+        cli: &mut crate::client::CliTarget,
+        files: &mut CliFiles,
+    ) -> Result<()> {
+        let user = self.user(file, &cli.context)?;
+        let exec = exec_for(file, &user)?;
+        let args = exec.args.as_deref().unwrap_or_default();
+        if self.program.is_some()
+            || self.kubelogin_path.is_some()
+            || self.subscription.is_some()
+            || self
+                .project_or_subscription()
+                .is_some_and(|(names, _)| flag(args, names).is_none())
+        {
+            cli.kubeconfig = self.pinned_file(file, &cli.context, files)?;
+            return Ok(());
+        }
+        match self.target.provider {
+            AwsSso => {
+                if flag(args, &["--profile"]).is_none() {
+                    cli.kubeconfig = self.pinned_file(file, &cli.context, files)?;
+                }
+                cli.aws_profile.clone_from(&self.target.identity);
+            }
+            GoogleAdc => {}
+            Google if flag(args, &["--account"]).is_some() => {
+                cli.google_account.clone_from(&self.target.identity);
+            }
+            Azure if azure_tenant_variable(args) == Some("AZURE_TENANT_ID") => {
+                cli.azure_tenant.clone_from(&self.target.identity);
+            }
+            Azure
+                if azure_tenant_variable(args) != Some("ARM_TENANT_ID")
+                    && flag(args, &["--tenant-id", "-t"]).is_some() => {}
+            Google | Azure => cli.kubeconfig = self.pinned_file(file, &cli.context, files)?,
+        }
         Ok(())
     }
 }
@@ -578,6 +959,36 @@ users:
       env: [{name: CLOUDSDK_ACTIVE_CONFIG_NAME, value: work}]",
         )
         .unwrap()
+    }
+
+    /// Settings are the only way to point Rubick at a CLI outside the PATH.
+    #[test]
+    fn a_cloud_login_preview_keeps_the_chosen_executable() {
+        let mut config = AppConfig::default();
+        config.cloud.context_bindings.insert(
+            "prod".into(),
+            crate::config::ContextBinding {
+                gcp_profile: Some("work".into()),
+                ..Default::default()
+            },
+        );
+        config.cloud.gcp_profiles.insert(
+            "work".into(),
+            crate::config::GcpProfile {
+                gcloud_path: Some("/tools/Dev Team's CLI/gcloud".into()),
+                ..Default::default()
+            },
+        );
+        let login = configured_login(&gke(), "prod", &config).unwrap().unwrap();
+        let executable = if cfg!(windows) {
+            "& '/tools/Dev Team''s CLI/gcloud'"
+        } else {
+            r"'/tools/Dev Team'\''s CLI/gcloud'"
+        };
+        assert_eq!(
+            login.offer().command,
+            format!("{executable} auth login --force --configuration=work")
+        );
     }
 
     #[test]
@@ -645,6 +1056,7 @@ esac
                 .unwrap();
             let google = provider == Google;
             login.target = CloudLoginTarget {
+                binding: login.target.binding.clone(),
                 provider,
                 identity: identity.map(String::from),
                 project: google.then(|| "shop".into()),
@@ -666,7 +1078,11 @@ esac
             }
             if identity.is_some() {
                 login.target.identity = Some("wrong".into());
-                assert_eq!(login.check().await, CloudLoginCheck::Waiting);
+                assert_eq!(
+                    serde_json::to_string(&login.check().await).unwrap(),
+                    r#""unknown""#,
+                    "an unsuccessful probe is not proof of sign-out"
+                );
             }
             login.program = None;
             assert_eq!(login.check().await, CloudLoginCheck::Unavailable);
@@ -735,6 +1151,50 @@ esac
             target(&exec).unwrap().arguments(),
             ["sso", "login", "--profile", "shared"]
         );
+    }
+
+    /// Standalone cloud helpers print provider-specific JSON instead of an `ExecCredential`.
+    #[test]
+    fn a_plugin_reply_is_required_before_offering_browser_login() {
+        for (command, args) in [
+            ("gcloud", &["config", "config-helper", "--format=json"][..]),
+            ("az", &["account", "get-access-token", "--output=json"][..]),
+        ] {
+            let mut file = gke();
+            file.auth_infos[0].auth_info.as_mut().unwrap().exec = Some(plugin(command, args, &[]));
+            assert!(
+                configured_login(&file, "prod", &AppConfig::default())
+                    .unwrap()
+                    .is_none(),
+                "unexpected sign-in for {command}"
+            );
+        }
+        for (command, args) in [
+            ("gke-gcloud-auth-plugin", &[][..]),
+            ("kubelogin", &["get-token", "-l", "azurecli"][..]),
+            ("aws", &["eks", "get-token", "--profile=work"][..]),
+        ] {
+            assert!(target(&plugin(command, args, &[])).is_some());
+        }
+    }
+
+    /// Azure kubelogin can ignore the usual tenant variable by configuration.
+    #[test]
+    fn a_cloud_login_only_offers_tenants_the_plugin_honours() {
+        for option in ["--disable-environment-override", "--use-azurerm-env-vars"] {
+            let exec = plugin(
+                "kubelogin",
+                &["get-token", "-l", "azurecli", option],
+                &[("AZURE_TENANT_ID", "unrelated")],
+            );
+            assert_eq!(target(&exec).unwrap().identity, None);
+        }
+        let exec = plugin(
+            "az",
+            &["account", "get-access-token"],
+            &[("AZURE_TENANT_ID", "unrelated")],
+        );
+        assert!(target(&exec).is_none());
     }
 
     /// The unrelated OIDC kubelogin must still receive its terminal prompts.

@@ -95,6 +95,7 @@ describe("what the window is scoped to", () => {
 
 describe("moving between clusters", () => {
   const login = {
+    binding: "original",
     provider: "google",
     identity: "ops@example.org",
     configuration: "work",
@@ -181,6 +182,70 @@ describe("moving between clusters", () => {
     await moving;
     expect(commands.connectCluster).not.toHaveBeenCalled();
   });
+
+  /** The name is the same but a successful sign-in was for the entry that went away. */
+  it.each(["during", "after"])(
+    "ignores a cloud sign-in that answers %s the kubeconfig re-read",
+    async (when) => {
+      const browser = gate();
+      const reread = gate();
+      const info = { ...signedIn.info, context: "prod" };
+      vi.mocked(commands.cloudLogin)
+        .mockClear()
+        .mockReturnValueOnce(
+          browser.promise.then(() => ({ ...signedIn, info }))
+        );
+      vi.mocked(commands.connectCluster).mockClear();
+      vi.mocked(commands.disconnectCluster).mockClear();
+      const first = state().connect("prod", { login });
+      await state().entriesChanged(["dev"]);
+      expect(state().pendingLogin?.target).toEqual(login);
+      expect(commands.disconnectCluster).not.toHaveBeenCalledWith("prod");
+
+      vi.mocked(commands.listContexts).mockReturnValueOnce(
+        reread.promise.then(() => [{ name: "prod" } as ContextInfo])
+      );
+      const changed = state().entriesChanged(["prod"]);
+      if (when === "after") {
+        reread.open();
+        await changed;
+      }
+      browser.open();
+      await first;
+      if (when === "during") {
+        const connected = hasSession(state());
+        reread.open();
+        await changed;
+        expect(connected).toBe(false);
+      }
+      expect(commands.disconnectCluster).toHaveBeenCalledWith("prod");
+      expect(commands.connectCluster).toHaveBeenCalledExactlyOnceWith("prod");
+      expect(commands.cloudLogin).toHaveBeenCalledOnce();
+      expect(saveClusterPreferences).toHaveBeenCalledOnce();
+      expect(state().isConnected).toBe(true);
+      expect(state().connectedThrough).not.toBe("kubectl_proxy");
+      expect(state().pendingLogin).toBeNull();
+    }
+  );
+
+  /** A delayed focus can bring back the old cluster before the replacement is read. */
+  it("reconnects a changed entry while switching back to a held tab", async () => {
+    const focus = gate();
+    vi.mocked(commands.focusCluster).mockReturnValueOnce(
+      focus.promise.then(() => ({ ...signedIn.info, context: "prod" }))
+    );
+    vi.mocked(commands.connectCluster).mockClear();
+    useClusterStore.setState({ currentContext: "dev", live: ["dev", "prod"] });
+    const switching = state().connect("prod");
+    await state().entriesChanged(["prod"]);
+    focus.open();
+    await switching;
+    expect(commands.connectCluster).toHaveBeenCalledExactlyOnceWith("prod");
+    expect(state().currentContext).toBe("prod");
+    expect(state().connectedThrough).not.toBe("kubectl_proxy");
+    expect(state().isConnected).toBe(true);
+  });
+
   /**
    * Reported from a shop with six clusters and rights to a couple of
    * namespaces in each: switching cleared the selection every time, so the
@@ -519,6 +584,111 @@ describe("restoring the last cluster on launch", () => {
     expect(state().contextsKnown).toBe(true);
     expect(vi.mocked(commands.connectCluster)).not.toHaveBeenCalled();
   });
+
+  async function loadWithDelayedPreferences() {
+    const reading = gate();
+    const reply = gate();
+    vi.mocked(commands.getClusterPreferences).mockImplementationOnce(
+      async () => {
+        reading.open();
+        await reply.promise;
+        return {
+          lastContext: "prod",
+          namespaces: {},
+          scopes: { prod: ["shop"] },
+        };
+      }
+    );
+    const loading = state().loadContexts();
+    await reading.promise;
+    return () => {
+      reply.open();
+      return loading;
+    };
+  }
+
+  /** A watch update can arrive while a manual reload is still reading preferences. */
+  it("keeps a context added by a newer kubeconfig read when the old preferences arrive", async () => {
+    vi.mocked(commands.listContexts).mockResolvedValueOnce([
+      { name: "prod" } as ContextInfo,
+    ]);
+    const finish = await loadWithDelayedPreferences();
+    await state().loadContexts();
+    expect(state().contexts.map((entry) => entry.name)).toEqual([
+      "dev",
+      "prod",
+    ]);
+    await finish();
+    expect(state().contexts.map((entry) => entry.name)).toEqual([
+      "dev",
+      "prod",
+    ]);
+  });
+
+  /** A superseded failure must not replace the error of the active connection. */
+  it("drops a stale kubeconfig error after the next read succeeds", async () => {
+    const pending = gate();
+    vi.mocked(commands.listContexts).mockImplementationOnce(async () => {
+      await pending.promise;
+      throw new Error("old file");
+    });
+    const old = state().loadContexts();
+    await state().loadContexts();
+    pending.open();
+    await old;
+    expect(state().error).toBeNull();
+    expect(state().contextsKnown).toBe(true);
+  });
+
+  /** A delayed preference read belongs to the launch, never to the cluster opened since. */
+  it("keeps the scope of the cluster opened while preferences were being read", async () => {
+    useClusterStore.setState({
+      savedScopes: named({ dev: ["ops"] }),
+      live: [],
+    });
+    const finish = await loadWithDelayedPreferences();
+    await state().connect("dev");
+    await finish();
+    expect(state().currentContext).toBe("dev");
+    expect(state().namespaceScope).toEqual(["ops"]);
+    expect(state().currentNamespace).toBe("ops");
+    expect(entryOf(state().savedScopes, "dev")).toEqual(["ops"]);
+    expect(entryOf(state().savedScopes, "prod")).toEqual(["shop"]);
+  });
+
+  /** A late launch answer could send the front door straight into a cluster just left. */
+  it("stays at the front door after disconnecting during the initial read", async () => {
+    useClusterStore.setState({ savedScopes: named(), live: [] });
+    const finish = await loadWithDelayedPreferences();
+    await state().connect("dev");
+    await state().disconnect();
+    await finish();
+    expect(state().currentContext).toBeNull();
+    expect(state().lastContext).toBeNull();
+    expect(state().namespaceScope).toEqual([]);
+  });
+
+  /** Reload can race both a namespace choice and an explicit return to all namespaces. */
+  it.each([{ scope: ["ops", "monitoring"] }, { scope: [] }])(
+    "keeps the newer choice $scope on screen and on the next visit",
+    async ({ scope }) => {
+      useClusterStore.setState({
+        contextsKnown: true,
+        currentContext: "prod",
+        savedScopes: named({ prod: ["shop"] }),
+        namespaceScope: ["shop"],
+        currentNamespace: "shop",
+      });
+      const finish = await loadWithDelayedPreferences();
+      await state().setNamespaceScope(scope);
+      await finish();
+      expect(state().namespaceScope).toEqual(scope);
+      expect(state().currentNamespace).toBe("");
+      await state().switchContext("dev");
+      await state().switchContext("prod");
+      expect(state().namespaceScope).toEqual(scope);
+    }
+  );
 
   /**
    * An unreadable kubeconfig is not one that lists nothing: the cluster
@@ -894,6 +1064,27 @@ describe("switching clusters keeps the one left until the new one lands", () => 
     expect(state().isConnected).toBe(true);
   });
 
+  /** A tab can set its scope while the backend decides whether it still holds the cluster. */
+  it("keeps a namespace chosen during focus when the tab needs a new connection", async () => {
+    const focus = gate();
+    vi.mocked(commands.focusCluster).mockReturnValueOnce(
+      focus.promise.then(() => null)
+    );
+    useClusterStore.setState({
+      live: ["acme-staging", "acme-dev"],
+      savedScopes: named({ "acme-dev": ["shop"] }),
+    });
+    const switching = state().connect("acme-dev", { keepRoute: true });
+    await state().setNamespaceScope(["ops"]);
+    focus.open();
+    await switching;
+    expect(commands.focusCluster).toHaveBeenCalledWith("acme-dev");
+    expect(commands.connectCluster).toHaveBeenCalledWith("acme-dev");
+    expect(state().isConnected).toBe(true);
+    expect(state().namespaceScope).toEqual(["ops"]);
+    expect(state().currentNamespace).toBe("ops");
+  });
+
   /**
    * Two switches in a row: the second wins, the first's sign-in is closed,
    * and the one that landed late is not left connected for nothing. Fails if
@@ -1153,6 +1344,7 @@ describe("clusters named like what every object has", () => {
       savedScopes: named(),
       namespaceScope: [],
       contextsKnown: false,
+      currentContext: null,
       lastContext: null,
     });
     await state().loadContexts();
@@ -1210,6 +1402,29 @@ describe("sessions made from a kubeconfig entry that has since changed", () => {
     );
     vi.mocked(commands.releaseClusters).mockImplementation(async () => []);
     vi.mocked(commands.connectionAttempt).mockImplementation(async () => null);
+  });
+
+  /** Going away and back during the read must not focus the cluster the file replaced. */
+  it("reconnects the tab left and reopened while its changed entry is read", async () => {
+    holdClusters(() => ["dev", "stage", "prod"]);
+    const reread = gate();
+    vi.mocked(commands.listContexts).mockReturnValueOnce(
+      reread.promise.then(() => [{ name: "prod" } as ContextInfo])
+    );
+    const changed = state().entriesChanged(["prod"]);
+    const connected = hasSession(state());
+    await state().connect("dev");
+    await settle();
+    const kept = backend.live.has("prod");
+    await state().connect("prod");
+    reread.open();
+    await changed;
+    expect(connected).toBe(false);
+    expect(kept).toBe(false);
+    expect(commands.focusCluster).toHaveBeenCalledExactlyOnceWith("dev");
+    expect(commands.connectCluster).toHaveBeenCalledExactlyOnceWith("prod");
+    expect(state().currentContext).toBe("prod");
+    expect(state().isConnected).toBe(true);
   });
 
   /**

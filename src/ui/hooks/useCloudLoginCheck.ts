@@ -56,7 +56,7 @@ export function useCloudLoginCheck(
       const resume = manual || sawSignOut;
       const result = await commands
         .checkCloudLogin(context, target, browser && resume)
-        .catch(() => "unavailable" as const);
+        .catch(() => "unknown" as const);
       if (!active) return;
       busy = false;
       if (result === "ready") {
@@ -75,8 +75,9 @@ export function useCloudLoginCheck(
         return;
       }
       show(result);
-      if (result === "waiting") sawSignOut = true;
-      if (result === "waiting" || result === "timedOut") schedule();
+      sawSignOut = result === "waiting";
+      if (sawSignOut || result === "timedOut" || result === "unknown")
+        schedule();
     };
     start.current = (current, manual) => {
       if (current !== session || !active || busy) return;

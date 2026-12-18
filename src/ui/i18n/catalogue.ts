@@ -1088,6 +1088,8 @@ export const en = {
     openInPanel: "Open in side panel",
     copyQualifiedName: "Copy name with namespace",
     copyKubectlGet: "Copy kubectl get command",
+    cannotCopyContext:
+      "PowerShell 5.1 cannot pass this context name unchanged. Rename the context before copying the command.",
     learnMore: "Learn more",
     recentChanges: "Recent Changes",
     nativeHelmRelease: "Native Helm release",
@@ -5766,6 +5768,8 @@ export const en = {
     loginUseAnother: "Use another account",
     loginUseLast: "Use last account",
     loginAwsProfile: "AWS profile",
+    loginPickAws: "Choose an AWS profile",
+    loginNoAws: "No AWS profiles found. Configure AWS SSO to sign in.",
     loginLastAws: "Last AWS profile",
     loginLastTenant: "Last tenant",
     loginAnyTenant: "Not specified",
@@ -5781,9 +5785,13 @@ export const en = {
     loginProject: "Project",
     loginTenant: "Tenant",
     loginChecking: "Checking sign-in settings…",
+    loginReadFailed: "Could not read the cloud sign-in settings.",
+    loginReadAgain: "Read sign-in settings again",
     loginCheck: "Check sign-in",
     loginWatching: "Checking for sign-in every {seconds} seconds.",
-    loginWaiting: "Still signed out. Checking every {seconds} seconds.",
+    loginWaiting: "Waiting for sign-in. Checking every {seconds} seconds.",
+    loginCheckUnknown:
+      "Could not verify sign-in. Retrying in {seconds} seconds.",
     loginExisting:
       "A CLI session is already active. Check again after signing in.",
     loginVerified: "Signed in. Connecting to the cluster…",

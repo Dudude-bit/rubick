@@ -17,6 +17,7 @@ vi.mock("@/lib/commands", () => ({
 
 const probe = vi.mocked(commands.checkCloudLogin);
 const target = {
+  binding: "original",
   provider: "google",
   identity: "ops@example.org",
   configuration: "work",
@@ -62,6 +63,53 @@ describe("checking a cloud sign-in", () => {
     await act(async () => result.current.checkNow());
     expect(probe).toHaveBeenLastCalledWith("prod", target, true);
     expect(result.current.status).toBe("ready");
+  });
+
+  /** A CLI failure and a restored network do not prove a new sign-in. */
+  it.each([true, false])(
+    "keeps checking after an inconclusive answer without resuming the old session (browser %s)",
+    async (browser) => {
+      probe.mockResolvedValueOnce("unknown").mockResolvedValue("ready");
+      const { result } = renderHook(() =>
+        useCloudLoginCheck("prod", target, browser)
+      );
+      if (browser) await advance(0);
+      else await act(async () => result.current.watch());
+      expect(result.current.status).toBe("unknown");
+      await advance(5000);
+      expect(probe).toHaveBeenCalledTimes(2);
+      expect(probe).toHaveBeenLastCalledWith("prod", target, false);
+      expect(result.current.status).toBe("existing");
+      expect(useClusterStore.getState().connect).not.toHaveBeenCalled();
+    }
+  );
+
+  /** A lost check breaks the evidence that the CLI has just switched accounts. */
+  it("requires another confirmation after a gap in the browser checks", async () => {
+    probe
+      .mockResolvedValueOnce("waiting")
+      .mockResolvedValueOnce("unknown")
+      .mockResolvedValue("ready");
+    const { result } = renderHook(() =>
+      useCloudLoginCheck("prod", target, true)
+    );
+    await advance(10000);
+    expect(result.current.status).toBe("existing");
+    expect(probe).toHaveBeenLastCalledWith("prod", target, false);
+  });
+
+  /** A dropped IPC answer cannot establish that the cloud tool is missing. */
+  it("retries a failed check without declaring the CLI unavailable", async () => {
+    probe
+      .mockRejectedValueOnce(new Error("No answer"))
+      .mockResolvedValue("ready");
+    const { result } = renderHook(() =>
+      useCloudLoginCheck("prod", target, true)
+    );
+    await advance(0);
+    expect(result.current.status).toBe("unknown");
+    await advance(5000);
+    expect(result.current.status).toBe("existing");
   });
 
   it("does not mistake an active CLI session for completion of a copied login", async () => {

@@ -10,9 +10,12 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 
 import type { AuditFinding } from "@/generated/types";
 import { useClusterStore } from "@/stores/clusterStore";
+import { setHostOs } from "@/lib/platform";
 
 const cliKubeconfig = vi.fn((context: string) =>
-  Promise.resolve(`/home/me/.kube/${context}.yaml:/home/me/.kube/config`)
+  Promise.resolve({
+    files: `/home/me/.kube/${context}.yaml:/home/me/.kube/config`,
+  })
 );
 vi.mock("@/lib/commands", () => ({
   commands: { cliKubeconfig: (context: string) => cliKubeconfig(context) },
@@ -21,6 +24,47 @@ vi.mock("@/lib/commands", () => ({
 const { RuleExplained } = await import("./FindingList");
 
 describe("the fix a finding offers to copy", () => {
+  /** A failed lookup left a runnable Copy action and no explanation on Windows. */
+  it("holds the fix until a PowerShell command can use the current profile", async () => {
+    setHostOs("windows");
+    try {
+      useClusterStore.setState({ currentContext: "default" });
+      cliKubeconfig.mockRejectedValueOnce(new Error("profile changed"));
+      render(
+        <QueryClientProvider
+          client={
+            new QueryClient({ defaultOptions: { queries: { retry: false } } })
+          }
+        >
+          <RuleExplained
+            rule="pss-privileged"
+            kind="Pod"
+            finding={{
+              rule: "pss-privileged",
+              severity: "high",
+              what: [
+                {
+                  says: "set",
+                  at: { list: "ephemeralContainers", container: "debugger" },
+                  field: "securityContext.privileged",
+                  value: "true",
+                },
+              ],
+            }}
+            subject={{ kind: "Pod", namespace: "shop", name: "web-x" }}
+          />
+        </QueryClientProvider>
+      );
+      expect(await screen.findByText(/profile changed/)).toBeVisible();
+      const copy = screen.getByRole("button", { name: "Copy" });
+      expect(copy).toBeDisabled();
+      fireEvent.click(screen.getByRole("button", { name: "Ask again" }));
+      await waitFor(() => expect(copy).toBeEnabled());
+    } finally {
+      setHostOs("linux");
+    }
+  });
+
   /**
    * Two kubeconfig files can each call a cluster `default`. Fails if the
    * command shown leaves out the files the app read the context on screen

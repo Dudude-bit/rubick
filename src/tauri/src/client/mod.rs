@@ -3,6 +3,10 @@
 //! This module provides a client manager that handles multiple Kubernetes
 //! cluster connections with support for different authentication methods.
 
+use crate::auth::{
+    cloud_login::{CliFiles, CloudSession},
+    AuthMode,
+};
 use crate::error::{AuthError, Error, KubeErrorExt, Result};
 use dashmap::DashMap;
 use kube::{
@@ -297,13 +301,29 @@ pub struct CliTarget {
     /// The files the app read, joined as the child's `KUBECONFIG`.
     pub kubeconfig: std::ffi::OsString,
     pub(crate) aws_profile: Option<String>,
+    pub(crate) google_account: Option<String>,
+    pub(crate) azure_tenant: Option<String>,
+}
+
+impl CliTarget {
+    pub(crate) fn cloud_environment(&self) -> impl Iterator<Item = (&'static str, &str)> {
+        [
+            ("AWS_PROFILE", self.aws_profile.as_deref()),
+            ("AWS_DEFAULT_PROFILE", self.aws_profile.as_deref()),
+            ("CLOUDSDK_CORE_ACCOUNT", self.google_account.as_deref()),
+            ("AZURE_TENANT_ID", self.azure_tenant.as_deref()),
+        ]
+        .into_iter()
+        .filter_map(|(name, value)| value.map(|value| (name, value)))
+    }
 }
 
 /// Manages Kubernetes client connections for multiple clusters
 pub struct K8sClientManager {
     /// Active clients by context name
     clients: DashMap<String, Arc<Client>>,
-    aws_profiles: DashMap<String, crate::auth::cloud_login::AwsProfile>,
+    cloud_sessions: DashMap<String, CloudSession>,
+    cli_files: parking_lot::Mutex<CliFiles>,
 
     /// The kubeconfig and what is known about how it was loaded, under one
     /// lock. Five separate ones let a reader see the new file beside the
@@ -414,7 +434,8 @@ impl K8sClientManager {
     pub fn new() -> Self {
         Self {
             clients: DashMap::new(),
-            aws_profiles: DashMap::new(),
+            cloud_sessions: DashMap::new(),
+            cli_files: parking_lot::Mutex::default(),
             loaded: RwLock::new(LoadedKubeconfig::default()),
             credential_deadlines: DashMap::new(),
             proxies: DashMap::new(),
@@ -634,20 +655,30 @@ impl K8sClientManager {
             .ok_or_else(|| Error::Config("Kubeconfig not loaded".to_string()))
     }
 
-    pub(crate) fn use_aws_profile(
-        &self,
-        context: &str,
-        profile: crate::auth::cloud_login::AwsProfile,
-    ) {
-        self.aws_profiles.insert(context.to_owned(), profile);
+    pub(crate) fn use_cloud_session(&self, context: &str, profile: CloudSession) {
+        self.cloud_sessions.insert(context.to_owned(), profile);
     }
 
-    pub(crate) async fn renewal_config(&self, context: &str) -> Result<Kubeconfig> {
+    pub(crate) async fn with_loaded_file<T>(
+        &self,
+        read: impl FnOnce(&Kubeconfig) -> Result<T>,
+    ) -> Result<T> {
+        let loaded = self.loaded.read().await;
+        let file = loaded
+            .kubeconfig
+            .as_ref()
+            .ok_or_else(|| Error::Config("Kubeconfig not loaded".into()))?;
+        read(file)
+    }
+
+    pub(crate) async fn renewal_config(&self, context: &str) -> Result<(Kubeconfig, AuthMode)> {
         let mut file = self.kubeconfig_clone().await?;
-        if let Some(profile) = self.aws_profiles.get(context) {
-            profile.apply(&mut file, context)?;
+        if let Some(session) = self.cloud_sessions.get(context) {
+            session.apply(&mut file, context)?;
+            Ok((file, AuthMode::SilentCli))
+        } else {
+            Ok((file, AuthMode::Silent))
         }
-        Ok(file)
     }
 
     /// Load kubeconfig from a specific path
@@ -698,31 +729,46 @@ impl K8sClientManager {
     /// the context needs name one of its entries twice.
     pub async fn cli_target(&self, context: &str) -> Result<CliTarget> {
         let loaded = self.loaded.read().await;
-        let files = files_for(context, &loaded)?;
+        let session = self.cloud_sessions.get(context);
+        self.target_from(&loaded, context, session.as_deref())
+    }
+
+    pub(crate) async fn cli_target_for_login(
+        &self,
+        context: &str,
+        session: Option<&CloudSession>,
+    ) -> Result<CliTarget> {
+        let loaded = self.loaded.read().await;
+        self.target_from(&loaded, context, session)
+    }
+
+    fn target_from(
+        &self,
+        loaded: &LoadedKubeconfig,
+        context: &str,
+        session: Option<&CloudSession>,
+    ) -> Result<CliTarget> {
+        let files = files_for(context, loaded)?;
         if files.is_empty() {
             return Err(Error::Config("Kubeconfig not loaded".to_string()));
         }
         let kubeconfig = std::env::join_paths(&files)
             .map_err(|e| Error::Config(format!("kubeconfig paths cannot be joined: {e}")))?;
-        let aws_profile = if let Some(profile) = self.aws_profiles.get(context) {
-            if !loaded
-                .kubeconfig
-                .as_ref()
-                .is_some_and(|file| profile.matches(file, context))
-            {
-                return Err(Error::Config(
-                    "The AWS context changed. Reconnect before continuing.".into(),
-                ));
-            }
-            Some(profile.name.clone())
-        } else {
-            None
-        };
-        Ok(CliTarget {
+        let mut target = CliTarget {
             context: context.to_string(),
             kubeconfig,
-            aws_profile,
-        })
+            aws_profile: None,
+            google_account: None,
+            azure_tenant: None,
+        };
+        if let Some(session) = session {
+            let file = loaded
+                .kubeconfig
+                .as_ref()
+                .ok_or_else(|| Error::Config("Kubeconfig not loaded".into()))?;
+            session.aim(file, &mut target, &mut self.cli_files.lock())?;
+        }
+        Ok(target)
     }
 
     /// Get list of available contexts
@@ -915,7 +961,7 @@ impl K8sClientManager {
     /// Disconnect from a cluster
     pub fn disconnect(&self, context: &str) {
         self.clients.remove(context);
-        self.aws_profiles.remove(context);
+        self.cloud_sessions.remove(context);
         self.paths.remove(context);
         self.served.forget(context);
         // Dropping it kills the process; nothing else talks to that port.
@@ -929,7 +975,7 @@ impl K8sClientManager {
     /// non-existent) cluster.
     pub fn disconnect_all(&self) {
         self.clients.clear();
-        self.aws_profiles.clear();
+        self.cloud_sessions.clear();
         self.paths.clear();
         self.served.clear();
         self.proxies.clear();
@@ -947,6 +993,8 @@ impl K8sClientManager {
     /// drops each one while the stack is still standing.
     pub fn shutdown_proxies(&self) {
         self.proxies.clear();
+        self.cloud_sessions.clear();
+        *self.cli_files.lock() = CliFiles::Closed;
         self.paths.clear();
     }
 

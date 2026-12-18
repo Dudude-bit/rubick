@@ -451,7 +451,6 @@ async fn manifest_of(
 #[serde(rename_all = "camelCase")]
 pub struct ObjectMetadata {
     pub uid: Option<String>,
-    pub deleting: bool,
     pub labels: std::collections::BTreeMap<String, String>,
     pub annotations: std::collections::BTreeMap<String, String>,
 }
@@ -475,7 +474,6 @@ pub async fn get_object_metadata(
             .metadata;
         Ok(ObjectMetadata {
             annotations: crate::resources::annotations_of(&meta),
-            deleting: meta.deletion_timestamp.is_some(),
             uid: meta.uid,
             labels: meta.labels.unwrap_or_default(),
         })

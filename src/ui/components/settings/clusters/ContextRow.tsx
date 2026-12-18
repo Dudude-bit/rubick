@@ -245,7 +245,18 @@ export function ContextRow({
         data-testid="context-status"
         title={
           reading.status === "connect failed" && failure
-            ? `${failureLine(t, failure.kind, context.name, context.server, context.exec_command)}\n\n${verbatim(failure.error)}`
+            ? [
+                failureLine(
+                  t,
+                  failure,
+                  context.name,
+                  context.server,
+                  context.exec_command
+                ),
+                failure.error && verbatim(failure.error),
+              ]
+                .filter(Boolean)
+                .join("\n\n")
             : undefined
         }
         className={cn(

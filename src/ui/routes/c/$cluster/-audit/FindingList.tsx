@@ -14,7 +14,7 @@ import { Button } from "@/components/ui/button";
 import { useCopyToClipboard } from "@/hooks/useCopyToClipboard";
 import { parts } from "@/i18n/parts";
 import { useT } from "@/i18n/useT";
-import { useCliTarget } from "@/lib/kubectl";
+import { cannotCopyContext, useCliTarget } from "@/lib/kubectl";
 import { cn } from "@/lib/utils";
 import { fixYaml } from "./fix-yaml";
 import {
@@ -85,6 +85,8 @@ export function RuleExplained({
   const copy = useCopyToClipboard();
   const cli = useCliTarget();
   const yaml = fixYaml(rule, kind, finding, subject, cli, t);
+  const command = yaml.includes("KUBECONFIG");
+  const unsupportedContext = command && cannotCopyContext(cli);
   return (
     <div className="flex flex-col gap-2 text-xs">
       <div>
@@ -100,6 +102,7 @@ export function RuleExplained({
             variant="ghost"
             size="sm"
             className="h-5 px-1.5 text-caption"
+            disabled={command && (!cli.files || unsupportedContext)}
             onClick={() => void copy(yaml)}
           >
             {t("audit", "copyFix")}
@@ -108,7 +111,12 @@ export function RuleExplained({
         <pre className="overflow-x-auto rounded border border-hair bg-raise p-2 font-mono text-caption text-fg">
           {yaml}
         </pre>
-        {cli.why && yaml.includes("KUBECONFIG=") && (
+        {unsupportedContext && (
+          <p className="mt-1 text-caption text-warn">
+            {t("action", "cannotCopyContext")}
+          </p>
+        )}
+        {cli.why && command && (
           <p className="mt-1 text-caption text-warn">
             {t("audit", "cliFilesUnread", { why: cli.why })}{" "}
             <Button

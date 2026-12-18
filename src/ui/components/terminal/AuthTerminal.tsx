@@ -14,6 +14,7 @@ import { Terminal } from "./Terminal";
 import { commands } from "@/lib/commands";
 import { useT } from "@/i18n/useT";
 import { useShownPath } from "@/lib/hide-paths";
+import { useClusterStore } from "@/stores/clusterStore";
 
 export interface AuthTerminalProps {
   open: boolean;
@@ -40,15 +41,22 @@ export function AuthTerminal({
   replay,
 }: AuthTerminalProps) {
   const t = useT();
-  const { data: login, isLoading } = useCloudLogin(open ? context : null);
+  const reconnecting = useClusterStore(
+    (s) => s.pendingContext === context && s.pendingLogin !== null
+  );
+  const {
+    data: login,
+    isLoading,
+    retry,
+  } = useCloudLogin(open && !reconnecting ? context : null);
   const [terminal, setTerminal] = useState(false);
   const signIn = useRef<HTMLButtonElement>(null);
   const fallback = useRef<HTMLButtonElement>(null);
   useLayoutEffect(() => {
-    if (login && document.activeElement === fallback.current)
+    if ((login || retry) && document.activeElement === fallback.current)
       signIn.current?.focus({ preventScroll: true });
-  }, [login]);
-  const interactive = terminal || (!login && !isLoading);
+  }, [login, retry]);
+  const interactive = terminal || (!login && !isLoading && !retry);
   const show = useShownPath();
   const handleClose = useCallback(() => {
     // Cancel the auth session when user closes the dialog
@@ -92,6 +100,7 @@ export function AuthTerminal({
             <CloudLogin
               context={context}
               login={login}
+              retry={retry}
               onStart={onClose}
               buttonRef={signIn}
             />

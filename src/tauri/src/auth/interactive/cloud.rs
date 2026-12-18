@@ -125,32 +125,17 @@ pub(super) async fn try_native_cloud_auth(
 
 /// Resolve cloud CLI binary path using unified CLI infrastructure.
 pub(super) async fn resolve_cloud_cli_path(command: &str) -> Option<PathBuf> {
-    // Check if command is already an absolute path
-    let cmd_path = PathBuf::from(command);
-    if cmd_path.is_absolute() && cmd_path.exists() {
-        return Some(cmd_path);
+    let path = PathBuf::from(command);
+    if path.is_absolute() {
+        return Some(path);
     }
-
-    // Use appropriate CLI manager based on command type
-    if is_gke_exec_command(command) {
-        // Try gke-gcloud-auth-plugin first, then gcloud
-        if let Ok(path) = GKE_AUTH_PLUGIN.resolve_path().await {
-            return Some(path);
-        }
-        if let Ok(path) = GCLOUD.resolve_path().await {
-            return Some(path);
-        }
+    // A provider's CLI and its credential plugin accept different arguments.
+    let name = path.file_stem()?.to_str()?;
+    match name {
+        "gke-gcloud-auth-plugin" => GKE_AUTH_PLUGIN.resolve_path().await.ok(),
+        "gcloud" => GCLOUD.resolve_path().await.ok(),
+        "kubelogin" => KUBELOGIN.resolve_path().await.ok(),
+        "az" => AZ.resolve_path().await.ok(),
+        _ => None,
     }
-
-    if is_aks_exec_command(command) {
-        // Try kubelogin first, then az
-        if let Ok(path) = KUBELOGIN.resolve_path().await {
-            return Some(path);
-        }
-        if let Ok(path) = AZ.resolve_path().await {
-            return Some(path);
-        }
-    }
-
-    None
 }

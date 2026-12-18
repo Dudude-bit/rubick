@@ -25,6 +25,7 @@ import type {
   Check,
   CheckOutcome,
   CliAvailability,
+  CliKubeconfig,
   CliPathsConfig,
   CloudLoginCheck,
   CloudLoginOffer,
@@ -1117,6 +1118,36 @@ export async function logFrontendEventsBatch(
   return invoke<BatchLogResult>("log_frontend_events_batch", { entries });
 }
 
+export async function cloudLoginTarget(
+  context: string
+): Promise<CloudLoginOffer | null> {
+  return invoke<CloudLoginOffer | null>("cloud_login_target", { context });
+}
+
+export async function checkCloudLogin(
+  context: string,
+  target: CloudLoginTarget,
+  resumeBrowser: boolean
+): Promise<CloudLoginCheck> {
+  return invoke<CloudLoginCheck>("check_cloud_login", {
+    context,
+    target,
+    resumeBrowser,
+  });
+}
+
+export async function cloudLogin(
+  context: string,
+  target: CloudLoginTarget,
+  alreadySignedIn: boolean
+): Promise<CloudLoginResult> {
+  return invoke<CloudLoginResult>("cloud_login", {
+    context,
+    target,
+    alreadySignedIn,
+  });
+}
+
 export async function cancelAuthSession(sessionId: string): Promise<void> {
   return invoke<void>("cancel_auth_session", { sessionId });
 }
@@ -2092,8 +2123,8 @@ export async function getClusterInfo(context: string): Promise<ClusterInfo> {
   return invoke<ClusterInfo>("get_cluster_info", { context });
 }
 
-export async function cliKubeconfig(context: string): Promise<string> {
-  return invoke<string>("cli_kubeconfig", { context });
+export async function cliKubeconfig(context: string): Promise<CliKubeconfig> {
+  return invoke<CliKubeconfig>("cli_kubeconfig", { context });
 }
 
 export async function getKubeconfigSource(): Promise<KubeconfigSource> {
@@ -2413,34 +2444,4 @@ export async function listCronjobsIn(
   scope: string[] | null
 ): Promise<Scoped<CronJobInfo>> {
   return invoke<Scoped<CronJobInfo>>("list_cronjobs_in", { scope });
-}
-
-export async function cloudLoginTarget(
-  context: string
-): Promise<CloudLoginOffer | null> {
-  return invoke<CloudLoginOffer | null>("cloud_login_target", { context });
-}
-
-export async function cloudLogin(
-  context: string,
-  target: CloudLoginTarget,
-  alreadySignedIn: boolean
-): Promise<CloudLoginResult> {
-  return invoke<CloudLoginResult>("cloud_login", {
-    context,
-    target,
-    alreadySignedIn,
-  });
-}
-
-export async function checkCloudLogin(
-  context: string,
-  target: CloudLoginTarget,
-  resumeBrowser: boolean
-): Promise<CloudLoginCheck> {
-  return invoke<CloudLoginCheck>("check_cloud_login", {
-    context,
-    target,
-    resumeBrowser,
-  });
 }

@@ -5,7 +5,7 @@ use std::sync::Arc;
 use tauri::State;
 use tokio::time::{timeout, Duration};
 
-use crate::auth::cloud_login::{account_for, Account, AwsProfile};
+use crate::auth::cloud_login::{account_for, Account, CloudSession};
 use crate::auth::{prepare_kubeconfig_for_context, AuthMode};
 use crate::client::{
     ClusterInfo, ConnectAttempt, ConnectFailure, ConnectionPath, ContextInfo, K8sClientManager,
@@ -99,7 +99,7 @@ pub(super) async fn connect(
     app: &tauri::AppHandle,
     context: &str,
     generation: u64,
-    profile: Option<AwsProfile>,
+    profile: Option<CloudSession>,
 ) -> Result<ClusterInfo> {
     // Load kubeconfig if not already loaded
     state
@@ -129,7 +129,7 @@ struct Reached {
     client: Arc<kube::Client>,
     deadline: Option<chrono::DateTime<chrono::Utc>>,
     proxy: Option<KubectlProxy>,
-    profile: Option<AwsProfile>,
+    profile: Option<CloudSession>,
 }
 
 /// One attempt at a context, both ways. It holds what it builds to itself
@@ -139,7 +139,7 @@ async fn attempt(
     state: &AppState,
     context: &str,
     generation: u64,
-    profile: Option<AwsProfile>,
+    profile: Option<CloudSession>,
 ) -> Result<ClusterInfo> {
     let file = |direct: PathOutcome, proxy: ProxyOutcome| {
         state.client_manager.record_attempt(
@@ -156,11 +156,17 @@ async fn attempt(
     // replaced by the time the browser returns.
     let (account, direct) = match state.client_manager.kubeconfig_clone().await {
         Ok(mut file) => {
-            if let Some(profile) = &profile {
-                profile.apply(&mut file, context)?;
-            }
             let mut account = account_for(&file, context);
-            let direct = connect_direct(state, context, file, account.as_mut()).await;
+            let mode = if let Some(profile) = &profile {
+                profile.apply(&mut file, context)?;
+                if let Some(account) = &mut account {
+                    account.selected(&profile.target);
+                }
+                AuthMode::InteractiveCli(generation)
+            } else {
+                AuthMode::Interactive(generation)
+            };
+            let direct = connect_direct(state, context, file, account.as_mut(), mode).await;
             (account, direct)
         }
         Err(e) => (None, Err((Error::Config(e.to_string()), false))),
@@ -209,7 +215,7 @@ async fn attempt(
 
     reached.profile = profile;
     let client = reached.client.clone();
-    let info = land(state, generation, reached).ok_or_else(|| {
+    let info = land(state, generation, reached).await?.ok_or_else(|| {
         crate::error::Error::Connection("Connection superseded by a newer attempt.".to_string())
     })?;
     if let Some(account) = account {
@@ -222,7 +228,17 @@ async fn attempt(
 /// one, every other context's is left alone, and the window points at this
 /// one at once. A cluster kept alive for the way back must not answer a read
 /// issued for the one being connected.
-pub(super) fn begin(state: &AppState, context: &str) -> u64 {
+fn begin(state: &AppState, context: &str) -> u64 {
+    let _lifecycle = state.cluster_lifecycle.lock();
+    begin_locked(state, context)
+}
+
+pub(super) fn begin_cloud(state: &AppState, context: &str) -> Option<u64> {
+    let _lifecycle = state.cluster_lifecycle.lock();
+    (state.get_current_context().as_deref() == Some(context)).then(|| begin_locked(state, context))
+}
+
+fn begin_locked(state: &AppState, context: &str) -> u64 {
     for session_id in state.cancel_auth_sessions_for_context(context) {
         state.emit(crate::state::AppEvent::AuthFlowCancelled {
             session_id,
@@ -230,7 +246,6 @@ pub(super) fn begin(state: &AppState, context: &str) -> u64 {
             why: Some(crate::state::AuthOutcome::Superseded),
         });
     }
-    let _lifecycle = state.cluster_lifecycle.lock();
     let generation = state.next_connect_generation();
     state.renew_manager.forget(context);
     state.client_manager.disconnect(context);
@@ -243,10 +258,37 @@ pub(super) fn begin(state: &AppState, context: &str) -> u64 {
 /// The connect's answer, kept only if nothing newer was asked meanwhile.
 /// The one place an attempt's client becomes the context's: one that does
 /// not land is dropped here with its proxy, having replaced nothing.
-fn land(state: &AppState, generation: u64, reached: Reached) -> Option<ClusterInfo> {
+async fn land(state: &AppState, generation: u64, reached: Reached) -> Result<Option<ClusterInfo>> {
+    if reached.profile.is_none() {
+        return land_with_settings(state, generation, reached, None);
+    }
+    state
+        .client_manager
+        .with_loaded_file(|file| {
+            super::settings::with_locked_config(|config| {
+                land_with_settings(state, generation, reached, Some((file, config)))
+            })
+        })
+        .await
+}
+
+fn land_with_settings(
+    state: &AppState,
+    generation: u64,
+    reached: Reached,
+    current: Option<(&kube::config::Kubeconfig, &crate::config::AppConfig)>,
+) -> Result<Option<ClusterInfo>> {
     let _lifecycle = state.cluster_lifecycle.lock();
     if !state.is_latest_connect_generation(generation) {
-        return None;
+        return Ok(None);
+    }
+    if let Some(profile) = &reached.profile {
+        let Some((file, config)) = current else {
+            return Ok(None);
+        };
+        if !profile.matches_settings(file, &reached.info.context, config)? {
+            return Ok(None);
+        }
     }
     let Reached {
         info,
@@ -257,7 +299,9 @@ fn land(state: &AppState, generation: u64, reached: Reached) -> Option<ClusterIn
     } = reached;
     state.client_manager.install(&info.context, client, proxy);
     if let Some(profile) = profile {
-        state.client_manager.use_aws_profile(&info.context, profile);
+        state
+            .client_manager
+            .use_cloud_session(&info.context, profile);
     }
     state
         .client_manager
@@ -267,7 +311,7 @@ fn land(state: &AppState, generation: u64, reached: Reached) -> Option<ClusterIn
     state.client_replaced(&info.context);
     state.set_current_context(Some(info.context.clone()));
     state.create_session(&info);
-    Some(info)
+    Ok(Some(info))
 }
 
 /// A context's session as it stands, if the window still holds one.
@@ -309,6 +353,7 @@ fn teardown(state: &AppState, context: &str) {
     state.remove_session(context);
     state.client_replaced(context);
     if state.get_current_context().as_deref() == Some(context) {
+        state.next_connect_generation();
         state.set_current_context(None);
     }
     tracing::info!("Disconnected from cluster: {}", context);
@@ -391,12 +436,12 @@ async fn connect_direct(
     context: &str,
     kubeconfig: kube::config::Kubeconfig,
     account: Option<&mut Account>,
+    mode: AuthMode,
 ) -> std::result::Result<Reached, (Error, bool)> {
     let before = |error: Error| (error, false);
-    let prepared =
-        prepare_kubeconfig_for_context(state, kubeconfig, context, AuthMode::Interactive)
-            .await
-            .map_err(|e| before(prepared_failure(e)))?;
+    let prepared = prepare_kubeconfig_for_context(state, kubeconfig, context, mode)
+        .await
+        .map_err(|e| before(prepared_failure(e)))?;
     if let Some(account) = account {
         account.read_tenant(&prepared.kubeconfig);
     }
@@ -421,19 +466,25 @@ async fn connect_through_proxy(
     state: &AppState,
     context: &str,
     kubectl: &str,
-    profile: Option<&AwsProfile>,
+    profile: Option<&CloudSession>,
 ) -> std::result::Result<Reached, crate::client::ProxyFailure> {
     let unstarted = |error: Error| crate::client::ProxyFailure {
         error: error.to_string(),
         stdout: String::new(),
         stderr: String::new(),
     };
-    let mut target = state
+    if profile.is_some() {
+        state
+            .client_manager
+            .load_kubeconfig_resolved(read_kubeconfig_overrides())
+            .await
+            .map_err(unstarted)?;
+    }
+    let target = state
         .client_manager
-        .cli_target(context)
+        .cli_target_for_login(context, profile)
         .await
         .map_err(unstarted)?;
-    target.aws_profile = profile.map(|p| p.name.clone());
     let proxy = KubectlProxy::start(kubectl, &target).await?;
     let stderr = proxy.stderr();
     let said = |e: Error, stderr: String| crate::client::ProxyFailure {
@@ -663,12 +714,33 @@ fn kubeconfig_candidates(
     vec![candidate(&default, "default")]
 }
 
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CliKubeconfig {
+    pub files: String,
+    pub aws_profile: Option<String>,
+    pub google_account: Option<String>,
+    pub azure_tenant: Option<String>,
+}
+
+impl TryFrom<crate::client::CliTarget> for CliKubeconfig {
+    type Error = Error;
+    fn try_from(target: crate::client::CliTarget) -> Result<Self> {
+        Ok(Self {
+            files: as_text(target.kubeconfig)?,
+            aws_profile: target.aws_profile,
+            google_account: target.google_account,
+            azure_tenant: target.azure_tenant,
+        })
+    }
+}
+
 /// The kubeconfig files the app reads `context` from, joined as `KUBECONFIG`
 /// takes them: a command copied out of the app names them, or a terminal
 /// whose file names another cluster alike acts on that one.
 #[tauri::command]
-pub async fn cli_kubeconfig(state: State<'_, AppState>, context: String) -> Result<String> {
-    as_text(state.client_manager.cli_target(&context).await?.kubeconfig)
+pub async fn cli_kubeconfig(state: State<'_, AppState>, context: String) -> Result<CliKubeconfig> {
+    state.client_manager.cli_target(&context).await?.try_into()
 }
 
 /// The files as the window can carry them: a path that is not UTF-8 would
@@ -934,11 +1006,80 @@ mod lifecycle_tests {
     /// A connect to `context` that lands.
     async fn hold(state: &AppState, context: &str) {
         let generation = begin(state, context);
-        assert!(land(state, generation, reached(context).await).is_some());
+        assert!(land(state, generation, reached(context).await)
+            .await
+            .unwrap()
+            .is_some());
     }
 
     fn current(state: &AppState) -> Option<String> {
         state.get_current_context()
+    }
+
+    /// Two attempts can point at exactly the same context and still open two browsers.
+    #[test]
+    fn a_cloud_login_from_an_older_attempt_cannot_start_after_returning_to_the_same_name() {
+        let state = AppState::new().unwrap();
+        let old = begin(&state, "prod");
+        let new = begin(&state, "prod");
+        for flow in ["exec", "oidc", "cloud"] {
+            assert!(state.create_auth_session("prod", flow, Some(old)).is_none());
+            assert!(state.create_auth_session("prod", flow, Some(new)).is_some());
+        }
+    }
+
+    /// The browser can be done while the plugin or the cluster still holds up /version.
+    #[tokio::test]
+    async fn a_cloud_login_rechecks_the_chosen_profile_when_the_cluster_finally_answers() {
+        let state = AppState::new().unwrap();
+        let generation = begin(&state, "prod");
+        let mut file = kubeconfig("prod");
+        file.auth_infos[0].auth_info.as_mut().unwrap().exec = Some(kube::config::ExecConfig {
+            command: Some("gke-gcloud-auth-plugin".into()),
+            ..Default::default()
+        });
+        let session = super::CloudSession::fixture(&file).await;
+        let mut late = reached("prod").await;
+        late.profile = Some(session);
+        let mut updated = crate::config::AppConfig::default();
+        updated.cloud.context_bindings.insert(
+            "prod".into(),
+            crate::config::ContextBinding {
+                gcp_profile: Some("other".into()),
+                ..Default::default()
+            },
+        );
+        assert!(
+            super::land_with_settings(&state, generation, late, Some((&file, &updated)))
+                .unwrap()
+                .is_none()
+        );
+        assert!(live(&state).is_empty());
+        let mut same = reached("prod").await;
+        same.profile = Some(super::CloudSession::fixture(&file).await);
+        assert!(super::land_with_settings(
+            &state,
+            generation,
+            same,
+            Some((&file, &crate::config::AppConfig::default()))
+        )
+        .unwrap()
+        .is_some());
+    }
+
+    /// A browser can finish before disconnect, while the API probe finishes after.
+    #[tokio::test]
+    async fn a_cloud_login_cannot_land_after_the_context_was_disconnected() {
+        let state = AppState::new().expect("state");
+        let generation = begin(&state, "prod");
+        let late = reached("prod").await;
+        {
+            let _guard = state.cluster_lifecycle.lock();
+            super::teardown(&state, "prod");
+        }
+        assert!(land(&state, generation, late).await.unwrap().is_none());
+        assert_eq!(current(&state), None);
+        assert!(live(&state).is_empty());
     }
 
     /// The timeline read `kube-system` through a client, and the context was
@@ -1001,7 +1142,10 @@ mod lifecycle_tests {
             .joined("prod", taken, &crate::audit::feed_ask(None));
         let before = state.feeds.context("prod").expect("feeds").newest().id();
 
-        assert!(land(&state, generation, reached("prod").await).is_some());
+        assert!(land(&state, generation, reached("prod").await)
+            .await
+            .unwrap()
+            .is_some());
 
         let after = state.feeds.context("prod").expect("feeds").newest().id();
         assert!(after > before, "the feeds kept the client taken before");
@@ -1051,7 +1195,10 @@ mod lifecycle_tests {
 
         focus(&state, Some("staging"));
 
-        assert!(land(&state, generation, reached("prod-eu").await).is_none());
+        assert!(land(&state, generation, reached("prod-eu").await)
+            .await
+            .unwrap()
+            .is_none());
         assert_eq!(current(&state).as_deref(), Some("staging"));
         assert!(!state.sessions.contains_key("prod-eu"));
         assert!(state.client_manager.get_client("prod-eu").is_none());
@@ -1066,7 +1213,10 @@ mod lifecycle_tests {
 
         assert!(focus(&state, None).is_none());
 
-        assert!(land(&state, generation, reached("prod-eu").await).is_none());
+        assert!(land(&state, generation, reached("prod-eu").await)
+            .await
+            .unwrap()
+            .is_none());
         assert_eq!(current(&state), None);
     }
 
@@ -1151,18 +1301,22 @@ mod lifecycle_tests {
             let _lifecycle = state.cluster_lifecycle.lock();
             super::teardown(&state, "prod");
         }
-        assert!(state.create_auth_session("prod", "exec", true).is_none());
+        assert!(state.create_auth_session("prod", "exec", Some(0)).is_none());
         assert!(state.auth_sessions.is_empty());
 
         begin(&state, "prod");
-        begin(&state, "staging");
+        let latest = begin(&state, "staging");
         assert!(
-            state.create_auth_session("prod", "oidc", true).is_none(),
+            state
+                .create_auth_session("prod", "oidc", Some(latest))
+                .is_none(),
             "another connect took the window"
         );
-        assert!(state.create_auth_session("staging", "oidc", true).is_some());
+        assert!(state
+            .create_auth_session("staging", "oidc", Some(latest))
+            .is_some());
         assert!(
-            state.create_auth_session("prod", "exec", false).is_some(),
+            state.create_auth_session("prod", "exec", None).is_some(),
             "a renewal is shown to nobody"
         );
     }
@@ -1227,7 +1381,7 @@ mod lifecycle_tests {
             .metrics_unserved
             .record("staging", "nodes", &absent, at);
         let (_session, mut cancelled) = state
-            .create_auth_session("tab-two", "oidc", true)
+            .create_auth_session("tab-two", "oidc", Some(in_flight))
             .expect("the window points at it");
 
         super::teardown_all(&state);
@@ -1237,7 +1391,10 @@ mod lifecycle_tests {
         assert!(state.client_manager.connected_contexts().is_empty());
         assert_eq!(current(&state), None);
         assert!(cancelled.try_recv().is_ok(), "its sign-in is cancelled");
-        assert!(land(&state, in_flight, reached("tab-two").await).is_none());
+        assert!(land(&state, in_flight, reached("tab-two").await)
+            .await
+            .unwrap()
+            .is_none());
         assert!(state
             .metrics_unserved
             .standing("staging", "nodes", at)
@@ -1340,6 +1497,25 @@ mod failure_tests {
 #[cfg(test)]
 mod tests {
     use super::{as_text, kubeconfig_candidates, pinned_files};
+
+    /// Copying a command to a shell with a different default must keep the selection.
+    #[test]
+    fn a_cloud_login_keeps_the_selected_profile_in_copied_commands() {
+        let target = crate::client::CliTarget {
+            context: "prod".into(),
+            kubeconfig: "/work/prod".into(),
+            aws_profile: Some("team".into()),
+            google_account: None,
+            azure_tenant: None,
+        };
+        let copied = super::CliKubeconfig::try_from(target).unwrap();
+        assert_eq!(
+            serde_json::to_value(copied).unwrap(),
+            serde_json::json!({
+                "files": "/work/prod", "awsProfile": "team", "googleAccount": null, "azureTenant": null
+            })
+        );
+    }
 
     /// A kubeconfig path whose bytes are not UTF-8 is refused, not handed to
     /// a copied command with its bytes replaced, which names another file.

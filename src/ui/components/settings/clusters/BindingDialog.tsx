@@ -29,6 +29,7 @@ import { useT } from "@/i18n/useT";
 import { toastWriteError } from "@/lib/toast-error";
 
 const NONE = "__none__";
+const profileOption = (name: string) => `:${name}`;
 const EMPTY: ContextBinding = {
   gcpProfile: undefined,
   azureProfile: undefined,
@@ -88,6 +89,9 @@ export function BindingDialog({
 
   const done = (title: string) => {
     queryClient.invalidateQueries({ queryKey: queryKeys.contextBindings() });
+    void queryClient.resetQueries({
+      queryKey: queryKeys.cloudLoginTarget(context),
+    });
     onOpenChange(false);
     toast({ title });
   };
@@ -160,9 +164,9 @@ export function BindingDialog({
                   {cloud.label}
                 </Label>
                 <Select
-                  value={cloud.value || NONE}
+                  value={cloud.value ? profileOption(cloud.value) : NONE}
                   onValueChange={(value) =>
-                    cloud.set(value === NONE ? undefined : value)
+                    cloud.set(value === NONE ? undefined : value.slice(1))
                   }
                 >
                   <SelectTrigger>
@@ -171,7 +175,10 @@ export function BindingDialog({
                   <SelectContent>
                     <SelectItem value={NONE}>{cloud.fallback}</SelectItem>
                     {cloud.query.data?.map((profile) => (
-                      <SelectItem key={profile.name} value={profile.name}>
+                      <SelectItem
+                        key={profile.name}
+                        value={profileOption(profile.name)}
+                      >
                         {profile.name}
                       </SelectItem>
                     ))}

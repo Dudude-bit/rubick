@@ -3268,6 +3268,7 @@ async fn look_up_holders<'a>(
 pub enum Holder {
     By {
         uid: String,
+        deleting: bool,
     },
     Nobody,
     /// The read could not say: refused, failed, or a kind not served here.
@@ -3307,20 +3308,22 @@ async fn name_holder_in(state: &AppState, named: &Named) -> Holder {
 }
 
 async fn name_holder_of(here: &Here<'_>, named: &Named) -> Holder {
-    match holder_read(here, named, true).await {
-        Some(Held::By(uid)) => Holder::By { uid },
-        Some(Held::Nobody) => Holder::Nobody,
-        None => Holder::NotRead,
-    }
+    holder_read(here, named, true)
+        .await
+        .unwrap_or(Holder::NotRead)
 }
 
 async fn holder_of(here: &Here<'_>, named: &Named) -> Option<Held> {
-    holder_read(here, named, false).await
+    match holder_read(here, named, false).await? {
+        Holder::By { uid, .. } => Some(Held::By(uid)),
+        Holder::Nobody => Some(Held::Nobody),
+        Holder::NotRead => None,
+    }
 }
 
 /// `of_event` where the namespace may be the event's own rather than its
 /// object's: an event about a cluster-scoped object is itself in one.
-async fn holder_read(here: &Here<'_>, named: &Named, of_event: bool) -> Option<Held> {
+async fn holder_read(here: &Here<'_>, named: &Named, of_event: bool) -> Option<Holder> {
     let (group, kind, namespace, name) = named;
     let plural = here
         .served_kinds(group)
@@ -3336,9 +3339,25 @@ async fn holder_read(here: &Here<'_>, named: &Named, of_event: bool) -> Option<H
         (false, Some(_)) if of_event => None,
         _ => return None,
     };
-    match crate::commands::ownership::metadata(here, &served, name, namespace).await {
-        Ok(meta) => meta.uid.map(Held::By),
-        Err(error) if error.code() == "NOT_FOUND" => Some(Held::Nobody),
+    let answer = crate::commands::ownership::metadata(here, &served, name, namespace).await;
+    here.check_client().ok()?;
+    match answer {
+        Ok(meta) => meta.uid.map(|uid| Holder::By {
+            uid,
+            deleting: meta.deletion_timestamp.is_some(),
+        }),
+        // A removed API version also answers 404, without naming the object.
+        Err(crate::error::Error::KubeApi(kube::Error::Api(status)))
+            if status.code == 404
+                && status.reason == "NotFound"
+                && status.details.as_ref().is_some_and(|details| {
+                    details.name == *name
+                        && details.group == *group
+                        && (details.kind == plural || details.kind == *kind)
+                }) =>
+        {
+            Some(Holder::Nobody)
+        }
         Err(_) => None,
     }
 }
@@ -4262,6 +4281,22 @@ mod tests {
                 .to_string(),
             ),
             path if path == format!("{AT}/refused") => failure(403, "Forbidden"),
+            path if path == format!("{AT}/removing") => (
+                200,
+                serde_json::json!({
+                    "apiVersion": "autoscaling/v2", "kind": "HorizontalPodAutoscaler",
+                    "metadata": { "name": "removing", "namespace": "lena-sandbox", "uid": "u1",
+                        "deletionTimestamp": "2026-10-12T06:00:00Z" },
+                }).to_string(),
+            ),
+            path if path == format!("{AT}/deleted") || path == "/apis/cert-manager.io/v1/clusterissuers/deleted" => (
+                404,
+                serde_json::json!({
+                    "kind": "Status", "apiVersion": "v1", "status": "Failure", "code": 404,
+                    "reason": "NotFound", "message": "object not found",
+                    "details": { "name": "deleted", "kind": path.split('/').nth_back(1), "group": path.split('/').nth(2) },
+                }).to_string(),
+            ),
             _ => failure(404, "NotFound"),
         })
         .await
@@ -4327,7 +4362,8 @@ mod tests {
         assert_eq!(
             name_holder_in(&state, &asked).await,
             Holder::By {
-                uid: "8b3e3d88".to_string()
+                uid: "8b3e3d88".to_string(),
+                deleting: false,
             }
         );
     }
@@ -4358,6 +4394,28 @@ mod tests {
         }
     }
 
+    /// An endpoint 404 cannot prove deletion, and a finalizer can leave the same UID in place.
+    #[tokio::test]
+    async fn a_deletion_check_distinguishes_an_unserved_path_and_an_object_already_terminating() {
+        let (state, _) = hpa_server().await;
+        let hpa = |name: &str| {
+            (
+                "autoscaling".to_string(),
+                "HorizontalPodAutoscaler".to_string(),
+                Some("lena-sandbox".to_string()),
+                name.to_string(),
+            )
+        };
+        assert_eq!(
+            name_holder_in(&state, &hpa("missing-api")).await,
+            Holder::NotRead
+        );
+        assert_eq!(
+            serde_json::to_value(name_holder_in(&state, &hpa("removing")).await).unwrap(),
+            serde_json::json!({"held": "by", "uid": "u1", "deleting": true})
+        );
+    }
+
     /// The Events page asks the same read for a kind it holds no reader of.
     /// Fails if a read that could not say, or a kind this cluster does not
     /// serve, crosses as nobody holding the name: the page then calls a live
@@ -4377,7 +4435,8 @@ mod tests {
         assert_eq!(
             name_holder_of(&state.here().expect("connected"), &hpa("hello-web")).await,
             Holder::By {
-                uid: "8b3e3d88".to_string()
+                uid: "8b3e3d88".to_string(),
+                deleting: false,
             }
         );
         assert_eq!(
@@ -4413,6 +4472,7 @@ mod tests {
         };
         let found = Holder::By {
             uid: "c1".to_string(),
+            deleting: false,
         };
         let asked = issuer("letsencrypt", Some("default"));
         assert_eq!(

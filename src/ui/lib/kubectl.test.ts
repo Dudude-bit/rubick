@@ -33,6 +33,49 @@ describe("the kubectl command for an object", () => {
 });
 
 describe("a line the app hands out to run", () => {
+  /** Both commands in a pipeline must read as the identity chosen at login. */
+  it.each([
+    [{ awsProfile: "ops" }, "AWS_PROFILE=ops AWS_DEFAULT_PROFILE=ops"],
+    [
+      { googleAccount: "reader@example.org" },
+      "CLOUDSDK_CORE_ACCOUNT=reader@example.org",
+    ],
+    [
+      { azureTenant: "shop.onmicrosoft.com" },
+      "AZURE_TENANT_ID=shop.onmicrosoft.com",
+    ],
+  ] as const)("keeps the selection %j on each POSIX command", (choice, env) => {
+    const line = cliPipe(
+      { ...at, ...choice },
+      [
+        ["kubectl", "get pods"],
+        ["helm", "list"],
+      ],
+      "posix"
+    );
+    expect(line).toBe(
+      `KUBECONFIG=${at.files} ${env} kubectl --context default get pods | KUBECONFIG=${at.files} ${env} helm list --kube-context default`
+    );
+  });
+
+  /** PowerShell sets the environment for a pipeline as a whole, including a failed command. */
+  it.each([false, true])(
+    "restores both profile variables after PowerShell, piped: %s",
+    (pipe) => {
+      const first = ["kubectl", "get pods"] as const;
+      const line = cliPipe(
+        { ...at, awsProfile: "ops" },
+        pipe ? [first, ["helm", "list"]] : [first],
+        "powershell"
+      );
+      const [set, restore] = line.split("finally");
+      for (const key of ["AWS_PROFILE", "AWS_DEFAULT_PROFILE"]) {
+        expect(set).toContain(`$env:${key} = 'ops'`);
+        expect(restore).toContain(`$env:${key} = $`);
+      }
+    }
+  );
+
   /**
    * Two kubeconfig files can each call a cluster `default`. Fails if a line
    * leaves out the context or the files the app read it from, which sends

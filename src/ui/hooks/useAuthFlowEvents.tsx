@@ -54,7 +54,6 @@ export function useAuthFlowEvents() {
   const { toast, dismiss } = useToast();
   const t = useT();
   const windowsRef = useRef<Record<string, HostWindow>>({});
-  const activeSessionsRef = useRef<Set<string>>(new Set());
   const toastIdsRef = useRef<Record<string, string>>({});
   // Use refs for toast functions to avoid re-running effect when they change
   const toastRef = useRef(toast);
@@ -76,6 +75,7 @@ export function useAuthFlowEvents() {
 
   useEffect(() => {
     let mounted = true;
+    const active = new Set<string>();
     const unlistenFns: (() => void)[] = [];
     // Sessions created but not yet shown, by auth session id, with whatever
     // they have printed meanwhile. Local because the effect runs once and
@@ -107,7 +107,6 @@ export function useAuthFlowEvents() {
     };
 
     const closeWindow = async (sessionId: string) => {
-      activeSessionsRef.current.delete(sessionId);
       dismissToast(sessionId);
 
       try {
@@ -155,7 +154,6 @@ export function useAuthFlowEvents() {
         async (event) => {
           if (!mounted) return;
 
-          console.log("Received auth-url-requested event:", event.payload);
           const payload = event.payload;
           const sessionId = payload.session_id;
           if (!sessionId) {
@@ -163,19 +161,14 @@ export function useAuthFlowEvents() {
             return;
           }
 
-          // Prevent duplicate handling of the same session
-          if (activeSessionsRef.current.has(sessionId)) {
-            console.log("Session already being handled:", sessionId);
-            return;
-          }
-          activeSessionsRef.current.add(sessionId);
+          if (active.has(sessionId)) return;
+          active.add(sessionId);
+          const current = () => mounted && active.has(sessionId);
 
           await closeWindow(sessionId);
-          // Re-add since closeWindow removes it
-          activeSessionsRef.current.add(sessionId);
-
-          // Small delay to ensure window is fully closed
+          if (!current()) return;
           await new Promise((resolve) => setTimeout(resolve, 100));
+          if (!current()) return;
 
           try {
             // External URLs should be opened in system browser
@@ -185,25 +178,15 @@ export function useAuthFlowEvents() {
               payload.url.includes("127.0.0.1") &&
               payload.url.includes("/callback");
 
-            console.log(
-              "Auth URL type:",
-              isCallbackUrl ? "callback" : "external",
-              payload.url
-            );
-
             if (!isCallbackUrl) {
-              // Open in system browser - this includes OAuth providers and localhost auth servers
-              console.log("Opening auth URL in system browser:", payload.url);
-              if (!mounted) return;
               try {
                 await openOutside(payload.url);
-                console.log("Successfully opened URL in browser");
-              } catch (openError) {
-                console.error("Failed to open URL with shell.open:", openError);
-                // Fallback: try window.open (won't work in Tauri, but worth trying)
+              } catch {
+                if (!current()) return;
                 globalThis.open(payload.url, "_blank");
               }
 
+              if (!current()) return;
               const { id: toastId } = toastRef.current({
                 title: tRef.current("auth", "started"),
                 description: [
@@ -231,7 +214,6 @@ export function useAuthFlowEvents() {
                   {
                     altText: tRef.current("auth", "cancelAlt"),
                     onClick: () => {
-                      console.log("Cancelling auth session:", sessionId);
                       commands.cancelAuthSession(sessionId).catch((e) => {
                         console.error("Failed to cancel auth session:", e);
                       });
@@ -256,8 +238,8 @@ export function useAuthFlowEvents() {
                 focus: true,
               });
 
-              window.once("tauri://error", (e) => {
-                console.error("Auth window error:", e);
+              window.once("tauri://error", () => {
+                if (!current()) return;
                 toastRef.current({
                   title: tRef.current("auth", "windowFailed"),
                   description: tRef.current("auth", "windowFailedBody"),
@@ -276,8 +258,8 @@ export function useAuthFlowEvents() {
 
               windowsRef.current[sessionId] = window;
             }
-          } catch (error) {
-            console.error("Failed to open auth URL:", error);
+          } catch {
+            if (!current()) return;
             toastRef.current({
               title: tRef.current("auth", "failed"),
               description: tRef.current("auth", "couldNotOpen"),
@@ -298,6 +280,7 @@ export function useAuthFlowEvents() {
           // Before the first `await`: a release deferred past the timer
           // shows a pane for a sign-in that is already over.
           releaseHold(payload.session_id);
+          active.delete(payload.session_id);
           await closeWindow(payload.session_id);
 
           // Close auth terminal modal if this is the active session
@@ -333,6 +316,7 @@ export function useAuthFlowEvents() {
           const payload = event.payload;
           // Before the first `await`; see the completed listener above.
           releaseHold(payload.session_id);
+          active.delete(payload.session_id);
           await closeWindow(payload.session_id);
 
           // Close auth terminal modal if this is the active session

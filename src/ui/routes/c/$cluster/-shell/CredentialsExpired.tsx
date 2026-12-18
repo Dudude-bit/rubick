@@ -60,7 +60,7 @@ export function CredentialsExpired({
   const isAuthenticating = useClusterStore((state) => state.isAuthenticating);
   const { data: info } = useClusterInfo();
   const renewal = useRenewal();
-  const { data: login, isLoading } = useCloudLogin(context);
+  const { data: login, isLoading, retry } = useCloudLogin(context);
 
   // When the plugin named a deadline at connect this is the real one; where it
   // named none, how long ago the refusal arrived is the only honest timing
@@ -82,9 +82,10 @@ export function CredentialsExpired({
           : t("cluster", "credentialsRefusedAgo", { since })
       }${login || isLoading ? "" : t("cluster", "credentialsExpiredBody")}`}
     >
-      {context && (login || isLoading) ? (
-        <CloudLogin context={context} login={login} />
-      ) : (
+      {context && (login || isLoading || retry) && (
+        <CloudLogin context={context} login={login} retry={retry} />
+      )}
+      {!login && !isLoading && (
         <Button
           size="sm"
           pending={isAuthenticating}

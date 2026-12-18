@@ -86,9 +86,7 @@ impl KubectlProxy {
             cmd.env("PATH", user_path);
         }
         cmd.env("KUBECONFIG", &target.kubeconfig);
-        if let Some(profile) = &target.aws_profile {
-            cmd.env("AWS_PROFILE", profile);
-        }
+        cmd.envs(target.cloud_environment());
 
         let mut child = cmd.spawn().map_err(|e| ProxyFailure {
             error: format!("could not start {kubectl}: {e}"),
@@ -239,6 +237,8 @@ mod tests {
             context: "ctx".to_string(),
             kubeconfig: "/nonexistent/config".into(),
             aws_profile: None,
+            google_account: None,
+            azure_tenant: None,
         };
         let failed = KubectlProxy::start("/nonexistent/kubectl", &target)
             .await

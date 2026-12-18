@@ -24,7 +24,7 @@ import { useCopyToClipboard } from "@/hooks/useCopyToClipboard";
 import { usePeek, type PeekTarget } from "@/hooks/usePeek";
 import { useT } from "@/i18n/useT";
 import { buildDeepLink } from "@/lib/deep-link";
-import { kubectlGet, useCliTarget } from "@/lib/kubectl";
+import { cannotCopyContext, kubectlGet, useCliTarget } from "@/lib/kubectl";
 import { clusterOf } from "@/lib/links";
 import { formatShortcut } from "@/lib/platform";
 import { cn } from "@/lib/utils";
@@ -133,6 +133,10 @@ export function RowMenu<Row extends Listed>({
             key: "kubectl",
             label: t("action", "copyKubectlGet"),
             icon: SquareChevronRight,
+            disabled: !cli.files,
+            reason: cannotCopyContext(cli)
+              ? t("action", "cannotCopyContext")
+              : (cli.why ?? undefined),
             run: () => copyText(command),
           },
         ]

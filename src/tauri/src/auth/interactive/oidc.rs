@@ -214,14 +214,14 @@ pub(super) async fn run_oidc_auth(
 
     let auth_url = auth.generate_auth_url(&redirect_uri).await?;
     let Some((session_id, mut cancel_rx)) =
-        state.create_auth_session(context, "oidc", mode.is_seen())
+        state.create_auth_session(context, "oidc", mode.generation())
     else {
         return Err(Error::Auth(AuthError::Oidc(
             "Authentication cancelled".to_string(),
         )));
     };
 
-    state.emit(AppEvent::AuthUrlRequested {
+    state.announce_auth(AppEvent::AuthUrlRequested {
         context: context.to_string(),
         url: auth_url.url.clone(),
         flow: "oidc".to_string(),
@@ -229,22 +229,23 @@ pub(super) async fn run_oidc_auth(
         redirect_uri: Some(redirect_uri.clone()),
     });
 
+    let finish = || {
+        state
+            .remove_auth_session(&session_id)
+            .map(|_| ())
+            .ok_or_else(|| Error::Auth(AuthError::Oidc("Authentication cancelled".to_string())))
+    };
     let callback_fut = wait_for_oidc_callback(listener);
     tokio::pin!(callback_fut);
 
     let callback_result = tokio::select! {
-        result = &mut callback_fut => result,
+        biased;
         _ = &mut cancel_rx => {
-            state.remove_auth_session(&session_id);
-            state.emit(AppEvent::AuthFlowCancelled {
-                session_id,
-                context: context.to_string(),
-                why: None,
-            });
             return Err(Error::Auth(AuthError::Oidc("Authentication cancelled".to_string())));
         }
+        result = &mut callback_fut => result,
         () = tokio::time::sleep(Duration::from_mins(3)) => {
-            state.remove_auth_session(&session_id);
+            finish()?;
             // A provider that refuses the redirect never reaches this
             // listener, so the wait simply runs out — and the reader is
             // looking at the browser's "Unregistered redirect_uri" with no
@@ -267,7 +268,7 @@ pub(super) async fn run_oidc_auth(
     let callback = match callback_result {
         Ok(callback) => callback,
         Err(err) => {
-            state.remove_auth_session(&session_id);
+            finish()?;
             state.emit(AppEvent::AuthFlowCompleted {
                 session_id,
                 context: context.to_string(),
@@ -281,7 +282,7 @@ pub(super) async fn run_oidc_auth(
     };
 
     if callback.state != auth_url.state {
-        state.remove_auth_session(&session_id);
+        finish()?;
         state.emit(AppEvent::AuthFlowCompleted {
             session_id,
             context: context.to_string(),
@@ -297,7 +298,7 @@ pub(super) async fn run_oidc_auth(
         .exchange_code(&callback.code, &redirect_uri, &auth_url.code_verifier)
         .await;
 
-    state.remove_auth_session(&session_id);
+    finish()?;
     state.emit(AppEvent::AuthFlowCompleted {
         session_id,
         context: context.to_string(),
@@ -429,7 +430,7 @@ mod tests {
             other: std::collections::BTreeMap::default(),
         };
         let state = AppState::new().expect("state");
-        let result = run_oidc_auth(&state, "ctx", "alice", &provider, AuthMode::Interactive)
+        let result = run_oidc_auth(&state, "ctx", "alice", &provider, AuthMode::Interactive(0))
             .await
             .expect("a live token needs no provider");
         assert_eq!(result.token, token);
@@ -502,6 +503,56 @@ mod tests {
         issuer
     }
 
+    /// An implicit cancellation must not follow Superseded with a second toast.
+    #[tokio::test]
+    async fn a_cloud_login_replacing_a_plugin_only_reports_superseded_once() {
+        let provider = AuthProviderConfig {
+            name: "oidc".to_string(),
+            config: HashMap::from([
+                ("idp-issuer-url".to_string(), refusing_provider().await),
+                ("client-id".to_string(), "kubernetes".to_string()),
+            ]),
+            other: std::collections::BTreeMap::default(),
+        };
+        let state = AppState::new().expect("state");
+        state.set_current_context(Some("ctx".into()));
+        let mut events = state.subscribe();
+        let replace = async {
+            let AppEvent::AuthUrlRequested {
+                session_id: Some(id),
+                ..
+            } = tokio::time::timeout(Duration::from_secs(5), events.recv())
+                .await
+                .expect("the request arrived")
+                .expect("a request")
+            else {
+                panic!("no request")
+            };
+            assert_eq!(
+                state.cancel_auth_sessions_for_context("ctx"),
+                std::slice::from_ref(&id)
+            );
+            state.emit(AppEvent::AuthFlowCancelled {
+                session_id: id,
+                context: "ctx".into(),
+                why: Some(AuthOutcome::Superseded),
+            });
+        };
+        let (result, ()) = tokio::join!(
+            run_oidc_auth(&state, "ctx", "alice", &provider, AuthMode::Interactive(0)),
+            replace
+        );
+        assert!(result.is_err());
+        assert!(matches!(
+            events.try_recv(),
+            Ok(AppEvent::AuthFlowCancelled {
+                why: Some(AuthOutcome::Superseded),
+                ..
+            })
+        ));
+        assert!(events.try_recv().is_err(), "duplicate cancellation");
+    }
+
     /// The callback arrived and the token endpoint refused its code: a wrong
     /// client secret, a skewed clock. With no terminal event the "sign-in
     /// started" toast stayed up ten minutes over a connect that had already
@@ -546,7 +597,7 @@ mod tests {
         };
 
         let (result, ()) = tokio::join!(
-            run_oidc_auth(&state, "ctx", "alice", &provider, AuthMode::Interactive),
+            run_oidc_auth(&state, "ctx", "alice", &provider, AuthMode::Interactive(0)),
             browser
         );
 

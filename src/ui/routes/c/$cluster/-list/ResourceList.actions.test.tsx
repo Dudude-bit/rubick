@@ -38,7 +38,7 @@ vi.mock("@/lib/commands", async (original) => ({
     detectGatewayApi: async () => ({ installed: false, kinds: [] }),
     getAppInfo: async () => ({}),
     getClusterInfo: async () => ({}),
-    cliKubeconfig: async () => "config.yaml",
+    cliKubeconfig: async () => ({ files: "config.yaml" }),
     objectLineage: async () => ({
       uid: null,
       ancestors: [],
