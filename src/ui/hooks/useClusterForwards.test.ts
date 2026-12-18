@@ -6,6 +6,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 
 const tunnels = vi.hoisted(() => ({
   sessions: [] as unknown[],
+  read: vi.fn(async () => null),
   save: vi.fn(async () => undefined),
   forward: vi.fn(
     async (
@@ -15,6 +16,7 @@ const tunnels = vi.hoisted(() => ({
       keep?: number
     ) => ({
       namespace: "mon",
+      sessionId: "this-attempt",
       service: "prom",
       remotePort: 80,
       localPort: keep === 20000 ? 20001 : (keep ?? 20001),
@@ -35,7 +37,7 @@ vi.mock("@/lib/commands", () => ({
 vi.mock("@/integrations", () => ({
   forward: tunnels.forward,
   normalisedSubpath: (subpath?: string) => subpath ?? "",
-  connectOf: () => ({ read: async () => null, save: tunnels.save }),
+  connectOf: () => ({ read: tunnels.read, save: tunnels.save }),
 }));
 
 import type { PortForwardSessionInfo } from "@/generated/types";
@@ -80,8 +82,118 @@ beforeEach(() => {
   tunnels.sessions = [];
   tunnels.forward.mockClear();
   tunnels.save.mockClear();
+  tunnels.read.mockClear();
+  vi.mocked(commands.stopPortForward).mockClear();
+  vi.mocked(commands.listServices).mockClear();
   useClusterForwardStore.setState({ forwards: named() });
   useClusterStore.setState({ currentContext: "staging", isConnected: true });
+});
+
+describe("retrying a sleeping integration", () => {
+  /** Opening the sidebar row also mounts the page. Both ask to wake the same tunnel. */
+  it("shares a pending connection between the row and its page but permits a later retry", async () => {
+    const open = () => wake("prometheus", "staging", preference);
+    await Promise.all([open(), open()]);
+    expect(tunnels.forward).toHaveBeenCalledOnce();
+    await open();
+    expect(tunnels.forward).toHaveBeenCalledTimes(2);
+  });
+
+  /** A probe denied by the new account must not tear down the previous route to the Service. */
+  it("keeps an existing forward when a Service lookup fails", async () => {
+    tunnels.sessions = [session("previous", 20100, 9090, viaProm, "staging")];
+    const refused = new Error("Forbidden");
+    vi.mocked(commands.listServices).mockRejectedValueOnce(refused);
+    await expect(wake("prometheus", "staging", preference)).rejects.toBe(
+      refused
+    );
+    expect(commands.stopPortForward).not.toHaveBeenCalled();
+  });
+
+  /** A promise for the previous login is never the result for a new one. */
+  it("asks again after the account changes while the page is opening", async () => {
+    const first = wake("prometheus", "staging", preference);
+    useClusterStore.setState((state) => ({
+      connectionAttemptId: state.connectionAttemptId + 1,
+    }));
+    await Promise.all([first, wake("prometheus", "staging", preference)]);
+    expect(tunnels.forward).toHaveBeenCalledOnce();
+  });
+
+  /** A refused read gave the same message as a Service that was removed. */
+  it("reports the refusal and only reports a missing Service after a successful read", async () => {
+    const refused = new Error("Forbidden");
+    vi.mocked(commands.listServices).mockRejectedValueOnce(refused);
+    await expect(wake("prometheus", "staging", preference)).rejects.toBe(
+      refused
+    );
+    vi.mocked(commands.listServices).mockResolvedValueOnce([]);
+    await expect(wake("prometheus", "staging", preference)).rejects.toThrow(
+      "mon/prom is not in this cluster"
+    );
+    expect(tunnels.forward).not.toHaveBeenCalled();
+  });
+
+  /** A reader may see the saved namespace without permission to list across the cluster. */
+  it("only asks for the Service behind the saved address", async () => {
+    await wake("prometheus", "staging", preference);
+    expect(commands.listServices).toHaveBeenCalledWith(
+      expect.objectContaining({
+        namespace: "mon",
+        fieldSelector: "metadata.name=prom",
+      })
+    );
+  });
+
+  /** A failed inventory cannot tell whether there is already a live tunnel. */
+  it("leaves all tunnels alone when their owner cannot be read", async () => {
+    const unavailable = new Error("Could not read the active ports");
+    vi.mocked(commands.listPortForwards).mockRejectedValueOnce(unavailable);
+    await expect(wake("prometheus", "staging", preference)).rejects.toBe(
+      unavailable
+    );
+    expect(tunnels.forward).not.toHaveBeenCalled();
+  });
+
+  /** A pod on the saved port is not the monitoring Service, even on the same cluster. */
+  it("reconnects if the saved port now reaches a different target", async () => {
+    tunnels.sessions = [
+      session("pod", 20000, 9090, { kind: "pod" }, "staging"),
+    ];
+    const result = await wake("prometheus", "staging", {
+      ...preference,
+      localPort: 20000,
+    });
+    expect(result.localPort).toBe(20001);
+    expect(tunnels.save).toHaveBeenCalledOnce();
+  });
+
+  /** A failed read must not save a new URL with a guess at the authentication settings. */
+  it("keeps the previous address when the connection cannot be read", async () => {
+    const unavailable = new Error("Config unreadable");
+    tunnels.read.mockRejectedValueOnce(unavailable);
+    await expect(
+      wake("prometheus", "staging", { ...preference, localPort: 20000 })
+    ).rejects.toBe(unavailable);
+    expect(commands.stopPortForward).toHaveBeenCalledWith("this-attempt");
+    expect(tunnels.save).not.toHaveBeenCalled();
+    expect(
+      entryOf(useClusterForwardStore.getState().forwards, "staging")
+    ).toBeUndefined();
+  });
+
+  /** A failed save must leave Retry pointing at the URL that is still in use. */
+  it("moves the local preference only after the new address was saved", async () => {
+    const unavailable = new Error("Could not save");
+    tunnels.save.mockRejectedValueOnce(unavailable);
+    await expect(
+      wake("prometheus", "staging", { ...preference, localPort: 20000 })
+    ).rejects.toBe(unavailable);
+    expect(commands.stopPortForward).toHaveBeenCalledWith("this-attempt");
+    expect(
+      entryOf(useClusterForwardStore.getState().forwards, "staging")
+    ).toBeUndefined();
+  });
 });
 
 describe("the tunnels a reconnect leaves behind", () => {
@@ -180,6 +292,111 @@ describe("a saved address another cluster's tunnel is answering", () => {
 describe("a wake the window moved on from", () => {
   const moved = () => useClusterStore.setState({ currentContext: "prod" });
 
+  const saved = () =>
+    forwardOf(
+      useClusterForwardStore.getState().forwards,
+      "staging",
+      "prometheus"
+    );
+
+  /** The backend already committed the new address for the original cluster when the tab moved. */
+  it("keeps the original tab in sync after a successful save finishes in the background", async () => {
+    const old = { ...preference, localPort: 20000 };
+    useClusterForwardStore.getState().remember("staging", "prometheus", old);
+    tunnels.save.mockImplementationOnce(async () => {
+      moved();
+      return undefined;
+    });
+    await wake("prometheus", "staging", old);
+    expect(saved()?.localPort).toBe(20001);
+    expect(commands.stopPortForward).not.toHaveBeenCalled();
+    expect(
+      entryOf(useClusterForwardStore.getState().forwards, "prod")
+    ).toBeUndefined();
+  });
+
+  /** The old Service port no longer identifies the tunnel when a chart has changed it. */
+  it.each([20500, 20000])(
+    "reuses the Service's new port after waking on %i",
+    async (port) => {
+      const old = { ...preference, localPort: port };
+      useClusterForwardStore.getState().remember("staging", "prometheus", old);
+      tunnels.forward.mockImplementationOnce(async () => ({
+        ...old,
+        sessionId: "new",
+        remotePort: 9090,
+        localPort: port === 20000 ? 20001 : port,
+        subpath: "",
+        url: "",
+      }));
+      const found = await wake("prometheus", "staging", old);
+      expect(saved()?.remotePort).toBe(9090);
+      tunnels.sessions = [
+        session(
+          "new",
+          found.localPort,
+          9090,
+          { ...viaProm, port: 9090 },
+          "staging"
+        ),
+      ];
+      await wake("prometheus", "staging", saved()!);
+      expect(tunnels.forward).toHaveBeenCalledOnce();
+    }
+  );
+
+  /** A delayed save cannot put a deliberately forgotten integration back into the list. */
+  it("does not restore a choice forgotten while the save was in flight", async () => {
+    const old = { ...preference, localPort: 20000 };
+    useClusterForwardStore.getState().remember("staging", "prometheus", old);
+    tunnels.save.mockImplementationOnce(async () => {
+      useClusterForwardStore.getState().forget("staging", "prometheus");
+      return undefined;
+    });
+    await wake("prometheus", "staging", old);
+    expect(saved()).toBeUndefined();
+    expect(commands.stopPortForward).toHaveBeenCalledWith("this-attempt");
+  });
+
+  /** Moving a port must not lose the option the reader just toggled. */
+  it("retains a change to auto-start made during the save", async () => {
+    const old = { ...preference, localPort: 20000 };
+    useClusterForwardStore.getState().remember("staging", "prometheus", old);
+    tunnels.save.mockImplementationOnce(async () => {
+      useClusterForwardStore
+        .getState()
+        .setAutoStart("staging", "prometheus", true);
+      return undefined;
+    });
+    await wake("prometheus", "staging", old);
+    expect(saved()).toMatchObject({ localPort: 20001, autoStart: true });
+  });
+
+  /** A login can replace the cluster while the name on the window stays the same. */
+  it("ignores an old lookup after signing in again under the same name", async () => {
+    vi.mocked(commands.listServices).mockImplementationOnce(async () => {
+      useClusterStore.setState((state) => ({
+        connectionAttemptId: state.connectionAttemptId + 1,
+      }));
+      return [];
+    });
+    await wake("prometheus", "staging", preference);
+    expect(tunnels.forward).not.toHaveBeenCalled();
+  });
+
+  /** The saved details are read asynchronously and can belong to a different window by then. */
+  it("discards a late connection read before saving its settings", async () => {
+    tunnels.read.mockImplementationOnce(async () => {
+      moved();
+      return null;
+    });
+    await wake("prometheus", "staging", { ...preference, localPort: 20000 });
+    expect(tunnels.save).not.toHaveBeenCalled();
+    expect(
+      entryOf(useClusterForwardStore.getState().forwards, "staging")
+    ).toBeUndefined();
+  });
+
   /**
    * Every call a wake makes goes to the window's cluster: after Ctrl+Tab the
    * tunnel opened on prod's namesake Service and was saved as staging's
@@ -200,7 +417,13 @@ describe("a wake the window moved on from", () => {
   it("does not file a tunnel opened after the move as the first cluster's", async () => {
     tunnels.forward.mockImplementationOnce(async () => {
       moved();
-      return { ...preference, localPort: 20009, subpath: "", url: "" };
+      return {
+        ...preference,
+        sessionId: "late",
+        localPort: 20009,
+        subpath: "",
+        url: "",
+      };
     });
 
     await wake("prometheus", "staging", preference);

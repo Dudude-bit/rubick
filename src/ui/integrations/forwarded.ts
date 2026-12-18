@@ -63,8 +63,8 @@ export function freePort(taken: ReadonlySet<number>): number {
  * on one port share an address, and whichever tunnel is up answers both.
  */
 export async function portsInUse(): Promise<Set<number>> {
-  const sessions = await commands.listPortForwards().catch(() => []);
-  const configs = await commands.listPortForwardConfigs().catch(() => []);
+  const sessions = await commands.listPortForwards();
+  const configs = await commands.listPortForwardConfigs();
   const saved = everyForward(useClusterForwardStore.getState().forwards);
   return new Set([
     ...sessions.map((session) => session.localPort),
@@ -123,7 +123,7 @@ export async function forward(
    */
   keepLocal?: number,
   subpath?: string
-): Promise<Forwarded> {
+): Promise<Forwarded & { sessionId: string }> {
   const remotePort = portOf(service, preferredPorts);
   if (remotePort === null) {
     throw new SaidError(
@@ -149,7 +149,14 @@ export async function forward(
           return open(freePort(new Set([...(await portsInUse()), keepLocal])));
         });
 
+  try {
+    await commands.portForwardSubscribed(session.id);
+  } catch (error) {
+    await commands.stopPortForward(session.id);
+    throw error;
+  }
   return {
+    sessionId: session.id,
     namespace: service.namespace,
     service: service.name,
     remotePort,
@@ -166,7 +173,7 @@ async function openForward(
   localPort: number,
   remotePort: number
 ): Promise<PortForwardSessionInfo> {
-  const session = await commands
+  return commands
     .portForwardService(service.name, service.namespace, {
       context,
       localPort,
@@ -181,8 +188,6 @@ async function openForward(
         `No ready pod is behind ${where}, so there is nothing to forward to.`
       );
     });
-  await commands.portForwardSubscribed(session.id);
-  return session;
 }
 
 /** What a vendor knows about how its own Service is usually labelled. */
