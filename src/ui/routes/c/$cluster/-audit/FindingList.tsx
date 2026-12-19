@@ -84,9 +84,34 @@ export function RuleExplained({
   const t = useT();
   const copy = useCopyToClipboard();
   const cli = useCliTarget();
-  const yaml = fixYaml(rule, kind, finding, subject, cli, t);
-  const command = yaml.includes("KUBECONFIG");
+  const fix = fixYaml(rule, kind, finding, subject, cli);
+  const command = typeof fix !== "string";
   const unsupportedContext = command && cannotCopyContext(cli);
+  const unavailable = command && (!cli.files || unsupportedContext);
+  const step = (
+    text: string,
+    instruction: string,
+    label: string,
+    disabled: boolean
+  ) => (
+    <>
+      <div className="mb-0.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-caption text-fg-mut">
+        <span className="font-medium">{instruction}</span>
+        <Button
+          variant="ghost"
+          size="sm"
+          className="h-auto shrink-0 px-1.5 py-1 text-caption"
+          disabled={disabled}
+          onClick={() => void copy(text)}
+        >
+          {label}
+        </Button>
+      </div>
+      <pre className="overflow-x-auto rounded border border-hair bg-raise p-2 font-mono text-caption text-fg">
+        {text}
+      </pre>
+    </>
+  );
   return (
     <div className="flex flex-col gap-2 text-xs">
       <div>
@@ -96,21 +121,32 @@ export function RuleExplained({
         <p className="text-fg">{ruleWhy(rule, t)}</p>
       </div>
       <div>
-        <div className="mb-0.5 flex items-center gap-2 text-caption font-medium text-fg-mut">
-          {t("audit", "fix")}
-          <Button
-            variant="ghost"
-            size="sm"
-            className="h-5 px-1.5 text-caption"
-            disabled={command && (!cli.files || unsupportedContext)}
-            onClick={() => void copy(yaml)}
-          >
-            {t("audit", "copyFix")}
-          </Button>
-        </div>
-        <pre className="overflow-x-auto rounded border border-hair bg-raise p-2 font-mono text-caption text-fg">
-          {yaml}
-        </pre>
+        {step(
+          command ? fix.command : fix,
+          t("audit", "fix"),
+          t("audit", "copyFix"),
+          unavailable
+        )}
+        {command && fix.patch && (
+          <div className="mt-2">
+            {step(
+              fix.patch,
+              t("audit", "patchOnceReplaced"),
+              t("audit", "copyStatusPatch"),
+              unavailable
+            )}
+          </div>
+        )}
+        {command && fix.chart && (
+          <div className="mt-2">
+            {step(
+              fix.chart,
+              t("audit", "updateChart"),
+              t("audit", "copyYaml"),
+              false
+            )}
+          </div>
+        )}
         {unsupportedContext && (
           <p className="mt-1 text-caption text-warn">
             {t("action", "cannotCopyContext")}
@@ -142,7 +178,7 @@ export function RuleHeading({
   children,
 }: {
   rule: RuleId;
-  severity: AuditSeverity;
+  severity: AuditSeverity | null;
   /** Off under a heading that already names the rule. */
   showTitle?: boolean;
   children?: ReactNode;
@@ -151,7 +187,14 @@ export function RuleHeading({
   const meta = RULE_META[rule];
   return (
     <span className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5">
-      <SeverityBadge severity={severity} />
+      {severity ? (
+        <SeverityBadge severity={severity} />
+      ) : (
+        <EyeOff
+          className="size-3 text-fg-fnt"
+          aria-label={t("audit", "notCheckedHere")}
+        />
+      )}
       {showTitle && (
         <span className="font-medium text-fg">{ruleTitle(rule, t)}</span>
       )}

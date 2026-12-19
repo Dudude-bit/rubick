@@ -1,3 +1,4 @@
+import { load } from "js-yaml";
 import { describe, expect, it } from "vite-plus/test";
 
 import type { AuditFinding, RuleId } from "@/generated/types";
@@ -18,6 +19,45 @@ const privileged: AuditFinding = {
     },
   ],
 };
+
+function migration(os: string, files: string) {
+  setHostOs(os);
+  try {
+    return fixYaml(
+      "crd-version-deprecated",
+      "CustomResourceDefinition",
+      {
+        rule: "crd-version-deprecated",
+        severity: "medium",
+        what: [
+          {
+            says: "deprecated",
+            version: "v1alpha1",
+            warning: null,
+            stored: true,
+            storage: false,
+          },
+          {
+            says: "storedAs",
+            group: "example.com",
+            kind: "CronTab",
+            storage: "true",
+            stored: ["v1alpha1", "true"],
+            current: ["true"],
+          },
+        ],
+      },
+      {
+        kind: "CustomResourceDefinition",
+        namespace: null,
+        name: "crontabs.example.com",
+      },
+      { context: "default", files }
+    );
+  } finally {
+    setHostOs("linux");
+  }
+}
 
 describe("the fix Audit offers to copy", () => {
   /**
@@ -80,9 +120,10 @@ describe("the fix Audit offers to copy", () => {
         root({ list: "ephemeralContainers", container: "debugger" }),
         { kind: "Pod", namespace: "shop", name: "web-x" }
       )
-    ).toBe(
-      "KUBECONFIG=FILES kubectl --context CONTEXT delete pod web-x --namespace shop"
-    );
+    ).toEqual({
+      command:
+        "KUBECONFIG=FILES kubectl --context CONTEXT delete pod web-x --namespace shop",
+    });
     // Named after an ordinary container, as the backend names them: the
     // ephemeral one still cannot take a change, so the pod goes.
     const both = root({ list: "containers", container: "app" });
@@ -98,9 +139,10 @@ describe("the fix Audit offers to copy", () => {
         namespace: "shop",
         name: "web-x",
       })
-    ).toBe(
-      "KUBECONFIG=FILES kubectl --context CONTEXT delete pod web-x --namespace shop"
-    );
+    ).toEqual({
+      command:
+        "KUBECONFIG=FILES kubectl --context CONTEXT delete pod web-x --namespace shop",
+    });
     const single = (
       autoscaler: string | null,
       ceiling: number | null = null
@@ -157,9 +199,11 @@ describe("the fix Audit offers to copy", () => {
         stored(false, "networking.k8s.io/v1beta1", "Ingress"),
       ],
     };
-    expect(fixYaml(gone.rule, release.kind, gone, release)).toBe(
-      "helm plugin install https://github.com/helm/helm-mapkubeapis\nKUBECONFIG=FILES helm mapkubeapis web --namespace shop --kube-context CONTEXT\n---\napiVersion: networking.k8s.io/v1\nkind: Ingress"
-    );
+    expect(fixYaml(gone.rule, release.kind, gone, release)).toEqual({
+      command:
+        "helm plugin install https://github.com/helm/helm-mapkubeapis\nKUBECONFIG=FILES helm mapkubeapis web --namespace shop --kube-context CONTEXT",
+      chart: "apiVersion: networking.k8s.io/v1\nkind: Ingress",
+    });
     const due: AuditFinding = {
       ...gone,
       severity: "medium",
@@ -227,9 +271,12 @@ describe("the fix Audit offers to copy", () => {
         storedAs,
       ],
     };
-    expect(fixYaml(held.rule, crd.kind, held, crd)).toBe(
-      "KUBECONFIG=FILES kubectl --context CONTEXT get crontabs.example.com --all-namespaces -o json | KUBECONFIG=FILES kubectl --context CONTEXT replace -f -\n# Run the line below only once the replace above has written back every object without an error; where it failed on one, run the replace again first.\n# KUBECONFIG=FILES kubectl --context CONTEXT patch customresourcedefinitions crontabs.example.com --subresource=status --type=merge -p 'status: {storedVersions: [v1]}'"
-    );
+    expect(fixYaml(held.rule, crd.kind, held, crd)).toEqual({
+      command:
+        "KUBECONFIG=FILES kubectl --context CONTEXT get crontabs.example.com --all-namespaces -o json | KUBECONFIG=FILES kubectl --context CONTEXT replace -f -",
+      patch:
+        "KUBECONFIG=FILES kubectl --context CONTEXT patch customresourcedefinitions crontabs.example.com --subresource=status --type=merge -p 'status: {storedVersions: [!!str v1]}'",
+    });
     const loose: AuditFinding = {
       ...held,
       severity: "low",
@@ -249,119 +296,56 @@ describe("the fix Audit offers to copy", () => {
     );
   });
 
-  /**
-   * The migration pipes one kubectl into another and patches with a third:
-   * each of the three runs on its own, so each names the files and the
-   * context. Fails if either side of the pipe, or the patch, is left to the
-   * terminal's own kubeconfig, which a check on the start of the line misses.
-   */
-  it("names the files and the context on each side of the CRD migration's pipe and on its patch", () => {
-    const files = "/home/me/.kube/k3s.yaml:/home/me/.kube/config";
-    const finding: AuditFinding = {
-      rule: "crd-version-deprecated",
-      severity: "medium",
-      what: [
-        {
-          says: "deprecated",
-          version: "v1alpha1",
-          warning: null,
-          stored: true,
-          storage: false,
-        },
-        {
-          says: "storedAs",
-          group: "example.com",
-          kind: "CronTab",
-          storage: "v1",
-          stored: ["v1alpha1", "v1"],
-          current: ["v1"],
-        },
-      ],
-    };
-    const commands = fixYaml(
-      finding.rule,
-      "CustomResourceDefinition",
-      finding,
-      {
-        kind: "CustomResourceDefinition",
-        namespace: null,
-        name: "crontabs.example.com",
-      },
-      { context: "default", files }
-    )
-      .split(/\n| \| /)
-      .map((command) => command.replace(/^# /, ""))
-      .filter((line) => line.includes("kubectl"));
-    expect(commands.map((command) => command.split(" ")[4])).toEqual([
-      "get",
-      "replace",
-      "patch",
-    ]);
-    for (const command of commands)
-      expect(command).toMatch(
-        new RegExp(`^KUBECONFIG=${files} kubectl --context default \\w`)
-      );
-  });
-
-  /**
-   * The rewrite and the patch that drops the old version from
-   * storedVersions were pasted as one block: a replace that hit a conflict
-   * on one object, or a get that answered nothing (replace exits 0 on no
-   * input), still let the patch run, and that object stayed stored at a
-   * version the CRD no longer records. Fails if the patch runs with the
-   * rewrite in either shell, or stands without the line before it that says
-   * when it may be run: only once every object was written back.
-   */
-  it("hands out the storedVersions patch as a step of its own, in either shell", () => {
-    const finding: AuditFinding = {
-      rule: "crd-version-deprecated",
-      severity: "medium",
-      what: [
-        {
-          says: "deprecated",
-          version: "v1alpha1",
-          warning: null,
-          stored: true,
-          storage: false,
-        },
-        {
-          says: "storedAs",
-          group: "example.com",
-          kind: "CronTab",
-          storage: "v1",
-          stored: ["v1alpha1", "v1"],
-          current: ["v1"],
-        },
-      ],
-    };
-    const crd = {
-      kind: "CustomResourceDefinition",
-      namespace: null,
-      name: "crontabs.example.com",
-    };
-    const lines = (os: string) => {
-      setHostOs(os);
-      try {
-        return fixYaml(finding.rule, crd.kind, finding, crd, {
-          context: "default",
-          files: "/home/me/.kube/config",
-        }).split("\n");
-      } finally {
-        setHostOs("linux");
+  /** A different file on just the replace or the patch can change a second cluster. */
+  it.each(["linux", "windows"])(
+    "keeps all three CRD commands on the same files on %s",
+    (os) => {
+      const files =
+        os === "windows"
+          ? "C:\\work\\.kube\\config"
+          : "/home/me/.kube/k3s.yaml:/home/me/.kube/config";
+      const fix = migration(os, files);
+      if (typeof fix === "string" || !fix.patch)
+        throw new Error("Missing separate patch");
+      const [get, replace] = fix.command.split(" | ");
+      const prefix =
+        os === "windows"
+          ? "kubectl --context 'default' "
+          : "KUBECONFIG=" + files + " kubectl --context default ";
+      if (os === "windows") {
+        expect(get).toContain("$env:KUBECONFIG = '" + files + "'");
+        expect(fix.patch).toContain("$env:KUBECONFIG = '" + files + "'");
       }
-    };
-    for (const os of ["linux", "windows"]) {
-      const [rewrite, when, patch, ...rest] = lines(os);
-      expect(rest).toEqual([]);
-      expect(rewrite).toContain("replace -f -");
-      expect(rewrite).not.toContain("storedVersions");
-      // What the comment alone does not say: when it may be run.
-      expect(when).toBe(
-        "# Run the line below only once the replace above has written back every object without an error; where it failed on one, run the replace again first."
+      expect(get).toContain(
+        prefix + "get crontabs.example.com --all-namespaces -o json"
       );
-      expect(patch).toMatch(/^# .*patch customresourcedefinitions/);
+      expect(replace.startsWith(prefix + "replace -f -")).toBe(true);
+      expect(fix.command).not.toContain("patch");
+      expect(fix.patch).toContain(
+        prefix +
+          "patch customresourcedefinitions crontabs.example.com --subresource=status --type=merge"
+      );
     }
-  });
+  );
+
+  /** The status update must not run with a failed rewrite, even with a line break in a filename. */
+  it.each(["linux", "windows"])(
+    "keeps a multiline target out of a commented patch on %s",
+    (os) => {
+      const files = "/work/first\nsecond";
+      const fix = migration(os, files);
+      if (typeof fix === "string" || !fix.patch)
+        throw new Error("Missing separate patch");
+      expect(fix.command).toContain(files);
+      expect(fix.command).toContain("replace -f -");
+      expect(fix.command).not.toContain("storedVersions");
+      expect(fix.patch).toContain(files);
+      expect(fix.patch).not.toContain("replace -f -");
+      const yaml = fix.patch.match(/-p '([^']+)'/)?.[1];
+      if (!yaml) throw new Error("Missing status patch");
+      expect(load(yaml)).toEqual({ status: { storedVersions: ["true"] } });
+    }
+  );
 
   /** A client asking for a deprecated API moves to its replacement where the guide names one. */
   it("moves a client the server counted to the replacement, or shows what the group serves", () => {
@@ -392,9 +376,10 @@ describe("the fix Audit offers to copy", () => {
         namespace: null,
         name: "example.com/v1beta1 widgets/status",
       })
-    ).toBe(
-      "KUBECONFIG=FILES kubectl --context CONTEXT api-resources --api-group=example.com"
-    );
+    ).toEqual({
+      command:
+        "KUBECONFIG=FILES kubectl --context CONTEXT api-resources --api-group=example.com",
+    });
   });
 
   /** Fails if a rule has no fix, or one with a word of prose in it. */
@@ -499,17 +484,18 @@ describe("the fix Audit offers to copy", () => {
         context: "default",
         files,
       })
-    ).toBe(
-      `KUBECONFIG=${files} kubectl --context default delete pod web-x --namespace shop`
-    );
+    ).toEqual({
+      command: `KUBECONFIG=${files} kubectl --context default delete pod web-x --namespace shop`,
+    });
     expect(
       fixYaml("pss-privileged", "Pod", ephemeral, pod, {
         context: "my cluster's prod",
         files: "/Users/me/My Files/config",
       })
-    ).toBe(
-      "KUBECONFIG='/Users/me/My Files/config' kubectl --context 'my cluster'\\''s prod' delete pod web-x --namespace shop"
-    );
+    ).toEqual({
+      command:
+        "KUBECONFIG='/Users/me/My Files/config' kubectl --context 'my cluster'\\''s prod' delete pod web-x --namespace shop",
+    });
     const commands = (RULE_IDS as readonly RuleId[])
       .map((rule) =>
         fixYaml(rule, "Deployment", undefined, undefined, {
@@ -517,7 +503,9 @@ describe("the fix Audit offers to copy", () => {
           files,
         })
       )
-      .flatMap((text) => text.split("\n"))
+      .flatMap((fix) =>
+        (typeof fix === "string" ? fix : fix.command).split("\n")
+      )
       .filter((line) => /\b(kubectl|helm) /.test(line))
       .filter((line) => !line.startsWith("helm plugin"));
     expect(commands.length).toBeGreaterThan(0);
@@ -529,7 +517,8 @@ describe("the fix Audit offers to copy", () => {
 
   it("offers a fix for every rule, written in the API's fields only", () => {
     for (const rule of RULE_IDS) {
-      const yaml = fixYaml(rule, "Deployment");
+      const fix = fixYaml(rule, "Deployment");
+      const yaml = typeof fix === "string" ? fix : fix.command;
       expect(yaml, rule).toBeTruthy();
       expect(yaml, rule).not.toMatch(/[<>]/);
     }

@@ -8,6 +8,7 @@
  */
 
 import type { T } from "@/i18n/useT";
+import { entryOf } from "@/lib/named";
 
 export interface CronFields {
   minutes: Set<number>;
@@ -106,7 +107,7 @@ function toNumber(token: string, names?: string[]): number | null {
 }
 
 export function parseCron(schedule: string): CronFields | null {
-  const text = (MACROS[schedule.trim().toLowerCase()] ?? schedule)
+  const text = (entryOf(MACROS, schedule.trim().toLowerCase()) ?? schedule)
     .trim()
     .split(/\s+/);
   if (text.length !== 5) return null;

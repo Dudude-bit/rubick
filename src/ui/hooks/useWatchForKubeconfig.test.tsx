@@ -1,6 +1,10 @@
 import { describe, expect, it, vi } from "vite-plus/test";
-import { renderHook } from "@testing-library/react";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { act, renderHook, waitFor } from "@testing-library/react";
+import {
+  QueryClient,
+  QueryClientProvider,
+  useQuery,
+} from "@tanstack/react-query";
 import type { ReactNode } from "react";
 
 import { queryKeys } from "@/lib/query-keys";
@@ -24,12 +28,8 @@ vi.mock("@/stores/clusterStore", () => ({
 const { useWatchForKubeconfig } = await import("./useWatchForKubeconfig");
 
 describe("the kubeconfig watcher in the window", () => {
-  /**
-   * The source line in Settings and at the front door reads the key the
-   * watcher invalidates. Fails if the two are spelled apart, which leaves
-   * that line naming the file before the change.
-   */
-  it("reads again the kubeconfig source the settings line shows", async () => {
+  /** Settings must let go of a previously cached source even while it is closed. */
+  it("discards the files shown before a context entry changed", async () => {
     const client = new QueryClient();
     client.setQueryData(queryKeys.kubeconfigSource(), { path: "/old" });
     const wrapper = ({ children }: { children: ReactNode }) => (
@@ -38,8 +38,45 @@ describe("the kubeconfig watcher in the window", () => {
     renderHook(() => useWatchForKubeconfig(), { wrapper });
     await vi.waitFor(() => expect(heard.size).toBe(1));
     for (const handler of heard) handler({ payload: { changed: ["prod"] } });
-    expect(
-      client.getQueryState(queryKeys.kubeconfigSource())?.isInvalidated
-    ).toBe(true);
+    expect(client.getQueryData(queryKeys.kubeconfigSource())).toBeUndefined();
   });
+
+  /** A file move during the first read must not leave the old path cached indefinitely. */
+  it.each([
+    { target: "context list", key: queryKeys.contexts() },
+    { target: "Settings", key: queryKeys.kubeconfigSource() },
+    { target: "kubectl", key: queryKeys.cliKubeconfig("prod", 1) },
+    { target: "cloud login", key: queryKeys.cloudLoginTarget("prod") },
+  ])(
+    "discards a late first answer for $target even when no context was renamed",
+    async ({ key }) => {
+      const client = new QueryClient();
+      const wrapper = ({ children }: { children: ReactNode }) => (
+        <QueryClientProvider client={client}>{children}</QueryClientProvider>
+      );
+      let answer!: (value: string) => void;
+      const pending = new Promise<string>((resolve) => {
+        answer = resolve;
+      });
+      const read = vi.fn(async () => "/new").mockReturnValueOnce(pending);
+      const { result } = renderHook(
+        () => {
+          useWatchForKubeconfig();
+          return useQuery({
+            queryKey: key,
+            queryFn: read,
+            staleTime: Infinity,
+          });
+        },
+        { wrapper }
+      );
+      expect(read).toHaveBeenCalledTimes(1);
+      await act(async () => {
+        for (const handler of heard) handler({ payload: { changed: [] } });
+        answer("/old");
+        await pending;
+      });
+      await waitFor(() => expect(result.current.data).toBe("/new"));
+    }
+  );
 });

@@ -110,6 +110,35 @@ describe("the storage a ScyllaCluster declares", () => {
 });
 
 describe("readScyllaCluster", () => {
+  /** Only a rack the operator wrote may count as ready or stale. */
+  it("distinguishes a reported rack from an inherited namesake", () => {
+    const racks = Object.setPrototypeOf(
+      { ["__proto__"]: { readyMembers: 2 }, toString: { readyMembers: 3 } },
+      { constructor: { readyMembers: 0, stale: true } }
+    );
+    const read = readScyllaCluster(
+      cluster(
+        "sessions",
+        { ...ROLLED_OUT, racks },
+        {
+          datacenter: {
+            racks: ["constructor", "__proto__", "toString"].map((name) => ({
+              name,
+              members: 3,
+            })),
+          },
+        }
+      )
+    );
+    expect(
+      read.racks.map((rack) => [rack.name, rack.ready, rack.stale])
+    ).toEqual([
+      ["constructor", null, false],
+      ["__proto__", 2, false],
+      ["toString", 3, false],
+    ]);
+  });
+
   it("draws a rolled-out cluster as racks and members with nothing to say", () => {
     const read = readScyllaCluster(cluster("sessions", ROLLED_OUT), 17);
     expect(

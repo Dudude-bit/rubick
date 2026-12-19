@@ -12,6 +12,7 @@ import {
 } from "../../-list/columns";
 import type { Catalogue } from "@/i18n/catalogue";
 import { widestText } from "@/lib/text-width";
+import { entryOf } from "@/lib/named";
 import { withoutCredentials } from "@/lib/hints";
 import { ResourceList } from "../../-list/ResourceList";
 import { servedOf, useServed } from "../../-object/served";
@@ -357,7 +358,7 @@ function columnsOf(
   const shown = printed.filter((column) => column.priority <= DEFAULT_PRIORITY);
   printed.forEach((column, index) => {
     if (column.priority > DEFAULT_PRIORITY) return;
-    const standard = STANDARD_HEADERS[column.name];
+    const standard = entryOf(STANDARD_HEADERS, column.name);
     const byAge = standard === "age" && CREATION.test(column.description);
     const named = column.format === "name";
     const text =

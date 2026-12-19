@@ -51,10 +51,10 @@ export function useKubeconfigPath() {
    * kubeconfig was active, so nothing survives the file changing.
    */
   const reload = () => {
-    queryClient.invalidateQueries({ queryKey: queryKeys.kubeconfigPath() });
-    queryClient.invalidateQueries({ queryKey: queryKeys.kubeconfigPaths() });
-    queryClient.invalidateQueries({ queryKey: queryKeys.kubeconfigSource() });
-    queryClient.invalidateQueries({ queryKey: queryKeys.contexts() });
+    void queryClient.resetQueries({ queryKey: queryKeys.kubeconfigPath() });
+    void queryClient.resetQueries({ queryKey: queryKeys.kubeconfigPaths() });
+    void queryClient.resetQueries({ queryKey: queryKeys.kubeconfigSource() });
+    void queryClient.resetQueries({ queryKey: queryKeys.contexts() });
     return useClusterStore.getState().loadContexts();
   };
 
@@ -108,7 +108,11 @@ export function useKubeconfigPath() {
    * write, because the query it comes from is invalidated by `reload`
    * before the toast is built.
    */
-  const before = () => ({ previous: pinned.data ?? [] });
+  const before = async () => ({
+    previous:
+      queryClient.getQueryData<string[]>(queryKeys.kubeconfigPaths()) ??
+      (await commands.getKubeconfigPaths()),
+  });
   const was = (previous: string[]) =>
     previous.length > 0
       ? t("settings", "wasPath", { path: shownPath(previous.join(", ")) })
@@ -192,15 +196,17 @@ export function useKubeconfigPath() {
         ? [selected]
         : [];
     if (chosen.length === 0) return;
-    // What the app reads right now, which is not the same as what is
-    // pinned: with nothing pinned it is reading `$KUBECONFIG` or the
-    // default path, and starting from the empty pin list would make Add a
-    // file mean replace this file — quietly dropping the clusters the
-    // reader could see a second ago.
+    // The native picker can outlive a file change. Never turn Add into
+    // Replace by using an old or unanswered lookup as the starting list.
+    const [pins, active] = await Promise.all([
+      pinned.refetch(),
+      source.refetch(),
+    ]);
+    if (!pins.isSuccess || !active.isSuccess) return;
     const current =
-      pinned.data && pinned.data.length > 0
-        ? pinned.data
-        : (source.data?.candidates ?? [])
+      pins.data.length > 0
+        ? pins.data
+        : active.data.candidates
             .filter((candidate) => candidate.exists)
             .map((candidate) => candidate.path);
     const merged = [...current];
@@ -222,9 +228,14 @@ export function useKubeconfigPath() {
     /** Every pinned file, in merge order. Empty means the default lookup. */
     paths: pinned.data ?? [],
     /** Where the app looked, and what it found. */
-    source: source.data,
+    source: source.isSuccess ? source.data : undefined,
     /** The read of the source itself failed, which is not the same as no file. */
-    sourceError: source.isError ? source.error : null,
+    sourceError: source.error ?? pinned.error ?? override.error,
+    canAdd:
+      pinned.isSuccess &&
+      !pinned.isFetching &&
+      source.isSuccess &&
+      !source.isFetching,
     isLoading: override.isLoading || source.isLoading || pinned.isLoading,
     isPending: setPath.isPending || clearPath.isPending || setPaths.isPending,
     choose,

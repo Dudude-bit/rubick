@@ -12,6 +12,7 @@ import { None } from "@/components/ui/none";
 import type { en } from "@/i18n/catalogue";
 import type { T } from "@/i18n/useT";
 import { formatWhen } from "@/lib/utils";
+import { entryOf } from "@/lib/named";
 import type { ReportValue } from "@/lib/report";
 import type {
   ConditionInfo,
@@ -194,16 +195,13 @@ export function getValueByPath(
     if (typeof current !== "object") return undefined;
 
     const arrayMatch = part.match(/^(\w+)\[(\d+)\]$/);
+    current = entryOf(
+      current as Record<string, unknown>,
+      arrayMatch?.[1] ?? part
+    );
     if (arrayMatch) {
-      const [, key, index] = arrayMatch;
-      current = (current as Record<string, unknown>)[key];
-      if (Array.isArray(current)) {
-        current = current[parseInt(index, 10)];
-      } else {
-        return undefined;
-      }
-    } else {
-      current = (current as Record<string, unknown>)[part];
+      if (!Array.isArray(current)) return undefined;
+      current = current[parseInt(arrayMatch[2], 10)];
     }
   }
 

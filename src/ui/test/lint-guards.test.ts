@@ -55,6 +55,22 @@ const STORE_SHAPES: Record<string, [string, number]> = {
     "export class Saved implements Record<string, number> { [key: symbol]: number }",
     1,
   ],
+  "stores/local-record.ts": [
+    "interface Record<K, V> { key: K; value: V } export interface Saved extends Record<string, number> {}",
+    0,
+  ],
+  "stores/imported-record.ts": [
+    'import type { Pair as Record } from "./pair"; export type Saved = Record<string, number>;',
+    0,
+  ],
+  "stores/nested-record.ts": [
+    "function local() { type Record<K, V> = [K, V]; const pair: Record<string, number> = ['a', 1]; return pair; } export type Saved = Record<string, number>;",
+    1,
+  ],
+  "stores/value-record.ts": [
+    "const Record = 1; export type Saved = Record<string, number>;",
+    1,
+  ],
   "stores/symbol-index.ts": [
     "export interface S { tags: { [tag: symbol]: number } }",
     0,
@@ -95,7 +111,7 @@ beforeAll(() => {
   }
   for (const [path, [code]] of Object.entries(STORE_SHAPES)) {
     mkdirSync(join(dir, path, ".."), { recursive: true });
-    writeFileSync(join(dir, path), code);
+    writeFileSync(join(dir, path), `${code}\n${VIOLATIONS["no-raw-colour"]}`);
   }
   writeFileSync(join(dir, "clean.tsx"), CLEAN);
   const run = spawnSync(
@@ -144,12 +160,10 @@ describe("the project's own lint guards", () => {
   it.each(Object.entries(STORE_SHAPES))(
     "count %s as the store rule's to refuse",
     (path, [, owed]) => {
+      const codes = rubickIn(path).map((d) => d.code);
+      expect(codes).toContain("rubick(no-raw-colour)");
       expect(
-        found.filter(
-          (d) =>
-            d.filename.endsWith(`/${path}`) &&
-            d.code === "rubick(store-records-are-named)"
-        )
+        codes.filter((code) => code === "rubick(store-records-are-named)")
       ).toHaveLength(owed);
     }
   );

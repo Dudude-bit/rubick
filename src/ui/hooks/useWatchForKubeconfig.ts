@@ -15,10 +15,9 @@ export function useWatchForKubeconfig(): void {
   const client = useQueryClient();
   useEffect(() => {
     const pending = listenEvent("kubeconfig-changed", (event) => {
-      void client.invalidateQueries({ queryKey: queryKeys.contexts() });
-      void client.invalidateQueries({
-        queryKey: queryKeys.kubeconfigSource(),
-      });
+      void client.resetQueries({ queryKey: queryKeys.contexts() });
+      // Invalidating a pending first read lets its old files win the race.
+      void client.resetQueries({ queryKey: queryKeys.kubeconfigSource() });
       void useClusterStore.getState().entriesChanged(event.payload.changed);
     });
     return () => {

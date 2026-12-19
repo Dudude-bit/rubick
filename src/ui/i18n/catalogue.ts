@@ -2093,7 +2093,10 @@ export const en = {
     fix: "How to fix",
     copyFix: "Copy",
     patchOnceReplaced:
-      "Run the line below only once the replace above has written back every object without an error; where it failed on one, run the replace again first.",
+      "Apply the status patch only after get and replace succeed for every object. If either fails, fix the error and rerun the entire pipeline.",
+    updateChart: "Update the chart templates",
+    copyYaml: "Copy YAML",
+    copyStatusPatch: "Copy status patch",
     cliFilesUnread:
       "Which kubeconfig files hold this cluster could not be told, so the command says FILES: {why}",
     objectsOf: {

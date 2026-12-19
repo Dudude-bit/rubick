@@ -426,13 +426,13 @@ describe("a list row's right-click menu", () => {
     });
     await draw();
     openMenu();
+    const copy = screen.getByRole("menuitem", {
+      name: "Copy kubectl get command",
+    });
     await vi.waitFor(() =>
-      expect(cliKubeconfig).toHaveBeenCalledWith("default")
+      expect(copy).not.toHaveAttribute("aria-disabled", "true")
     );
-    await new Promise((settle) => setTimeout(settle, 0));
-    await user.click(
-      screen.getByRole("menuitem", { name: "Copy kubectl get command" })
-    );
+    await user.click(copy);
     expect(writeText).toHaveBeenCalledWith(
       "KUBECONFIG=/home/me/.kube/default.yaml kubectl --context default get deployment web -n shop"
     );

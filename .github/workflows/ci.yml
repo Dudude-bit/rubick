@@ -150,6 +150,11 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
 
+      - uses: ./.github/actions/setup-js
+
+      - name: CRD migration with kubectl in Windows PowerShell 5.1
+        run: bun scripts/check-crd-migration.mjs
+
       - uses: ./.github/actions/setup-rust
         with:
           target: x86_64-pc-windows-msvc

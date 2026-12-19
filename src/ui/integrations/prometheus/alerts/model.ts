@@ -4,6 +4,7 @@ import type {
   CustomResourceInfo,
   NamespaceInfo,
 } from "@/generated/types";
+import { entryOf, stringRecordOf } from "@/lib/named";
 import { getValueByPath } from "../../kit";
 import type { AlertAbout } from "../../registry";
 import {
@@ -42,15 +43,6 @@ export interface RuleObject {
 const text = (value: unknown): string | null =>
   typeof value === "string" && value !== "" ? value : null;
 
-const record = (value: unknown): Record<string, string> => {
-  if (typeof value !== "object" || value === null || Array.isArray(value))
-    return {};
-  const out: Record<string, string> = {};
-  for (const [key, entry] of Object.entries(value as Record<string, unknown>))
-    if (typeof entry === "string") out[key] = entry;
-  return out;
-};
-
 export function readRule(resource: CustomResourceInfo): RuleObject {
   const groups = getValueByPath(resource, "spec.groups");
   const rules: RuleSpec[] = [];
@@ -73,8 +65,8 @@ export function readRule(resource: CustomResourceInfo): RuleObject {
             ? entry.expr
             : String(entry.expr ?? ""),
         for: text(entry.for),
-        labels: record(entry.labels),
-        annotations: record(entry.annotations),
+        labels: stringRecordOf(entry.labels),
+        annotations: stringRecordOf(entry.annotations),
       });
     }
   }
@@ -452,7 +444,7 @@ function podsOf(kind: string, name: string): RegExp | null {
  * are about", and the surface draws neither a block nor a failure.
  */
 export function speaksOf(kind: string): boolean {
-  return OBJECT_LABEL[kind] !== undefined || podsOf(kind, "x") !== null;
+  return Object.hasOwn(OBJECT_LABEL, kind) || podsOf(kind, "x") !== null;
 }
 
 /**
@@ -464,7 +456,7 @@ export function alertsAbout(
   rules: AlertRule[],
   object: { kind: string; name: string; namespace: string | null }
 ): AlertAbout[] {
-  const label = OBJECT_LABEL[object.kind];
+  const label = entryOf(OBJECT_LABEL, object.kind);
   const pods = podsOf(object.kind, object.name);
   const out: AlertAbout[] = [];
   const names = (

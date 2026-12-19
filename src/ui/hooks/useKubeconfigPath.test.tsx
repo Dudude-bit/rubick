@@ -96,6 +96,50 @@ describe("changing the kubeconfig files while connected", () => {
     expect(commands.connectCluster).not.toHaveBeenCalled();
   });
 
+  /** A delayed first lookup must not replace newly pinned files in Settings. */
+  it("uses the pins and primary path from the latest reload", async () => {
+    let finish!: () => void;
+    const pending = new Promise<string>((resolve) => {
+      finish = () => resolve("/old");
+    });
+    vi.mocked(commands.getKubeconfigPath)
+      .mockReturnValueOnce(pending)
+      .mockResolvedValueOnce("/new");
+    vi.mocked(commands.getKubeconfigPaths)
+      .mockReturnValueOnce(pending.then((path) => [path]))
+      .mockResolvedValueOnce(["/new"]);
+    const { result } = mount();
+    await act(() => result.current.reload());
+    await act(async () => finish());
+    await waitFor(() => expect(result.current.overridePath).toBe("/new"));
+    expect(result.current.paths).toEqual(["/new"]);
+  });
+
+  /** Reload can race the first read even before a window has shown its first path. */
+  it("uses the source read after Reload when the first reply arrives late", async () => {
+    const source = (path: string) => ({
+      candidates: [{ path, exists: true, origin: "pinned", contexts: [] }],
+      kubeconfig_env: null,
+      counts: null,
+      error: null,
+    });
+    let finish!: () => void;
+    vi.mocked(commands.getKubeconfigSource)
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            finish = () => resolve(source("/old"));
+          })
+      )
+      .mockResolvedValueOnce(source("/new"));
+    const { result } = mount();
+    await act(() => result.current.reload());
+    await act(async () => finish());
+    await waitFor(() =>
+      expect(result.current.source?.candidates[0]?.path).toBe("/new")
+    );
+  });
+
   /**
    * Reading the same files again drops nothing in the backend. Fails if a
    * reload costs the reader the session they have.

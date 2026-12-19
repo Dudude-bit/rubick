@@ -64,6 +64,25 @@ describe("the critical checkbox on a context row", () => {
 });
 
 describe("the status word on a context row", () => {
+  /** A local plugin is not a cloud provider just because a lookup returned a function. */
+  it("offers no profile binding for a plugin named constructor", () => {
+    render(
+      <ContextRow
+        context={{
+          ...ctx(PROD),
+          auth: { kind: "exec" },
+          exec_command: "/tools/constructor",
+        }}
+        binding={null}
+        binaries={new Map()}
+        connected={false}
+        onBind={() => {}}
+      />
+    );
+    expect(screen.queryByRole("button", { name: "Bind one" })).toBeNull();
+    expect(screen.getByText("constructor")).toBeInTheDocument();
+  });
+
   /**
    * Nothing in Settings contacts an API server, so a context the app is not
    * connected to has never been shown to answer; calling it "ready" told an

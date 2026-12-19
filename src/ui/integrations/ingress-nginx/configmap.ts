@@ -19,7 +19,7 @@
  */
 
 import type { T } from "@/i18n/useT";
-import { rawNote, sayFor, type RawReason } from "./annotations";
+import { oneOf, rawNote, sayFor, type RawReason } from "./annotations";
 
 export interface SettingReading {
   key: string;
@@ -61,12 +61,12 @@ const GLOBAL: Record<string, (value: string, t: T) => string | null> = {
       : t("readings", "ngxSnippetsIgnored");
   },
   "annotations-risk-level": (value, t) =>
-    ({
+    oneOf(value, {
       critical: t("readings", "ngxRiskCritical"),
       high: t("readings", "ngxRiskHigh"),
       medium: t("readings", "ngxRiskMedium"),
       low: t("readings", "ngxRiskLow"),
-    })[value.trim().toLowerCase()] ?? null,
+    }),
   "use-forwarded-headers": (value, t) => {
     const on = bool(value);
     if (on === null) return null;
@@ -151,13 +151,13 @@ const GLOBAL: Record<string, (value: string, t: T) => string | null> = {
   "disable-access-log": (value, t) =>
     bool(value) ? t("readings", "ngxAccessLogOff") : null,
   "error-log-level": (value, t) =>
-    ({
+    oneOf(value, {
       debug: t("readings", "ngxErrorDebug"),
       info: t("readings", "ngxErrorInfo"),
       notice: t("readings", "ngxErrorNotice"),
       warn: t("readings", "ngxErrorWarn"),
       error: t("readings", "ngxErrorError"),
-    })[value.trim().toLowerCase()] ?? null,
+    }),
   "enable-modsecurity": (value, t) =>
     bool(value) ? t("readings", "ngxModsecOn") : null,
   "enable-owasp-modsecurity-crs": (value, t) =>

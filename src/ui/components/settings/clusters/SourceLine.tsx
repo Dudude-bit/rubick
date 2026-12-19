@@ -43,7 +43,7 @@ export function SourceLine() {
   const files = source?.candidates ?? [];
   const show = useShownPath();
 
-  const provenance = describeProvenance(source, t);
+  const provenance = source ? describeProvenance(source, t) : "";
   const visible = useSettingSearchMatch(
     primary?.path ?? "",
     provenance,
@@ -113,13 +113,19 @@ export function SourceLine() {
       ) : (
         <>
           <span className="font-mono text-xs text-fg-mid">
-            {primary ? show(primary.path) : t("settings", "noKubeconfig")}
+            {primary
+              ? show(primary.path)
+              : source
+                ? t("settings", "noKubeconfig")
+                : kubeconfig.sourceError
+                  ? t("settings", "notRead")
+                  : t("settings", "readingFile")}
           </span>
           <span className="text-caption text-fg-fnt">
             {contexts != null && (
               <>· {t("count", "contexts", { n: contexts })} </>
             )}
-            · {provenance}
+            {provenance && <>· {provenance}</>}
           </span>
           {primary && !primary.exists && (
             <span className="text-caption text-err">
@@ -140,7 +146,7 @@ export function SourceLine() {
             <button
               type="button"
               onClick={() => void kubeconfig.add()}
-              disabled={busy}
+              disabled={busy || !kubeconfig.canAdd}
               className="text-info hover:underline focus-visible:outline-hidden focus-visible:ring-1 focus-visible:ring-info"
             >
               {t("settings", "addKubeconfigFile")}
@@ -223,11 +229,8 @@ export function SourceLine() {
  * and a list of four have to read differently; the reader who set the
  * variable is the only person who can say which of the four is wrong.
  */
-function describeProvenance(
-  source: KubeconfigSource | undefined,
-  t: T
-): string {
-  if (!source || source.candidates.length === 0)
+function describeProvenance(source: KubeconfigSource, t: T): string {
+  if (source.candidates.length === 0)
     return t("settings", "provenanceNothingFound");
   const origin = source.candidates[0].origin;
   if (origin === "override") return t("settings", "provenancePinned");

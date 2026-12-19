@@ -64,6 +64,7 @@ import { commands } from "@/lib/commands";
 import { ClustersSettings } from "./ClustersSettings";
 import { useClusterStore } from "@/stores/clusterStore";
 import { named } from "@/lib/named";
+import { queryKeys } from "@/lib/query-keys";
 
 /**
  * One of each shape the screen has to describe: a client certificate, a
@@ -130,6 +131,7 @@ function renderPane() {
 describe("Clusters settings", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    getKubeconfigPaths.mockResolvedValue([]);
     listContexts.mockResolvedValue(CONTEXTS);
     setKubeconfigPath.mockResolvedValue(undefined);
     useClusterStore.setState({
@@ -336,6 +338,78 @@ describe("Clusters settings", () => {
    * half of it a native file dialog keeps out of reach of a live check.
    */
   describe("several kubeconfig files", () => {
+    /** Adding before the existing sources are known could replace all of them. */
+    it("waits for the initial source instead of promising no files", async () => {
+      vi.mocked(commands.getKubeconfigSource).mockImplementationOnce(
+        () => new Promise(() => {})
+      );
+      renderPane();
+      expect(
+        await screen.findByRole("button", { name: "Add a file" })
+      ).toBeDisabled();
+      expect(screen.queryByText("no kubeconfig")).toBeNull();
+      expect(screen.getByText("Reading the file…")).toBeVisible();
+    });
+
+    /** After a refused read an empty list would turn Add into Replace. */
+    it("cannot add to unread pins and retries the failed read", async () => {
+      getKubeconfigPaths.mockRejectedValueOnce(new Error("pins unavailable"));
+      renderPane();
+      const reason = await screen.findByText(/pins unavailable/);
+      expect(screen.getByRole("button", { name: "Add a file" })).toBeDisabled();
+      await userEvent.setup().click(
+        screen.getByRole("button", {
+          name: /try again|ask again|read again/i,
+        })
+      );
+      await waitFor(() => expect(reason).not.toBeInTheDocument());
+      expect(screen.getByRole("button", { name: "Add a file" })).toBeEnabled();
+    });
+
+    /** The picker can stay open across a file change. Only the new paths may be extended. */
+    it("adds to the paths in force when the picker returns", async () => {
+      const { open } = await import("@tauri-apps/plugin-dialog");
+      let picked!: () => void;
+      vi.mocked(open).mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            picked = () => resolve("/home/u/new.yaml" as never);
+          })
+      );
+      const { client } = renderPane();
+      const button = screen.getByRole("button", { name: "Add a file" });
+      await waitFor(() => expect(button).toBeEnabled());
+      await userEvent.setup().click(button);
+      getKubeconfigPaths.mockResolvedValue(["/home/u/changed.yaml"]);
+      await act(() =>
+        client.resetQueries({ queryKey: queryKeys.kubeconfigPaths() })
+      );
+      await act(async () => picked());
+      await waitFor(() =>
+        expect(setKubeconfigPaths).toHaveBeenCalledWith([
+          "/home/u/changed.yaml",
+          "/home/u/new.yaml",
+        ])
+      );
+    });
+
+    /** A file selection cannot replace unread paths if a refresh fails in the meantime. */
+    it("does not save the selected paths alone after a failed re-read", async () => {
+      const { open } = await import("@tauri-apps/plugin-dialog");
+      vi.mocked(open).mockImplementationOnce(async () => {
+        getKubeconfigPaths.mockRejectedValueOnce(
+          new Error("cannot check current pins")
+        );
+        return "/home/u/new.yaml" as never;
+      });
+      renderPane();
+      const button = screen.getByRole("button", { name: "Add a file" });
+      await waitFor(() => expect(button).toBeEnabled());
+      await userEvent.setup().click(button);
+      await screen.findByText(/cannot check current pins/);
+      expect(setKubeconfigPaths).not.toHaveBeenCalled();
+    });
+
     it("adds to what is being read rather than replacing it", async () => {
       const { open } = await import("@tauri-apps/plugin-dialog");
       vi.mocked(open).mockResolvedValue("/home/u/work.yaml" as never);

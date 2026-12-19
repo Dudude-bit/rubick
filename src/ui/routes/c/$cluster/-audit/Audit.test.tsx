@@ -194,6 +194,29 @@ describe("the Audit page", () => {
     );
   });
 
+  /** A deprecated version still in storage raises the finding above the rule's default. */
+  it("keeps the severity of the rule row in its open panel", async () => {
+    moreRules.push({
+      row: "rule",
+      rule: "crd-version-deprecated",
+      worst: "medium",
+      objects: 1,
+      unchecked: 0,
+    });
+    await renderWithRouter(<Audit />, {
+      at: "/c/prod/audit",
+      route: "/c/$cluster/audit",
+    });
+    await userEvent
+      .setup()
+      .click(
+        await screen.findByText("A custom resource version marked deprecated")
+      );
+    const panel = within(screen.getByTestId("audit-opened-rule"));
+    expect(await panel.findByText("Medium")).toBeVisible();
+    expect(panel.queryByText("Low")).toBeNull();
+  });
+
   /**
    * A rule opened from a table of forty is drawn under the table, below the
    * fold: it is brought into view and takes the focus, by click and by
@@ -249,6 +272,10 @@ describe("the Audit page", () => {
     expect(
       within(row as HTMLElement).getByLabelText("Not checked here")
     ).toBeInTheDocument();
+    await userEvent.setup().click(title);
+    const panel = within(screen.getByTestId("audit-opened-rule"));
+    expect(await panel.findByLabelText("Not checked here")).toBeVisible();
+    expect(panel.queryByText("High")).toBeNull();
   });
 
   /**
