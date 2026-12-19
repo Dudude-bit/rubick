@@ -30,11 +30,22 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
-import { Button } from "@/components/ui/button";
+import { Button, buttonVariants } from "@/components/ui/button";
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from "@/components/ui/alert-dialog";
 import { Badge } from "@/components/ui/badge";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { TextSkeleton } from "@/components/ui/skeleton";
 import { useToast } from "@/components/ui/use-toast";
+import { useCopyToClipboard } from "@/hooks/useCopyToClipboard";
 import { Spinner } from "@/components/ui/spinner";
 import { ActionWarnings } from "../-object/action-warnings";
 import { DeliveryMarks } from "../-delivery/delivery";
@@ -50,7 +61,9 @@ import {
 import { useClusterStore } from "@/stores/clusterStore";
 import {
   editorSession,
+  hasUnsavedYaml,
   useYamlEditorStore,
+  yamlEditorReady,
   type ResultShown,
 } from "@/stores/yamlEditorStore";
 import { useAsk } from "../-object/useAsk";
@@ -119,21 +132,17 @@ function applyShown(applied: Applied, t: T): ResultShown {
   };
 }
 
-function stillHere() {
-  const { open, openedConnection, openedOn } = useYamlEditorStore.getState();
-  return (
-    open &&
-    openedConnection === currentConnection() &&
-    openedOn === useClusterStore.getState().currentContext
-  );
-}
+// A pending query outlives a shell remount, even for the same open draft.
+let nextDryRun = 0;
 
 export function YamlEditorDialog() {
   const asking = useAsk();
   const t = useT();
   const { toast } = useToast();
+  const copy = useCopyToClipboard();
   const currentNamespace = useClusterStore((state) => state.currentNamespace);
 
+  const editor = useYamlEditorStore();
   const {
     open,
     title,
@@ -161,32 +170,39 @@ export function YamlEditorDialog() {
     getResourceHistory,
     resetToOriginal,
     formatYaml,
-  } = useYamlEditorStore();
+  } = editor;
 
   const [confirmingSession, setConfirmingSession] = useState<number | null>(
     null
   );
-  const showApplyConfirm = open && confirmingSession === editorSession();
+  const session = editorSession();
+  const showApplyConfirm = open && confirmingSession === session;
+  const [discarding, setDiscarding] = useState<number | null>(null);
   const setShowApplyConfirm = useCallback((show: boolean) => {
     setConfirmingSession(show ? editorSession() : null);
   }, []);
-  // Counts the openings of the confirmation: each one asks the server anew.
   const [asked, setAsked] = useState(0);
   // Applying an edited manifest replaces the whole object — the most powerful
   // write here — so on a critical cluster it takes the same typed-name gate,
   // and the field is bound to the notice so neither can appear without the other.
   const gate = useCriticalGate(showApplyConfirm);
-  const editDenied = useEditDenied(readOnly ? null : resourceKey);
   // The manifest belongs to the cluster it was read from, and every command
   // below goes to the window's: with the window moved on, nothing is sent.
   const cluster = useClusterStore((state) => state.currentContext);
   const attempt = useClusterStore((state) => state.connectionAttemptId);
+  const connected = useClusterStore((state) => state.isConnected);
+  const checking = useClusterStore(
+    (state) => openedOn !== null && state.checkingEntries.includes(openedOn)
+  );
   const elsewhere =
     open && openedOn !== cluster
       ? t("action", "yamlFromAnotherCluster", { cluster: openedOn ?? "" })
-      : open && openedConnection !== attempt
+      : open && (!connected || openedConnection !== attempt)
         ? t("action", "yamlConnectionChanged")
         : undefined;
+  const blocked =
+    elsewhere ?? (checking ? t("action", "yamlCheckingConnection") : undefined);
+  const editDenied = useEditDenied(readOnly || blocked ? null : resourceKey);
   if (confirmingSession !== null && (!showApplyConfirm || elsewhere))
     setShowApplyConfirm(false);
   // A private key reads here as a placeholder, and a ConfigMap would store
@@ -199,10 +215,16 @@ export function YamlEditorDialog() {
     !readOnly && withheld.length > 0
       ? t("action", "yamlCarriesWithheld", { keys: withheld.join(", ") })
       : undefined;
-  const applyDenied = elsewhere ?? carriesWithheld ?? editDenied;
+  const applyDenied = blocked ?? carriesWithheld ?? editDenied;
 
   const history = getResourceHistory();
   const hasChanges = originalContent !== editedContent;
+  const requestClose = () => {
+    if (session !== editorSession()) return;
+    const current = useYamlEditorStore.getState();
+    if (!current.readOnly && hasUnsavedYaml(current)) setDiscarding(session);
+    else closeEditor();
+  };
 
   // Asked of the document the server gave, not of the buffer: who owns this
   // object is not something the reader can change by deleting a label from
@@ -212,7 +234,7 @@ export function YamlEditorDialog() {
     () => deliveryOfManifest(originalContent),
     [originalContent]
   );
-  const deliveryRead = useDelivery(delivery);
+  const deliveryRead = useDelivery(blocked ? null : delivery);
   const intercept = checkedIntercept(deliveryRead, "Apply", t);
 
   // What the server would store against what it holds now. Asked only once
@@ -236,7 +258,7 @@ export function YamlEditorDialog() {
         editedContent,
         resourceKey?.namespace || currentNamespace || null
       ),
-    enabled: showApplyConfirm && !elsewhere,
+    enabled: showApplyConfirm && !blocked,
     retry: false,
     staleTime: Infinity,
     gcTime: 0,
@@ -275,7 +297,7 @@ export function YamlEditorDialog() {
     resourceKey?.kind ?? "",
     resourceKey?.name,
     resourceKey?.namespace ?? null,
-    open && replicasMoved !== false
+    open && !blocked && replicasMoved !== false
   );
 
   const warnings = applyWarnings(governance, intercept, replicasMoved, t);
@@ -289,18 +311,16 @@ export function YamlEditorDialog() {
   const stillAsking =
     dryRun.isPending || (replicasMoved !== false && governance.isPending);
 
-  const handleCopy = useCallback(async () => {
-    await navigator.clipboard.writeText(editedContent);
-    toast({
-      title: t("action", "copied"),
-      description: t("action", "yamlCopiedToClipboard"),
-    });
-  }, [editedContent, toast, t]);
+  const handleCopy = useCallback(
+    () => void copy(editedContent, t("action", "yamlCopiedToClipboard")),
+    [copy, editedContent, t]
+  );
 
   const handleValidate = useCallback(async () => {
-    if (!stillHere()) return;
-    const session = editorSession();
-    const mine = () => session === editorSession();
+    const current = () =>
+      yamlEditorReady(session) &&
+      useYamlEditorStore.getState().editedContent === editedContent;
+    if (!current()) return;
     setIsValidating(true);
     setValidationResult(null);
 
@@ -309,7 +329,7 @@ export function YamlEditorDialog() {
         editedContent,
         resourceKey?.namespace || currentNamespace || null
       );
-      if (!mine()) return;
+      if (!current()) return;
       setValidationResult(result);
 
       if (result.success) {
@@ -319,7 +339,7 @@ export function YamlEditorDialog() {
         });
       }
     } catch (error) {
-      if (!mine()) return;
+      if (!current()) return;
       setValidationResult({
         success: false,
         stdout: "",
@@ -327,9 +347,10 @@ export function YamlEditorDialog() {
         exit_code: 1,
       });
     } finally {
-      if (mine()) setIsValidating(false);
+      if (session === editorSession()) setIsValidating(false);
     }
   }, [
+    session,
     editedContent,
     resourceKey,
     currentNamespace,
@@ -340,11 +361,10 @@ export function YamlEditorDialog() {
   ]);
 
   const handleApply = useCallback(async () => {
-    if (!stillHere()) return;
+    if (!yamlEditorReady(session) || confirmingSession !== session) return;
     // The answer can outlast the editor: closed, or opened on another object
     // since, it is told in the toast and filed under the object it was
     // applied to, and the editor on screen is left alone.
-    const session = editorSession();
     const mine = () => session === editorSession();
     setShowApplyConfirm(false);
     setIsApplying(true);
@@ -363,7 +383,7 @@ export function YamlEditorDialog() {
         origin.context === commandOrigin().context &&
         connection === currentConnection();
       const shown = applyShown(applied, t);
-      if (mine()) setApplyResult(shown);
+      if (mine()) setApplyResult(shown, editedContent);
       const lines = [shown.stdout, shown.stderr].filter(Boolean).join("\n");
 
       if (shown.verdict === "ok") {
@@ -445,16 +465,21 @@ export function YamlEditorDialog() {
       // The command itself failed: nothing was sent, or the session is over.
       const errorMessage = errorToShow(error);
       if (mine())
-        setApplyResult({
-          verdict: isUnanswered(error) ? "unanswered" : "failed",
-          stdout: "",
-          stderr: errorMessage,
-        });
+        setApplyResult(
+          {
+            verdict: isUnanswered(error) ? "unanswered" : "failed",
+            stdout: "",
+            stderr: errorMessage,
+          },
+          editedContent
+        );
       toastWriteError(t("action", "applyFailed"), error);
     } finally {
       if (mine()) setIsApplying(false);
     }
   }, [
+    session,
+    confirmingSession,
     asking,
     editedContent,
     resourceKey,
@@ -480,23 +505,23 @@ export function YamlEditorDialog() {
 
   const handleRestoreHistory = useCallback(
     (timestamp: number) => {
-      restoreFromHistory(timestamp);
+      if (session !== editorSession() || !restoreFromHistory(timestamp)) return;
       toast({
         title: t("action", "restored"),
         description: t("action", "contentRestoredFromHistory"),
       });
     },
-    [restoreFromHistory, toast, t]
+    [session, restoreFromHistory, toast, t]
   );
 
   return (
     <>
-      <Dialog open={open} onOpenChange={(next) => !next && closeEditor()}>
+      <Dialog open={open} onOpenChange={(next) => !next && requestClose()}>
         <DialogContent className="max-w-5xl h-[85vh] flex flex-col">
           <DialogHeader>
             <DialogTitle className="flex flex-wrap items-center gap-2 pr-6 wrap-anywhere">
               {title}
-              {hasChanges && !readOnly && (
+              {hasUnsavedYaml(editor) && !readOnly && (
                 <Badge variant="outline" className="ml-2">
                   <AlertTriangle className="mr-1 h-3 w-3" />
                   {t("action", "unsavedChanges")}
@@ -505,9 +530,10 @@ export function YamlEditorDialog() {
             </DialogTitle>
             <DialogDescription className="flex flex-wrap items-center gap-x-2 gap-y-1">
               <span>
-                {readOnly
-                  ? t("action", "viewYamlManifest")
-                  : t("action", "editYamlManifestHint")}
+                {blocked ??
+                  (readOnly
+                    ? t("action", "viewYamlManifest")
+                    : t("action", "editYamlManifestHint"))}
               </span>
               {/* The same quiet mark the page header carries, because the
                   editor is a modal that covers that header: "where does this
@@ -521,7 +547,7 @@ export function YamlEditorDialog() {
           <div className="flex flex-wrap items-center justify-between gap-2 border-b py-2">
             <YamlEditorToolbar
               showFormat={!readOnly}
-              showCopy={true}
+              showCopy={!elsewhere}
               showReset={!readOnly}
               showDiff={true}
               showHistory={!readOnly}
@@ -543,7 +569,7 @@ export function YamlEditorDialog() {
                   size="sm"
                   onClick={handleValidate}
                   disabled={
-                    !!elsewhere || isLoading || isValidating || isApplying
+                    !!blocked || isLoading || isValidating || isApplying
                   }
                 >
                   {isValidating ? (
@@ -559,8 +585,8 @@ export function YamlEditorDialog() {
                     variant="default"
                     size="sm"
                     onClick={() => {
-                      if (applyDenied || !stillHere()) return;
-                      setAsked((n) => n + 1);
+                      if (applyDenied || !yamlEditorReady(session)) return;
+                      setAsked(++nextDryRun);
                       setShowApplyConfirm(true);
                     }}
                     disabled={
@@ -629,12 +655,44 @@ export function YamlEditorDialog() {
           )}
 
           <DialogFooter>
-            <Button variant="outline" onClick={closeEditor}>
+            {elsewhere && !isLoading && (
+              <Button variant="outline" onClick={handleCopy}>
+                {t("action", "copyToClipboard")}
+              </Button>
+            )}
+            <Button variant="outline" onClick={requestClose}>
               {t("action", "close")}
             </Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>
+
+      <AlertDialog
+        open={open && discarding === session}
+        onOpenChange={(next) => !next && setDiscarding(null)}
+      >
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>
+              {t("action", "discardYamlChanges")}
+            </AlertDialogTitle>
+            <AlertDialogDescription>
+              {t("action", "discardYamlBody")}
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>{t("action", "cancel")}</AlertDialogCancel>
+            <AlertDialogAction
+              className={buttonVariants({ variant: "destructive" })}
+              onClick={() => {
+                if (discarding === editorSession()) closeEditor();
+              }}
+            >
+              {t("action", "discardChanges")}
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
 
       {/* Apply Confirmation Dialog */}
       <Dialog open={showApplyConfirm} onOpenChange={setShowApplyConfirm}>
@@ -645,7 +703,7 @@ export function YamlEditorDialog() {
             </DialogTitle>
             {gate.notice}
             <DialogDescription>
-              {t("action", "applyManifestConfirm")}
+              {blocked ?? t("action", "applyManifestConfirm")}
             </DialogDescription>
           </DialogHeader>
 
@@ -730,7 +788,9 @@ export function YamlEditorDialog() {
             </Button>
             <Button
               onClick={handleApply}
-              disabled={gate.blocked || refused !== null || stillAsking}
+              disabled={
+                !!blocked || gate.blocked || refused !== null || stillAsking
+              }
             >
               <Play className="mr-2 h-4 w-4" />
               {/* The intercept decides its own word where it has one — a

@@ -55,6 +55,8 @@ interface ClusterState {
   contextsKnown: boolean;
   /** A saved file selection is a new arrival even when the tab's address did not change. */
   selectionRevision: number;
+  kubeconfigRevision: number;
+  checkingEntries: string[];
   /**
    * Where the launch sends the window: the cluster it was last connected
    * to, else the kubeconfig's current context. `null` once it was left.
@@ -288,6 +290,8 @@ export const useClusterStore = create<ClusterState>((set, get) => ({
   contexts: [],
   contextsKnown: false,
   selectionRevision: 0,
+  kubeconfigRevision: 0,
+  checkingEntries: [],
   lastContext: null,
   currentContext: null,
   currentNamespace: "", // Empty string means all namespaces
@@ -704,7 +708,7 @@ export const useClusterStore = create<ClusterState>((set, get) => ({
     // Contexts added or gone, none of them changed: the list is all.
     if (changed.length === 0) return get().loadContexts();
     // An editor can open on the old client while the backend checks the file.
-    namesRebound();
+    namesRebound({ names: changed, checking: false });
     const moved = new Set(changed);
     const before = get();
     const { currentContext, pendingContext } = before;

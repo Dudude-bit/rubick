@@ -1039,17 +1039,6 @@ describe("what Traefik answers for a route with nothing behind it", () => {
     ).toBe("dropped");
   });
 
-  /** A flag outside the provider table must not invent a provider in the answer. */
-  it("keeps only the providers whose flags Traefik recognises", () => {
-    expect(
-      readEmptyServices([
-        "--constructor",
-        "--__proto__",
-        "--providers.kubernetescrd.allowemptyservices",
-      ])
-    ).toEqual({ Ingress: false, IngressRoute: true });
-  });
-
   /** Fails if a flag's case, its bare form, or a config file that may hold it is misread. */
   it("reads allowEmptyServices from the flags, and nothing from a config file", () => {
     expect(

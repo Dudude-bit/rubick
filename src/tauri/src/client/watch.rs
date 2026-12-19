@@ -342,6 +342,26 @@ fn poll(
     look_then(loaded, paths, || {})
 }
 
+fn notification(
+    loaded: &mut super::LoadedKubeconfig,
+    paths: crate::error::Result<Vec<PathBuf>>,
+) -> Option<AppEvent> {
+    let Looked {
+        changed,
+        named,
+        layout,
+    } = poll(loaded, paths)?;
+    if !changed.is_empty() {
+        loaded.revision += 1;
+    } else if !named && !layout {
+        return None;
+    }
+    Some(AppEvent::KubeconfigChanged {
+        changed,
+        revision: loaded.revision,
+    })
+}
+
 /// Looks every two seconds for as long as the app runs, and tells the
 /// window which contexts' entries changed: a connected one is connected
 /// again, through the same path a reconnect takes.
@@ -350,20 +370,13 @@ pub async fn run(manager: Arc<K8sClientManager>, events: broadcast::Sender<AppEv
         tokio::time::sleep(LOOK_EVERY).await;
         let result = {
             let mut loaded = manager.selection().await;
-            poll(
+            notification(
                 &mut loaded,
                 crate::commands::cluster::read_kubeconfig_overrides(),
             )
         };
-        if let Some(Looked {
-            changed,
-            named,
-            layout,
-        }) = result
-        {
-            if !changed.is_empty() || named || layout {
-                let _ = events.send(AppEvent::KubeconfigChanged { changed });
-            }
+        if let Some(event) = result {
+            let _ = events.send(event);
         }
     }
 }
@@ -390,6 +403,52 @@ mod tests {
         let beside = path.with_extension("tmp");
         std::fs::write(&beside, text).expect("write");
         std::fs::rename(&beside, path).expect("rename");
+    }
+
+    /// A lost event can leave work under a released name. A mere layout change cannot.
+    #[tokio::test]
+    async fn a_missed_entry_change_is_detectable_without_any_connection_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config");
+        let state = crate::state::AppState::new().unwrap();
+        let manager = &state.client_manager;
+        std::fs::write(&path, config("https://a.invalid", "one")).unwrap();
+        manager
+            .load_kubeconfig_from_path(path.clone())
+            .await
+            .unwrap();
+        let answer = async || {
+            let reply = crate::commands::cluster::stale_sessions(&state, vec![])
+                .await
+                .unwrap();
+            serde_json::to_value(reply).unwrap()
+        };
+        assert_eq!(
+            answer().await,
+            serde_json::json!({"revision":0, "stale":[]})
+        );
+        for (port, revision) in [(2, 1), (3, 2)] {
+            replace(&path, &config(&format!("https://a.invalid:{port}"), "one"));
+            let event =
+                notification(&mut *manager.selection().await, Ok(vec![path.clone()])).unwrap();
+            let payload = serde_json::to_value(event).unwrap();
+            assert_eq!(payload["changed"], serde_json::json!(["kind-x"]));
+            assert_eq!(payload["revision"], revision);
+            assert_eq!(
+                answer().await,
+                serde_json::json!({"revision":revision, "stale":[]})
+            );
+        }
+        let extra = dir.path().join("extra");
+        std::fs::write(&extra, "contexts: []\n").unwrap();
+        let event = notification(&mut *manager.selection().await, Ok(vec![path, extra])).unwrap();
+        let payload = serde_json::to_value(event).unwrap();
+        assert_eq!(payload["changed"], serde_json::json!([]));
+        assert_eq!(payload["revision"], 2);
+        assert_eq!(
+            answer().await,
+            serde_json::json!({"revision":2, "stale":[]})
+        );
     }
 
     /// Missing settings do not revoke an endpoint change that was already observed.

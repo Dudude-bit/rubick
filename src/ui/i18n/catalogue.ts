@@ -870,6 +870,12 @@ export const en = {
     restored: "Restored",
     contentRestoredFromHistory: "Content restored from history.",
     unsavedChanges: "Unsaved Changes",
+    yamlCheckingConnection:
+      "Checking whether this manifest still belongs to the current connection…",
+    discardYamlChanges: "Discard unsaved YAML changes?",
+    discardYamlBody:
+      "This draft is only in this window. Copy your edits before closing if you want to keep them.",
+    discardChanges: "Discard changes",
     viewYamlManifest: "View the YAML manifest",
     editYamlManifestHint:
       "Edit the YAML manifest and apply changes to the cluster",

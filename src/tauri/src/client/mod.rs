@@ -198,6 +198,7 @@ pub struct LoadedKubeconfig {
     pub source: Option<PathBuf>,
     /// Every file `kubeconfig` was read from, in merge order.
     pub files: Vec<PathBuf>,
+    pub(crate) revision: u64,
     rebased: std::collections::HashSet<String>,
     pinned: bool,
     retry_current: bool,
@@ -222,13 +223,19 @@ struct Starting {
 }
 
 impl LoadedKubeconfig {
-    /// Only the loader knows every claimant, including users lost in the merge.
     pub(crate) fn user_file(&self, user: &str) -> Option<&std::path::Path> {
+        let (first, unique) = self.user_origin(user)?;
+        unique.then_some(first)
+    }
+
+    /// Merging selects the first claimant for reads. Writing also needs
+    /// proof that no other file or entry claims the same name.
+    fn user_origin(&self, user: &str) -> Option<(&std::path::Path, bool)> {
         let file = self.checked().ok()?;
         if let [path] = self.files.as_slice() {
             let mut matching = file.auth_infos.iter().filter(|entry| entry.name == user);
             matching.next()?;
-            return matching.next().is_none().then_some(path.as_path());
+            return Some((path.as_path(), matching.next().is_none()));
         }
         if self.files.len() != self.named.len() {
             return None;
@@ -237,13 +244,13 @@ impl LoadedKubeconfig {
         for (path, names) in self.files.iter().zip(&self.named) {
             let mut matching = names.users.iter().filter(|name| *name == user);
             if matching.next().is_some() {
-                if matching.next().is_some() || owner.is_some_and(|other| other != path.as_path()) {
-                    return None;
+                let first = *owner.get_or_insert(path.as_path());
+                if matching.next().is_some() || first != path.as_path() {
+                    return Some((first, false));
                 }
-                owner = Some(path.as_path());
             }
         }
-        owner
+        owner.map(|first| (first, true))
     }
 
     pub(crate) fn bind_oidc(
@@ -256,9 +263,24 @@ impl LoadedKubeconfig {
             .checked()
             .ok()
             .and_then(|file| watch::user_name(file, context))
-            .and_then(|user| self.user_file(user))
-            .map(std::path::Path::to_owned);
-        Some(BoundOidc { stamp, path })
+            .and_then(|user| self.user_origin(user))
+            .map(|(first, _)| first.to_owned());
+        Some(BoundOidc {
+            stamp,
+            path,
+            browser_from: None,
+        })
+    }
+
+    pub(crate) fn bind_browser_oidc(
+        &self,
+        context: &str,
+        stamp: Option<watch::OidcStamp>,
+    ) -> Option<BoundOidc> {
+        let mut bound = self.bind_oidc(context, stamp)?;
+        bound.browser_from =
+            watch::oidc(self.checked().ok()?, context).filter(|stored| *stored != bound.stamp);
+        Some(bound)
     }
 
     pub(crate) fn for_attempt(
@@ -292,6 +314,7 @@ impl LoadedKubeconfig {
         generation: u64,
         source: u64,
         issued: Option<watch::OidcStamp>,
+        browser_oidc: bool,
     ) -> Result<bool> {
         let file = self.checked()?;
         if watch::find_entry(file, context) != Some(source) {
@@ -308,15 +331,17 @@ impl LoadedKubeconfig {
         else {
             return Ok(false);
         };
-        // Browser credentials need not have been written back to the file.
-        Ok(start.oidc == current
-            || current.as_ref().is_some_and(|now| {
-                Some(now.stamp) == issued
-                    && start
-                        .oidc
-                        .as_ref()
-                        .is_some_and(|prior| prior.path == now.path)
-            }))
+        // Only a browser login intentionally leaves the original pair on disk.
+        if browser_oidc {
+            return Ok(start.oidc == current);
+        }
+        Ok(current.as_ref().is_some_and(|now| {
+            Some(now.stamp) == issued
+                && start
+                    .oidc
+                    .as_ref()
+                    .is_some_and(|prior| prior.path == now.path)
+        }))
     }
 
     pub(crate) fn checked(&self) -> Result<&Kubeconfig> {
@@ -408,12 +433,13 @@ impl LoadedKubeconfig {
         let mut next = Self {
             stamp: lookup.files.clone(),
             pinned: lookup.origin == "override",
+            revision: self.revision,
             ..Self::default()
         };
         let mut references = references::References::default();
         for (path, base) in paths {
-            // Settings opens the resolved file. KUBECONFIG and the default open the selected name.
-            let base = if next.pinned {
+            // 5.3.0 resolved pins and merges, but opened a single unpinned file by name.
+            let base = if next.pinned || multiple {
                 path.parent().unwrap_or(base)
             } else {
                 base
@@ -579,6 +605,28 @@ pub(crate) struct ProcessTarget {
     pub cli: CliTarget,
     pub file: tempfile::TempPath,
     pub oidc_expires_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub closing: tokio::sync::watch::Sender<bool>,
+}
+
+pub(crate) struct ProcessLease {
+    pub file: tempfile::TempPath,
+    pub closing: tokio::sync::watch::Receiver<bool>,
+}
+
+impl ProcessTarget {
+    pub(crate) fn launch(self) -> Result<(CliTarget, ProcessLease)> {
+        let closing = self.closing.subscribe();
+        if *closing.borrow() {
+            return Err(Error::Config("Rubick is closing.".into()));
+        }
+        Ok((
+            self.cli,
+            ProcessLease {
+                file: self.file,
+                closing,
+            },
+        ))
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -591,9 +639,10 @@ pub(crate) struct CredentialDeadline {
 pub(crate) struct BoundOidc {
     stamp: watch::OidcStamp,
     path: Option<PathBuf>,
+    browser_from: Option<watch::OidcStamp>,
 }
 
-pub(crate) type OidcSessions = Vec<(String, std::sync::Weak<Client>)>;
+pub(crate) type OidcSessions = HashMap<String, std::sync::Weak<Client>>;
 
 struct Connected {
     client: Arc<Client>,
@@ -797,6 +846,7 @@ impl K8sClientManager {
             })
         })?;
         save.await?;
+        next.revision = loaded.revision;
         *loaded = next;
         Ok(())
     }
@@ -925,13 +975,17 @@ impl K8sClientManager {
         sessions: &OidcSessions,
         issued: watch::OidcStamp,
     ) {
-        for (context, owner) in sessions {
-            if let Some(mut held) = self.clients.get_mut(context) {
-                if owner.ptr_eq(&Arc::downgrade(&held.client))
-                    && held.uses_oidc(loaded, context, user)
-                {
-                    held.oidc = loaded.bind_oidc(context, Some(issued));
-                }
+        for mut held in self.clients.iter_mut() {
+            let context = held.key();
+            // A new name can join during the exchange. A captured name
+            // must still belong to the exact client we saw before it.
+            if sessions
+                .get(context)
+                .is_none_or(|owner| owner.ptr_eq(&Arc::downgrade(&held.client)))
+                && held.uses_oidc(loaded, context, user)
+            {
+                let next = loaded.bind_oidc(context, Some(issued));
+                held.oidc = next;
             }
         }
     }
@@ -939,12 +993,28 @@ impl K8sClientManager {
     pub(crate) async fn renewal_config(&self, context: &str) -> Result<(Kubeconfig, AuthMode)> {
         let loaded = self.loaded.read().await;
         let mut file = loaded.checked()?.clone();
-        if self
-            .clients
-            .get(context)
-            .is_some_and(|held| held.oidc != loaded.bind_oidc(context, watch::oidc(&file, context)))
-        {
-            return Err(Error::NotConnected(context.to_owned()));
+        if let Some(held) = self.clients.get(context) {
+            let stored = loaded.bind_oidc(context, watch::oidc(&file, context));
+            if held.oidc != stored {
+                if held
+                    .oidc
+                    .as_ref()
+                    .zip(stored.as_ref())
+                    .is_some_and(|(active, current)| {
+                        active.browser_from == Some(current.stamp)
+                            && active.path.is_some()
+                            && active.path == current.path
+                            && held.source.is_some_and(|source| {
+                                watch::find_entry(&file, context) == Some(source)
+                            })
+                    })
+                {
+                    return Err(Error::Auth(AuthError::NeedsPerson(
+                        "the browser sign-in did not save renewable credentials".into(),
+                    )));
+                }
+                return Err(Error::NotConnected(context.to_owned()));
+            }
         }
         let mode = if let Some(session) = self.cloud_sessions.get(context) {
             session.apply(&mut file, context)?;
@@ -1048,17 +1118,17 @@ impl K8sClientManager {
         loaded: &'a LoadedKubeconfig,
         context: &str,
         held: Option<&Connected>,
-    ) -> Result<(&'a Kubeconfig, u64, Vec<PathBuf>)> {
+    ) -> Result<(&'a Kubeconfig, u64)> {
         let file = loaded.checked()?;
-        let files = files_for(context, loaded)?;
-        let source = watch::entry(file, context)?;
+        let source = watch::find_entry(file, context).ok_or_else(|| {
+            Error::Config(format!(
+                "No context named \"{context}\" in the kubeconfig the app read."
+            ))
+        })?;
         if held.is_some_and(|client| !client.matches(loaded, context, source)) {
             return Err(Error::NotConnected(context.to_string()));
         }
-        if files.is_empty() {
-            return Err(Error::Config("Kubeconfig not loaded".to_string()));
-        }
-        Ok((file, source, files))
+        Ok((file, source))
     }
 
     fn process_target_from(
@@ -1068,10 +1138,10 @@ impl K8sClientManager {
         session: Option<&CloudSession>,
         held: Option<&Connected>,
     ) -> Result<ProcessTarget> {
-        let (file, source, _) = Self::checked_target(loaded, context, held)?;
+        let (file, source) = Self::checked_target(loaded, context, held)?;
         self.cli_files
             .lock()
-            .process_target(file, context, source, session)
+            .process_target(file, context, source, session, held.is_none())
     }
 
     fn target_from(
@@ -1081,26 +1151,33 @@ impl K8sClientManager {
         session: Option<&CloudSession>,
         held: Option<&Connected>,
     ) -> Result<CliTarget> {
-        let (file, source, files) = Self::checked_target(loaded, context, held)?;
-        let kubeconfig = std::env::join_paths(&files)
-            .map_err(|e| Error::Config(format!("kubeconfig paths cannot be joined: {e}")))?;
+        let (file, source) = Self::checked_target(loaded, context, held)?;
+        let mut cli = self.cli_files.lock();
+        cli.ensure_open()?;
         let mut target = CliTarget {
             context: context.to_string(),
             source,
-            kubeconfig: kubeconfig.clone(),
+            kubeconfig: std::ffi::OsString::new(),
             aws_profile: None,
             google_account: None,
             azure_tenant: None,
         };
         if let Some(session) = session {
-            session.aim(file, &mut target, &mut self.cli_files.lock())?;
+            session.aim(file, &mut target, &mut cli)?;
         }
-        if target.kubeconfig == kubeconfig {
-            if let Some(user) = watch::user(file, context) {
-                CliFiles::check_original_identity(user)?;
-            }
+        if !target.kubeconfig.is_empty() {
+            return Ok(target);
         }
-        if loaded.needs_cli_copy(context) && target.kubeconfig == kubeconfig {
+        let files = files_for(context, loaded)?;
+        if files.is_empty() {
+            return Err(Error::Config("Kubeconfig not loaded".to_string()));
+        }
+        target.kubeconfig = std::env::join_paths(&files)
+            .map_err(|e| Error::Config(format!("kubeconfig paths cannot be joined: {e}")))?;
+        if let Some(user) = watch::user(file, context) {
+            CliFiles::check_original_identity(user)?;
+        }
+        if loaded.needs_cli_copy(context) {
             return Err(Error::Config(
                 "The linked kubeconfig uses relative file paths. Use absolute paths before running a cluster command.".into(),
             ));
@@ -1340,16 +1417,16 @@ impl K8sClientManager {
         tracing::info!("Disconnected from all clusters");
     }
 
-    /// Kill every `kubectl proxy` child, on the way out.
-    ///
-    /// Their own `Drop` kills them, but on app exit it never runs: the macOS
-    /// event loop ends the process with `exit()` and unwinds nothing, so a
-    /// managed proxy would be left an orphan — an unauthenticated loopback
-    /// door to the API server outliving the window. Clearing the map here
-    /// drops each one while the stack is still standing.
-    pub fn shutdown_proxies(&self) {
+    /// The macOS event loop can exit without running destructors. Stop even
+    /// proxies still connecting and let active Helm commands finish before
+    /// removing the private directory their children may still need.
+    pub async fn shutdown_proxies(&self) {
+        let closing = self.cli_files.lock().begin_shutdown();
         self.proxies.clear();
         self.cloud_sessions.clear();
+        if let Some(closing) = closing {
+            closing.closed().await;
+        }
         *self.cli_files.lock() = CliFiles::Closed;
         self.paths.clear();
     }
@@ -1842,6 +1919,50 @@ contexts: [{name: test, context: {cluster: c, user: u}}]
         }
     }
 
+    /// Merging two existing environment files used the resolved paths in 5.3.0.
+    #[cfg(unix)]
+    #[test]
+    fn a_merged_environment_link_reads_certificates_beside_its_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let real = root.join("real");
+        std::fs::create_dir(&real).unwrap();
+        let first = real.join("config");
+        let link = root.join("chosen");
+        let second = root.join("other");
+        std::fs::write(&first, "clusters: [{name: c, cluster: {certificate-authority: ca.pem}}]\nusers: [{name: u, user: {tokenFile: session}}]\ncontexts: [{name: test, context: {cluster: c, user: u}}]\n").unwrap();
+        std::os::unix::fs::symlink(&first, &link).unwrap();
+        let paths = std::env::join_paths([&link, &second]).unwrap();
+        let mut loaded = LoadedKubeconfig::default();
+        for folder in [&root, &real] {
+            if folder == &real {
+                std::fs::write(&second, "contexts: []\n").unwrap();
+            }
+            loaded
+                .load_selected(&Lookup::new(vec![], Some(paths.clone())))
+                .unwrap();
+            let file = loaded.checked().unwrap();
+            assert_eq!(
+                file.clusters[0]
+                    .cluster
+                    .as_ref()
+                    .unwrap()
+                    .certificate_authority
+                    .as_deref(),
+                folder.join("ca.pem").to_str()
+            );
+            assert_eq!(
+                file.auth_infos[0]
+                    .auth_info
+                    .as_ref()
+                    .unwrap()
+                    .token_file
+                    .as_deref(),
+                folder.join("session").to_str()
+            );
+        }
+    }
+
     /// A later file's paths must not disqualify an earlier context, cluster
     /// or user. A context in another file can still need that user's paths.
     #[cfg(unix)]
@@ -1883,7 +2004,14 @@ contexts: [{name: kept, context: {cluster: c, user: local}}]
             .load_selected(&environment(&[&first, &link]))
             .unwrap();
         assert!(!loaded.needs_cli_copy("kept"));
-        assert!(loaded.needs_cli_copy("split"));
+        assert!(!loaded.needs_cli_copy("split"));
+        assert_eq!(
+            watch::user(loaded.checked().unwrap(), "split")
+                .unwrap()
+                .token_file
+                .as_deref(),
+            real.canonicalize().unwrap().join("session").to_str(),
+        );
         let manager = K8sClientManager::new();
         assert_eq!(
             manager
@@ -1895,6 +2023,15 @@ contexts: [{name: kept, context: {cluster: c, user: local}}]
         loaded
             .load_selected(&environment(&[&link, &first]))
             .unwrap();
+        assert!(!loaded.needs_cli_copy("kept"));
+        assert_eq!(
+            manager
+                .target_from(&loaded, "kept", None, None)
+                .unwrap()
+                .kubeconfig,
+            second.canonicalize().unwrap().as_os_str()
+        );
+        loaded.load_selected(&environment(&[&link])).unwrap();
         assert!(loaded.needs_cli_copy("kept"));
         let refused = manager
             .target_from(&loaded, "kept", None, None)
@@ -2443,6 +2580,46 @@ users:
 
         let target = manager.cli_target("prod").await.expect("target");
         assert_eq!(target.kubeconfig, std::env::join_paths(&wanted).unwrap());
+    }
+
+    /// Two original files disagree, but the verified snapshot uses exactly one cluster.
+    #[tokio::test]
+    async fn a_child_snapshot_accepts_the_unambiguous_result_of_a_conflicting_merge() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = write_whole(dir.path(), "first.yaml", "prod", "prod", "");
+        let second = write_whole(dir.path(), "second.yaml", "prod", "prod", "test-user");
+        let manager = K8sClientManager::new();
+        manager
+            .load_kubeconfig_resolved(vec![first, second])
+            .await
+            .unwrap();
+        assert!(manager.cli_target("prod").await.is_err());
+        let proxy = manager
+            .process_target_for_login("prod", None)
+            .await
+            .unwrap();
+        crate::tls::provider();
+        manager.connect("prod").await.unwrap();
+        let helm = manager.connected_process_target("prod").await.unwrap();
+        for target in [proxy, helm] {
+            let config = Kubeconfig::read_from(&target.cli.kubeconfig).unwrap();
+            assert_eq!(config.clusters.len(), 1);
+            assert_eq!(
+                config.clusters[0]
+                    .cluster
+                    .as_ref()
+                    .unwrap()
+                    .server
+                    .as_deref(),
+                Some("https://first.yaml.invalid")
+            );
+            assert!(config.auth_infos[0]
+                .auth_info
+                .as_ref()
+                .unwrap()
+                .token
+                .is_some());
+        }
     }
 
     /// Where the context is in one file and its cluster in a second that

@@ -88,6 +88,7 @@ import type {
   JobDetailInfo,
   JobInfo,
   Kept,
+  KubeconfigRecheck,
   KubeconfigSource,
   LatestEvents,
   Lineage,
@@ -2131,8 +2132,8 @@ export async function cliKubeconfig(context: string): Promise<CliKubeconfig> {
 
 export async function kubeconfigReconnects(
   changed: string[]
-): Promise<string[]> {
-  return invoke<string[]>("kubeconfig_reconnects", { changed });
+): Promise<KubeconfigRecheck> {
+  return invoke<KubeconfigRecheck>("kubeconfig_reconnects", { changed });
 }
 
 export async function getKubeconfigSource(): Promise<KubeconfigSource> {

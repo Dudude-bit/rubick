@@ -1409,6 +1409,35 @@ describe("sessions made from a kubeconfig entry that has since changed", () => {
     return state().entriesChanged(["dev", "stage"]);
   }
 
+  /** A real reconnect must preserve a dirty buffer without transferring it to the new client. */
+  it("keeps edits detached across a replacement but leaves an unrelated draft usable", async () => {
+    const editor = useYamlEditorStore.getState;
+    await editor().openEditor({
+      title: "shop",
+      resourceKey: { kind: "ConfigMap", name: "shop", namespace: "default" },
+      fetchYaml: async () => "original",
+    });
+    const connection = editor().openedConnection;
+    editor().setEditedContent("unsaved");
+    try {
+      await state().entriesChanged(["dev"]);
+      expect.soft(editor()).toMatchObject({
+        open: true,
+        editedContent: "unsaved",
+        openedConnection: connection,
+      });
+      await state().entriesChanged(["prod"]);
+      expect(editor()).toMatchObject({
+        open: true,
+        editedContent: "unsaved",
+        openedConnection: null,
+      });
+      expect(state().currentContext).toBe("prod");
+    } finally {
+      editor().closeEditor();
+    }
+  });
+
   /** A reader can open an editor after the notice, while the stale-session check waits. */
   it("drops a manifest read in the gap before switching to the replacement cluster", async () => {
     const editor = useYamlEditorStore.getState;

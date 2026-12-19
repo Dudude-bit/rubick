@@ -487,11 +487,7 @@ async fn renew_once(
     if state.client_manager.get_client(context).is_none() {
         return Ok(Renewed::Superseded);
     }
-    let (kubeconfig, mode) = state
-        .client_manager
-        .renewal_config(context)
-        .await
-        .map_err(|e| crate::error::Error::Config(e.to_string()))?;
+    let (kubeconfig, mode) = state.client_manager.renewal_config(context).await?;
     let prepared =
         crate::auth::prepare_kubeconfig_for_context(&state, kubeconfig, context, mode).await?;
     replace(&state, context, before, prepared, stop_rx).await
@@ -550,7 +546,6 @@ async fn replace(
         // moved while the plugin ran, or while the cluster was asked, keeps
         // what the reader now has.
         let mut loaded = state.client_manager.selection().await;
-        let current = loaded.recheck().map(|_| ());
         let _lifecycle = state.cluster_lifecycle.lock();
         let Some(bound) = state.client_manager.credential_source(context) else {
             return Ok(Renewed::Superseded);
@@ -558,8 +553,7 @@ async fn replace(
         if stopped(stop_rx) || bound.at != before {
             return Ok(Renewed::Superseded);
         }
-        current?;
-        if crate::client::watch::oidc(loaded.checked()?, context) != prepared.oidc {
+        if crate::client::watch::oidc(loaded.recheck()?, context) != prepared.oidc {
             return Err(crate::error::Error::NotConnected(context.to_owned()));
         }
         let Some(source) = state
@@ -802,6 +796,7 @@ mod tests {
         let mut told = state.subscribe();
         let (_stop, mut stop_rx) = oneshot::channel();
         let prepared = || PreparedContext {
+            browser_oidc: false,
             oidc: None,
             kubeconfig: kubeconfig.clone(),
             expires_at: Some(minted),
@@ -860,6 +855,7 @@ mod tests {
         let mut told = state.subscribe();
         let (_stop, mut stop_rx) = oneshot::channel();
         let prepared = || PreparedContext {
+            browser_oidc: false,
             oidc: None,
             kubeconfig: kubeconfig.clone(),
             expires_at: Some(before + Duration::hours(1)),
@@ -896,6 +892,12 @@ mod tests {
             .load_kubeconfig_from_path(file.path().into())
             .await
             .unwrap();
+        std::fs::write(file.path(), serde_json::to_vec(&other).unwrap()).unwrap();
+        let unseen = replace(&state, "fake", before, prepared(), &mut stop_rx).await;
+        assert!(matches!(unseen, Err(crate::error::Error::NotConnected(_))));
+        assert!(clients.still_holds("fake", &held));
+        assert!(told.try_recv().is_err());
+        std::fs::write(file.path(), serde_json::to_vec(&kubeconfig).unwrap()).unwrap();
         let again = replace(&state, "fake", before, prepared(), &mut stop_rx).await;
         assert!(matches!(again, Ok(Renewed::Replaced(Some(_)))));
         assert!(!clients.still_holds("fake", &held));
@@ -930,6 +932,7 @@ mod tests {
         let mut told = state.subscribe();
         let (_stop, mut stop_rx) = oneshot::channel();
         let prepared = PreparedContext {
+            browser_oidc: false,
             oidc: None,
             kubeconfig,
             expires_at: Some(before + Duration::minutes(15)),

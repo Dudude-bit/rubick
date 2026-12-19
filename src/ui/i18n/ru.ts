@@ -847,6 +847,12 @@ export const ru: Catalogue = {
     restored: "Восстановлено",
     contentRestoredFromHistory: "Содержимое восстановлено из истории.",
     unsavedChanges: "Несохранённые изменения",
+    yamlCheckingConnection:
+      "Проверяем, относится ли манифест к текущему подключению…",
+    discardYamlChanges: "Удалить несохранённые изменения YAML?",
+    discardYamlBody:
+      "Черновик хранится только в этом окне. Чтобы сохранить правки, скопируйте их перед закрытием.",
+    discardChanges: "Удалить изменения",
     viewYamlManifest: "Просмотр YAML-манифеста",
     editYamlManifestHint:
       "Отредактируйте YAML-манифест и примените изменения к кластеру",

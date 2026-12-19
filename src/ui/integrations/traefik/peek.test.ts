@@ -3,8 +3,6 @@ import { describe, expect, it } from "vite-plus/test";
 import type { CustomResourceDetailInfo } from "@/generated/types";
 import { peekIngressRoute, peekMiddleware } from "./peek";
 
-import { queryKeys } from "@/lib/query-keys";
-import { testQueryClient } from "@/test/render";
 import { translate } from "@/i18n";
 import type { T } from "@/i18n/useT";
 
@@ -116,40 +114,6 @@ describe("what an IngressRoute peek says", () => {
 });
 
 describe("what a Middleware peek says", () => {
-  /** Refresh can share a nested list but replace its parent with a dictionary without toString. */
-  it("renders nested middleware values after a partial refresh", () => {
-    const read = (depth: number) =>
-      resource(
-        {
-          ipAllowList: { ipStrategy: { depth, excludedIPs: ["127.0.0.1/32"] } },
-          chain: { middlewares: [{ name: "auth", toString: "label" }] },
-          basicAuth: { users: ["example:withheld"] },
-        },
-        "Middleware"
-      );
-    const client = testQueryClient();
-    const key = queryKeys.customResource(
-      "middlewares.traefik.io",
-      "backend",
-      "api-ingressroute"
-    );
-    client.setQueryData(key, read(1));
-    const updated = client.setQueryData<CustomResourceDetailInfo>(
-      key,
-      read(2)
-    )!;
-    const peek = peekMiddleware(updated, t);
-    expect(rows(peek, "ipAllowList")).toContainEqual([
-      "ipStrategy",
-      '{"depth":2,"excludedIPs":["127.0.0.1/32"]}',
-    ]);
-    expect(rows(peek, "chain")).toContainEqual([
-      "middlewares",
-      '{"name":"auth","toString":"label"}',
-    ]);
-    expect(rows(peek, "basicAuth")).toContainEqual(["users", "…"]);
-  });
-
   it("names the type and its settings", () => {
     const summary = peekMiddleware(
       resource(

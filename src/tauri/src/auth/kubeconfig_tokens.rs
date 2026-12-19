@@ -250,6 +250,87 @@ fn block_end(lines: &[&str], start: usize, indent: usize) -> usize {
         .map_or(lines.len(), |(index, _)| index)
 }
 
+fn scalar_end(lines: &[&str], start: usize, key_indent: usize, header: &str) -> usize {
+    let explicit = header
+        .split_ascii_whitespace()
+        .next()
+        .and_then(|style| style.bytes().find(|&digit| matches!(digit, b'1'..=b'9')))
+        .map(|digit| key_indent + usize::from(digit - b'0'));
+    let content = explicit.or_else(|| {
+        lines[start + 1..]
+            .iter()
+            .find(|line| !line.trim().is_empty())
+            .map(|line| indent_of(line))
+    });
+    match content {
+        Some(column) if column > key_indent => block_end(lines, start, column - 1),
+        _ => start + 1,
+    }
+}
+
+fn plain_comment(line: &str) -> &str {
+    let line = line.trim_end_matches(['\r', '\n']);
+    for (at, _) in line.match_indices('#') {
+        let before = line[..at].trim_end_matches([' ', '\t']);
+        if before.len() < at {
+            return &line[before.len()..];
+        }
+    }
+    ""
+}
+
+/// Return the first untouched line and the suffix outside the scalar.
+/// A hash inside quotes, even on a later line, still belongs to the token.
+fn scalar_span<'a>(
+    lines: &[&'a str],
+    start: usize,
+    indent: usize,
+    old: &'a str,
+) -> Option<(usize, &'a str)> {
+    if old.starts_with(['|', '>']) {
+        let mut end = scalar_end(lines, start, indent, old);
+        while end > start + 1 && lines[end - 1].trim().is_empty() {
+            end -= 1;
+        }
+        return Some((end, plain_comment(old)));
+    }
+    if let Some(quote @ (b'\'' | b'"')) = old.bytes().next() {
+        let parts = std::iter::once(&old[1..]).chain(lines[start + 1..].iter().copied());
+        for (offset, line) in parts.enumerate() {
+            let mut chars = line.bytes().enumerate().peekable();
+            while let Some((at, byte)) = chars.next() {
+                if quote == b'"' && byte == b'\\' {
+                    chars.next();
+                } else if byte == quote {
+                    if quote == b'\'' && chars.next_if(|&(_, next)| next == quote).is_some() {
+                        continue;
+                    }
+                    let suffix = line[at + 1..].trim_end_matches(['\r', '\n']);
+                    return (suffix.trim().is_empty() || suffix.trim_start().starts_with('#'))
+                        .then_some((start + offset + 1, suffix));
+                }
+            }
+        }
+        return None;
+    }
+    if old.starts_with(['!', '&', '*', '#']) {
+        return None;
+    }
+    let mut end = start + 1;
+    let mut last = old;
+    for (index, &line) in lines.iter().enumerate().skip(end) {
+        if line.trim().is_empty() {
+            continue;
+        }
+        if indent_of(line) <= indent || line.trim_start().starts_with('#') {
+            break;
+        }
+        end = index + 1;
+        last = line;
+    }
+    Some((end, plain_comment(last)))
+}
+
 /// The two token lines inside this user's `auth-provider` config.
 fn token_lines(lines: &[&str], user: &str) -> Option<TokenLines> {
     let (start, end) = user_block(lines, user)?;
@@ -320,6 +401,26 @@ fn scalar(value: &str) -> String {
     text
 }
 
+// A suffix can be kept only if the YAML parser agrees that it wasn't part of the old value.
+fn outside_scalar(
+    lines: &[&str],
+    at: usize,
+    suffix: &str,
+    original: &serde_yaml::Value,
+) -> Option<()> {
+    if suffix.trim().is_empty() {
+        return Some(());
+    }
+    let prefix = lines[at]
+        .trim_end_matches(['\r', '\n'])
+        .strip_suffix(suffix)?;
+    let shorter = format!("{prefix}\n");
+    let mut probe = lines.to_vec();
+    probe[at] = &shorter;
+    let parsed: serde_yaml::Value = serde_yaml::from_str(&probe.concat()).ok()?;
+    (parsed == *original).then_some(())
+}
+
 fn rendered(original: &str, user: &str, id: &str, refresh: Option<&str>) -> Option<String> {
     let mut expected: serde_yaml::Value = serde_yaml::from_str(original).ok()?;
     let index = user_index(&expected, user)?;
@@ -327,12 +428,6 @@ fn rendered(original: &str, user: &str, id: &str, refresh: Option<&str>) -> Opti
     if provider["name"].as_str()? != "oidc" || provider["config"].get("id-token").is_none() {
         return None;
     }
-    let config = &mut expected["users"][index]["user"]["auth-provider"]["config"];
-    config["id-token"] = id.into();
-    if let Some(value) = refresh {
-        config["refresh-token"] = value.into();
-    }
-
     let lines: Vec<_> = original.split_inclusive('\n').collect();
     let site = token_lines(&lines, user)?;
     let id_line = site.id_token?;
@@ -356,15 +451,31 @@ fn rendered(original: &str, user: &str, id: &str, refresh: Option<&str>) -> Opti
             .strip_prefix(key)?
             .strip_prefix(':')?
             .trim_start();
-        if old.starts_with(['|', '>']) {
-            skip_to = block_end(&lines, i, site.indent);
-            while skip_to > i + 1 && lines[skip_to - 1].trim().is_empty() {
-                skip_to -= 1;
-            }
-        }
-        let last = lines[skip_to.max(i + 1) - 1];
+        let (start, old) = if old.is_empty() {
+            lines
+                .iter()
+                .enumerate()
+                .skip(i + 1)
+                .find(|(_, part)| !part.trim().is_empty())
+                .filter(|(_, part)| {
+                    indent_of(part) > site.indent && !part.trim_start().starts_with('#')
+                })
+                .map_or((i, old), |(at, part)| (at, part.trim_start()))
+        } else {
+            (i, old)
+        };
+        let (next_line, suffix) = scalar_span(&lines, start, site.indent, old)?;
+        let comment = if old.starts_with(['|', '>']) {
+            start
+        } else {
+            next_line - 1
+        };
+        outside_scalar(&lines, comment, suffix, &expected)?;
+        skip_to = next_line;
+        let last = lines[skip_to - 1];
         let end = &last[last.trim_end_matches(['\r', '\n']).len()..];
         write!(text, "{pad}{key}: {}", scalar(value)).ok()?;
+        text.push_str(suffix);
         if i == id_line && site.refresh_token.is_none() {
             if let Some(next) = refresh {
                 let newline = if line.ends_with("\r\n") { "\r\n" } else { "\n" };
@@ -372,6 +483,11 @@ fn rendered(original: &str, user: &str, id: &str, refresh: Option<&str>) -> Opti
             }
         }
         text.push_str(end);
+    }
+    let config = &mut expected["users"][index]["user"]["auth-provider"]["config"];
+    config["id-token"] = id.into();
+    if let Some(value) = refresh {
+        config["refresh-token"] = value.into();
     }
     let actual: serde_yaml::Value = serde_yaml::from_str(&text).ok()?;
     (actual == expected).then_some(text)
@@ -520,6 +636,96 @@ users:
         );
     }
 
+    /// A comment can be more indented than the key yet outside the scalar.
+    #[test]
+    fn a_rotation_keeps_comments_below_the_block_content_indent() {
+        for header in ["|4-", ">-4", "|-", ">"] {
+            let old = format!("{header}\n            old-id\n            # part of the token\n          # outside the token");
+            let original = CONFIG.replace("old-id", &old).replace('\n', "\r\n");
+            let expected = CONFIG
+                .replace("old-id", "next\n          # outside the token")
+                .replace('\n', "\r\n");
+            let text = rendered(&original, "alice", "next", None).unwrap();
+            assert!(text == expected, "the comment boundary moved for {header}");
+        }
+    }
+
+    /// The scalar may start below the key. Its contents cannot become a trailing comment.
+    #[test]
+    fn a_rotation_never_keeps_text_from_a_token_that_starts_on_another_line() {
+        let dir = tempfile::tempdir().unwrap();
+        for (old, keep) in [
+            ("\n          \"part # private\"", ""),
+            ("\n          'part # old'   # note", "   # note"),
+            ("\n\n          |-\n            part # private", ""),
+            ("\n          >-  # note\n            text # old", "  # note"),
+            ("\n          first\n          part  # note", "  # note"),
+            ("", ""),
+        ] {
+            let original = CONFIG
+                .replace("old-id", old)
+                .replace("old-refresh", "\n          \"first # private\" # public")
+                .replace('\n', "\r\n");
+            let expected = CONFIG
+                .replace("old-id", &format!("next{keep}"))
+                .replace("old-refresh", "rotated # public")
+                .replace('\n', "\r\n");
+            let path = write(dir.path(), "config", &original);
+            assert!(can_write_tokens(&path, "alice"));
+            write_tokens(&path, "alice", "next", Some("rotated"), &original).unwrap();
+            assert!(
+                std::fs::read_to_string(path).unwrap() == expected,
+                "the rotation left token data or lost a comment"
+            );
+        }
+    }
+
+    /// A token's own hash and text must disappear, while the actual
+    /// comment and its spacing survive both preflight and persistence.
+    #[test]
+    fn a_rotation_preserves_only_comments_outside_the_old_scalar() {
+        let dir = tempfile::tempdir().unwrap();
+        let note = "  \t# keep this note # 2  ";
+        for (old, keep) in [
+            (
+                "|4-  \t# keep this note # 2  \n            old # private",
+                note,
+            ),
+            ("plain'word#inside  \t# keep this note # 2  ", note),
+            (
+                "first\n          plain'word#inside  \t# keep this note # 2  ",
+                note,
+            ),
+            ("\"part # old\"", ""),
+            ("\"a\\\" # private\"  \t# keep this note # 2  ", note),
+            ("'don''t # copy'  \t# keep this note # 2  ", note),
+            (
+                "\"first # private\n          second # old\"  \t# keep this note # 2  ",
+                note,
+            ),
+            (
+                "'don''t # copy\n          the # text'  \t# keep this note # 2  ",
+                note,
+            ),
+        ] {
+            let original = CONFIG
+                .replace("old-id", old)
+                .replace("old-refresh", "old  # keep this note")
+                .replace('\n', "\r\n");
+            let expected = CONFIG
+                .replace("old-id", &format!("next{keep}"))
+                .replace("old-refresh", "rotated  # keep this note")
+                .replace('\n', "\r\n");
+            let path = write(dir.path(), "config", &original);
+            assert!(can_write_tokens(&path, "alice"));
+            write_tokens(&path, "alice", "next", Some("rotated"), &original).unwrap();
+            assert!(
+                std::fs::read_to_string(path).unwrap() == expected,
+                "a token or its comment moved"
+            );
+        }
+    }
+
     /// A provider's opaque string may look like a scalar, a comment or a new key.
     #[test]
     fn a_refresh_preserves_the_exact_values_returned_by_the_provider() {
@@ -562,6 +768,7 @@ users:
                 .replace("old-id", "&shared old-id")
                 .replace("bob-stays-put", "*shared"),
             CONFIG.replace("- name: bob", "- name: alice"),
+            CONFIG.replace("old-id", "!!str \"part # private\""),
             CONFIG.replace("    auth-provider:", "    x-auth-provider:\n      config:\n        id-token: elsewhere\n        refresh-token: unrelated\n    auth-provider:"),
         ] {
             let path = write(dir.path(), "config", &original);

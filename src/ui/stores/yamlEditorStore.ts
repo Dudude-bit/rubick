@@ -8,7 +8,13 @@ import { toast } from "@/components/ui/use-toast";
 import { translate } from "@/i18n";
 import { errorToShow } from "@/lib/error-utils";
 import { currentLocale } from "@/stores/localeStore";
-import { entryOf, named, withEntry, type Named } from "@/lib/named";
+import {
+  entryOf,
+  named,
+  withEntry,
+  withoutEntry,
+  type Named,
+} from "@/lib/named";
 
 export interface HistoryEntry {
   timestamp: number;
@@ -45,6 +51,7 @@ interface YamlEditorState {
   // Content
   originalContent: string;
   editedContent: string;
+  appliedContent: string | null;
 
   // UI state
   isLoading: boolean;
@@ -70,7 +77,7 @@ interface YamlEditorState {
   setEditedContent: (content: string) => void;
   setShowDiff: (show: boolean) => void;
   setValidationResult: (result: ManifestResult | null) => void;
-  setApplyResult: (result: ResultShown | null) => void;
+  setApplyResult: (result: ResultShown | null, submitted?: string) => void;
   setIsValidating: (validating: boolean) => void;
   setIsApplying: (applying: boolean) => void;
   /** Filed under `of`, the object it was applied to; the open editor's if not given. */
@@ -79,7 +86,7 @@ interface YamlEditorState {
     label?: string,
     of?: Pick<YamlEditorState, "resourceKey" | "openedOn">
   ) => void;
-  restoreFromHistory: (timestamp: number) => void;
+  restoreFromHistory: (timestamp: number) => boolean;
   getResourceHistory: () => HistoryEntry[];
   resetToOriginal: () => void;
   /** Whether the buffer parsed and was reformatted. */
@@ -109,6 +116,25 @@ let opening = 0;
  */
 export const editorSession = (): number => opening;
 
+export function yamlEditorReady(session = editorSession()) {
+  const { open, isLoading, openedConnection, openedOn } =
+    useYamlEditorStore.getState();
+  const cluster = useClusterStore.getState();
+  return (
+    open &&
+    !isLoading &&
+    session === editorSession() &&
+    cluster.isConnected &&
+    openedOn !== null &&
+    !cluster.checkingEntries.includes(openedOn) &&
+    openedConnection === currentConnection() &&
+    openedOn === cluster.currentContext
+  );
+}
+
+export const hasUnsavedYaml = (state: YamlEditorState) =>
+  state.editedContent !== (state.appliedContent ?? state.originalContent);
+
 export const useYamlEditorStore = create<YamlEditorState>((set, get) => ({
   // Initial state
   open: false,
@@ -119,6 +145,7 @@ export const useYamlEditorStore = create<YamlEditorState>((set, get) => ({
   readOnly: false,
   originalContent: "",
   editedContent: "",
+  appliedContent: null,
   isLoading: false,
   isValidating: false,
   isApplying: false,
@@ -128,15 +155,22 @@ export const useYamlEditorStore = create<YamlEditorState>((set, get) => ({
   history: named(),
 
   openEditor: async ({ title, resourceKey, fetchYaml, readOnly = false }) => {
+    const previous = get();
+    if (previous.open && hasUnsavedYaml(previous)) return;
     const connection = currentConnection();
+    const openedOn = useClusterStore.getState().currentContext;
+    const key = historyKey({ resourceKey, openedOn });
     const mine = ++opening;
     const stillOpen = () => {
       if (mine !== opening) return false;
-      if (connection === currentConnection()) return true;
+      if (
+        connection === currentConnection() &&
+        openedOn === useClusterStore.getState().currentContext
+      )
+        return true;
       get().closeEditor();
       return false;
     };
-    const openedOn = useClusterStore.getState().currentContext;
     set({
       open: true,
       title,
@@ -144,8 +178,10 @@ export const useYamlEditorStore = create<YamlEditorState>((set, get) => ({
       openedOn,
       openedConnection: connection,
       readOnly,
+      history: withoutEntry(previous.history, key),
       originalContent: "",
       editedContent: "",
+      appliedContent: null,
       isLoading: true,
       validationResult: null,
       applyResult: null,
@@ -154,7 +190,6 @@ export const useYamlEditorStore = create<YamlEditorState>((set, get) => ({
 
     try {
       // Load history for this resource from backend
-      const key = historyKey({ resourceKey, openedOn });
       if (key) {
         try {
           const entries = await commands.getYamlHistory(key);
@@ -204,6 +239,7 @@ export const useYamlEditorStore = create<YamlEditorState>((set, get) => ({
       readOnly: false,
       originalContent: "",
       editedContent: "",
+      appliedContent: null,
       isLoading: false,
       isValidating: false,
       isApplying: false,
@@ -226,11 +262,21 @@ export const useYamlEditorStore = create<YamlEditorState>((set, get) => ({
   },
 
   setValidationResult: (result) => {
-    set({ validationResult: result });
+    set({ validationResult: result, applyResult: null });
   },
 
-  setApplyResult: (result) => {
-    set({ applyResult: result });
+  setApplyResult: (result, submitted) => {
+    set((state) => ({
+      validationResult: null,
+      applyResult:
+        submitted === undefined || state.editedContent === submitted
+          ? result
+          : null,
+      appliedContent:
+        result?.verdict === "ok" && submitted !== undefined
+          ? submitted
+          : state.appliedContent,
+    }));
   },
 
   setIsValidating: (validating) => {
@@ -271,25 +317,18 @@ export const useYamlEditorStore = create<YamlEditorState>((set, get) => ({
   },
 
   restoreFromHistory: (timestamp) => {
-    const { history } = get();
-    const key = historyKey(get());
-    if (!key) return;
-
-    const entry = entryOf(history, key)?.find((e) => e.timestamp === timestamp);
-    if (entry) {
-      set({
-        editedContent: entry.content,
-        validationResult: null,
-        applyResult: null,
-      });
-    }
+    const entry = get()
+      .getResourceHistory()
+      .find((e) => e.timestamp === timestamp);
+    if (!entry) return false;
+    get().setEditedContent(entry.content);
+    return true;
   },
 
   getResourceHistory: () => {
-    const { history } = get();
-    const key = historyKey(get());
-    if (!key) return [];
-    return entryOf(history, key) ?? [];
+    if (!yamlEditorReady()) return [];
+    const state = get();
+    return entryOf(state.history, historyKey(state)) ?? [];
   },
 
   resetToOriginal: () => {
@@ -328,6 +367,27 @@ export const useYamlEditorStore = create<YamlEditorState>((set, get) => ({
   },
 }));
 
-// The manifest was read from the cluster the name meant then, and Apply goes
-// to whichever cluster it means now.
-keptByName(() => useYamlEditorStore.getState().closeEditor());
+// Invalidate outstanding confirmations, never the reader's unsaved work.
+keptByName((change) => {
+  const editor = useYamlEditorStore.getState();
+  if (
+    !editor.open ||
+    (change &&
+      editor.openedOn !== null &&
+      !change.names.includes(editor.openedOn))
+  )
+    return;
+  if (editor.isLoading || (!change?.checking && !hasUnsavedYaml(editor))) {
+    editor.closeEditor();
+    return;
+  }
+  opening++;
+  useYamlEditorStore.setState({
+    openedConnection:
+      change?.checking && !editor.isApplying ? editor.openedConnection : null,
+    isApplying: false,
+    isValidating: false,
+    validationResult: null,
+    applyResult: null,
+  });
+});

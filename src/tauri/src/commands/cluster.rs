@@ -117,6 +117,7 @@ pub(super) async fn connect(
 /// One way into a cluster, proved by a `/version` answer and held by the
 /// attempt alone until it lands.
 struct Reached {
+    browser_oidc: bool,
     oidc: Option<OidcStamp>,
     info: ClusterInfo,
     client: Arc<kube::Client>,
@@ -172,25 +173,24 @@ async fn attempt(
     } else {
         AuthMode::Interactive(generation)
     };
-    let mut oidc = crate::client::watch::oidc(&config, context);
-    let direct = connect_direct(
-        state,
-        context,
-        config,
-        account.as_mut(),
-        mode,
-        source,
-        &mut oidc,
-    )
-    .await;
+    let needs_oidc = crate::client::watch::oidc(&config, context).is_some();
+    let direct = connect_direct(state, context, config, account.as_mut(), mode, source).await;
     let mut reached = match direct {
         Ok(reached) => {
             file(PathOutcome::Ok, ProxyOutcome::NotTried);
             reached
         }
-        Err((direct, dialled)) => {
+        Err(failure) => {
+            let DirectFailure {
+                error: direct,
+                dialled,
+                oidc,
+            } = *failure;
             let failed = failed_path(&direct);
-            if !proxy_could_help(&direct, dialled) {
+            if !state.is_latest_connect_generation(generation)
+                || (needs_oidc && oidc.is_none())
+                || !proxy_could_help(&direct, dialled)
+            {
                 file(failed, ProxyOutcome::NotTried);
                 return Err(direct);
             }
@@ -227,7 +227,13 @@ async fn attempt(
     reached.profile = profile;
     let client = reached.client.clone();
     let info = land(state, generation, reached).await?.ok_or_else(|| {
-        crate::error::Error::Connection("Connection superseded by a newer attempt.".to_string())
+        if state.is_latest_connect_generation(generation) {
+            Error::Config(
+                "The kubeconfig or sign-in changed while connecting. Connect again.".into(),
+            )
+        } else {
+            Error::Connection("Connection superseded by a newer attempt.".into())
+        }
     })?;
     if let Some(account) = account {
         account.remember(state.client_manager.clone(), client);
@@ -285,20 +291,11 @@ fn begin_locked(state: &AppState, context: &str) -> u64 {
 /// not land is dropped here with its proxy, having replaced nothing.
 async fn land(state: &AppState, generation: u64, reached: Reached) -> Result<Option<ClusterInfo>> {
     let mut loaded = state.client_manager.selection().await;
-    loaded.recheck()?;
-    if !loaded.may_land(
-        &reached.info.context,
-        generation,
-        reached.source,
-        reached.oidc,
-    )? {
-        return Ok(None);
-    }
     if reached.profile.is_none() {
-        return land_with_settings(state, generation, reached, &loaded, None);
+        return land_with_settings(state, generation, reached, &mut loaded, None);
     }
     super::settings::with_locked_config(|config| {
-        land_with_settings(state, generation, reached, &loaded, Some(config))
+        land_with_settings(state, generation, reached, &mut loaded, Some(config))
     })
 }
 
@@ -306,11 +303,21 @@ fn land_with_settings(
     state: &AppState,
     generation: u64,
     reached: Reached,
-    loaded: &crate::client::LoadedKubeconfig,
+    loaded: &mut crate::client::LoadedKubeconfig,
     config: Option<&crate::config::AppConfig>,
 ) -> Result<Option<ClusterInfo>> {
     let _lifecycle = state.cluster_lifecycle.lock();
     if !state.is_latest_connect_generation(generation) {
+        return Ok(None);
+    }
+    loaded.recheck()?;
+    if !loaded.may_land(
+        &reached.info.context,
+        generation,
+        reached.source,
+        reached.oidc,
+        reached.browser_oidc,
+    )? {
         return Ok(None);
     }
     if let Some(profile) = &reached.profile {
@@ -322,6 +329,7 @@ fn land_with_settings(
         }
     }
     let Reached {
+        browser_oidc,
         oidc,
         info,
         client,
@@ -330,7 +338,11 @@ fn land_with_settings(
         proxy,
         profile,
     } = reached;
-    let oidc = loaded.bind_oidc(&info.context, oidc);
+    let oidc = if browser_oidc {
+        loaded.bind_browser_oidc(&info.context, oidc)
+    } else {
+        loaded.bind_oidc(&info.context, oidc)
+    };
     state
         .client_manager
         .install_from(&info.context, client, proxy, Some(source), oidc);
@@ -465,6 +477,12 @@ fn release(state: &AppState, keep: &[String]) -> Vec<String> {
     live(state)
 }
 
+struct DirectFailure {
+    error: Error,
+    dialled: bool,
+    oidc: Option<OidcStamp>,
+}
+
 /// The app's own way in: prepare credentials, build a client, ask `/version`.
 /// A failure says whether it came from asking, the one step that dials.
 async fn connect_direct(
@@ -474,25 +492,37 @@ async fn connect_direct(
     account: Option<&mut Account>,
     mode: AuthMode,
     source: u64,
-    oidc: &mut Option<OidcStamp>,
-) -> std::result::Result<Reached, (Error, bool)> {
-    let before = |error: Error| (error, false);
+) -> std::result::Result<Reached, Box<DirectFailure>> {
+    let before = |error| {
+        Box::new(DirectFailure {
+            error,
+            dialled: false,
+            oidc: None,
+        })
+    };
     let entry = crate::client::watch::entry(&kubeconfig, context).map_err(before)?;
     let prepared = prepare_kubeconfig_for_context(state, kubeconfig, context, mode)
         .await
         .map_err(|e| before(prepared_failure(e)))?;
-    *oidc = prepared.oidc;
+    let failed = |error, dialled| {
+        Box::new(DirectFailure {
+            error,
+            dialled,
+            oidc: prepared.oidc,
+        })
+    };
     if let Some(account) = account {
         account.read_tenant(&prepared.kubeconfig);
     }
     let client = K8sClientManager::prepared_client(context, prepared.kubeconfig)
         .await
-        .map_err(before)?;
+        .map_err(|error| failed(error, false))?;
     let deadline = prepared.expires_at;
     let info = probe(context, &client, deadline, ConnectionPath::Direct)
         .await
-        .map_err(|error| (error, true))?;
+        .map_err(|error| failed(error, true))?;
     Ok(Reached {
+        browser_oidc: prepared.browser_oidc,
         oidc: prepared.oidc,
         info,
         client,
@@ -572,14 +602,27 @@ async fn connect_through_proxy(
         .await
         .map_err(|e| said(e, stderr))?;
     Ok(Reached {
+        browser_oidc: false,
         oidc,
         info,
         client,
         source,
-        deadline: deadline.map(|at| crate::client::CredentialDeadline { at, entry: source }),
+        deadline: proxy_deadline(deadline, source).map_err(unstarted)?,
         proxy: Some(proxy),
         profile: None,
     })
+}
+
+fn proxy_deadline(
+    deadline: Option<chrono::DateTime<chrono::Utc>>,
+    entry: u64,
+) -> Result<Option<crate::client::CredentialDeadline>> {
+    if deadline.is_some_and(|at| at <= chrono::Utc::now()) {
+        return Err(Error::Config(
+            "The OIDC token expired while the proxy was connecting. Reconnect.".into(),
+        ));
+    }
+    Ok(deadline.map(|at| crate::client::CredentialDeadline { at, entry }))
 }
 
 /// `/version`, with a ceiling so an auth flow nobody finishes does not hang.
@@ -789,14 +832,37 @@ pub async fn cli_kubeconfig(state: State<'_, AppState>, context: String) -> Resu
         .try_into()
 }
 
-async fn stale_sessions(state: &AppState, mut changed: Vec<String>) -> Result<Vec<String>> {
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct KubeconfigRecheck {
+    pub stale: Vec<String>,
+    pub revision: u64,
+}
+
+pub(crate) async fn stale_sessions(
+    state: &AppState,
+    changed: Vec<String>,
+) -> Result<KubeconfigRecheck> {
     let mut loaded = state.client_manager.selection().await;
-    loaded.recheck()?;
+    Ok(KubeconfigRecheck {
+        stale: release_changed(state, &mut loaded, changed)?,
+        revision: loaded.revision,
+    })
+}
+
+fn release_changed(
+    state: &AppState,
+    loaded: &mut crate::client::LoadedKubeconfig,
+    mut changed: Vec<String>,
+) -> Result<Vec<String>> {
+    if changed.is_empty() {
+        return Ok(changed);
+    }
     let _lifecycle = state.cluster_lifecycle.lock();
+    loaded.recheck()?;
     changed.retain(|name| {
         if state
             .client_manager
-            .needs_reconnect(&loaded, name, |generation| {
+            .needs_reconnect(loaded, name, |generation| {
                 state.is_latest_connect_generation(generation)
             })
         {
@@ -815,7 +881,7 @@ async fn stale_sessions(state: &AppState, mut changed: Vec<String>) -> Result<Ve
 pub async fn kubeconfig_reconnects(
     state: State<'_, AppState>,
     changed: Vec<String>,
-) -> Result<Vec<String>> {
+) -> Result<KubeconfigRecheck> {
     stale_sessions(&state, changed).await
 }
 
@@ -1054,6 +1120,7 @@ mod lifecycle_tests {
             .unwrap();
         (
             Reached {
+                browser_oidc: false,
                 oidc: None,
                 source: crate::client::watch::entry(&config, context).unwrap(),
                 info: ClusterInfo {
@@ -1182,9 +1249,13 @@ mod lifecycle_tests {
     }
 
     fn oidc_entry(tag: &str, refresh: &str) -> kube::config::Kubeconfig {
+        oidc_valid_for(tag, refresh, 3600)
+    }
+
+    fn oidc_valid_for(tag: &str, refresh: &str, seconds: i64) -> kube::config::Kubeconfig {
         use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
         let header = URL_SAFE_NO_PAD.encode(br#"{"alg":"RS256"}"#);
-        let exp = chrono::Utc::now().timestamp() + 3600;
+        let exp = chrono::Utc::now().timestamp() + seconds;
         let payload = URL_SAFE_NO_PAD.encode(format!(r#"{{"exp":{exp},"sub":"{tag}"}}"#));
         let mut config = kubeconfig("prod");
         config.auth_infos[0]
@@ -1200,6 +1271,98 @@ mod lifecycle_tests {
             other: std::collections::BTreeMap::new(),
         });
         config
+    }
+
+    /// The original config must not become a copyable fallback while quitting waits for Helm.
+    #[tokio::test]
+    async fn a_closing_window_never_hands_out_a_command_without_the_connected_profile() {
+        let state = AppState::new().unwrap();
+        let manager = &state.client_manager;
+        let generation = begin(&state, "prod");
+        let (mut ready, path) = reached(&state, "prod").await;
+        let mut file = kubeconfig("prod");
+        file.auth_infos[0].auth_info.as_mut().unwrap().exec = Some(kube::config::ExecConfig {
+            command: Some("gke-gcloud-auth-plugin".into()),
+            ..Default::default()
+        });
+        std::fs::write(path.path(), serde_json::to_vec(&file).unwrap()).unwrap();
+        ready.source = crate::client::watch::entry(&file, "prod").unwrap();
+        land(&state, generation, ready).await.unwrap().unwrap();
+        manager.use_cloud_session("prod", super::CloudSession::fixture(&file).await);
+        let before = manager.connected_cli_target("prod").await.unwrap();
+        assert_ne!(
+            before.kubeconfig,
+            path.path().canonicalize().unwrap().as_os_str()
+        );
+        let (_, lease) = manager
+            .connected_process_target("prod")
+            .await
+            .unwrap()
+            .launch()
+            .unwrap();
+        let mut closing = Box::pin(manager.shutdown_proxies());
+        assert!(futures::poll!(&mut closing).is_pending());
+        assert!(manager.connected_cli_target("prod").await.is_err());
+        assert!(manager.cli_target("prod").await.is_err());
+        drop(lease);
+        closing.await;
+        assert!(manager.connected_cli_target("prod").await.is_err());
+    }
+
+    /// A failed exchange cannot authorise fallback with a nearly expired token still on disk.
+    #[tokio::test]
+    async fn a_failed_oidc_preparation_leaves_no_pair_for_a_proxy_to_reuse() {
+        let state = AppState::new().unwrap();
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let config = oidc_valid_for("reader", "first", 50);
+        std::fs::write(file.path(), serde_json::to_vec(&config).unwrap()).unwrap();
+        state
+            .client_manager
+            .load_kubeconfig_from_path(file.path().into())
+            .await
+            .unwrap();
+        let entry = crate::client::watch::entry(&config, "prod").unwrap();
+        assert!(crate::client::watch::oidc(&config, "prod").is_some());
+        let Err(failure) = super::connect_direct(
+            &state,
+            "prod",
+            config,
+            None,
+            crate::auth::AuthMode::Silent,
+            entry,
+        )
+        .await
+        else {
+            panic!("no refresh provider")
+        };
+        assert!(matches!(
+            super::proxy_target(&state, "prod", None, entry, failure.oidc).await,
+            Err(Error::NotConnected(_))
+        ));
+        assert!(failure.oidc.is_none());
+    }
+
+    /// The credentials on disk may change while this attempt waits to publish its client.
+    #[tokio::test]
+    async fn a_login_checks_the_identity_only_after_it_can_install_the_client() {
+        let state = AppState::new().unwrap();
+        let generation = begin(&state, "prod");
+        let (mut ready, file) = reached(&state, "prod").await;
+        let original = oidc_entry("reader", "first");
+        std::fs::write(file.path(), serde_json::to_vec(&original).unwrap()).unwrap();
+        let mut loaded = state.client_manager.selection().await;
+        loaded.recheck().unwrap();
+        let (_, source) = loaded.for_attempt("prod", generation).unwrap();
+        ready.source = source;
+        ready.oidc = crate::client::watch::oidc(&original, "prod");
+        let external = oidc_entry("writer", "other");
+        std::fs::write(file.path(), serde_json::to_vec(&external).unwrap()).unwrap();
+        assert!(
+            super::land_with_settings(&state, generation, ready, &mut loaded, None)
+                .unwrap()
+                .is_none()
+        );
+        assert!(state.client_manager.get_client("prod").is_none());
     }
 
     /// The watcher ignores token changes, but a different login in the file
@@ -1307,6 +1470,87 @@ mod lifecycle_tests {
         ));
     }
 
+    /// A write while a previous connect holds the lifecycle lock may restore the live entry.
+    #[tokio::test]
+    async fn a_notice_rechecks_the_file_in_the_same_critical_section_as_teardown() {
+        let state = AppState::new().unwrap();
+        let generation = begin(&state, "prod");
+        let (ready, file) = reached(&state, "prod").await;
+        let old = ready.client.clone();
+        land(&state, generation, ready).await.unwrap().unwrap();
+        let original = std::fs::read(file.path()).unwrap();
+        let mut other = kubeconfig("prod");
+        other.clusters[0].cluster.as_mut().unwrap().server = Some("https://other.invalid".into());
+        std::fs::write(file.path(), serde_json::to_vec(&other).unwrap()).unwrap();
+        let mut loaded = state.client_manager.selection().await;
+        loaded.recheck().unwrap();
+        std::fs::write(file.path(), original).unwrap();
+        let released = super::release_changed(&state, &mut loaded, vec!["prod".into()]).unwrap();
+        assert!(released.is_empty());
+        assert!(state.client_manager.still_holds("prod", &old));
+    }
+
+    /// Only browser credentials are intentionally different from what is on disk.
+    #[tokio::test]
+    async fn a_spent_token_restored_to_the_file_cannot_pass_as_a_browser_login() {
+        for browser in [true, false] {
+            let state = AppState::new().unwrap();
+            let generation = begin(&state, "prod");
+            let (mut ready, file) = reached(&state, "prod").await;
+            let original = oidc_entry("reader", "first");
+            std::fs::write(file.path(), serde_json::to_vec(&original).unwrap()).unwrap();
+            state
+                .client_manager
+                .load_kubeconfig_from_path(file.path().into())
+                .await
+                .unwrap();
+            let (_, entry) = super::starting(&state, "prod", generation).await.unwrap();
+            ready.source = entry;
+            ready.browser_oidc = browser;
+            ready.oidc = crate::client::watch::oidc(&oidc_entry("reader", "second"), "prod");
+            assert_eq!(
+                land(&state, generation, ready).await.unwrap().is_some(),
+                browser
+            );
+            assert_eq!(state.client_manager.get_client("prod").is_some(), browser);
+        }
+    }
+
+    /// An external login after the probe cannot be reported as a second connection attempt.
+    #[tokio::test]
+    async fn a_new_login_after_the_probe_reports_a_changed_file_and_keeps_the_probe_result() {
+        use crate::client::served::{test_server::reconnectable, ServedIndex};
+        crate::tls::provider();
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let output = file.path().to_owned();
+        let (state, _hits, reachable) = reconnectable(ServedIndex::default(), move |path, _| {
+            if path != "/version" {
+                return (404, "{}".to_string());
+            }
+            let text = std::fs::read_to_string(&output).unwrap();
+            std::fs::write(&output, text.replace("first-refresh", "external-refresh")).unwrap();
+            (200, r#"{"major":"1","minor":"31","gitVersion":"v1.31.0","gitCommit":"","gitTreeState":"","buildDate":"","goVersion":"","compiler":"","platform":"linux/amd64"}"#.into())
+        }).await;
+        let mut config = oidc_entry("reader", "first-refresh");
+        config.clusters[0]
+            .cluster
+            .clone_from(&reachable.clusters[0].cluster);
+        std::fs::write(file.path(), serde_json::to_vec(&config).unwrap()).unwrap();
+        let manager = &state.client_manager;
+        manager
+            .load_kubeconfig_from_path(file.path().into())
+            .await
+            .unwrap();
+        let generation = begin(&state, "prod");
+        let result = super::attempt(&state, "prod", generation, None).await;
+        assert!(matches!(
+            manager.attempt_for("prod").unwrap().direct,
+            crate::client::PathOutcome::Ok
+        ));
+        assert!(manager.get_client("prod").is_none());
+        assert!(matches!(result, Err(Error::Config(_))));
+    }
+
     /// The file and the client must still disagree where the disconnect actually happens.
     #[tokio::test]
     async fn a_delayed_notice_releases_only_a_session_still_bound_to_another_cluster() {
@@ -1322,7 +1566,11 @@ mod lifecycle_tests {
         let write = |config: &kube::config::Kubeconfig| {
             std::fs::write(file.path(), serde_json::to_vec(config).unwrap()).unwrap();
         };
-        let notice = || super::stale_sessions(&state, vec!["prod".into()]);
+        let notice = async || {
+            super::stale_sessions(&state, vec!["prod".into()])
+                .await
+                .map(|reply| reply.stale)
+        };
         write(&next);
         manager
             .load_kubeconfig_from_path(file.path().into())
@@ -1347,7 +1595,11 @@ mod lifecycle_tests {
         let state = AppState::new().unwrap();
         let generation = begin(&state, "prod");
         let (ready, file) = reached(&state, "prod").await;
-        let notice = || super::stale_sessions(&state, vec!["prod".into()]);
+        let notice = async || {
+            super::stale_sessions(&state, vec!["prod".into()])
+                .await
+                .map(|reply| reply.stale)
+        };
         super::starting(&state, "prod", generation).await.unwrap();
         assert!(notice().await.unwrap().is_empty());
         let load = |endpoint: &str| {
@@ -1374,6 +1626,63 @@ mod lifecycle_tests {
         assert!(notice().await.unwrap().is_empty());
         load("http://127.0.0.1:41007").await.unwrap();
         assert_eq!(notice().await.unwrap(), ["prod"]);
+    }
+
+    /// A freshly issued token can be shorter than the threshold for trying a refresh.
+    #[tokio::test]
+    async fn a_child_snapshot_accepts_a_short_lived_oidc_pair_only_while_current() {
+        use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+        let state = AppState::new().unwrap();
+        let mut config = oidc_entry("reader", "first");
+        let path = tempfile::NamedTempFile::new().unwrap();
+        let exp = chrono::Utc::now().timestamp() + 50;
+        let token = |exp| {
+            let header = URL_SAFE_NO_PAD.encode(br#"{"alg":"RS256"}"#);
+            let claims = URL_SAFE_NO_PAD.encode(format!(r#"{{"exp":{exp}}}"#));
+            format!("{header}.{claims}.fixture")
+        };
+        let update = |file: &mut kube::config::Kubeconfig, key: &str, value: String| {
+            let auth = file.auth_infos[0].auth_info.as_mut().unwrap();
+            auth.auth_provider
+                .as_mut()
+                .unwrap()
+                .config
+                .insert(key.into(), value);
+            std::fs::write(path.path(), serde_json::to_vec(file).unwrap()).unwrap();
+        };
+        assert!(!crate::auth::oidc_token_usable(&token(exp)));
+        update(&mut config, "id-token", token(exp));
+        state
+            .client_manager
+            .load_kubeconfig_from_path(path.path().into())
+            .await
+            .unwrap();
+        let entry = crate::client::watch::entry(&config, "prod").unwrap();
+        let pair = crate::client::watch::oidc(&config, "prod");
+        let target = super::proxy_target(&state, "prod", None, entry, pair)
+            .await
+            .unwrap();
+        assert_eq!(target.oidc_expires_at.unwrap().timestamp(), exp);
+        update(&mut config, "refresh-token", "replacement".into());
+        assert!(super::proxy_target(&state, "prod", None, entry, pair)
+            .await
+            .is_err());
+        update(&mut config, "id-token", token(1));
+        let expired = crate::client::watch::oidc(&config, "prod");
+        assert!(super::proxy_target(&state, "prod", None, entry, expired)
+            .await
+            .is_err());
+    }
+
+    /// A valid token can expire between launch and a successful version response.
+    #[test]
+    fn a_child_snapshot_rechecks_expiry_after_the_proxy_answers() {
+        let now = chrono::Utc::now();
+        assert!(super::proxy_deadline(Some(now), 1).is_err());
+        let fresh = now + chrono::Duration::seconds(50);
+        let deadline = super::proxy_deadline(Some(fresh), 2).unwrap().unwrap();
+        assert_eq!((deadline.at, deadline.entry), (fresh, 2));
+        assert!(super::proxy_deadline(None, 3).unwrap().is_none());
     }
 
     /// The source can change twice while kubectl starts, leaving the final check unchanged.
@@ -1504,7 +1813,10 @@ mod lifecycle_tests {
             ..Default::default()
         });
         let session = super::CloudSession::fixture(&file).await;
-        let (mut late, _config) = reached(&state, "prod").await;
+        let (mut late, config) = reached(&state, "prod").await;
+        let source = crate::client::watch::entry(&file, "prod").unwrap();
+        late.source = source;
+        std::fs::write(config.path(), serde_json::to_vec(&file).unwrap()).unwrap();
         late.profile = Some(session);
         let mut updated = crate::config::AppConfig::default();
         updated.cloud.context_bindings.insert(
@@ -1515,20 +1827,20 @@ mod lifecycle_tests {
             },
         );
         let mut loaded = state.client_manager.loaded().await;
-        loaded.kubeconfig = Some(file.clone());
         assert!(
-            super::land_with_settings(&state, generation, late, &loaded, Some(&updated))
+            super::land_with_settings(&state, generation, late, &mut loaded, Some(&updated))
                 .unwrap()
                 .is_none()
         );
         assert!(live(&state).is_empty());
         let (mut same, _config) = reached(&state, "prod").await;
+        same.source = source;
         same.profile = Some(super::CloudSession::fixture(&file).await);
         assert!(super::land_with_settings(
             &state,
             generation,
             same,
-            &loaded,
+            &mut loaded,
             Some(&crate::config::AppConfig::default())
         )
         .unwrap()

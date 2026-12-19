@@ -8,15 +8,17 @@
 //! own at all.
 
 use std::net::TcpListener;
-use std::process::Stdio;
+use std::process::ExitStatus;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde::Serialize;
 use tokio::io::{AsyncBufReadExt, BufReader};
-use tokio::process::{Child, Command};
+use tokio::process::Child;
+use tokio::sync::oneshot;
 
-use crate::shell::get_user_path;
+use super::ProcessLease;
+use crate::shell::ShellCommand;
 
 /// How long the proxy gets to answer `/version` before it is given up on.
 const READY_WITHIN: Duration = Duration::from_secs(20);
@@ -25,12 +27,78 @@ const OUTPUT_CAP: usize = 8 * 1024;
 
 /// A running `kubectl proxy`, killed when dropped.
 pub struct KubectlProxy {
-    child: Child,
-    snapshot: Option<tempfile::TempPath>,
+    process: ProxyProcess,
     pub port: u16,
     pub kubectl: String,
     stdout: Arc<Mutex<String>>,
     stderr: Arc<Mutex<String>>,
+}
+
+trait ProxyChild: Send + 'static {
+    fn stop(&mut self);
+    fn exited(&mut self) -> impl std::future::Future<Output = std::io::Result<ExitStatus>> + Send;
+}
+
+impl ProxyChild for Child {
+    fn stop(&mut self) {
+        let _ = self.start_kill();
+    }
+
+    async fn exited(&mut self) -> std::io::Result<ExitStatus> {
+        self.wait().await
+    }
+}
+
+struct ProxyProcess {
+    stop: Option<oneshot::Sender<()>>,
+    exit: tokio::task::JoinHandle<std::io::Result<ExitStatus>>,
+}
+
+impl ProxyProcess {
+    fn watch(mut child: impl ProxyChild, lease: Option<ProcessLease>) -> Self {
+        let (stop, dropped) = oneshot::channel();
+        let exit = tokio::spawn(async move {
+            // The child can finish before its owner, or outlive a stop request.
+            let mut lease = lease;
+            let shutdown = async {
+                if let Some(lease) = &mut lease {
+                    let _ = lease.closing.wait_for(|done| *done).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            };
+            tokio::select! {
+                status = child.exited() => return status,
+                _ = dropped => {},
+                () = shutdown => {},
+            }
+            child.stop();
+            child.exited().await
+        });
+        Self {
+            stop: Some(stop),
+            exit,
+        }
+    }
+
+    async fn stop(&mut self) {
+        self.stop.take();
+        if !self.exit.is_finished() {
+            let _ = (&mut self.exit).await;
+        }
+    }
+}
+
+fn proxy_command(kubectl: &str, target: &super::CliTarget, port: u16) -> ShellCommand {
+    let cmd = ShellCommand::new(kubectl)
+        .arg("--context")
+        .arg(&target.context)
+        .args(["proxy", "--address", "127.0.0.1", "--port"])
+        .arg(port.to_string())
+        .env("KUBECONFIG", &target.kubeconfig);
+    target
+        .cloud_environment()
+        .fold(cmd, |cmd, (key, value)| cmd.env(key, value))
 }
 
 /// Why a proxy did not come up, with everything kubectl said.
@@ -47,9 +115,12 @@ impl KubectlProxy {
         kubectl: &str,
         target: super::ProcessTarget,
     ) -> std::result::Result<Self, ProxyFailure> {
-        let mut proxy = Self::start(kubectl, &target.cli).await?;
-        proxy.snapshot = Some(target.file);
-        Ok(proxy)
+        let (cli, lease) = target.launch().map_err(|error| ProxyFailure {
+            error: error.to_string(),
+            stdout: String::new(),
+            stderr: String::new(),
+        })?;
+        Self::start_scoped(kubectl, &cli, Some(lease)).await
     }
 
     /// The address a client talks to.
@@ -71,38 +142,28 @@ impl KubectlProxy {
         kubectl: &str,
         target: &super::CliTarget,
     ) -> std::result::Result<Self, ProxyFailure> {
+        Self::start_scoped(kubectl, target, None).await
+    }
+
+    async fn start_scoped(
+        kubectl: &str,
+        target: &super::CliTarget,
+        lease: Option<ProcessLease>,
+    ) -> std::result::Result<Self, ProxyFailure> {
         let port = free_port().map_err(|e| ProxyFailure {
             error: format!("no free loopback port: {e}"),
             stdout: String::new(),
             stderr: String::new(),
         })?;
 
-        let mut cmd = Command::new(kubectl);
-        cmd.arg("--context")
-            .arg(&target.context)
-            .arg("proxy")
-            .arg("--address")
-            .arg("127.0.0.1")
-            .arg("--port")
-            .arg(port.to_string())
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-        #[cfg(windows)]
-        cmd.creation_flags(0x0800_0000);
-        let user_path = get_user_path();
-        if !user_path.is_empty() {
-            cmd.env("PATH", user_path);
-        }
-        cmd.env("KUBECONFIG", &target.kubeconfig);
-        cmd.envs(target.cloud_environment());
-
-        let mut child = cmd.spawn().map_err(|e| ProxyFailure {
-            error: format!("could not start {kubectl}: {e}"),
-            stdout: String::new(),
-            stderr: String::new(),
-        })?;
+        let mut child = proxy_command(kubectl, target, port)
+            .command()
+            .spawn()
+            .map_err(|e| ProxyFailure {
+                error: format!("could not start {kubectl}: {e}"),
+                stdout: String::new(),
+                stderr: String::new(),
+            })?;
 
         let stdout = Arc::new(Mutex::new(String::new()));
         let stderr = Arc::new(Mutex::new(String::new()));
@@ -114,8 +175,7 @@ impl KubectlProxy {
         }
 
         let mut proxy = Self {
-            child,
-            snapshot: None,
+            process: ProxyProcess::watch(child, lease),
             port,
             kubectl: kubectl.to_string(),
             stdout,
@@ -124,7 +184,7 @@ impl KubectlProxy {
         match proxy.wait_ready().await {
             Ok(()) => Ok(proxy),
             Err(error) => {
-                let _ = proxy.child.start_kill();
+                proxy.process.stop().await;
                 // The reader on the pipe needs a moment to drain what the
                 // exiting process said; the report is worth it.
                 tokio::time::sleep(Duration::from_millis(100)).await;
@@ -145,11 +205,19 @@ impl KubectlProxy {
         let started = tokio::time::Instant::now();
         let mut last = String::from("no answer yet");
         while started.elapsed() < READY_WITHIN {
-            if let Ok(Some(status)) = self.child.try_wait() {
-                return Err(format!("kubectl proxy exited: {status}"));
+            if self.process.exit.is_finished() {
+                return Err(match (&mut self.process.exit).await {
+                    Ok(Ok(status)) => format!("kubectl proxy exited: {status}"),
+                    Ok(Err(error)) => format!("could not wait for kubectl proxy: {error}"),
+                    Err(error) => format!("kubectl proxy watcher stopped: {error}"),
+                });
             }
             match http.get(&url).send().await {
-                Ok(response) if response.status().is_success() => return Ok(()),
+                Ok(response)
+                    if response.status().is_success() && !self.process.exit.is_finished() =>
+                {
+                    return Ok(())
+                }
                 Ok(response) => {
                     let status = response.status();
                     let body = response.text().await.unwrap_or_default();
@@ -177,12 +245,6 @@ fn probe(builder: reqwest::ClientBuilder) -> std::result::Result<reqwest::Client
         .map_err(|e| e.to_string())
 }
 
-impl Drop for KubectlProxy {
-    fn drop(&mut self) {
-        let _ = self.child.start_kill();
-    }
-}
-
 async fn capture(pipe: impl tokio::io::AsyncRead + Unpin, into: Arc<Mutex<String>>) {
     let mut lines = BufReader::new(pipe).lines();
     while let Ok(Some(line)) = lines.next_line().await {
@@ -204,6 +266,140 @@ fn free_port() -> std::io::Result<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct StandIn {
+        stop: Option<oneshot::Sender<()>>,
+        ended: oneshot::Receiver<()>,
+    }
+
+    impl ProxyChild for StandIn {
+        fn stop(&mut self) {
+            self.stop.take().unwrap().send(()).unwrap();
+        }
+
+        async fn exited(&mut self) -> std::io::Result<ExitStatus> {
+            (&mut self.ended).await.unwrap();
+            Ok(ExitStatus::default())
+        }
+    }
+
+    struct Control {
+        path: std::path::PathBuf,
+        closing: tokio::sync::watch::Sender<bool>,
+        stopped: oneshot::Receiver<()>,
+        end: oneshot::Sender<()>,
+    }
+
+    fn running() -> (ProxyProcess, Control) {
+        let (stop, stopped) = oneshot::channel();
+        let (end, ended) = oneshot::channel();
+        let (closing, receiver) = tokio::sync::watch::channel(false);
+        let file = tempfile::NamedTempFile::new().unwrap().into_temp_path();
+        let path = file.to_path_buf();
+        let process = ProxyProcess::watch(
+            StandIn {
+                stop: Some(stop),
+                ended,
+            },
+            Some(ProcessLease {
+                file,
+                closing: receiver,
+            }),
+        );
+        (
+            process,
+            Control {
+                path,
+                closing,
+                stopped,
+                end,
+            },
+        )
+    }
+
+    /// A proxy can exit while its client is still installed in the manager.
+    #[tokio::test]
+    async fn a_child_snapshot_follows_the_proxy_exit_not_its_client_handle() {
+        let (mut child, control) = running();
+        control.end.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), &mut child.exit)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(!control.path.exists());
+        drop(child);
+    }
+
+    /// Stop is only a request. The file stays in place until the child has exited.
+    #[tokio::test]
+    async fn a_child_snapshot_survives_the_stop_request_until_the_proxy_exits() {
+        let (child, control) = running();
+        drop(child);
+        tokio::time::timeout(Duration::from_secs(2), control.stopped)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(control.path.exists());
+        control.end.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), control.closing.closed())
+            .await
+            .unwrap();
+        assert!(!control.path.exists());
+    }
+
+    /// An in-flight proxy has no entry in the map when the application starts closing.
+    #[tokio::test]
+    async fn a_child_snapshot_reaps_the_pending_proxy_before_finishing_shutdown() {
+        let (mut child, control) = running();
+        control.closing.send_replace(true);
+        tokio::time::timeout(Duration::from_secs(2), control.stopped)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(control.path.exists());
+        control.end.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), &mut child.exit)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(!control.path.exists());
+    }
+
+    /// The shared command builder still aims the proxy at the chosen port and account.
+    #[test]
+    fn a_child_snapshot_aims_the_proxy_through_the_shared_command_builder() {
+        let target = crate::client::CliTarget {
+            source: 0,
+            context: "prod".into(),
+            kubeconfig: "/selected/config".into(),
+            aws_profile: Some("selected".into()),
+            google_account: None,
+            azure_tenant: None,
+        };
+        let builder = proxy_command("kubectl", &target, 8123);
+        let command = builder.prepared(std::iter::empty);
+        let cmd = command.as_std();
+        assert!(cmd.get_args().eq([
+            "--context",
+            "prod",
+            "proxy",
+            "--address",
+            "127.0.0.1",
+            "--port",
+            "8123"
+        ]));
+        for (key, value) in [
+            ("KUBECONFIG", "/selected/config"),
+            ("AWS_PROFILE", "selected"),
+            ("AWS_DEFAULT_PROFILE", "selected"),
+        ] {
+            assert!(cmd
+                .get_envs()
+                .any(|(name, set)| name == key && set.is_some_and(|v| v == value)));
+        }
+    }
 
     #[test]
     fn a_free_port_is_on_the_loopback_ephemeral_range() {

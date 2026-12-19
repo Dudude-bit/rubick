@@ -136,6 +136,10 @@ impl ShellCommand {
     /// Returns error if command exits with non-zero code.
     pub async fn run_success(self) -> Result<String> {
         let output = self.run().await?;
+        Self::successful(output)
+    }
+
+    fn successful(output: CommandOutput) -> Result<String> {
         if output.success() {
             Ok(output.stdout)
         } else {
@@ -196,9 +200,50 @@ impl ShellCommand {
         cmd
     }
 
+    pub(crate) fn command(&self) -> Command {
+        self.prepared(|| std::env::vars_os().map(|(key, _)| key))
+    }
+
+    /// A command borrowing private files must be reaped even when its timeout fires.
+    pub(crate) async fn run_to_exit(self) -> Result<String> {
+        async fn read(pipe: Option<impl tokio::io::AsyncRead + Unpin>) -> std::io::Result<Vec<u8>> {
+            use tokio::io::AsyncReadExt;
+            let mut bytes = Vec::new();
+            if let Some(mut pipe) = pipe {
+                pipe.read_to_end(&mut bytes).await?;
+            }
+            Ok(bytes)
+        }
+
+        let mut child = self
+            .command()
+            .spawn()
+            .map_err(|e| ShellError::Exec(e.to_string()))?;
+        let out = child.stdout.take();
+        let err = child.stderr.take();
+        let result = tokio::time::timeout(self.timeout, async {
+            tokio::try_join!(child.wait(), read(out), read(err))
+        })
+        .await;
+        let failure = match result {
+            Ok(Ok((status, stdout, stderr))) => {
+                return Self::successful(CommandOutput {
+                    stdout: String::from_utf8_lossy(&stdout).into_owned(),
+                    stderr: String::from_utf8_lossy(&stderr).into_owned(),
+                    exit_code: status.code(),
+                })
+            }
+            Ok(Err(error)) => ShellError::Exec(error.to_string()),
+            Err(_) => ShellError::Timeout(self.timeout),
+        };
+        let _ = child.start_kill();
+        let _ = child.wait().await;
+        Err(failure)
+    }
+
     /// Execute the command and return output.
     pub async fn run(self) -> Result<CommandOutput> {
-        let mut cmd = self.prepared(|| std::env::vars_os().map(|(key, _)| key));
+        let mut cmd = self.command();
         let output = tokio::time::timeout(self.timeout, cmd.output())
             .await
             .map_err(|_| ShellError::Timeout(self.timeout))?

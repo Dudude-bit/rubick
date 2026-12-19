@@ -465,6 +465,11 @@ export interface KubeconfigCandidate {
   contexts: string[];
 }
 
+export interface KubeconfigRecheck {
+  stale: string[];
+  revision: number;
+}
+
 export interface CliKubeconfig {
   files: string;
   awsProfile: string | null;
@@ -3259,7 +3264,7 @@ export type AppEvent =
       why: AuthOutcome | null;
     }
   | { channel: "credentials-renewed"; context: string }
-  | { channel: "kubeconfig-changed"; changed: string[] }
+  | { channel: "kubeconfig-changed"; changed: string[]; revision: number }
   | {
       channel: "auth-terminal-session-created";
       auth_session_id: string;

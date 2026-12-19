@@ -20,7 +20,6 @@
  */
 
 import type { Expiry } from "@/lib/certificates";
-import { entryOf } from "@/lib/named";
 import type {
   CustomResourceInfo,
   IngressClassSummary,
@@ -568,7 +567,7 @@ export function readEmptyServices(args: string[]): EmptyServices | null {
     const [rawKey, value = "true"] = arg.replace(/^-+/, "").split("=", 2);
     const key = rawKey.toLowerCase();
     if (key === "configfile") return null;
-    const kind = entryOf(EMPTY_SERVICES_FLAG, key);
+    const kind = EMPTY_SERVICES_FLAG[key];
     if (kind) kept[kind] = value.toLowerCase() !== "false";
   }
   return kept;

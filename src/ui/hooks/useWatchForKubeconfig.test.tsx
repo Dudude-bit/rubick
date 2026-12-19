@@ -9,7 +9,9 @@ import type { ReactNode } from "react";
 
 import { queryKeys } from "@/lib/query-keys";
 
-type Heard = (event: { payload: { changed: string[] } }) => void;
+type Heard = (event: {
+  payload: { changed: string[]; revision: number };
+}) => void;
 const heard = new Set<Heard>();
 const lagged = new Set<(missed: number, waitMs: number) => void>();
 
@@ -26,36 +28,185 @@ vi.mock("@/lib/events", () => ({
 
 const { entriesChanged, reconnects, namesRebound } = vi.hoisted(() => ({
   entriesChanged: vi.fn(async (_names: string[]) => {}),
-  reconnects: vi.fn(async (names: string[]) => names),
+  reconnects: vi.fn(async (names: string[]) => ({ stale: names, revision: 0 })),
   namesRebound: vi.fn(),
 }));
 let attempt = 1;
+const held = {
+  currentContext: "prod" as string | null,
+  pendingContext: null as string | null,
+  live: ["prod", "dev"],
+};
 vi.mock("@/lib/commands", () => ({
   commands: { kubeconfigReconnects: reconnects },
 }));
-vi.mock("@/lib/kept-by-name", () => ({ namesRebound }));
+vi.mock("@/lib/kept-by-name", async (original) => {
+  const actual = await original<typeof import("@/lib/kept-by-name")>();
+  namesRebound.mockImplementation(actual.namesRebound);
+  return { ...actual, namesRebound };
+});
 vi.mock("@/stores/clusterStore", () => ({
   useClusterStore: {
     getState: () => ({
       entriesChanged,
       connectionAttemptId: attempt,
-      currentContext: "prod",
-      pendingContext: null,
-      live: ["prod", "dev"],
+      kubeconfigRevision: 0,
+      checkingEntries: [],
+      ...held,
     }),
+    setState: vi.fn(),
   },
 }));
 
 const { useWatchForKubeconfig } = await import("./useWatchForKubeconfig");
+const { useWriteLog } = await import("@/stores/writeLogStore");
+
+function watch(client = new QueryClient()) {
+  const wrapper = ({ children }: { children: ReactNode }) => (
+    <QueryClientProvider client={client}>{children}</QueryClientProvider>
+  );
+  reconnects.mockReset();
+  entriesChanged.mockClear();
+  namesRebound.mockClear();
+  return renderHook(() => useWatchForKubeconfig(), { wrapper });
+}
+
+function oldFailure() {
+  useWriteLog.setState({
+    records: [
+      {
+        id: 1,
+        at: 1,
+        context: "released",
+        title: "Apply",
+        said: "old cluster",
+        outcome: "failed",
+      },
+    ],
+  });
+}
 
 describe("the kubeconfig watcher in the window", () => {
+  /** An early reload may repopulate the source cache before the lost revision becomes known. */
+  it("discards a source read before the reconnect check discovers a missed revision", async () => {
+    const client = new QueryClient();
+    const page = watch(client);
+    reconnects.mockImplementationOnce(async () => {
+      client.setQueryData(queryKeys.kubeconfigSource(), { path: "/previous" });
+      return { stale: [], revision: 1 };
+    });
+    try {
+      for (const lag of lagged) lag(1, 0);
+      await waitFor(() => expect(entriesChanged).toHaveBeenCalledOnce());
+      expect(client.getQueryData(queryKeys.kubeconfigSource())).toBeUndefined();
+    } finally {
+      page.unmount();
+    }
+  });
+
+  /** A closed tab can still own a write log under a name lost in a missed notice. */
+  it.each([true, false])(
+    "forgets a released cluster after a lost change with held sessions = %s",
+    async (hasSessions) => {
+      const page = watch();
+      oldFailure();
+      if (!hasSessions) {
+        held.currentContext = null;
+        held.live = [];
+      }
+      try {
+        reconnects.mockResolvedValueOnce({ stale: [], revision: 1 });
+        for (const lag of lagged) lag(1, 0);
+        await waitFor(() => expect(entriesChanged).toHaveBeenCalledOnce());
+        expect.soft(useWriteLog.getState().records).toHaveLength(0);
+        expect
+          .soft(reconnects)
+          .toHaveBeenCalledExactlyOnceWith(hasSessions ? ["prod", "dev"] : []);
+        expect(entriesChanged).toHaveBeenCalledExactlyOnceWith([]);
+      } finally {
+        held.currentContext = "prod";
+        held.live = ["prod", "dev"];
+        page.unmount();
+      }
+    }
+  );
+
+  /** Watch traffic alone is no reason to drop records or stop ongoing work. */
+  it("keeps the write log on ordinary lag and ignores a delayed revision already recovered", async () => {
+    const page = watch();
+    try {
+      reconnects.mockResolvedValue({ stale: [], revision: 2 });
+      for (const lag of lagged) lag(5, 0);
+      await waitFor(() => expect(entriesChanged).toHaveBeenCalledOnce());
+      oldFailure();
+      namesRebound.mockClear();
+      await act(async () => {
+        for (const handler of heard)
+          handler({ payload: { changed: ["released"], revision: 1 } });
+      });
+      const count = entriesChanged.mock.calls.length;
+      for (const lag of lagged) lag(5, 0);
+      await waitFor(() =>
+        expect(entriesChanged.mock.calls.length).toBeGreaterThan(count)
+      );
+      expect(useWriteLog.getState().records[0]?.said).toBe("old cluster");
+      expect(namesRebound).not.toHaveBeenCalled();
+    } finally {
+      page.unmount();
+    }
+  });
+
+  /** An event naming a different cluster can be the first evidence that an earlier notice was lost. */
+  it("also checks held clients when a notice skips a revision", async () => {
+    const page = watch();
+    try {
+      reconnects.mockResolvedValueOnce({ stale: ["prod"], revision: 2 });
+      await act(async () => {
+        for (const handler of heard)
+          handler({ payload: { changed: ["dev"], revision: 2 } });
+      });
+      expect(new Set(reconnects.mock.calls[0]?.[0])).toEqual(
+        new Set(["prod", "dev"])
+      );
+      expect(entriesChanged).toHaveBeenCalledExactlyOnceWith(["prod"]);
+    } finally {
+      page.unmount();
+    }
+  });
+
+  /** While a narrow check is retrying, a second change can affect any held connection. */
+  it("recovers a newer revision found by retry and checks the other held names", async () => {
+    const page = watch();
+    reconnects
+      .mockRejectedValueOnce(new Error("not available"))
+      .mockResolvedValueOnce({ stale: [], revision: 2 })
+      .mockResolvedValueOnce({ stale: ["dev"], revision: 2 });
+    vi.useFakeTimers();
+    try {
+      await act(async () => {
+        for (const handler of heard)
+          handler({ payload: { changed: ["prod"], revision: 1 } });
+      });
+      oldFailure();
+      await act(async () => vi.advanceTimersByTimeAsync(2000).then(() => {}));
+      expect(useWriteLog.getState().records).toHaveLength(0);
+      expect(reconnects).toHaveBeenLastCalledWith(["prod", "dev"]);
+      expect(entriesChanged).toHaveBeenCalledExactlyOnceWith(["dev"]);
+    } finally {
+      vi.useRealTimers();
+      page.unmount();
+    }
+  });
+
   /** The bridge cannot replay a kubeconfig notice lost behind a burst of watch events. */
   it("checks active and held contexts after the bridge loses events", async () => {
     const client = new QueryClient();
     const wrapper = ({ children }: { children: ReactNode }) => (
       <QueryClientProvider client={client}>{children}</QueryClientProvider>
     );
-    reconnects.mockClear().mockResolvedValueOnce(["dev"]);
+    reconnects
+      .mockClear()
+      .mockResolvedValueOnce({ stale: ["dev"], revision: 1 });
     entriesChanged.mockClear();
     const page = renderHook(() => useWatchForKubeconfig(), { wrapper });
     try {
@@ -82,13 +233,14 @@ describe("the kubeconfig watcher in the window", () => {
     reconnects
       .mockImplementationOnce(async () => {
         attempt++;
-        return ["prod"];
+        return { stale: ["prod"], revision: 1 };
       })
-      .mockResolvedValueOnce([]);
+      .mockResolvedValueOnce({ stale: [], revision: 1 });
     entriesChanged.mockClear();
     namesRebound.mockClear();
     await act(async () => {
-      for (const handler of heard) handler({ payload: { changed: ["prod"] } });
+      for (const handler of heard)
+        handler({ payload: { changed: ["prod"], revision: 1 } });
     });
     expect(namesRebound).toHaveBeenCalledOnce();
     expect(reconnects).toHaveBeenCalledTimes(2);
@@ -96,7 +248,7 @@ describe("the kubeconfig watcher in the window", () => {
   });
 
   /** A manifest saved under the previous cluster's name is unsafe as soon as the event arrives. */
-  it("releases old editors immediately while the reconnect check is pending", async () => {
+  it("retires old approvals immediately while the reconnect check is pending", async () => {
     const client = new QueryClient();
     const wrapper = ({ children }: { children: ReactNode }) => (
       <QueryClientProvider client={client}>{children}</QueryClientProvider>
@@ -106,10 +258,13 @@ describe("the kubeconfig watcher in the window", () => {
     const pending = new Promise<string[]>((resolve) => {
       finish = resolve;
     });
-    reconnects.mockReturnValueOnce(pending);
+    reconnects.mockReturnValueOnce(
+      pending.then((stale) => ({ stale, revision: 1 }))
+    );
     entriesChanged.mockClear();
     namesRebound.mockClear();
-    for (const handler of heard) handler({ payload: { changed: ["prod"] } });
+    for (const handler of heard)
+      handler({ payload: { changed: ["prod"], revision: 1 } });
     expect(namesRebound).toHaveBeenCalledOnce();
     expect(entriesChanged).not.toHaveBeenCalled();
     await act(async () => {
@@ -133,14 +288,15 @@ describe("the kubeconfig watcher in the window", () => {
     });
     reconnects
       .mockReset()
-      .mockReturnValueOnce(pending)
-      .mockResolvedValueOnce(["dev"]);
+      .mockReturnValueOnce(pending.then((stale) => ({ stale, revision: 1 })))
+      .mockResolvedValueOnce({ stale: ["dev"], revision: 2 });
     entriesChanged.mockClear();
     namesRebound.mockClear();
     for (const handler of heard)
-      handler({ payload: { changed: ["prod", "dev"] } });
+      handler({ payload: { changed: ["prod", "dev"], revision: 1 } });
     await act(async () => {
-      for (const handler of heard) handler({ payload: { changed: ["prod"] } });
+      for (const handler of heard)
+        handler({ payload: { changed: ["prod"], revision: 2 } });
     });
     await act(async () => {
       finish(["prod", "dev"]);
@@ -161,12 +317,13 @@ describe("the kubeconfig watcher in the window", () => {
     reconnects
       .mockReset()
       .mockRejectedValueOnce(new Error("not available"))
-      .mockResolvedValueOnce(["old"]);
+      .mockResolvedValueOnce({ stale: ["old"], revision: 1 });
     entriesChanged.mockClear();
     vi.useFakeTimers();
     try {
       await act(async () => {
-        for (const handler of heard) handler({ payload: { changed: ["old"] } });
+        for (const handler of heard)
+          handler({ payload: { changed: ["old"], revision: 1 } });
       });
       expect(reconnects).toHaveBeenCalledExactlyOnceWith(["old"]);
       expect(entriesChanged).not.toHaveBeenCalled();
@@ -188,7 +345,8 @@ describe("the kubeconfig watcher in the window", () => {
     );
     renderHook(() => useWatchForKubeconfig(), { wrapper });
     await vi.waitFor(() => expect(heard.size).toBe(1));
-    for (const handler of heard) handler({ payload: { changed: ["prod"] } });
+    for (const handler of heard)
+      handler({ payload: { changed: ["prod"], revision: 1 } });
     expect(client.getQueryData(queryKeys.kubeconfigSource())).toBeUndefined();
   });
 
@@ -224,7 +382,8 @@ describe("the kubeconfig watcher in the window", () => {
       );
       expect(read).toHaveBeenCalledTimes(1);
       await act(async () => {
-        for (const handler of heard) handler({ payload: { changed: [] } });
+        for (const handler of heard)
+          handler({ payload: { changed: [], revision: 0 } });
         answer("/old");
         await pending;
       });

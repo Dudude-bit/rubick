@@ -71,6 +71,7 @@ impl AuthMode {
 /// the session has a deadline. It is carried out so a surface can say *when*,
 /// and so `auth::renew` has a moment to run the plugin again before.
 pub struct PreparedContext {
+    pub(crate) browser_oidc: bool,
     pub(crate) oidc: Option<crate::client::watch::OidcStamp>,
     pub kubeconfig: Kubeconfig,
     /// `None` where the plugin named no deadline, which many do not.
@@ -124,6 +125,7 @@ pub async fn prepare_kubeconfig_for_context(
         auth_info.exec = None;
         auth_info.auth_provider = None;
         return Ok(PreparedContext {
+            browser_oidc: false,
             oidc: None,
             kubeconfig,
             expires_at,
@@ -132,11 +134,12 @@ pub async fn prepare_kubeconfig_for_context(
 
     if let Some(provider) = auth_info.auth_provider.clone() {
         if provider.name == "oidc" {
-            let oidc_result =
-                oidc::run_oidc_auth(state, context_name, &user_name, &provider, mode).await?;
+            let (oidc_result, browser_oidc) =
+                oidc::run_oidc_login(state, context_name, &user_name, &provider, mode).await?;
             let oidc = crate::client::watch::OidcStamp::issued(&provider, &oidc_result);
             let expires_at = apply_oidc_result(auth_info, oidc_result)?;
             return Ok(PreparedContext {
+                browser_oidc,
                 oidc: Some(oidc),
                 kubeconfig,
                 expires_at,
@@ -145,6 +148,7 @@ pub async fn prepare_kubeconfig_for_context(
     }
 
     Ok(PreparedContext {
+        browser_oidc: false,
         oidc: None,
         kubeconfig,
         expires_at: None,

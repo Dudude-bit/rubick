@@ -70,11 +70,27 @@ async fn exchange(
         .map_err(|_| refresh_timeout())?
 }
 
-async fn refreshed(
+fn registration<'s>(
+    lifecycle: &'s parking_lot::Mutex<()>,
+    context: &str,
+    mode: AuthMode,
+    latest: impl FnOnce(u64) -> bool,
+) -> Result<Option<parking_lot::MutexGuard<'s, ()>>> {
+    let Some(generation) = mode.generation() else {
+        return Ok(None);
+    };
+    let guard = lifecycle.lock();
+    if !latest(generation) {
+        return Err(Error::NotConnected(context.to_owned()));
+    }
+    Ok(Some(guard))
+}
+
+async fn refreshed<G>(
     manager: &K8sClientManager,
     user: &str,
     provider: &AuthProviderConfig,
-    check: impl FnOnce(&crate::client::LoadedKubeconfig) -> Result<()>,
+    check: impl FnOnce(&crate::client::LoadedKubeconfig) -> Result<G>,
 ) -> Result<Option<AuthResult>> {
     let config = &provider.config;
     let (Some(refresh), Some(issuer), Some(client)) = (
@@ -160,17 +176,17 @@ impl Rotation {
     }
 }
 
-async fn refresh_in_file(
+async fn refresh_in_file<G>(
     manager: &K8sClientManager,
     user: &str,
     provider: &AuthProviderConfig,
-    check: impl FnOnce(&crate::client::LoadedKubeconfig) -> Result<()>,
+    check: impl FnOnce(&crate::client::LoadedKubeconfig) -> Result<G>,
     request: impl std::future::Future<Output = Result<AuthResult>>,
 ) -> Result<Option<AuthResult>> {
     let turn = {
         let mut loaded = manager.selection().await;
         let target = TokenFile::prepare(manager, &mut loaded, user, provider);
-        check(&loaded)?;
+        let _registration = check(&loaded)?;
         let Some(target) = target else {
             return Ok(None);
         };
@@ -234,13 +250,13 @@ async fn bind_redirect() -> Result<TcpListener> {
     Ok(TcpListener::bind(("127.0.0.1", 0)).await?)
 }
 
-pub(super) async fn run_oidc_auth(
+pub(super) async fn run_oidc_login(
     state: &AppState,
     context: &str,
     user: &str,
     provider: &AuthProviderConfig,
     mode: AuthMode,
-) -> Result<AuthResult> {
+) -> Result<(AuthResult, bool)> {
     let config = &provider.config;
 
     // `kubectl` never opens a browser for this kind of user: it sends the
@@ -250,12 +266,15 @@ pub(super) async fn run_oidc_auth(
     // cluster somebody uses daily through kubectl answered
     // "Unregistered redirect_uri" here.
     if let Some(token) = config.get("id-token").filter(|token| still_usable(token)) {
-        return Ok(AuthResult {
-            token: token.clone(),
-            expires_at: expiry_of(token),
-            refresh_token: config.get("refresh-token").cloned(),
-            token_type: "Bearer".to_string(),
-        });
+        return Ok((
+            AuthResult {
+                token: token.clone(),
+                expires_at: expiry_of(token),
+                refresh_token: config.get("refresh-token").cloned(),
+                token_type: "Bearer".to_string(),
+            },
+            false,
+        ));
     }
 
     // The token is spent, and `kubectl` would now trade the refresh token for
@@ -266,11 +285,15 @@ pub(super) async fn run_oidc_auth(
     // `kubectl` beside us. No single file to write means no refresh.
     let manager = &state.client_manager;
     if let Some(result) = refreshed(manager, user, provider, |loaded| {
-        manager.check_oidc_login(loaded, context, user, provider, mode)
+        let guard = registration(&state.cluster_lifecycle, context, mode, |generation| {
+            state.is_latest_connect_generation(generation)
+        })?;
+        manager.check_oidc_login(loaded, context, user, provider, mode)?;
+        Ok(guard)
     })
     .await?
     {
-        return Ok(result);
+        return Ok((result, false));
     }
 
     // Past here the only way left is a browser. The two paths above — an
@@ -403,7 +426,7 @@ pub(super) async fn run_oidc_auth(
         }),
     });
 
-    exchanged
+    exchanged.map(|result| (result, true))
 }
 
 fn parse_scopes(config: &HashMap<String, String>) -> Vec<String> {
@@ -537,9 +560,11 @@ mod tests {
             other: std::collections::BTreeMap::default(),
         };
         let state = AppState::new().expect("state");
-        let result = run_oidc_auth(&state, "ctx", "alice", &provider, AuthMode::Interactive(0))
-            .await
-            .expect("a live token needs no provider");
+        let (result, browser) =
+            run_oidc_login(&state, "ctx", "alice", &provider, AuthMode::Interactive(0))
+                .await
+                .expect("a live token needs no provider");
+        assert!(!browser);
         assert_eq!(result.token, token);
         assert_eq!(result.refresh_token.as_deref(), Some("refresh"));
     }
@@ -562,7 +587,7 @@ mod tests {
             other: std::collections::BTreeMap::default(),
         };
         let state = AppState::new().expect("state");
-        let err = run_oidc_auth(&state, "ctx", "alice", &provider, AuthMode::Silent)
+        let err = run_oidc_login(&state, "ctx", "alice", &provider, AuthMode::Silent)
             .await
             .expect_err("a spent token cannot be renewed without a person");
         // The variant, not the wording: `auth::renew` decides whether to tell
@@ -646,7 +671,7 @@ mod tests {
             });
         };
         let (result, ()) = tokio::join!(
-            run_oidc_auth(&state, "ctx", "alice", &provider, AuthMode::Interactive(0)),
+            run_oidc_login(&state, "ctx", "alice", &provider, AuthMode::Interactive(0)),
             replace
         );
         assert!(result.is_err());
@@ -704,7 +729,7 @@ mod tests {
         };
 
         let (result, ()) = tokio::join!(
-            run_oidc_auth(&state, "ctx", "alice", &provider, AuthMode::Interactive(0)),
+            run_oidc_login(&state, "ctx", "alice", &provider, AuthMode::Interactive(0)),
             browser
         );
 
@@ -771,7 +796,7 @@ mod tests {
             other: std::collections::BTreeMap::default(),
         };
 
-        let result = run_oidc_auth(
+        let (result, browser) = run_oidc_login(
             &state,
             "ctx",
             "second-file-user",
@@ -781,6 +806,7 @@ mod tests {
         .await
         .expect("refreshed without a person");
 
+        assert!(!browser);
         assert_eq!(result.token, fresh);
         let written = std::fs::read_to_string(&second).expect("read");
         assert!(written.contains(&format!("id-token: {fresh}")), "{written}");
@@ -933,6 +959,216 @@ mod tests {
         }
     }
 
+    /// Two can finish its probe after one has started rotating. A replacement
+    /// of an already captured client must not inherit the same approval.
+    #[tokio::test]
+    async fn a_rotation_includes_new_sessions_and_excludes_replaced_clients() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = shared_sessions(&dir.path().join("config")).await;
+        manager.disconnect("two");
+        let mut fresh = next_pair("alice");
+        fresh.token = token_expiring_in(3600);
+        refresh_in_file(
+            &manager,
+            "alice",
+            &provider_for("alice"),
+            |_| Ok(()),
+            async {
+                install_test_sessions(&manager, &["one", "two"]).await;
+                Ok(fresh)
+            },
+        )
+        .await
+        .unwrap()
+        .expect("confirmed rotation");
+        assert!(matches!(
+            manager.renewal_config("one").await,
+            Err(Error::NotConnected(_))
+        ));
+        assert!(matches!(
+            manager.connected_cli_target("one").await,
+            Err(Error::NotConnected(_))
+        ));
+        manager
+            .renewal_config("two")
+            .await
+            .expect("a new session still owns this pair");
+        manager.connected_cli_target("two").await.unwrap();
+        manager.connected_process_target("two").await.unwrap();
+    }
+
+    /// Starting may still describe a cancelled attempt. The one-use pair
+    /// must remain on disk without ever being sent to the provider.
+    #[tokio::test]
+    async fn a_rotation_checks_the_live_generation_before_spending_the_pair() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config");
+        let manager = shared_sessions(&path).await;
+        let original = std::fs::read(&path).unwrap();
+        manager.selection().await.for_attempt("one", 4).unwrap();
+        let lifecycle = parking_lot::Mutex::new(());
+        let mode = AuthMode::Interactive(4);
+        let provider = provider_for("alice");
+        let requested = std::cell::Cell::new(false);
+        let result = refresh_in_file(
+            &manager,
+            "alice",
+            &provider,
+            |loaded| {
+                let guard = registration(&lifecycle, "one", mode, |generation| generation == 5)?;
+                manager.check_oidc_login(loaded, "one", "alice", &provider, mode)?;
+                Ok(guard)
+            },
+            async {
+                requested.set(true);
+                Ok(next_pair("alice"))
+            },
+        )
+        .await;
+        assert!(!requested.get(), "a superseded attempt spent the pair");
+        assert!(matches!(result, Err(Error::NotConnected(_))));
+        assert!(
+            std::fs::read(path).unwrap() == original,
+            "the cancelled login wrote to disk"
+        );
+        assert!(
+            registration(&lifecycle, "one", AuthMode::Silent, |_| panic!(
+                "a timer has no generation"
+            ))
+            .unwrap()
+            .is_none()
+        );
+        let live = registration(&lifecycle, "one", AuthMode::Interactive(5), |g| g == 5).unwrap();
+        assert!(live.is_some() && lifecycle.try_lock().is_none());
+    }
+
+    /// A browser can issue a working token without replacing the expired
+    /// one on disk. A later external sign-in is a different case entirely.
+    #[tokio::test]
+    async fn a_browser_session_needs_a_person_only_while_its_original_login_remains() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config");
+        let manager = shared_sessions(&path).await;
+        let original = std::fs::read_to_string(&path)
+            .unwrap()
+            .replace("        refresh-token: alice-once\n", "");
+        std::fs::write(&path, &original).unwrap();
+        manager
+            .load_kubeconfig_from_path(path.clone())
+            .await
+            .unwrap();
+        let loaded = manager.loaded().await;
+        let entry = crate::client::watch::entry(loaded.checked().unwrap(), "two").unwrap();
+        let issued = Some(crate::client::watch::OidcStamp::new(
+            Some("browser-only"),
+            None,
+        ));
+        manager.install_from(
+            "two",
+            manager.get_client("two").unwrap(),
+            None,
+            Some(entry),
+            loaded.bind_browser_oidc("two", issued),
+        );
+        assert!(matches!(
+            manager.renewal_config("two").await,
+            Err(Error::Auth(AuthError::NeedsPerson(_)))
+        ));
+        assert!(matches!(
+            manager.connected_cli_target("two").await,
+            Err(Error::NotConnected(_))
+        ));
+        for other in [
+            original.replace("alice-old", "external"),
+            original.replace("test.invalid", "new.invalid"),
+        ] {
+            std::fs::write(&path, other).unwrap();
+            manager
+                .load_kubeconfig_from_path(path.clone())
+                .await
+                .unwrap();
+            assert!(matches!(
+                manager.renewal_config("two").await,
+                Err(Error::NotConnected(_))
+            ));
+        }
+        let copy = dir.path().join("other");
+        std::fs::write(&copy, &original).unwrap();
+        manager.load_kubeconfig_from_path(copy).await.unwrap();
+        assert!(matches!(
+            manager.renewal_config("two").await,
+            Err(Error::NotConnected(_))
+        ));
+    }
+
+    /// Merge picks the first definition for reading, but even identical
+    /// claimants cannot authorize a write to either file.
+    #[tokio::test]
+    async fn a_browser_session_tracks_the_first_definition_without_authorizing_a_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("first");
+        let second = dir.path().join("second");
+        let manager = shared_sessions(&first).await;
+        let original = std::fs::read_to_string(&first).unwrap();
+        std::fs::write(&second, &original).unwrap();
+        let pair = vec![first.clone(), second.clone()];
+        manager
+            .load_kubeconfig_resolved(pair.clone())
+            .await
+            .unwrap();
+        let issued = Some(crate::client::watch::OidcStamp::new(
+            Some("browser-only"),
+            None,
+        ));
+        let source = {
+            let mut loaded = manager.selection().await;
+            assert!(loaded.user_file("alice").is_none());
+            assert!(
+                TokenFile::prepare(&manager, &mut loaded, "alice", &provider_for("alice"))
+                    .is_none()
+            );
+            let (_, entry) = loaded.for_attempt("two", 7).unwrap();
+            assert!(loaded.may_land("two", 7, entry, issued, true).unwrap());
+            manager.install_from(
+                "two",
+                manager.get_client("two").unwrap(),
+                None,
+                Some(entry),
+                loaded.bind_browser_oidc("two", issued),
+            );
+            entry
+        };
+        let copy = dir.path().join("copy");
+        std::fs::write(&copy, &original).unwrap();
+        let mut changed = manager.loaded().await;
+        changed.load(vec![copy.clone(), second.clone()]).unwrap();
+        assert!(!changed.may_land("two", 7, source, issued, true).unwrap());
+        changed.load(vec![first.clone(), copy]).unwrap();
+        assert!(changed.may_land("two", 7, source, issued, true).unwrap());
+        assert!(matches!(
+            manager.renewal_config("two").await,
+            Err(Error::Auth(AuthError::NeedsPerson(_)))
+        ));
+        std::fs::write(&first, original.replace("alice-old", "other-login")).unwrap();
+        manager.load_kubeconfig_resolved(pair).await.unwrap();
+        assert!(matches!(
+            manager.renewal_config("two").await,
+            Err(Error::NotConnected(_))
+        ));
+        std::fs::write(&first, &original).unwrap();
+        manager
+            .load_kubeconfig_resolved(vec![second, first])
+            .await
+            .unwrap();
+        let loaded = manager.loaded().await;
+        assert!(loaded.user_file("alice").is_none());
+        assert!(!loaded.may_land("two", 7, source, issued, true).unwrap());
+        assert!(matches!(
+            manager.renewal_config("two").await,
+            Err(Error::NotConnected(_))
+        ));
+    }
+
     async fn rotating_login(path: &std::path::Path) -> AppState {
         let fresh = token_expiring_in(3600);
         let issuer = provider_answering(
@@ -1006,14 +1242,14 @@ mod tests {
             .renewal_source(&moved, "one", deadline)
             .unwrap()
             .is_none());
-        assert!(!moved.may_land("one", 7, entry, issued).unwrap());
+        assert!(!moved.may_land("one", 7, entry, issued, false).unwrap());
         manager.load_kubeconfig_from_path(path).await.unwrap();
         let original = manager.loaded().await;
         assert_eq!(
             manager.renewal_source(&original, "one", deadline).unwrap(),
             Some(entry)
         );
-        assert!(original.may_land("one", 7, entry, issued).unwrap());
+        assert!(original.may_land("one", 7, entry, issued, false).unwrap());
     }
 
     /// The second timer can wake after the first has spent the shared credential.
