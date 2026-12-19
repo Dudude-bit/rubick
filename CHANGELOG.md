@@ -5,6 +5,49 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [5.3.0] - 2026-12-19
+
+### Added
+
+- **Sign back in to a cloud cluster.** For supported Google Cloud, AWS SSO
+  and Azure CLI configurations, you can start sign-in from Rubick or copy
+  the command to your terminal. Rubick checks every five seconds for up
+  to five minutes. You can also choose **Check sign-in**. (#374)
+
+- **Check whether a deletion started.** If the cluster did not answer a
+  delete request, choose **Check status**. Rubick keeps Delete disabled
+  if it cannot verify the result or another object has taken the name.
+  If the original object is still there and deletion has not started,
+  type the name shown in the dialog again to retry.
+
+- **Set up Traffic from the page itself.** Follow the link to connect
+  Prometheus, copy the Hubble labels for traffic history, or open the
+  separate instructions for live flows through Hubble Relay.
+
+### Changed
+
+- **Lists remember your search.** Filter Pods, open Nodes and return to
+  Pods from the sidebar. The filter stays with that tab and namespace
+  selection. Rubick reuses recent results on the same connection. You
+  can type in the search field while rows are still loading.
+
+- On macOS, drag the window by the Rubick title or icon. The system
+  window controls stay in place.
+
+### Fixed
+
+- Switching accounts clears the previous session's rows, counts and
+  permissions. A sign-in that finishes after you cancel it can no longer
+  reopen the cluster.
+
+- Restoring an integration tunnel keeps its address in sync when a port
+  changes. If you open an integration from the sidebar and Rubick cannot
+  read its Service, you can see the error and retry.
+
+- Overview and Audit flag incomplete checks, including in shared audit
+  reports. Reopening an object while a fresh read is in progress no
+  longer flashes an old “not found” message.
+
 ## [5.2.0] - 2026-12-13
 
 ### Added
