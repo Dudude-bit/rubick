@@ -1344,6 +1344,7 @@ describe("clusters named like what every object has", () => {
       savedScopes: named(),
       namespaceScope: [],
       contextsKnown: false,
+      connectionAttemptId: 0,
       currentContext: null,
       lastContext: null,
     });

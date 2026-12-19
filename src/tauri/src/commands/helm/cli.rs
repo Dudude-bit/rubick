@@ -36,8 +36,22 @@ async fn exec_helm_on_cluster(
     args: &[&str],
     timeout_secs: u64,
 ) -> Result<String> {
+    run(prepare_helm(state, helm(args, timeout_secs)).await?).await
+}
+
+async fn prepare_helm(
+    state: &AppState,
+    lookup: impl std::future::Future<Output = Result<ShellCommand>>,
+) -> Result<ShellCommand> {
+    let here = state.here()?;
+    let command = lookup.await?;
     let target = current_target(state).await?;
-    run(aimed(helm(args, timeout_secs).await?, &target)).await
+    here.check_client()?;
+    if here.context != target.context || state.get_current_context().as_ref() != Some(&here.context)
+    {
+        return Err(Error::NotConnected(here.context));
+    }
+    Ok(aimed(command, &target))
 }
 
 async fn helm(args: &[&str], timeout_secs: u64) -> Result<ShellCommand> {
@@ -67,7 +81,7 @@ async fn current_target(state: &AppState) -> Result<CliTarget> {
     let context = state
         .get_current_context()
         .ok_or_else(|| Error::Internal(crate::error::messages::NO_CLUSTER.to_string()))?;
-    state.client_manager.cli_target(&context).await
+    state.client_manager.connected_cli_target(&context).await
 }
 
 /// The context by name, in the files the app read it from.
@@ -279,12 +293,69 @@ pub async fn helm_upgrade(
 mod tests {
     use super::*;
 
+    /// The window can still name a cluster while its next login is in progress.
+    #[tokio::test]
+    async fn a_helm_mutation_waits_for_the_connection_to_land() {
+        crate::tls::provider();
+        let state = AppState::new().unwrap();
+        let config = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(config.path(), "clusters: [{name: c, cluster: {server: 'http://127.0.0.1:9'}}]\ncontexts: [{name: prod, context: {cluster: c}}]\n").unwrap();
+        state
+            .client_manager
+            .load_kubeconfig_from_path(config.path().into())
+            .await
+            .unwrap();
+        state.set_current_context(Some("prod".into()));
+        assert!(
+            matches!(current_target(&state).await, Err(Error::NotConnected(name)) if name == "prod")
+        );
+        state.client_manager.connect("prod").await.unwrap();
+        let target = current_target(&state).await.unwrap();
+        assert_eq!(target.context, "prod");
+        assert_eq!(
+            target.kubeconfig,
+            config.path().canonicalize().unwrap().as_os_str()
+        );
+    }
+
+    /// A delayed lookup must not move an uninstall to the next session of the same name.
+    #[tokio::test]
+    async fn a_helm_mutation_stays_with_the_client_that_requested_it() {
+        crate::tls::provider();
+        let state = AppState::new().unwrap();
+        let config = tempfile::NamedTempFile::new().unwrap();
+        let manager = &state.client_manager;
+        let load = |port: u16| {
+            let text = format!("clusters: [{{name: c, cluster: {{server: 'http://127.0.0.1:{port}'}}}}]\ncontexts: [{{name: prod, context: {{cluster: c}}}}]\n");
+            std::fs::write(config.path(), text).unwrap();
+            manager.load_kubeconfig_from_path(config.path().into())
+        };
+        load(41001).await.unwrap();
+        state.set_current_context(Some("prod".into()));
+        manager.connect("prod").await.unwrap();
+        let next = async {
+            manager.disconnect("prod");
+            load(41002).await?;
+            manager.connect("prod").await?;
+            Ok(ShellCommand::new("helm"))
+        };
+        assert!(
+            matches!(prepare_helm(&state,next).await, Err(Error::NotConnected(name)) if name == "prod")
+        );
+        assert!(
+            prepare_helm(&state, async { Ok(ShellCommand::new("helm")) })
+                .await
+                .is_ok()
+        );
+    }
+
     /// Given the context name alone, helm resolves it in its own kubeconfig.
     /// With a pinned file that is another file, and an uninstall lands on
     /// whichever cluster wears the same name there.
     #[tokio::test]
     async fn a_cluster_command_resolves_its_context_in_the_files_the_app_read() {
         let target = CliTarget {
+            source: 0,
             context: "kubernetes-admin@kubernetes".to_string(),
             kubeconfig: "/clusters/prod.yaml".into(),
             aws_profile: Some("ops".into()),

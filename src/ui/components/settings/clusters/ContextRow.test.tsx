@@ -5,6 +5,7 @@ import userEvent from "@testing-library/user-event";
 import { ContextRow } from "./ContextRow";
 import type { ContextInfo } from "@/generated/types";
 import { useClusterIdentityStore } from "@/stores/clusterIdentityStore";
+import { usePrivacyStore } from "@/stores/privacyStore";
 import { entryOf, named } from "@/lib/named";
 
 const PROD = "prod-eu-1";
@@ -39,6 +40,39 @@ beforeEach(() => {
 
 afterEach(() => {
   useClusterIdentityStore.setState({ marks: {} });
+});
+
+/** Long matching prefixes and whitespace-only differences must not hide which file owns a context. */
+it("names the context with the full masked path and keeps its distinct tail visible", () => {
+  const identity = usePrivacyStore.getState();
+  usePrivacyStore.setState({
+    hidePaths: true,
+    identity: { roots: [{ root: "/home/lena", standIn: "~" }], user: "lena" },
+  });
+  const rest = "/" + "x".repeat(200) + "/a  b\nconfig";
+  const view = render(
+    <ContextRow
+      context={ctx(PROD)}
+      binding={undefined}
+      binaries={new Map()}
+      connected={false}
+      onBind={() => {}}
+      fromFile={"/home/lena" + rest}
+    />
+  );
+  try {
+    const file = screen.getByText(/~\/xxx/);
+    expect(file.textContent).toBe("~" + rest);
+    expect.soft(file).toHaveClass("whitespace-pre-wrap", "wrap-anywhere");
+    expect.soft(file).not.toHaveClass("truncate");
+    expect(
+      screen.getByRole("group", { name: /prod-eu-1.*~\/x{200}.*config$/s })
+    ).toBeVisible();
+    expect(document.body.innerHTML).not.toContain("/home/lena");
+  } finally {
+    view.unmount();
+    usePrivacyStore.setState(identity);
+  }
 });
 
 describe("the critical checkbox on a context row", () => {

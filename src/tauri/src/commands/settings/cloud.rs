@@ -3,10 +3,10 @@
 
 use crate::auth::AuthProvider;
 use crate::config::{AppConfig, AzureProfile, CliPathsConfig, ContextBinding, GcpProfile};
-use crate::error::Result;
+use crate::error::{Error, Result};
 use serde::{Deserialize, Serialize};
 
-use super::helpers::{read_config, with_config};
+use super::helpers::{read_config, update_config, with_config};
 
 // --- GCP profiles -----------------------------------------------------------
 
@@ -251,42 +251,22 @@ pub async fn save_cli_paths(cli_paths: CliPathsConfig) -> Result<()> {
 
 // --- Kubeconfig path override -----------------------------------------------
 
-/// Return the persisted kubeconfig override path. `None` means "use
-/// default lookup" (i.e. $KUBECONFIG or ~/.kube/config).
-#[tauri::command]
-pub async fn get_kubeconfig_path() -> Result<Option<String>> {
-    read_config(move |config| {
-        config
-            .kubernetes
-            .kubeconfig_path
-            .as_ref()
-            .map(|p| p.to_string_lossy().to_string())
-    })
-    .await
-}
-
 /// Every pinned kubeconfig path, in merge order.
 ///
 /// Empty means nothing is pinned and the default lookup applies.
 #[tauri::command]
 pub async fn get_kubeconfig_paths() -> Result<Vec<String>> {
-    read_config(move |config| {
-        let paths = if config.kubernetes.kubeconfig_paths.is_empty() {
-            config
-                .kubernetes
-                .kubeconfig_path
-                .clone()
-                .into_iter()
-                .collect()
-        } else {
-            config.kubernetes.kubeconfig_paths.clone()
-        };
-        paths
-            .iter()
-            .map(|p| p.to_string_lossy().to_string())
-            .collect()
-    })
-    .await
+    read_config(saved_paths).await?
+}
+
+fn saved_paths(config: &AppConfig) -> Result<Vec<String>> {
+    crate::commands::cluster::pinned_files(
+        &config.kubernetes.kubeconfig_paths,
+        config.kubernetes.kubeconfig_path.as_ref(),
+    )
+    .into_iter()
+    .map(|path| crate::commands::cluster::as_text(path.into_os_string()))
+    .collect()
 }
 
 /// Persist a kubeconfig override path. Validates the path resolves and
@@ -295,9 +275,10 @@ pub async fn get_kubeconfig_paths() -> Result<Vec<String>> {
 #[tauri::command]
 pub async fn set_kubeconfig_path(
     path: String,
+    expected: Vec<String>,
     state: tauri::State<'_, crate::state::AppState>,
 ) -> Result<()> {
-    set_kubeconfig_paths(vec![path], state).await
+    set_kubeconfig_paths(vec![path], expected, state).await
 }
 
 /// Pin these files, in this order, as the kubeconfig the app reads.
@@ -311,9 +292,10 @@ pub async fn set_kubeconfig_path(
 #[tauri::command]
 pub async fn set_kubeconfig_paths(
     paths: Vec<String>,
+    expected: Vec<String>,
     state: tauri::State<'_, crate::state::AppState>,
 ) -> Result<()> {
-    repin(&state, selected_files(paths)).await
+    repin(&state, selected_files(paths), expected).await
 }
 
 fn selected_files(paths: Vec<String>) -> Vec<std::path::PathBuf> {
@@ -324,18 +306,32 @@ fn selected_files(paths: Vec<String>) -> Vec<std::path::PathBuf> {
         .collect()
 }
 
-async fn repin(state: &crate::state::AppState, wanted: Vec<std::path::PathBuf>) -> Result<()> {
+fn record_selection(
+    config: &mut AppConfig,
+    expected: &[String],
+    saved: Vec<std::path::PathBuf>,
+) -> Result<()> {
+    // Path equality normalises repeated separators; the picker does not.
+    if saved_paths(config)? != expected {
+        return Err(Error::Config("Kubeconfig file selection changed".into()));
+    }
+    // Older builds read only the first file.
+    config.kubernetes.kubeconfig_path = saved.first().cloned();
+    config.kubernetes.kubeconfig_paths = saved;
+    Ok(())
+}
+
+async fn repin(
+    state: &crate::state::AppState,
+    wanted: Vec<std::path::PathBuf>,
+    expected: Vec<String>,
+) -> Result<()> {
     let saved = wanted.clone();
     state
         .client_manager
         .save_selection(
             wanted,
-            with_config(move |config| {
-                // The single field carries the first of them, for a build that
-                // has never heard of the list.
-                config.kubernetes.kubeconfig_path = saved.first().cloned();
-                config.kubernetes.kubeconfig_paths = saved;
-            }),
+            update_config(move |config| record_selection(config, &expected, saved)),
         )
         .await?;
 
@@ -348,8 +344,11 @@ async fn repin(state: &crate::state::AppState, wanted: Vec<std::path::PathBuf>) 
 
 /// Clear the kubeconfig override, reverting to default lookup.
 #[tauri::command]
-pub async fn clear_kubeconfig_path(state: tauri::State<'_, crate::state::AppState>) -> Result<()> {
-    repin(&state, Vec::new()).await
+pub async fn clear_kubeconfig_path(
+    expected: Vec<String>,
+    state: tauri::State<'_, crate::state::AppState>,
+) -> Result<()> {
+    repin(&state, Vec::new(), expected).await
 }
 
 #[cfg(test)]
@@ -357,6 +356,37 @@ mod tests {
     use crate::client::tests::KubeconfigEnv;
     use crate::client::K8sClientManager;
     use std::sync::atomic::{AtomicBool, Ordering};
+
+    /// Settings may be looking at an older set of pins, even with the same first file.
+    #[test]
+    fn a_stale_selection_cannot_overwrite_a_newer_file_list() {
+        let mut config = crate::config::AppConfig::default();
+        let paths = vec!["work".into(), " .//a\nb ".into(), "lab".into()];
+        super::record_selection(&mut config, &[], paths.clone()).unwrap();
+        for expected in [
+            vec!["work"],
+            vec!["work", "lab", " .//a\nb "],
+            vec!["work", " ./a\nb ", "lab"],
+            vec!["work", " .//a\nb", "lab"],
+        ] {
+            let expected = expected.into_iter().map(String::from).collect::<Vec<_>>();
+            let result = super::record_selection(&mut config, &expected, Vec::new());
+            assert!(result.is_err(), "stale selection was saved: {expected:?}");
+            assert_eq!(config.kubernetes.kubeconfig_paths, paths);
+            assert_eq!(config.kubernetes.kubeconfig_path.as_ref(), paths.first());
+        }
+    }
+
+    /// A legacy single pin still belongs to the reader when older versions save it.
+    #[test]
+    fn a_legacy_pin_can_be_cleared_only_by_the_reader_that_saw_it() {
+        let mut config = crate::config::AppConfig::default();
+        config.kubernetes.kubeconfig_path = Some("work".into());
+        assert!(super::record_selection(&mut config, &[], Vec::new()).is_err());
+        super::record_selection(&mut config, &["work".into()], Vec::new()).unwrap();
+        assert!(config.kubernetes.kubeconfig_path.is_none());
+        assert!(config.kubernetes.kubeconfig_paths.is_empty());
+    }
 
     /// The file the picker returned may differ from its neighbour by one space.
     #[test]
@@ -445,16 +475,24 @@ mod tests {
         let manager = K8sClientManager::new();
 
         let saved = AtomicBool::new(false);
+        let mut config = crate::config::AppConfig::default();
+        let previous = vec![String::from("missing"), String::from("blocked")];
+        super::record_selection(&mut config, &[], super::selected_files(previous.clone())).unwrap();
         let env = KubeconfigEnv::set(&default).await;
         let cleared = manager
             .save_selection(Vec::new(), async {
                 saved.store(true, Ordering::SeqCst);
-                Ok(())
+                super::record_selection(&mut config, &previous, Vec::new())
             })
             .await;
         drop(env);
 
         cleared.expect("the default file loads");
         assert!(saved.load(Ordering::SeqCst));
+        assert!(super::saved_paths(&config).unwrap().is_empty());
+        assert_eq!(
+            manager.kubeconfig_path().await,
+            Some(default.canonicalize().unwrap())
+        );
     }
 }

@@ -334,6 +334,40 @@ mod tests {
         }
     }
 
+    /// The cloud file already carries the absolute CA path resolved beside the link.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_linked_cloud_kubeconfig_can_use_its_scoped_cli_copy() {
+        let mut file = gke();
+        file.clusters[0]
+            .cluster
+            .as_mut()
+            .unwrap()
+            .certificate_authority = Some("ca.pem".into());
+        let dir = tempfile::tempdir().unwrap();
+        let link = dir.path().join("config");
+        let (manager, original) = loaded(&file).await;
+        std::os::unix::fs::symlink(original.path(), &link).unwrap();
+        manager.load_kubeconfig_from_path(link).await.unwrap();
+        let session =
+            super::CloudSession::fixture(&manager.kubeconfig_clone().await.unwrap()).await;
+        manager.use_cloud_session("prod", session);
+        let path = PathBuf::from(manager.cli_target("prod").await.unwrap().kubeconfig);
+        assert_ne!(path, original.path().canonicalize().unwrap());
+        let copy = Kubeconfig::read_from(&path).unwrap();
+        assert_eq!(
+            copy.clusters[0]
+                .cluster
+                .as_ref()
+                .unwrap()
+                .certificate_authority
+                .as_deref(),
+            dir.path().canonicalize().unwrap().join("ca.pem").to_str()
+        );
+        manager.shutdown_proxies();
+        assert!(!path.exists());
+    }
+
     /// macOS exits without running the destructors of managed Tauri state.
     #[tokio::test]
     async fn a_cloud_cli_removes_the_private_file_on_application_exit() {

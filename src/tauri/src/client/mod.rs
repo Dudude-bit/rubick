@@ -25,6 +25,7 @@ mod hedge;
 #[cfg(unix)]
 pub mod open_files;
 pub mod proxy;
+mod references;
 mod send_again;
 pub mod served;
 pub mod watch;
@@ -197,9 +198,13 @@ pub struct LoadedKubeconfig {
     pub source: Option<PathBuf>,
     /// Every file `kubeconfig` was read from, in merge order.
     pub files: Vec<PathBuf>,
+    rebased: std::collections::HashSet<String>,
+    pinned: bool,
+    retry_current: bool,
     /// Taken before parsing, so a replacement during or after the read is seen.
     stamp: watch::Stamp,
     pending: Option<watch::Looked>,
+    starting: Option<Starting>,
     /// What each of `files` names, in the same order. Empty for a single file.
     pub named: Vec<FileNames>,
     /// The file the load in `error` was reading, since naming the file to fix
@@ -208,8 +213,79 @@ pub struct LoadedKubeconfig {
     pub failed_source: Option<PathBuf>,
 }
 
+#[derive(Debug, Clone)]
+struct Starting {
+    generation: u64,
+    context: String,
+    source: u64,
+}
+
 impl LoadedKubeconfig {
+    pub(crate) fn for_attempt(
+        &mut self,
+        context: &str,
+        generation: u64,
+    ) -> Result<(Kubeconfig, u64)> {
+        let file = self.checked()?;
+        let source = watch::entry(file, context)?;
+        if let Some(started) = &self.starting {
+            if started.generation == generation
+                && (started.context != context || started.source != source)
+            {
+                return Err(Error::NotConnected(context.to_owned()));
+            }
+        }
+        let file = file.clone();
+        self.starting = Some(Starting {
+            generation,
+            context: context.to_owned(),
+            source,
+        });
+        Ok((file, source))
+    }
+
+    pub(crate) fn checked(&self) -> Result<&Kubeconfig> {
+        if let Some(why) = &self.error {
+            return Err(Error::Config(why.clone()));
+        }
+        self.kubeconfig
+            .as_ref()
+            .ok_or_else(|| Error::Config("Kubeconfig not loaded".into()))
+    }
+
+    /// A CLI opens a live path. Verify the actual contents even between watcher ticks.
+    pub(crate) fn recheck(&mut self) -> Result<&Kubeconfig> {
+        if !self.retry_current {
+            self.checked()?;
+        }
+        let paths = if self.pinned {
+            self.stamp.iter().map(|input| input.path.clone()).collect()
+        } else {
+            Vec::new()
+        };
+        if let Err(error) = self.load(paths) {
+            return Err(Error::Config(
+                self.error.clone().unwrap_or_else(|| error.to_string()),
+            ));
+        }
+        self.checked()
+    }
+
+    fn overrides(&mut self, read: Result<Vec<PathBuf>>) -> Result<Vec<PathBuf>> {
+        read.map_err(|error| {
+            self.retry_current = false;
+            self.failed(error.to_string(), None)
+        })
+    }
+
+    pub(crate) fn needs_cli_copy(&self, context: &str) -> bool {
+        self.rebased.contains(context)
+    }
+
     fn failed(&mut self, why: String, source: Option<PathBuf>) -> Error {
+        if !self.stamp.is_empty() && self.error.as_ref() != Some(&why) {
+            self.pending.get_or_insert_default().layout = true;
+        }
         self.error = Some(why.clone());
         self.failed_source = source;
         Error::Auth(AuthError::Kubeconfig(why))
@@ -232,10 +308,14 @@ impl LoadedKubeconfig {
     }
 
     pub(crate) fn load_selected(&mut self, lookup: &Lookup) -> Result<()> {
+        // A repair can be retried directly only when the failed read was of these same inputs.
+        self.retry_current = self.pinned == (lookup.origin == "override")
+            && !self.stamp.is_empty()
+            && watch::same_inputs(&self.stamp, &lookup.files);
         let mut paths = Vec::new();
         for input in &lookup.files {
-            match input.target() {
-                Ok(Some(target)) => paths.push(target.clone()),
+            match input.selected() {
+                Ok(Some((target, base))) => paths.push((target.clone(), base)),
                 Ok(None) if lookup.origin != "override" => {}
                 Ok(None) => return Err(self.missing(&input.path)),
                 Err(why) => return Err(self.failed(why.to_string(), Some(input.path.clone()))),
@@ -252,10 +332,12 @@ impl LoadedKubeconfig {
         let multiple = paths.len() > 1;
         let mut next = Self {
             stamp: lookup.files.clone(),
+            pinned: lookup.origin == "override",
             ..Self::default()
         };
-        for path in paths {
-            let parsed = Kubeconfig::read_from(&path).map_err(|e| {
+        let mut references = references::References::default();
+        for (path, base) in paths {
+            let parsed = references.read(&path, base).map_err(|e| {
                 self.failed(
                     format!("Failed to read kubeconfig from {}: {e}", path.display()),
                     Some(path.clone()),
@@ -284,7 +366,11 @@ impl LoadedKubeconfig {
             });
             next.files.push(path);
         }
+        if let Some(merged) = &next.kubeconfig {
+            next.rebased = references.changed_contexts(merged);
+        }
         next.source = next.files.first().cloned();
+        next.starting = self.starting.take();
         next.note_changes(self);
         *self = next;
         Ok(())
@@ -384,6 +470,7 @@ fn files_for(context: &str, loaded: &LoadedKubeconfig) -> Result<Vec<PathBuf>> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CliTarget {
     pub context: String,
+    pub(crate) source: u64,
     /// The files the app read, joined as the child's `KUBECONFIG`.
     pub kubeconfig: std::ffi::OsString,
     pub(crate) aws_profile: Option<String>,
@@ -410,10 +497,15 @@ pub(crate) struct CredentialDeadline {
     pub entry: u64,
 }
 
+struct Connected {
+    client: Arc<Client>,
+    source: Option<u64>,
+}
+
 /// Manages Kubernetes client connections for multiple clusters
 pub struct K8sClientManager {
     /// Active clients by context name
-    clients: DashMap<String, Arc<Client>>,
+    clients: DashMap<String, Connected>,
     cloud_sessions: DashMap<String, CloudSession>,
     cli_files: parking_lot::Mutex<CliFiles>,
 
@@ -566,7 +658,9 @@ impl K8sClientManager {
     }
 
     pub(crate) async fn reload_current(&self) -> Result<()> {
-        self.with_current_files(LoadedKubeconfig::load).await
+        let mut loaded = self.loaded.write().await;
+        let paths = loaded.overrides(crate::commands::cluster::read_kubeconfig_overrides())?;
+        loaded.load(paths)
     }
 
     pub(crate) async fn save_selection(
@@ -603,6 +697,35 @@ impl K8sClientManager {
         self.loaded.read().await.clone()
     }
 
+    /// Publish the client and any cloud profile together to CLI readers.
+    pub(crate) async fn selection(&self) -> tokio::sync::RwLockWriteGuard<'_, LoadedKubeconfig> {
+        self.loaded.write().await
+    }
+
+    pub(crate) fn needs_reconnect(
+        &self,
+        loaded: &LoadedKubeconfig,
+        context: &str,
+        latest: impl FnOnce(u64) -> bool,
+    ) -> bool {
+        let current = loaded
+            .kubeconfig
+            .as_ref()
+            .and_then(|file| watch::find_entry(file, context));
+        if let Some(held) = self.clients.get(context) {
+            return current.is_none() || held.source != current;
+        }
+        loaded.starting.as_ref().is_some_and(|start| {
+            start.context == context && latest(start.generation) && current != Some(start.source)
+        })
+    }
+
+    fn connected_to(&self, context: &str, entry: u64) -> bool {
+        self.clients
+            .get(context)
+            .is_some_and(|held| held.source == Some(entry))
+    }
+
     /// Why the last load failed, if it did.
     ///
     /// `None` alongside a `None` kubeconfig means nothing has been loaded
@@ -635,28 +758,11 @@ impl K8sClientManager {
 
     /// Get a clone of the loaded kubeconfig
     pub async fn kubeconfig_clone(&self) -> Result<Kubeconfig> {
-        self.loaded
-            .read()
-            .await
-            .kubeconfig
-            .clone()
-            .ok_or_else(|| Error::Config("Kubeconfig not loaded".to_string()))
+        self.loaded.read().await.checked().cloned()
     }
 
     pub(crate) fn use_cloud_session(&self, context: &str, profile: CloudSession) {
         self.cloud_sessions.insert(context.to_owned(), profile);
-    }
-
-    pub(crate) async fn with_loaded_file<T>(
-        &self,
-        read: impl FnOnce(&Kubeconfig) -> Result<T>,
-    ) -> Result<T> {
-        let loaded = self.loaded.read().await;
-        let file = loaded
-            .kubeconfig
-            .as_ref()
-            .ok_or_else(|| Error::Config("Kubeconfig not loaded".into()))?;
-        read(file)
     }
 
     pub(crate) async fn renewal_config(&self, context: &str) -> Result<(Kubeconfig, AuthMode)> {
@@ -702,8 +808,22 @@ impl K8sClientManager {
     /// the context needs name one of its entries twice.
     pub async fn cli_target(&self, context: &str) -> Result<CliTarget> {
         let loaded = self.loaded.read().await;
+        let held = self.clients.get(context);
         let session = self.cloud_sessions.get(context);
-        self.target_from(&loaded, context, session.as_deref())
+        self.target_from(&loaded, context, session.as_deref(), held.as_deref())
+    }
+
+    pub(crate) async fn connected_cli_target(&self, context: &str) -> Result<CliTarget> {
+        let offline = || Error::NotConnected(context.to_owned());
+        let client = self.get_client(context).ok_or_else(offline)?;
+        let mut loaded = self.selection().await;
+        loaded.recheck()?;
+        let held = self.clients.get(context).ok_or_else(offline)?;
+        if !Arc::ptr_eq(&held.client, &client) {
+            return Err(offline());
+        }
+        let session = self.cloud_sessions.get(context);
+        self.target_from(&loaded, context, session.as_deref(), Some(&held))
     }
 
     pub(crate) async fn cli_target_for_login(
@@ -711,8 +831,9 @@ impl K8sClientManager {
         context: &str,
         session: Option<&CloudSession>,
     ) -> Result<CliTarget> {
-        let loaded = self.loaded.read().await;
-        self.target_from(&loaded, context, session)
+        let mut loaded = self.selection().await;
+        loaded.recheck()?;
+        self.target_from(&loaded, context, session, None)
     }
 
     fn target_from(
@@ -720,8 +841,14 @@ impl K8sClientManager {
         loaded: &LoadedKubeconfig,
         context: &str,
         session: Option<&CloudSession>,
+        held: Option<&Connected>,
     ) -> Result<CliTarget> {
+        let file = loaded.checked()?;
         let files = files_for(context, loaded)?;
+        let source = watch::entry(file, context)?;
+        if held.is_some_and(|client| client.source != Some(source)) {
+            return Err(Error::NotConnected(context.to_string()));
+        }
         if files.is_empty() {
             return Err(Error::Config("Kubeconfig not loaded".to_string()));
         }
@@ -729,17 +856,19 @@ impl K8sClientManager {
             .map_err(|e| Error::Config(format!("kubeconfig paths cannot be joined: {e}")))?;
         let mut target = CliTarget {
             context: context.to_string(),
-            kubeconfig,
+            source,
+            kubeconfig: kubeconfig.clone(),
             aws_profile: None,
             google_account: None,
             azure_tenant: None,
         };
         if let Some(session) = session {
-            let file = loaded
-                .kubeconfig
-                .as_ref()
-                .ok_or_else(|| Error::Config("Kubeconfig not loaded".into()))?;
             session.aim(file, &mut target, &mut self.cli_files.lock())?;
+        }
+        if loaded.needs_cli_copy(context) && target.kubeconfig == kubeconfig {
+            return Err(Error::Config(
+                "The linked kubeconfig uses relative file paths. Use absolute paths before running a cluster command.".into(),
+            ));
         }
         Ok(target)
     }
@@ -790,16 +919,11 @@ impl K8sClientManager {
 
     /// Connect to a cluster by context name
     pub async fn connect(&self, context: &str) -> Result<Arc<Client>> {
-        // Check if already connected
-        if let Some(client) = self.clients.get(context) {
-            return Ok(client.clone());
+        if let Some(client) = self.get_client(context) {
+            return Ok(client);
         }
-
-        let client = Arc::new(self.temporary_client(context).await?);
-        self.clients.insert(context.to_string(), client.clone());
-
-        tracing::info!("Connected to cluster: {}", context);
-        Ok(client)
+        self.connect_with_kubeconfig(context, self.kubeconfig_clone().await?)
+            .await
     }
 
     /// A one-off search is not an open tab or a session the window can release.
@@ -815,8 +939,9 @@ impl K8sClientManager {
     ) -> Result<Arc<Client>> {
         // Built before the old one is let go: a failure between the two
         // used to leave the context with no client at all.
+        let source = watch::entry(&kubeconfig, context)?;
         let client = Self::prepared_client(context, kubeconfig).await?;
-        self.install(context, client.clone(), None);
+        self.install_from(context, client.clone(), None, Some(source));
         tracing::info!("Connected to cluster with prepared config: {}", context);
         Ok(client)
     }
@@ -844,7 +969,18 @@ impl K8sClientManager {
     /// Make `client` the one `context` is reached with: through `proxy`
     /// where there is one, which then lives as long as the client does.
     pub fn install(&self, context: &str, client: Arc<Client>, proxy: Option<KubectlProxy>) {
-        self.clients.insert(context.to_string(), client);
+        self.install_from(context, client, proxy, None);
+    }
+
+    pub(crate) fn install_from(
+        &self,
+        context: &str,
+        client: Arc<Client>,
+        proxy: Option<KubectlProxy>,
+        source: Option<u64>,
+    ) {
+        self.clients
+            .insert(context.to_string(), Connected { client, source });
         if let Some(proxy) = proxy {
             self.paths
                 .insert(context.to_string(), ConnectionPath::KubectlProxy);
@@ -910,18 +1046,14 @@ impl K8sClientManager {
 
     /// Create kube config for a context
     async fn create_config(&self, context: &str) -> Result<Config> {
-        let loaded = self.loaded.read().await;
-        let kubeconfig = loaded
-            .kubeconfig
-            .as_ref()
-            .ok_or_else(|| Error::Config("Kubeconfig not loaded".to_string()))?;
+        let kubeconfig = self.kubeconfig_clone().await?;
 
         let options = KubeConfigOptions {
             context: Some(context.to_string()),
             ..Default::default()
         };
 
-        Config::from_custom_kubeconfig(kubeconfig.clone(), &options)
+        Config::from_custom_kubeconfig(kubeconfig, &options)
             .await
             .map(without_client_retries)
             .map_err(|e| {
@@ -980,13 +1112,13 @@ impl K8sClientManager {
     }
 
     pub fn get_client(&self, context: &str) -> Option<Arc<Client>> {
-        self.clients.get(context).map(|c| c.clone())
+        self.clients.get(context).map(|c| c.client.clone())
     }
 
     pub(crate) fn still_holds(&self, context: &str, client: &Arc<Client>) -> bool {
         self.clients
             .get(context)
-            .is_some_and(|held| Arc::ptr_eq(&held, client))
+            .is_some_and(|held| Arc::ptr_eq(&held.client, client))
     }
 
     /// Get list of connected contexts
@@ -1023,16 +1155,44 @@ impl K8sClientManager {
         self.credential_deadlines.get(context).map(|bound| *bound)
     }
 
+    pub(crate) fn renewal_source(
+        &self,
+        loaded: &LoadedKubeconfig,
+        context: &str,
+        bound: CredentialDeadline,
+    ) -> Result<Option<u64>> {
+        let file = loaded.checked()?;
+        let Some(source) = watch::find_entry(file, context) else {
+            return Ok(None);
+        };
+        if !self.connected_to(context, source) {
+            return Ok(None);
+        }
+        let effective = if let Some(profile) = self.cloud_sessions.get(context) {
+            let mut file = file.clone();
+            profile.apply(&mut file, context)?;
+            watch::entry(&file, context)?
+        } else {
+            source
+        };
+        Ok((effective == bound.entry).then_some(source))
+    }
+
     /// Test connection to a cluster
     pub async fn test_connection(&self, context: &str) -> Result<ClusterInfo> {
-        let client = self.connect(context).await?;
-        Self::ask_version(
+        let offline = || Error::NotConnected(context.to_owned());
+        let client = self.get_client(context).ok_or_else(offline)?;
+        let answer = Self::ask_version(
             context,
             &client,
             self.credential_deadline(context),
-            self.path_of(context).unwrap_or(ConnectionPath::Direct),
+            self.path_of(context).ok_or_else(offline)?,
         )
-        .await
+        .await;
+        if !self.still_holds(context, &client) {
+            return Err(offline());
+        }
+        answer
     }
 
     /// `/version` asked of `client` itself, whoever holds it: the proof a
@@ -1233,6 +1393,303 @@ pub(crate) fn canonicalize_kubeconfig_path(path: &std::path::Path) -> Result<Pat
 pub(crate) mod tests {
     use super::*;
     use std::io::Write;
+
+    /// Parser excerpts must not cross IPC or survive in Diagnostics with account data.
+    #[test]
+    fn a_kubeconfig_parse_error_names_the_file_without_quoting_the_source() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), "kind: Config\nusers: [private-test-marker").unwrap();
+        let mut loaded = LoadedKubeconfig::default();
+        let error = loaded
+            .load(vec![file.path().into()])
+            .unwrap_err()
+            .to_string();
+        let reason = loaded.error.unwrap();
+        for message in [&error, &reason] {
+            assert!(!message.contains("private-test-marker"));
+            assert!(message.contains("line 2"));
+        }
+        assert_eq!(
+            loaded.failed_source.unwrap(),
+            file.path().canonicalize().unwrap()
+        );
+    }
+
+    /// A late information request from the old page cannot open a new session.
+    #[tokio::test]
+    async fn asking_for_cluster_info_never_reconnects_a_released_context() {
+        crate::tls::provider();
+        let (state, hits, config) =
+            served::test_server::reconnectable(served::ServedIndex::default(), |_, _| {
+                (404, "{}".to_string())
+            })
+            .await;
+        let manager = &state.client_manager;
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), serde_json::to_vec(&config).unwrap()).unwrap();
+        manager
+            .load_kubeconfig_from_path(file.path().into())
+            .await
+            .unwrap();
+        manager.disconnect("fake");
+        assert!(
+            matches!(manager.test_connection("fake").await, Err(Error::NotConnected(name)) if name == "fake")
+        );
+        assert!(manager.get_client("fake").is_none());
+        assert!(hits.lock().unwrap().is_empty());
+    }
+
+    /// An answer that raced a disconnect belongs to the old tab.
+    #[tokio::test]
+    async fn cluster_info_is_withdrawn_when_the_client_is_released_during_its_read() {
+        crate::tls::provider();
+        let held = Arc::new(std::sync::OnceLock::<std::sync::Weak<K8sClientManager>>::new());
+        let observing = held.clone();
+        let (state, _) = served::test_server::connected(served::ServedIndex::default(), move |_, _| {
+            observing.get().unwrap().upgrade().unwrap().disconnect("fake");
+            (200, r#"{"major":"1","minor":"31","gitVersion":"v1.31.0","gitCommit":"","gitTreeState":"","buildDate":"","goVersion":"","compiler":"","platform":"linux/amd64"}"#.into())
+        }).await;
+        assert!(held.set(Arc::downgrade(&state.client_manager)).is_ok());
+        let answer = state.client_manager.test_connection("fake").await;
+        assert!(matches!(answer, Err(Error::NotConnected(name)) if name == "fake"));
+        assert!(state.client_manager.get_client("fake").is_none());
+    }
+
+    /// Only references written as relative belong beside the selected link.
+    /// The absolute CA already under the target and a bare plugin stay put.
+    #[test]
+    fn a_stamped_kubeconfig_resolves_each_document_beside_the_selected_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let links = root.join("links");
+        let real = root.join("real");
+        std::fs::create_dir(&links).unwrap();
+        std::fs::create_dir(&real).unwrap();
+        let target = real.join("config");
+        let input = links.join("config");
+        let absolute = real.join("elsewhere.pem");
+        let command = PathBuf::from("plugins").join("login");
+        let clusters = serde_json::json!({
+            "clusters": [
+                {"name":"one","cluster":{"certificate-authority":"ca.pem"}},
+                {"name":"two","cluster":{"certificate-authority":absolute}}
+            ],
+            "contexts": [
+                {"name":"custom-ca","context":{"cluster":"one","user":"system"}},
+                {"name":"custom-user","context":{"cluster":"two","user":"local"}},
+                {"name":"plain","context":{"cluster":"two","user":"system"}}
+            ]
+        });
+        let users = serde_json::json!({"users":[
+            {"name":"local","user":{"client-certificate":"cert.pem","client-key":"key.pem",
+                "tokenFile":"токен","exec":{"command":command}}},
+            {"name":"system","user":{"exec":{"command":"aws"}}}
+        ]});
+        let text = format!("{clusters}\n---\n{users}\n");
+        let utf16 = || std::iter::once(0xfeff).chain(text.encode_utf16());
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&target, &input).unwrap();
+        for bytes in [
+            text.as_bytes().to_vec(),
+            format!("\u{feff}{text}").into_bytes(),
+            utf16().flat_map(u16::to_le_bytes).collect(),
+            utf16().flat_map(u16::to_be_bytes).collect(),
+        ] {
+            std::fs::write(&target, bytes).unwrap();
+            #[cfg(unix)]
+            let lookup = Lookup::new(vec![input.clone()], None);
+            #[cfg(not(unix))]
+            let lookup = {
+                let mut lookup = Lookup::new(vec![target.clone()], None);
+                lookup.files[0].path = input.clone();
+                lookup.files[0].set_base(links.clone());
+                lookup
+            };
+            let mut loaded = LoadedKubeconfig::default();
+            loaded.load_selected(&lookup).unwrap();
+            assert_eq!(loaded.files.as_slice(), std::slice::from_ref(&target));
+            let file = loaded.kubeconfig.as_ref().unwrap();
+            let ca = |i: usize| {
+                file.clusters[i]
+                    .cluster
+                    .as_ref()
+                    .unwrap()
+                    .certificate_authority
+                    .as_deref()
+            };
+            assert_eq!(ca(0), links.join("ca.pem").to_str());
+            assert_eq!(ca(1), absolute.to_str());
+            let local = file.auth_infos[0].auth_info.as_ref().unwrap();
+            assert_eq!(
+                local.client_certificate.as_deref(),
+                links.join("cert.pem").to_str()
+            );
+            assert_eq!(local.client_key.as_deref(), links.join("key.pem").to_str());
+            assert_eq!(local.token_file.as_deref(), links.join("токен").to_str());
+            let exec = |i: usize| {
+                file.auth_infos[i]
+                    .auth_info
+                    .as_ref()
+                    .unwrap()
+                    .exec
+                    .as_ref()
+                    .unwrap()
+                    .command
+                    .as_deref()
+            };
+            assert_eq!(exec(0), links.join(&command).to_str());
+            assert_eq!(exec(1), Some("aws"));
+            assert!(loaded.needs_cli_copy("custom-ca"));
+            assert!(loaded.needs_cli_copy("custom-user"));
+            assert!(!loaded.needs_cli_copy("plain"));
+        }
+    }
+
+    /// A later file's paths must not disqualify an earlier context, cluster
+    /// or user. A context in another file can still need that user's paths.
+    #[cfg(unix)]
+    #[test]
+    fn a_stamped_kubeconfig_checks_only_the_winning_references_for_a_cli() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("first");
+        let real = dir.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        let second = real.join("second");
+        let link = dir.path().join("link");
+        std::fs::write(
+            &first,
+            r"
+clusters: [{name: c, cluster: {server: https://first.invalid}}]
+users: [{name: u, user: {exec: {command: aws}}}]
+contexts:
+- {name: kept, context: {cluster: c, user: u}}
+- {name: split, context: {cluster: c, user: local}}
+",
+        )
+        .unwrap();
+        std::fs::write(
+            &second,
+            r"
+clusters: [{name: c, cluster: {certificate-authority: ca.pem}}]
+users:
+- {name: u, user: {client-certificate: cert.pem}}
+- {name: local, user: {tokenFile: session}}
+contexts: [{name: kept, context: {cluster: c, user: local}}]
+",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&second, &link).unwrap();
+        let mut loaded = LoadedKubeconfig::default();
+        loaded.load(vec![first.clone(), link.clone()]).unwrap();
+        assert!(!loaded.needs_cli_copy("kept"));
+        assert!(loaded.needs_cli_copy("split"));
+        let manager = K8sClientManager::new();
+        assert_eq!(
+            manager
+                .target_from(&loaded, "kept", None, None)
+                .unwrap()
+                .kubeconfig,
+            first.canonicalize().unwrap().as_os_str(),
+        );
+        loaded.load(vec![link, first]).unwrap();
+        assert!(loaded.needs_cli_copy("kept"));
+        let refused = manager
+            .target_from(&loaded, "kept", None, None)
+            .unwrap_err();
+        assert!(refused.to_string().contains("relative file paths"));
+        loaded.load(vec![second]).unwrap();
+        assert!(!loaded.needs_cli_copy("kept"));
+    }
+
+    /// Two directories can link the same file but keep different CAs.
+    /// Swapping the directory must not mix a new CA with the earlier read.
+    #[cfg(unix)]
+    #[test]
+    fn a_stamped_kubeconfig_keeps_its_directory_when_an_ancestor_link_moves() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let target = root.join("real");
+        std::fs::write(
+            &target,
+            "clusters: [{name: c, cluster: {certificate-authority: ca.pem}}]",
+        )
+        .unwrap();
+        let first = root.join("first");
+        let second = root.join("second");
+        for parent in [&first, &second] {
+            std::fs::create_dir(parent).unwrap();
+            symlink(&target, parent.join("config")).unwrap();
+        }
+        let link = root.join("user");
+        symlink(&first, &link).unwrap();
+        let before = Lookup::new(vec![link.join("config")], None);
+        let swap = root.join("swap");
+        symlink(&second, &swap).unwrap();
+        std::fs::rename(swap, &link).unwrap();
+        let after = Lookup::new(vec![link.join("config")], None);
+        assert_ne!(before.files, after.files, "the parents differ");
+        for (lookup, parent) in [(before, first), (after, second)] {
+            let mut loaded = LoadedKubeconfig::default();
+            loaded.load_selected(&lookup).unwrap();
+            let file = loaded.kubeconfig.unwrap();
+            let ca = file.clusters[0]
+                .cluster
+                .as_ref()
+                .unwrap()
+                .certificate_authority
+                .as_deref();
+            assert_eq!(ca, parent.join("ca.pem").to_str());
+        }
+    }
+
+    /// A non-Unicode directory cannot be encoded in kube's string fields.
+    /// Falling back to a relative path would read from the process directory.
+    #[cfg(unix)]
+    #[test]
+    fn a_stamped_kubeconfig_rejects_an_unrepresentable_base_only_when_needed() {
+        use std::os::unix::ffi::OsStringExt;
+        let dir = tempfile::tempdir().unwrap();
+        let native = dir.path().join(std::ffi::OsString::from_vec(vec![0xff]));
+        let file = write_kubeconfig(dir.path(), "config", &["first"]);
+        let mut lookup = Lookup::new(vec![file.clone()], None);
+        lookup.files[0].path = native.join("config");
+        lookup.files[0].set_base(native.clone());
+        let mut loaded = LoadedKubeconfig::default();
+        loaded.load_selected(&lookup).unwrap();
+        std::fs::write(&file, "users: [{name: u, user: {tokenFile: session}}]").unwrap();
+        let mut lookup = Lookup::new(vec![file], None);
+        lookup.files[0].path = native.join("config");
+        lookup.files[0].set_base(native);
+        assert!(loaded.load_selected(&lookup).is_err());
+        assert_eq!(loaded.kubeconfig.unwrap().contexts[0].name, "first");
+    }
+
+    /// Settings still knows a directory exists. A separator after a regular
+    /// filename must not be stripped to make an invalid selection readable.
+    #[test]
+    fn a_stamped_kubeconfig_preserves_directory_suffixes() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().canonicalize().unwrap();
+        let lookup = Lookup::new(vec![dir.path().join("")], None);
+        assert_eq!(lookup.files[0].target(), Ok(Some(&folder)));
+        let file = write_kubeconfig(dir.path(), "config", &["first"]);
+        let mut loaded = LoadedKubeconfig::default();
+        assert!(loaded.load(vec![file.join("")]).is_err());
+    }
+
+    /// A truncated two-byte code unit must fail the reload without a panic.
+    #[test]
+    fn a_stamped_kubeconfig_rejects_truncated_utf16() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config");
+        for bytes in [[0xff, 0xfe, 0], [0xfe, 0xff, 0]] {
+            std::fs::write(&path, bytes).unwrap();
+            let mut loaded = LoadedKubeconfig::default();
+            assert!(loaded.load(vec![path.clone()]).is_err());
+            assert!(loaded.error.is_some());
+        }
+    }
 
     /// The home shorthand names one component and works with native path bytes.
     #[cfg(unix)]

@@ -82,6 +82,13 @@ pub async fn cloud_login(
     let Some(generation) = super::cluster::begin_cloud(&state, &context) else {
         return Ok(Cancelled);
     };
+    state.client_manager.reload_current().await?;
+    if let Err(error) = super::cluster::starting(&state, &context, generation).await {
+        if !state.is_latest_connect_generation(generation) {
+            return Ok(Cancelled);
+        }
+        return Err(error);
+    }
     let Some((id, cancelled)) = state.create_auth_session(&context, "cloud", Some(generation))
     else {
         return Ok(Cancelled);

@@ -234,6 +234,7 @@ mod tests {
     #[tokio::test]
     async fn a_missing_kubectl_fails_at_once_with_the_reason() {
         let target = crate::client::CliTarget {
+            source: 0,
             context: "ctx".to_string(),
             kubeconfig: "/nonexistent/config".into(),
             aws_profile: None,

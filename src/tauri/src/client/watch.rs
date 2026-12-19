@@ -38,10 +38,19 @@ pub(crate) struct Input {
 
 impl Input {
     pub fn target(&self) -> Result<Option<&PathBuf>, &str> {
+        self.selected().map(|file| file.map(|(target, _)| target))
+    }
+
+    pub(super) fn selected(&self) -> Result<Option<(&PathBuf, &std::path::Path)>, &str> {
         self.file
             .as_ref()
-            .map(|file| file.as_ref().map(|f| &f.target))
+            .map(|file| file.as_ref().map(|f| (&f.target, f.base.as_path())))
             .map_err(String::as_str)
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_base(&mut self, base: PathBuf) {
+        self.file.as_mut().unwrap().as_mut().unwrap().base = base;
     }
 }
 
@@ -50,6 +59,7 @@ pub(super) type Stamp = Vec<Input>;
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct FileState {
     target: PathBuf,
+    base: PathBuf,
     inode: u64,
     size: u64,
     modified: SystemTime,
@@ -66,22 +76,43 @@ fn inode(_: &std::fs::Metadata) -> u64 {
     0
 }
 
+impl FileState {
+    fn read(path: &std::path::Path) -> std::io::Result<Self> {
+        let selected = super::expanded_path(path);
+        // A trailing separator or "/." must not turn a non-file path into a file.
+        let bytes = selected.as_os_str().as_encoded_bytes();
+        let leaf = selected
+            .file_name()
+            .filter(|name| bytes.ends_with(name.as_encoded_bytes()));
+        let (base, target) = if let (Some(parent), Some(name)) = (selected.parent(), leaf) {
+            // A directory link can switch between two directories with
+            // links to one config but different certificates.
+            let base = parent.join(".").canonicalize()?;
+            let target = base.join(name).canonicalize()?;
+            (base, target)
+        } else {
+            let directory = selected.canonicalize()?;
+            (directory.clone(), directory)
+        };
+        let meta = std::fs::metadata(&target)?;
+        if leaf.is_none() && !meta.is_dir() {
+            return Err(std::io::ErrorKind::NotADirectory.into());
+        }
+        Ok(Self {
+            target,
+            base,
+            inode: inode(&meta),
+            size: meta.len(),
+            modified: meta.modified().unwrap_or(SystemTime::UNIX_EPOCH),
+        })
+    }
+}
+
 pub(super) fn stamp(paths: Vec<PathBuf>) -> Stamp {
     paths
         .into_iter()
         .map(|path| {
-            let read = super::expanded_path(&path)
-                .canonicalize()
-                .and_then(|target| {
-                    let meta = std::fs::metadata(&target)?;
-                    Ok(FileState {
-                        target,
-                        inode: inode(&meta),
-                        size: meta.len(),
-                        modified: meta.modified().unwrap_or(SystemTime::UNIX_EPOCH),
-                    })
-                });
-            let file = match read {
+            let file = match FileState::read(&path) {
                 Ok(held) => Ok(Some(held)),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
                 Err(e) => Err(format!(
@@ -119,38 +150,47 @@ fn print(kubeconfig: &Kubeconfig, named: &kube::config::NamedContext) -> u64 {
         config.retain(|key, _| !REFRESHED.contains(&key.as_str()));
     }
     let mut hasher = DefaultHasher::new();
+    if let Some(context) = context {
+        (&context.cluster, &context.user, &context.namespace).hash(&mut hasher);
+    }
     format!("{}\n{user}", value(cluster)).hash(&mut hasher);
     hasher.finish()
 }
 
-pub(crate) fn entry(kubeconfig: &Kubeconfig, context: &str) -> crate::error::Result<u64> {
+pub(crate) fn find_entry(kubeconfig: &Kubeconfig, context: &str) -> Option<u64> {
     kubeconfig
         .contexts
         .iter()
         .find(|named| named.name == context)
         .map(|named| print(kubeconfig, named))
+}
+
+pub(crate) fn entry(kubeconfig: &Kubeconfig, context: &str) -> crate::error::Result<u64> {
+    find_entry(kubeconfig, context)
         .ok_or_else(|| crate::error::Error::NotConnected(context.to_string()))
 }
 
 fn prints(kubeconfig: &Kubeconfig) -> HashMap<String, u64> {
-    kubeconfig
-        .contexts
-        .iter()
-        .map(|named| (named.name.clone(), print(kubeconfig, named)))
-        .collect()
+    let mut entries = HashMap::new();
+    for named in &kubeconfig.contexts {
+        entries
+            .entry(named.name.clone())
+            .or_insert_with(|| print(kubeconfig, named));
+    }
+    entries
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct Looked {
     changed: Vec<String>,
     named: bool,
-    layout: bool,
+    pub(super) layout: bool,
 }
 
-fn same_inputs(left: &Stamp, right: &Stamp) -> bool {
+pub(super) fn same_inputs(left: &Stamp, right: &Stamp) -> bool {
     left.iter()
-        .map(|input| &input.path)
-        .eq(right.iter().map(|input| &input.path))
+        .map(|input| input.path.as_os_str())
+        .eq(right.iter().map(|input| input.path.as_os_str()))
 }
 
 impl super::LoadedKubeconfig {
@@ -161,17 +201,20 @@ impl super::LoadedKubeconfig {
             return;
         }
         self.pending = previous.pending.take();
-        if self.stamp == previous.stamp
-            && self.files == previous.files
-            && self.named == previous.named
-        {
-            return;
-        }
         let old = previous.kubeconfig.as_ref().map(prints).unwrap_or_default();
         let new = self.kubeconfig.as_ref().map(prints).unwrap_or_default();
+        let layout = self.pinned != previous.pinned
+            || !same_inputs(&self.stamp, &previous.stamp)
+            || self.files != previous.files
+            || self.named != previous.named
+            || self.rebased != previous.rebased
+            || previous.error.is_some();
+        if self.stamp == previous.stamp && !layout && old == new {
+            return;
+        }
         let pending = self.pending.get_or_insert_default();
         pending.named |= old.len() != new.len() || new.keys().any(|name| !old.contains_key(name));
-        pending.layout |= self.files != previous.files || self.named != previous.named;
+        pending.layout |= layout;
         pending.changed.extend(
             old.into_iter()
                 .filter_map(|(name, prior)| (new.get(&name) != Some(&prior)).then_some(name)),
@@ -187,7 +230,7 @@ fn look_then(
     read: impl FnOnce(),
 ) -> Option<Looked> {
     let lookup = super::Lookup::current(overrides);
-    if lookup.files != loaded.stamp {
+    if lookup.files != loaded.stamp || loaded.error.is_some() {
         if loaded.stamp.is_empty() {
             if loaded.error.is_none()
                 || lookup
@@ -198,13 +241,37 @@ fn look_then(
                 return None;
             }
         } else if !same_inputs(&lookup.files, &loaded.stamp) {
-            return None;
+            loaded.retry_current = false;
+            return loaded.pending.take();
         }
-        // A file caught half written is retried on the next tick.
-        loaded.load_selected(&lookup).ok()?;
-        read();
+        // A half-written file is retried without holding back the last successful load.
+        if loaded.load_selected(&lookup).is_ok() {
+            read();
+        }
     }
     loaded.pending.take()
+}
+
+fn poll(
+    loaded: &mut super::LoadedKubeconfig,
+    read: crate::error::Result<Vec<PathBuf>>,
+) -> Option<Looked> {
+    let Ok(paths) = loaded.overrides(read) else {
+        return loaded.pending.take();
+    };
+    // These pins were read under the selection lock. Another window may have saved them.
+    let pinned = !paths.is_empty();
+    let new_pins = loaded.pinned != pinned
+        || (loaded.pinned
+            && !paths
+                .iter()
+                .map(|p| p.as_os_str())
+                .eq(loaded.stamp.iter().map(|input| input.path.as_os_str())));
+    if !loaded.stamp.is_empty() && new_pins {
+        let _ = loaded.load(paths);
+        return loaded.pending.take();
+    }
+    look_then(loaded, paths, || {})
 }
 
 /// Looks every two seconds for as long as the app runs, and tells the
@@ -213,14 +280,18 @@ fn look_then(
 pub async fn run(manager: Arc<K8sClientManager>, events: broadcast::Sender<AppEvent>) {
     loop {
         tokio::time::sleep(LOOK_EVERY).await;
-        let result = manager
-            .with_current_files(|loaded, overrides| Ok(look_then(loaded, overrides, || {})))
-            .await;
-        if let Ok(Some(Looked {
+        let result = {
+            let mut loaded = manager.selection().await;
+            poll(
+                &mut loaded,
+                crate::commands::cluster::read_kubeconfig_overrides(),
+            )
+        };
+        if let Some(Looked {
             changed,
             named,
             layout,
-        })) = result
+        }) = result
         {
             if !changed.is_empty() || named || layout {
                 let _ = events.send(AppEvent::KubeconfigChanged { changed });
@@ -251,6 +322,375 @@ mod tests {
         let beside = path.with_extension("tmp");
         std::fs::write(&beside, text).expect("write");
         std::fs::rename(&beside, path).expect("rename");
+    }
+
+    /// Missing settings do not revoke an endpoint change that was already observed.
+    #[tokio::test]
+    async fn an_unreadable_pin_list_does_not_hold_the_last_reconnect_hostage() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config");
+        let manager = K8sClientManager::new();
+        for port in [41001, 41002] {
+            replace(&path, &plain(port));
+            manager
+                .load_kubeconfig_from_path(path.clone())
+                .await
+                .unwrap();
+        }
+        let mut loaded = manager.selection().await;
+        let broken = || Err(crate::error::Error::Config("settings unreadable".into()));
+        let seen = poll(&mut loaded, broken()).unwrap();
+        assert_eq!(seen.changed, ["shop"]);
+        assert!(loaded.checked().is_err());
+        assert_eq!(poll(&mut loaded, broken()), None);
+        let back = poll(&mut loaded, Ok(vec![path])).unwrap();
+        assert!(back.layout && back.changed.is_empty());
+        assert!(loaded.checked().is_ok());
+    }
+
+    /// A new settings read must not strand the change already observed in a successful reload.
+    #[tokio::test]
+    async fn a_changed_pin_cannot_swallow_a_different_endpoint_already_seen() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config");
+        let manager = K8sClientManager::new();
+        for port in [41001, 41002] {
+            replace(&path, &plain(port));
+            manager
+                .load_kubeconfig_from_path(path.clone())
+                .await
+                .unwrap();
+        }
+        let other = dir.path().join("other");
+        let notice = look(&manager, vec![other]).await;
+        assert!(notice.is_some_and(|seen| seen.changed == ["shop"]));
+        assert_eq!(
+            manager.kubeconfig_path().await.unwrap(),
+            path.canonicalize().unwrap()
+        );
+    }
+
+    /// The client uses the first definition in a document, even if a later one repeats its name.
+    #[tokio::test]
+    async fn a_duplicate_name_cannot_hide_a_change_to_the_entry_that_won() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config");
+        let manager = K8sClientManager::new();
+        for port in [41001, 41002] {
+            let text = plain(port).replace(
+                "cluster: a}}]",
+                "cluster: a}}, {name: shop, context: {cluster: ignored}}]",
+            );
+            replace(&path, &text);
+            manager
+                .load_kubeconfig_from_path(path.clone())
+                .await
+                .unwrap();
+        }
+        let active = manager.kubeconfig().await.unwrap();
+        assert_eq!(active.contexts.len(), 2);
+        let seen = look(&manager, vec![path]).await.unwrap();
+        assert_eq!(seen.changed, ["shop"]);
+    }
+
+    /// A failed reread does not make the old cluster a safe source for a new search.
+    #[tokio::test]
+    async fn a_one_off_search_cannot_use_an_old_parse_after_a_failed_load() {
+        crate::tls::provider();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config");
+        let manager = K8sClientManager::new();
+        replace(&path, &plain(41001));
+        manager
+            .load_kubeconfig_from_path(path.clone())
+            .await
+            .unwrap();
+        assert!(manager.temporary_client("shop").await.is_ok());
+        replace(&path, "contexts: [");
+        manager.load_kubeconfig_from_path(path).await.unwrap_err();
+        let why = manager.kubeconfig_error().await.unwrap();
+        assert!(
+            matches!(manager.temporary_client("shop").await, Err(crate::error::Error::Config(e)) if e == why)
+        );
+        assert!(
+            matches!(manager.kubeconfig_clone().await, Err(crate::error::Error::Config(e)) if e == why)
+        );
+    }
+
+    /// A real read can observe a different server even when the file metadata was preserved.
+    #[tokio::test]
+    async fn an_explicit_read_with_the_same_stamp_still_reports_a_different_server() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config");
+        std::fs::write(&path, config("https://127.0.0.1:41001", "test")).unwrap();
+        let manager = K8sClientManager::new();
+        manager
+            .load_kubeconfig_from_path(path.clone())
+            .await
+            .unwrap();
+        let original = manager.loaded().await.stamp;
+        let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+        std::fs::write(&path, config("https://127.0.0.1:41002", "test")).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        manager
+            .load_kubeconfig_from_path(path.clone())
+            .await
+            .unwrap();
+        assert_eq!(original, manager.loaded().await.stamp);
+        assert_eq!(
+            look(&manager, vec![path]).await.unwrap().changed,
+            ["kind-x"]
+        );
+    }
+
+    /// A rename back to the same inode should clear the old error without another write.
+    #[tokio::test]
+    async fn an_identical_file_restored_after_a_read_error_is_tried_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config");
+        let backup = dir.path().join("backup");
+        std::fs::write(&path, config("https://127.0.0.1:41001", "test")).unwrap();
+        let manager = K8sClientManager::new();
+        manager
+            .load_kubeconfig_from_path(path.clone())
+            .await
+            .unwrap();
+        std::fs::rename(&path, &backup).unwrap();
+        look(&manager, vec![path.clone()]).await;
+        assert!(manager.kubeconfig_error().await.is_some());
+        std::fs::rename(backup, &path).unwrap();
+        look(&manager, vec![path.clone()]).await;
+        assert!(manager.kubeconfig_error().await.is_none());
+        assert!(manager.cli_target("kind-x").await.is_ok());
+        assert!(look(&manager, vec![path]).await.is_none());
+    }
+
+    /// A later parse failure cannot swallow the notice for the last successful reload.
+    #[tokio::test]
+    async fn a_failed_tick_delivers_an_earlier_change_once_and_withholds_the_unread_cli() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config");
+        let manager = K8sClientManager::new();
+        for port in [41001, 41002] {
+            replace(&path, &config(&format!("https://127.0.0.1:{port}"), "test"));
+            manager
+                .load_kubeconfig_from_path(path.clone())
+                .await
+                .unwrap();
+        }
+        replace(&path, "clusters: [");
+        assert_eq!(
+            look(&manager, vec![path.clone()]).await.unwrap().changed,
+            ["kind-x"]
+        );
+        assert!(manager.kubeconfig_error().await.is_some());
+        assert!(manager.cli_target("kind-x").await.is_err());
+        assert!(look(&manager, vec![path]).await.is_none());
+    }
+
+    fn plain(port: u16) -> String {
+        format!("apiVersion: v1\nkind: Config\nclusters: [{{name: a, cluster: {{server: 'http://127.0.0.1:{port}'}}}}]\ncontexts: [{{name: shop, context: {{cluster: a}}}}]\n")
+    }
+
+    /// A different default namespace changes what a command without -n would operate on.
+    #[tokio::test]
+    async fn a_namespace_change_retires_the_previous_cli_target() {
+        crate::tls::provider();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config");
+        let manager = K8sClientManager::new();
+        replace(&path, &plain(41001));
+        manager
+            .load_kubeconfig_from_path(path.clone())
+            .await
+            .unwrap();
+        manager.connect("shop").await.unwrap();
+        replace(
+            &path,
+            &plain(41001).replace("cluster: a", "cluster: a, namespace: other"),
+        );
+        manager
+            .load_kubeconfig_from_path(path.clone())
+            .await
+            .unwrap();
+        assert!(manager.cli_target("shop").await.is_err());
+        assert_eq!(look(&manager, vec![path]).await.unwrap().changed, ["shop"]);
+    }
+
+    /// Path equality strips a trailing separator that the filesystem refuses on a file.
+    #[tokio::test]
+    async fn a_retry_never_strips_a_separator_from_a_broken_pin() {
+        crate::tls::provider();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config");
+        let manager = K8sClientManager::new();
+        replace(&path, &plain(41001));
+        manager
+            .load_kubeconfig_from_path(path.clone())
+            .await
+            .unwrap();
+        manager.connect("shop").await.unwrap();
+        manager
+            .load_kubeconfig_from_path(path.join(""))
+            .await
+            .unwrap_err();
+        assert!(manager.connected_cli_target("shop").await.is_err());
+    }
+
+    /// Selecting the same file by another route still changes the controls in Settings.
+    #[tokio::test]
+    async fn pinning_the_current_environment_file_refreshes_settings_without_reconnecting() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config");
+        replace(&path, &plain(41001));
+        let _env = crate::client::tests::KubeconfigEnv::set(&path).await;
+        let manager = K8sClientManager::new();
+        manager.load_kubeconfig().await.unwrap();
+        let mut loaded = manager.selection().await;
+        let alternate = dir.path().join(".").join("config");
+        for pins in [vec![path.clone()], vec![alternate], vec![path], Vec::new()] {
+            let seen = poll(&mut loaded, Ok(pins.clone())).expect("new file selection");
+            assert!(seen.layout && seen.changed.is_empty());
+            assert!(poll(&mut loaded, Ok(pins)).is_none());
+        }
+    }
+
+    /// The original config may recover after Settings has already selected another file.
+    #[tokio::test]
+    async fn a_retry_cannot_reopen_a_pin_superseded_during_a_failed_read() {
+        crate::tls::provider();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config");
+        let manager = K8sClientManager::new();
+        replace(&path, &plain(41001));
+        manager
+            .load_kubeconfig_from_path(path.clone())
+            .await
+            .unwrap();
+        manager.connect("shop").await.unwrap();
+        replace(&path, "clusters: [");
+        assert!(manager.connected_cli_target("shop").await.is_err());
+        let next = dir.path().join("second");
+        replace(&next, &plain(41002));
+        let event = poll(&mut *manager.selection().await, Ok(vec![next.clone()])).unwrap();
+        assert_eq!(event.changed, ["shop"]);
+        assert_eq!(
+            manager.kubeconfig_path().await.unwrap(),
+            next.canonicalize().unwrap()
+        );
+        replace(&path, &plain(41001));
+        assert!(manager.connected_cli_target("shop").await.is_err());
+    }
+
+    /// Ask again must see the repaired file without waiting for a background tick.
+    #[tokio::test]
+    async fn a_user_retry_reads_the_repaired_file_but_not_a_superseded_selection() {
+        crate::tls::provider();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config");
+        let manager = K8sClientManager::new();
+        replace(&path, &plain(41001));
+        manager
+            .load_kubeconfig_from_path(path.clone())
+            .await
+            .unwrap();
+        manager.connect("shop").await.unwrap();
+        replace(&path, "clusters: [");
+        assert!(manager.connected_cli_target("shop").await.is_err());
+        replace(&path, &plain(41001));
+        let target = manager.connected_cli_target("shop").await.unwrap();
+        assert_eq!(target.kubeconfig, path.canonicalize().unwrap().as_os_str());
+        manager
+            .load_kubeconfig_from_path(dir.path().join("missing"))
+            .await
+            .unwrap_err();
+        assert!(manager.connected_cli_target("shop").await.is_err());
+        manager.load_kubeconfig_from_path(path).await.unwrap();
+        let error = crate::error::Error::Config("settings unreadable".into());
+        poll(&mut *manager.selection().await, Err(error));
+        assert!(manager.connected_cli_target("shop").await.is_err());
+    }
+
+    /// A terminal opens the file again, even if the watcher's next tick is two seconds away.
+    #[tokio::test]
+    async fn a_cluster_command_checks_the_file_contents_before_the_next_tick() {
+        crate::tls::provider();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config");
+        let manager = K8sClientManager::new();
+        replace(&path, &plain(41001));
+        manager
+            .load_kubeconfig_from_path(path.clone())
+            .await
+            .unwrap();
+        manager.connect("shop").await.unwrap();
+        assert!(manager.connected_cli_target("shop").await.is_ok());
+        let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+        std::fs::write(&path, plain(41002)).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        assert!(
+            matches!(manager.connected_cli_target("shop").await, Err(crate::error::Error::NotConnected(name)) if name == "shop")
+        );
+        assert_eq!(look(&manager, vec![path]).await.unwrap().changed, ["shop"]);
+    }
+
+    /// A copied command is actionable immediately, even before the window receives the notice.
+    #[tokio::test]
+    async fn no_deadline_is_needed_to_keep_cli_commands_on_the_connected_cluster() {
+        crate::tls::provider();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config");
+        replace(&path, &plain(41001));
+        let manager = K8sClientManager::new();
+        manager
+            .load_kubeconfig_from_path(path.clone())
+            .await
+            .unwrap();
+        let held = manager.connect("shop").await.unwrap();
+        assert!(manager.cli_target("shop").await.is_ok());
+        replace(&path, &plain(41002));
+        manager
+            .load_kubeconfig_from_path(path.clone())
+            .await
+            .unwrap();
+        assert!(manager.cli_target("shop").await.is_err());
+        assert!(manager.still_holds("shop", &held));
+        assert_eq!(look(&manager, vec![path]).await.unwrap().changed, ["shop"]);
+    }
+
+    /// An accumulated name must not force a second reconnect after the new session already landed.
+    #[tokio::test]
+    async fn a_fresh_session_is_left_alone_after_a_round_trip_between_ticks() {
+        crate::tls::provider();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config");
+        let manager = K8sClientManager::new();
+        for port in [41001, 41002, 41001] {
+            replace(&path, &plain(port));
+            manager
+                .load_kubeconfig_from_path(path.clone())
+                .await
+                .unwrap();
+        }
+        manager.connect("shop").await.unwrap();
+        let next = look(&manager, vec![path]).await.unwrap();
+        assert_eq!(
+            next.changed,
+            ["shop"],
+            "clear state saved under the old name"
+        );
+        assert!(!manager.needs_reconnect(&manager.loaded().await, "shop", |_| true));
+        assert!(manager.cli_target("shop").await.is_ok());
     }
 
     /// A lookup that finds only the second file must not swallow a reconnection when Add is a no-op.

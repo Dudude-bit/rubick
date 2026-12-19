@@ -6,7 +6,15 @@ import {
   it,
   vi,
 } from "vite-plus/test";
-import { act, fireEvent, screen, within } from "@testing-library/react";
+import {
+  act,
+  fireEvent,
+  renderHook,
+  screen,
+  within,
+} from "@testing-library/react";
+import { useToast } from "@/components/ui/use-toast";
+import { queryKeys } from "@/lib/query-keys";
 import userEvent from "@testing-library/user-event";
 import { Eye, Trash2 } from "lucide-react";
 import type { ColumnDef } from "@/components/ui/table-features";
@@ -20,6 +28,11 @@ const getStatefulset = vi.hoisted(() => vi.fn());
 const getDeployment = vi.hoisted(() => vi.fn());
 const getResourceConnections = vi.hoisted(() => vi.fn());
 const restartDeployment = vi.hoisted(() => vi.fn());
+const hostCopy = vi.hoisted(() => vi.fn(async (_text: string) => {}));
+vi.mock("@/lib/host", async (original) => ({
+  ...(await original<typeof import("@/lib/host")>()),
+  copyText: hostCopy,
+}));
 const cliKubeconfig = vi.hoisted(() =>
   vi.fn(async (context: string): Promise<CliKubeconfig> => ({
     files: `/home/me/.kube/${context}.yaml`,
@@ -143,6 +156,8 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  hostCopy.mockReset();
+  cliKubeconfig.mockReset();
   listDelete.mockReset();
   getDeployment.mockReset();
   getStatefulset.mockReset();
@@ -418,6 +433,7 @@ describe("a list row's right-click menu", () => {
    */
   it("copies the kubectl command that reads this object", async () => {
     const user = userEvent.setup();
+    const { result } = renderHook(() => useToast());
     useClusterStore.setState({ currentContext: "default" });
     const writeText = vi.fn(async () => {});
     Object.defineProperty(navigator, "clipboard", {
@@ -433,10 +449,156 @@ describe("a list row's right-click menu", () => {
       expect(copy).not.toHaveAttribute("aria-disabled", "true")
     );
     await user.click(copy);
-    expect(writeText).toHaveBeenCalledWith(
+    expect(writeText).not.toHaveBeenCalled();
+    await vi.waitFor(() => expect(hostCopy).toHaveBeenCalledTimes(1));
+    expect(hostCopy).toHaveBeenCalledWith(
       "KUBECONFIG=/home/me/.kube/default.yaml kubectl --context default get deployment web -n shop"
     );
+    expect(result.current.toasts[0].description).toBe("Copied to clipboard");
   });
+
+  /** The window no longer has WebKit's user activation after checking the target. */
+  it("reports a refused desktop write without retrying through the browser", async () => {
+    const user = userEvent.setup();
+    const { result } = renderHook(() => useToast());
+    const writeText = vi.fn(async () => {});
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText },
+    });
+    useClusterStore.setState({ currentContext: "default" });
+    hostCopy.mockRejectedValueOnce(new Error("desktop clipboard unavailable"));
+    await draw();
+    openMenu();
+    const item = screen.getByRole("menuitem", { name: /Copy kubectl get/ });
+    await vi.waitFor(() =>
+      expect(item).not.toHaveAttribute("aria-disabled", "true")
+    );
+    await user.click(item);
+    await vi.waitFor(() =>
+      expect(result.current.toasts[0]).toMatchObject({
+        title: "Could not copy",
+        description: "desktop clipboard unavailable",
+      })
+    );
+    expect(hostCopy).toHaveBeenCalledTimes(1);
+    expect(writeText).not.toHaveBeenCalled();
+  });
+
+  /** The original menu unmounts while its command is waiting for the host. */
+  it("keeps the name copied from the next menu when the command answers late", async () => {
+    const user = userEvent.setup();
+    const { result } = renderHook(() => useToast());
+    const writeText = vi.fn(async () => {});
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText },
+    });
+    useClusterStore.setState({ currentContext: "default" });
+    await draw();
+    openMenu();
+    const item = screen.getByRole("menuitem", { name: /Copy kubectl get/ });
+    await vi.waitFor(() =>
+      expect(item).not.toHaveAttribute("aria-disabled", "true")
+    );
+    let answer!: (value: CliKubeconfig) => void;
+    cliKubeconfig.mockReturnValueOnce(
+      new Promise((resolve) => {
+        answer = resolve;
+      })
+    );
+    await user.click(item);
+    expect(cliKubeconfig).toHaveBeenCalledTimes(2);
+    openMenu();
+    await user.click(screen.getByRole("menuitem", { name: "Copy name" }));
+    expect(writeText).toHaveBeenCalledWith("web");
+    const nameToast = result.current.toasts[0].id;
+    await act(async () =>
+      answer({
+        files: "/home/me/.kube/default.yaml",
+        awsProfile: null,
+        googleAccount: null,
+        azureTenant: null,
+      })
+    );
+    expect(writeText).toHaveBeenCalledTimes(1);
+    expect(hostCopy).not.toHaveBeenCalled();
+    expect(result.current.toasts[0].id).toBe(nameToast);
+  });
+
+  /** A verified path for a previous connection must not reach the clipboard after the menu closes. */
+  it.each([
+    "context",
+    "connection",
+    "kubeconfig",
+    "sign-in state",
+    "connection status",
+  ])(
+    "drops the command if the %s changes while Copy is checking it",
+    async (change) => {
+      const user = userEvent.setup();
+      const { result } = renderHook(() => useToast());
+      const previous = result.current.toasts[0]?.id;
+      const writeText = vi.fn(async () => {});
+      Object.defineProperty(navigator, "clipboard", {
+        configurable: true,
+        value: { writeText },
+      });
+      const start = useClusterStore.getState().connectionAttemptId;
+      useClusterStore.setState({ currentContext: "default" });
+      const { client, unmount } = await draw();
+      try {
+        openMenu();
+        const copy = screen.getByRole("menuitem", {
+          name: "Copy kubectl get command",
+        });
+        await vi.waitFor(() =>
+          expect(copy).not.toHaveAttribute("aria-disabled", "true")
+        );
+        let answer!: (value: CliKubeconfig) => void;
+        const checked = new Promise<CliKubeconfig>((resolve) => {
+          answer = resolve;
+        });
+        cliKubeconfig.mockReturnValueOnce(checked);
+        await user.click(copy);
+        expect(writeText).not.toHaveBeenCalled();
+        expect(cliKubeconfig).toHaveBeenCalledTimes(2);
+        await act(async () => {
+          if (change === "context")
+            useClusterStore.setState({ currentContext: "other" });
+          else if (change === "connection")
+            useClusterStore.setState({ connectionAttemptId: start + 1 });
+          else if (change === "sign-in state")
+            useClusterStore.setState({ isAuthenticating: true });
+          else if (change === "connection status")
+            useClusterStore.setState({ isConnected: false });
+          else
+            await client.resetQueries({
+              queryKey: queryKeys.kubeconfigSource(),
+            });
+          answer({
+            files: "/home/me/.kube/default.yaml",
+            awsProfile: null,
+            googleAccount: null,
+            azureTenant: null,
+          });
+        });
+        await vi.waitFor(() =>
+          expect(result.current.toasts[0]?.id).not.toBe(previous)
+        );
+        expect(result.current.toasts[0].title).toBe("Could not copy");
+        expect(writeText).not.toHaveBeenCalled();
+        expect(hostCopy).not.toHaveBeenCalled();
+      } finally {
+        unmount();
+        useClusterStore.setState({
+          connectionAttemptId: start,
+          isConnected: true,
+          isAuthenticating: false,
+        });
+      }
+    }
+  );
 
   /** Before the files and profile arrive, the line would run with an unverified target. */
   it("only copies a kubectl command once the profile and files are known", async () => {
@@ -467,14 +629,60 @@ describe("a list row's right-click menu", () => {
     expect(action()).toHaveAttribute("aria-disabled", "true");
     await user.click(action());
     expect(writeText).not.toHaveBeenCalled();
+    cliKubeconfig.mockResolvedValueOnce(target);
     loaded(target);
     await vi.waitFor(() =>
       expect(action()).not.toHaveAttribute("aria-disabled", "true")
     );
     await user.click(action());
-    expect(writeText).toHaveBeenCalledWith(
+    await vi.waitFor(() => expect(hostCopy).toHaveBeenCalledTimes(1));
+    expect(hostCopy).toHaveBeenCalledWith(
       "KUBECONFIG=/work/config AWS_PROFILE=shop AWS_DEFAULT_PROFILE=shop kubectl --context default get deployment web -n shop"
     );
+  });
+
+  /** After Copy fails the query still holds its old data, so reopening need not fetch again. */
+  it("can ask again from the menu when the file could not be verified", async () => {
+    const user = userEvent.setup();
+    useClusterStore.setState({ currentContext: "default" });
+    const writeText = vi.fn(async () => {});
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText },
+    });
+    await draw();
+    openMenu();
+    const item = () =>
+      screen.getByRole("menuitem", { name: /Copy kubectl get/ });
+    await vi.waitFor(() =>
+      expect(item()).not.toHaveAttribute("aria-disabled", "true")
+    );
+    const reason = `file moved /work dir/\n${"a".repeat(200)}`;
+    cliKubeconfig.mockRejectedValue(new Error(reason));
+    await user.click(item());
+    expect(writeText).not.toHaveBeenCalled();
+    openMenu();
+    expect(
+      await screen.findByRole("menuitem", {
+        name: /Copy kubectl get.*file moved/,
+      })
+    ).toHaveAttribute("aria-disabled", "true");
+    expect(screen.getByText(/file moved/).textContent).toBe(reason);
+    expect(screen.getByText(/file moved/)).toHaveClass(
+      "wrap-anywhere",
+      "whitespace-pre-wrap"
+    );
+    cliKubeconfig.mockReset();
+    await user.click(screen.getByRole("menuitem", { name: "Ask again" }));
+    await vi.waitFor(() =>
+      expect(cliKubeconfig).toHaveBeenCalledWith("default")
+    );
+    await vi.waitFor(() =>
+      expect(item()).not.toHaveAttribute("aria-disabled", "true")
+    );
+    await user.click(item());
+    await vi.waitFor(() => expect(hostCopy).toHaveBeenCalledTimes(1));
+    expect(writeText).not.toHaveBeenCalled();
   });
 
   /** Reopening the menu after signing in again must not reuse the previous profile. */
@@ -494,6 +702,7 @@ describe("a list row's right-click menu", () => {
     };
     cliKubeconfig
       .mockResolvedValueOnce(previous)
+      .mockResolvedValueOnce({ ...previous, awsProfile: "ops" })
       .mockResolvedValueOnce({ ...previous, awsProfile: "ops" });
     useClusterStore.setState({ currentContext: "default" });
     const { unmount } = await draw();
@@ -511,7 +720,9 @@ describe("a list row's right-click menu", () => {
         expect(item()).not.toHaveAttribute("aria-disabled", "true")
       );
       await user.click(item());
-      expect(writeText).toHaveBeenCalledWith(
+      await vi.waitFor(() => expect(hostCopy).toHaveBeenCalledTimes(1));
+      expect(writeText).not.toHaveBeenCalled();
+      expect(hostCopy).toHaveBeenCalledWith(
         "KUBECONFIG=/config AWS_PROFILE=ops AWS_DEFAULT_PROFILE=ops kubectl --context default get deployment web -n shop"
       );
     } finally {

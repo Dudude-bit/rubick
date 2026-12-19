@@ -77,7 +77,7 @@ export function KubeconfigUnread({
       <Button
         variant="outline"
         size="sm"
-        disabled={kubeconfig.isPending}
+        disabled={!kubeconfig.canChange}
         onClick={() => void kubeconfig.choose()}
       >
         {t("action", "chooseDifferentFile")}

@@ -201,6 +201,13 @@ function SettingsLayer({ onClose }: { onClose: () => void }) {
         ref={contentRef}
         aria-describedby={undefined}
         onEscapeKeyDown={(event) => {
+          if (
+            event.target instanceof Element &&
+            event.target.closest("[data-settings-editor]")
+          ) {
+            event.preventDefault();
+            return;
+          }
           if (!query) return;
           event.preventDefault();
           setQuery("");

@@ -31,7 +31,9 @@ export function EmptyPage({
           )}
           {title}
         </h2>
-        <p className="mt-[3px] text-xs text-fg-mut">{body}</p>
+        <p className="mt-[3px] whitespace-pre-wrap wrap-anywhere text-xs text-fg-mut">
+          {body}
+        </p>
         {detail && (
           <p className="mt-3 select-text wrap-break-word font-mono text-caption text-fg-fnt">
             {detail}

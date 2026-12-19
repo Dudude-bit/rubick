@@ -19,15 +19,120 @@ vi.mock("@/lib/events", () => ({
   },
 }));
 
+const { entriesChanged, reconnects, namesRebound } = vi.hoisted(() => ({
+  entriesChanged: vi.fn(async (_names: string[]) => {}),
+  reconnects: vi.fn(async (names: string[]) => names),
+  namesRebound: vi.fn(),
+}));
+let attempt = 1;
+vi.mock("@/lib/commands", () => ({
+  commands: { kubeconfigReconnects: reconnects },
+}));
+vi.mock("@/lib/kept-by-name", () => ({ namesRebound }));
 vi.mock("@/stores/clusterStore", () => ({
   useClusterStore: {
-    getState: () => ({ entriesChanged: () => Promise.resolve() }),
+    getState: () => ({ entriesChanged, connectionAttemptId: attempt }),
   },
 }));
 
 const { useWatchForKubeconfig } = await import("./useWatchForKubeconfig");
 
 describe("the kubeconfig watcher in the window", () => {
+  /** A delayed notification can describe the very entry an in-flight sign-in already chose. */
+  it("retires the old name without tearing down the new login", async () => {
+    const client = new QueryClient();
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <QueryClientProvider client={client}>{children}</QueryClientProvider>
+    );
+    renderHook(() => useWatchForKubeconfig(), { wrapper });
+    reconnects
+      .mockImplementationOnce(async () => {
+        attempt++;
+        return ["prod"];
+      })
+      .mockResolvedValueOnce([]);
+    entriesChanged.mockClear();
+    namesRebound.mockClear();
+    await act(async () => {
+      for (const handler of heard) handler({ payload: { changed: ["prod"] } });
+    });
+    expect(namesRebound).toHaveBeenCalledOnce();
+    expect(reconnects).toHaveBeenCalledTimes(2);
+    expect(entriesChanged).toHaveBeenCalledExactlyOnceWith([]);
+  });
+
+  /** A manifest saved under the previous cluster's name is unsafe as soon as the event arrives. */
+  it("releases old editors immediately while the reconnect check is pending", async () => {
+    const client = new QueryClient();
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <QueryClientProvider client={client}>{children}</QueryClientProvider>
+    );
+    renderHook(() => useWatchForKubeconfig(), { wrapper });
+    let finish!: (changed: string[]) => void;
+    const pending = new Promise<string[]>((resolve) => {
+      finish = resolve;
+    });
+    reconnects.mockReturnValueOnce(pending);
+    entriesChanged.mockClear();
+    namesRebound.mockClear();
+    for (const handler of heard) handler({ payload: { changed: ["prod"] } });
+    expect(namesRebound).toHaveBeenCalledOnce();
+    expect(entriesChanged).not.toHaveBeenCalled();
+    await act(async () => {
+      finish(["prod"]);
+      await pending;
+    });
+    expect(entriesChanged).toHaveBeenCalledExactlyOnceWith(["prod"]);
+    expect(namesRebound).toHaveBeenCalledOnce();
+  });
+
+  /** A newer answer about B returning to A cannot be overtaken by the old A-to-B answer. */
+  it("checks overlapping notices together and ignores the earlier late answer", async () => {
+    const client = new QueryClient();
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <QueryClientProvider client={client}>{children}</QueryClientProvider>
+    );
+    renderHook(() => useWatchForKubeconfig(), { wrapper });
+    let finish!: (changed: string[]) => void;
+    const pending = new Promise<string[]>((resolve) => {
+      finish = resolve;
+    });
+    reconnects
+      .mockReset()
+      .mockReturnValueOnce(pending)
+      .mockResolvedValueOnce(["dev"]);
+    entriesChanged.mockClear();
+    namesRebound.mockClear();
+    for (const handler of heard)
+      handler({ payload: { changed: ["prod", "dev"] } });
+    await act(async () => {
+      for (const handler of heard) handler({ payload: { changed: ["prod"] } });
+    });
+    await act(async () => {
+      finish(["prod", "dev"]);
+      await pending;
+    });
+    expect(namesRebound).toHaveBeenCalledTimes(2);
+    expect.soft(reconnects).toHaveBeenLastCalledWith(["prod", "dev"]);
+    expect(entriesChanged).toHaveBeenCalledExactlyOnceWith(["dev"]);
+  });
+
+  /** Losing the check cannot turn a known change into an unchanged cluster. */
+  it("keeps the original notice if the session check fails", async () => {
+    const client = new QueryClient();
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <QueryClientProvider client={client}>{children}</QueryClientProvider>
+    );
+    renderHook(() => useWatchForKubeconfig(), { wrapper });
+    reconnects.mockReset().mockRejectedValueOnce(new Error("not available"));
+    entriesChanged.mockClear();
+    await act(async () => {
+      for (const handler of heard) handler({ payload: { changed: ["old"] } });
+    });
+    expect(reconnects).toHaveBeenCalledExactlyOnceWith(["old"]);
+    expect(entriesChanged).toHaveBeenCalledExactlyOnceWith(["old"]);
+  });
+
   /** Settings must let go of a previously cached source even while it is closed. */
   it("discards the files shown before a context entry changed", async () => {
     const client = new QueryClient();
@@ -45,7 +150,6 @@ describe("the kubeconfig watcher in the window", () => {
   it.each([
     { target: "context list", key: queryKeys.contexts() },
     { target: "Settings", key: queryKeys.kubeconfigSource() },
-    { target: "the edited path", key: queryKeys.kubeconfigPath() },
     { target: "the pinned list", key: queryKeys.kubeconfigPaths() },
     { target: "kubectl", key: queryKeys.cliKubeconfig("prod", 1) },
     { target: "cloud login", key: queryKeys.cloudLoginTarget("prod") },

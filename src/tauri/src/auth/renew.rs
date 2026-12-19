@@ -524,6 +524,8 @@ async fn replace(
         // Under the lock a connect and a disconnect take: a context that
         // moved while the plugin ran, or while the cluster was asked, keeps
         // what the reader now has.
+        let mut loaded = state.client_manager.selection().await;
+        let current = loaded.recheck().map(|_| ());
         let _lifecycle = state.cluster_lifecycle.lock();
         let Some(bound) = state.client_manager.credential_source(context) else {
             return Ok(Renewed::Superseded);
@@ -531,7 +533,16 @@ async fn replace(
         if stopped(stop_rx) || bound.at != before {
             return Ok(Renewed::Superseded);
         }
-        state.client_manager.install(context, client, None);
+        current?;
+        let Some(source) = state
+            .client_manager
+            .renewal_source(&loaded, context, bound)?
+        else {
+            return Ok(Renewed::Superseded);
+        };
+        state
+            .client_manager
+            .install_from(context, client, None, Some(source));
         state.client_manager.set_credential_deadline(
             context,
             prepared
@@ -735,6 +746,12 @@ mod tests {
         let before = Utc::now() + Duration::minutes(2);
         let minted = before + Duration::minutes(15);
         let clients = &state.client_manager;
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), serde_json::to_vec(&kubeconfig).unwrap()).unwrap();
+        clients
+            .load_kubeconfig_from_path(file.path().into())
+            .await
+            .unwrap();
         clients.set_credential_deadline(
             "fake",
             Some(crate::client::CredentialDeadline {
@@ -781,6 +798,61 @@ mod tests {
                 .is_none(),
             "a refusal answered the credentials that were replaced"
         );
+    }
+
+    /// The file may change while the already prepared client waits for its probe.
+    #[tokio::test]
+    async fn a_renewal_cannot_land_over_a_reloaded_endpoint_with_the_same_expiry() {
+        use crate::auth::PreparedContext;
+        use crate::client::served::{test_server::reconnectable, ServedIndex};
+        crate::tls::provider();
+        let version = r#"{"major":"1","minor":"31","gitVersion":"v1.31.0","gitCommit":"","gitTreeState":"","buildDate":"","goVersion":"","compiler":"","platform":"linux/amd64"}"#;
+        let (state, _, kubeconfig) =
+            reconnectable(ServedIndex::default(), move |path, _| match path {
+                "/version" => (200, version.to_string()),
+                _ => (404, "{}".to_string()),
+            })
+            .await;
+        let before = Utc::now() + Duration::minutes(2);
+        let clients = &state.client_manager;
+        clients.set_credential_deadline(
+            "fake",
+            Some(crate::client::CredentialDeadline {
+                at: before,
+                entry: crate::client::watch::entry(&kubeconfig, "fake").unwrap(),
+            }),
+        );
+        let held = clients.get_client("fake").unwrap();
+        let mut told = state.subscribe();
+        let (_stop, mut stop_rx) = oneshot::channel();
+        let prepared = || PreparedContext {
+            kubeconfig: kubeconfig.clone(),
+            expires_at: Some(before + Duration::hours(1)),
+        };
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), "clusters: [").unwrap();
+        clients
+            .load_kubeconfig_from_path(file.path().into())
+            .await
+            .unwrap_err();
+        let retry = replace(&state, "fake", before, prepared(), &mut stop_rx).await;
+        assert!(
+            matches!(retry, Err(crate::error::Error::Config(_))),
+            "a transient failure must be retried"
+        );
+        assert!(clients.still_holds("fake", &held));
+        let mut other = kubeconfig.clone();
+        other.clusters[0].cluster.as_mut().unwrap().server = Some("http://127.0.0.1:41007".into());
+        std::fs::write(file.path(), serde_json::to_vec(&other).unwrap()).unwrap();
+        clients
+            .load_kubeconfig_from_path(file.path().into())
+            .await
+            .unwrap();
+        let answer = replace(&state, "fake", before, prepared(), &mut stop_rx).await;
+        assert!(matches!(answer, Ok(Renewed::Superseded)));
+        assert!(clients.still_holds("fake", &held));
+        assert_eq!(clients.credential_deadline("fake"), Some(before));
+        assert!(told.try_recv().is_err());
     }
 
     /// A reader signed in again while the plugin ran, or while the cluster

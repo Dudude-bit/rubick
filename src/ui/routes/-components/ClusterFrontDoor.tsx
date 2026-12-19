@@ -237,7 +237,9 @@ function Machine({
 }
 
 const Mono = ({ children }: { children: React.ReactNode }) => (
-  <span className="break-all font-mono">{children}</span>
+  <span className="min-w-0 whitespace-pre-wrap wrap-anywhere font-mono">
+    {children}
+  </span>
 );
 
 /** A word to click that is not a button, because it is not the point of
@@ -299,7 +301,9 @@ function SourceLine({ kubeconfig }: { kubeconfig: Kubeconfig }) {
 
   return (
     <div className="mt-5 flex flex-wrap items-baseline gap-x-3 gap-y-1 border-t border-hair pt-2.5 text-caption text-fg-fnt">
-      {kubeconfig.sourceError || kubeconfig.source?.error ? (
+      {kubeconfig.sourceError ||
+      kubeconfig.pathError ||
+      kubeconfig.source?.error ? (
         <span className="text-warn">
           {t("settings", "kubeconfigUnreadable")}
         </span>
@@ -308,14 +312,14 @@ function SourceLine({ kubeconfig }: { kubeconfig: Kubeconfig }) {
       ) : (
         <>
           <span>{t("cluster", "readFrom")}</span>
-          <span className="break-all font-mono text-fg-mut">
+          <span className="min-w-0 whitespace-pre-wrap wrap-anywhere font-mono text-fg-mut">
             {read ? show(read) : t("cluster", "defaultLookup")}
           </span>
         </>
       )}
       <Act
         onClick={() => void kubeconfig.choose()}
-        disabled={kubeconfig.isPending}
+        disabled={!kubeconfig.canChange}
       >
         {t("action", "change")}
       </Act>
@@ -323,7 +327,7 @@ function SourceLine({ kubeconfig }: { kubeconfig: Kubeconfig }) {
       {kubeconfig.overridePath && (
         <Act
           onClick={() => kubeconfig.clearPath()}
-          disabled={kubeconfig.isPending}
+          disabled={!kubeconfig.canChange}
         >
           {t("action", "useTheDefault")}
         </Act>
@@ -332,34 +336,31 @@ function SourceLine({ kubeconfig }: { kubeconfig: Kubeconfig }) {
   );
 }
 
-/**
- * Three states, from the same two facts: is a file there, and did it parse.
- *
- * Not two. A kubeconfig that exists and will not parse must not land in the
- * "it was read" branch, whose heading says the file lists no context to
- * connect with — printed directly above the parse error naming the line and
- * column where reading stopped. The two call for opposite next moves: point
- * the app somewhere else, or go fix line 6.
- */
+/** A failed lookup can establish neither absence nor a successful empty read. */
 function NoClusters({ kubeconfig }: { kubeconfig: Kubeconfig }) {
   const t = useT();
   const source = kubeconfig.source;
-  const found = source?.candidates.some((c) => c.exists) ?? false;
+  const found = source?.candidates.some((c) => c.exists === true) ?? false;
   const counts = source?.counts;
   // A file that did not parse was never read, whatever is on disk.
   const unreadable = Boolean(source?.error);
   const show = useShownPath();
 
-  if (kubeconfig.sourceError) {
+  const lookupError = kubeconfig.sourceError ?? kubeconfig.pathError;
+  if (lookupError) {
     return (
       <>
         <Unknown
+          className="whitespace-pre-wrap wrap-anywhere"
           question={t("settings", "kubeconfigUnreadable")}
-          error={kubeconfig.sourceError}
+          error={lookupError}
           onRetry={() => kubeconfig.reload()}
         />
         <div className="mt-4 flex flex-wrap items-baseline gap-x-3 text-caption">
-          <Act onClick={() => void kubeconfig.choose()}>
+          <Act
+            disabled={!kubeconfig.canChange}
+            onClick={() => void kubeconfig.choose()}
+          >
             {t("action", "chooseFile")}
           </Act>
         </div>
@@ -383,7 +384,10 @@ function NoClusters({ kubeconfig }: { kubeconfig: Kubeconfig }) {
           )}
         />
         <div className="mt-4 flex flex-wrap items-baseline gap-x-3 text-caption">
-          <Act onClick={() => void kubeconfig.choose()}>
+          <Act
+            disabled={!kubeconfig.canChange}
+            onClick={() => void kubeconfig.choose()}
+          >
             {t("action", "chooseDifferentFile")}
           </Act>
           <ReloadAct kubeconfig={kubeconfig}>{t("action", "reload")}</ReloadAct>
@@ -425,7 +429,10 @@ function NoClusters({ kubeconfig }: { kubeconfig: Kubeconfig }) {
         hint={t("empty", "pointAtConfigHint")}
       />
       <div className="mt-4 flex flex-wrap items-baseline gap-x-3 text-caption">
-        <Act onClick={() => void kubeconfig.choose()}>
+        <Act
+          disabled={!kubeconfig.canChange}
+          onClick={() => void kubeconfig.choose()}
+        >
           {t("action", "chooseFile")}
         </Act>
         <ReloadAct kubeconfig={kubeconfig}>
@@ -668,5 +675,8 @@ function SecondWay({ attempt }: { attempt: ConnectAttempt | undefined }) {
  * that is the one `Kubeconfig::read` opens.
  */
 function readFile(source: KubeconfigSource | undefined) {
-  return source?.candidates.find((candidate) => candidate.exists)?.path ?? null;
+  return (
+    source?.candidates.find((candidate) => candidate.exists === true)?.path ??
+    null
+  );
 }

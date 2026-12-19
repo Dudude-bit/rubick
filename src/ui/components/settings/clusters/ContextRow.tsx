@@ -106,7 +106,8 @@ export function ContextRow({
     t
   );
   const show = useShownPath();
-  const visible = useSettingSearchMatch(reading.searchText);
+  const file = fromFile && show(fromFile);
+  const visible = useSettingSearchMatch(reading.searchText, file);
   const mark = useClusterMark(context.name);
   const setCritical = useClusterIdentityStore((s) => s.setCritical);
   const criticality = criticalityOf(context.name, mark);
@@ -128,8 +129,10 @@ export function ContextRow({
 
   return (
     <div
+      role="group"
+      aria-label={file ? `${context.name} · ${file}` : context.name}
       className={cn(
-        "grid grid-cols-[10px_minmax(0,1fr)_auto] items-start gap-x-3 border-b border-hair py-2.5",
+        "grid grid-cols-[10px_minmax(0,1fr)] items-start gap-x-3 border-b border-hair py-2.5 sm:grid-cols-[10px_minmax(0,1fr)_auto]",
         !visible && "hidden"
       )}
       hidden={!visible}
@@ -145,9 +148,9 @@ export function ContextRow({
           {prefix && <span className="text-fg-fnt">{prefix}</span>}
           <span style={{ color: colour }}>{label}</span>
         </div>
-        {fromFile && (
-          <div className="truncate font-mono text-caption text-fg-fnt">
-            {show(fromFile)}
+        {file && (
+          <div className="whitespace-pre-wrap wrap-anywhere font-mono text-caption text-fg-fnt">
+            {file}
           </div>
         )}
         {context.server && (
@@ -260,7 +263,7 @@ export function ContextRow({
             : undefined
         }
         className={cn(
-          "flex items-center gap-1 whitespace-nowrap text-caption",
+          "col-start-2 flex items-center gap-1 text-caption sm:col-auto sm:whitespace-nowrap",
           status.tone
         )}
       >

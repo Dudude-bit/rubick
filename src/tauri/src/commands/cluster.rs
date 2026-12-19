@@ -28,7 +28,7 @@ pub(crate) fn read_kubeconfig_overrides() -> Result<Vec<std::path::PathBuf>> {
 /// The list wins where there is one. `kubeconfig_path` is what a build
 /// without several files writes, and is still honoured so that pinning a
 /// file in such a build and then upgrading does not silently unpin it.
-fn pinned_files(
+pub(crate) fn pinned_files(
     paths: &[std::path::PathBuf],
     single: Option<&std::path::PathBuf>,
 ) -> Vec<std::path::PathBuf> {
@@ -116,6 +116,7 @@ pub(super) async fn connect(
 struct Reached {
     info: ClusterInfo,
     client: Arc<kube::Client>,
+    source: u64,
     deadline: Option<crate::client::CredentialDeadline>,
     proxy: Option<KubectlProxy>,
     profile: Option<CloudSession>,
@@ -143,23 +144,18 @@ async fn attempt(
     };
     // Keep the binding from the file used to connect. It may have been
     // replaced by the time the browser returns.
-    let (account, direct) = match state.client_manager.kubeconfig_clone().await {
-        Ok(mut file) => {
-            let mut account = account_for(&file, context);
-            let mode = if let Some(profile) = &profile {
-                profile.apply(&mut file, context)?;
-                if let Some(account) = &mut account {
-                    account.selected(&profile.target);
-                }
-                AuthMode::InteractiveCli(generation)
-            } else {
-                AuthMode::Interactive(generation)
-            };
-            let direct = connect_direct(state, context, file, account.as_mut(), mode).await;
-            (account, direct)
+    let (mut config, source) = starting(state, context, generation).await?;
+    let mut account = account_for(&config, context);
+    let mode = if let Some(profile) = &profile {
+        profile.apply(&mut config, context)?;
+        if let Some(account) = &mut account {
+            account.selected(&profile.target);
         }
-        Err(e) => (None, Err((Error::Config(e.to_string()), false))),
+        AuthMode::InteractiveCli(generation)
+    } else {
+        AuthMode::Interactive(generation)
     };
+    let direct = connect_direct(state, context, config, account.as_mut(), mode, source).await;
     let mut reached = match direct {
         Ok(reached) => {
             file(PathOutcome::Ok, ProxyOutcome::NotTried);
@@ -178,7 +174,7 @@ async fn attempt(
                 file(failed, ProxyOutcome::NoKubectl);
                 return Err(direct);
             };
-            match connect_through_proxy(state, context, &kubectl, profile.as_ref()).await {
+            match connect_through_proxy(state, context, &kubectl, profile.as_ref(), source).await {
                 Ok(reached) => {
                     let port = reached.proxy.as_ref().map_or(0, |proxy| proxy.port);
                     file(failed, ProxyOutcome::Ok { port, kubectl });
@@ -222,6 +218,19 @@ fn begin(state: &AppState, context: &str) -> u64 {
     begin_locked(state, context)
 }
 
+pub(super) async fn starting(
+    state: &AppState,
+    context: &str,
+    generation: u64,
+) -> Result<(kube::config::Kubeconfig, u64)> {
+    let mut loaded = state.client_manager.selection().await;
+    let _lifecycle = state.cluster_lifecycle.lock();
+    if !state.is_latest_connect_generation(generation) {
+        return Err(Error::NotConnected(context.to_owned()));
+    }
+    loaded.for_attempt(context, generation)
+}
+
 pub(super) fn begin_cloud(state: &AppState, context: &str) -> Option<u64> {
     let _lifecycle = state.cluster_lifecycle.lock();
     (state.get_current_context().as_deref() == Some(context)).then(|| begin_locked(state, context))
@@ -248,17 +257,17 @@ fn begin_locked(state: &AppState, context: &str) -> u64 {
 /// The one place an attempt's client becomes the context's: one that does
 /// not land is dropped here with its proxy, having replaced nothing.
 async fn land(state: &AppState, generation: u64, reached: Reached) -> Result<Option<ClusterInfo>> {
+    let mut loaded = state.client_manager.selection().await;
+    let file = loaded.recheck()?;
+    if crate::client::watch::find_entry(file, &reached.info.context) != Some(reached.source) {
+        return Ok(None);
+    }
     if reached.profile.is_none() {
         return land_with_settings(state, generation, reached, None);
     }
-    state
-        .client_manager
-        .with_loaded_file(|file| {
-            super::settings::with_locked_config(|config| {
-                land_with_settings(state, generation, reached, Some((file, config)))
-            })
-        })
-        .await
+    super::settings::with_locked_config(|config| {
+        land_with_settings(state, generation, reached, Some((file, config)))
+    })
 }
 
 fn land_with_settings(
@@ -282,11 +291,14 @@ fn land_with_settings(
     let Reached {
         info,
         client,
+        source,
         deadline,
         proxy,
         profile,
     } = reached;
-    state.client_manager.install(&info.context, client, proxy);
+    state
+        .client_manager
+        .install_from(&info.context, client, proxy, Some(source));
     if let Some(profile) = profile {
         state
             .client_manager
@@ -426,6 +438,7 @@ async fn connect_direct(
     kubeconfig: kube::config::Kubeconfig,
     account: Option<&mut Account>,
     mode: AuthMode,
+    source: u64,
 ) -> std::result::Result<Reached, (Error, bool)> {
     let before = |error: Error| (error, false);
     let entry = crate::client::watch::entry(&kubeconfig, context).map_err(before)?;
@@ -445,10 +458,27 @@ async fn connect_direct(
     Ok(Reached {
         info,
         client,
+        source,
         deadline: deadline.map(|at| crate::client::CredentialDeadline { at, entry }),
         proxy: None,
         profile: None,
     })
+}
+
+async fn proxy_target(
+    state: &AppState,
+    context: &str,
+    profile: Option<&CloudSession>,
+    source: u64,
+) -> Result<crate::client::CliTarget> {
+    let target = state
+        .client_manager
+        .cli_target_for_login(context, profile)
+        .await?;
+    if target.source != source {
+        return Err(Error::NotConnected(context.to_owned()));
+    }
+    Ok(target)
 }
 
 /// Through `kubectl proxy`: kubectl runs the plugin and holds the token.
@@ -457,6 +487,7 @@ async fn connect_through_proxy(
     context: &str,
     kubectl: &str,
     profile: Option<&CloudSession>,
+    source: u64,
 ) -> std::result::Result<Reached, crate::client::ProxyFailure> {
     let unstarted = |error: Error| crate::client::ProxyFailure {
         error: error.to_string(),
@@ -470,9 +501,7 @@ async fn connect_through_proxy(
             .await
             .map_err(unstarted)?;
     }
-    let target = state
-        .client_manager
-        .cli_target_for_login(context, profile)
+    let target = proxy_target(state, context, profile, source)
         .await
         .map_err(unstarted)?;
     let proxy = KubectlProxy::start(kubectl, &target).await?;
@@ -490,6 +519,7 @@ async fn connect_through_proxy(
     Ok(Reached {
         info,
         client,
+        source: target.source,
         deadline: None,
         proxy: Some(proxy),
         profile: None,
@@ -603,7 +633,9 @@ pub async fn get_cluster_info(context: String, state: State<'_, AppState>) -> Re
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct KubeconfigCandidate {
     pub path: String,
-    pub exists: bool,
+    /// Unknown when the filesystem could not resolve the path.
+    pub exists: Option<bool>,
+    pub error: Option<String>,
     /// Why this path is in the list: `override`, `env` or `default`.
     pub origin: String,
     /// The contexts this file is the source of, once several are merged.
@@ -651,17 +683,17 @@ fn candidates_of(
         .files
         .iter()
         .map(|input| {
-            let target = input
-                .target()
-                .map_err(|why| Error::Config(why.to_string()))?;
-            let mut contexts = target
-                .and_then(|path| by_file.remove(path))
-                .unwrap_or_default();
+            let (exists, error, mut contexts) = match input.target() {
+                Ok(Some(path)) => (Some(true), None, by_file.remove(path).unwrap_or_default()),
+                Ok(None) => (Some(false), None, Vec::new()),
+                Err(why) => (None, Some(why.to_owned()), Vec::new()),
+            };
             contexts.sort();
             Ok(KubeconfigCandidate {
                 path: as_text(input.path.clone().into_os_string())?,
                 origin: lookup.origin.to_string(),
-                exists: target.is_some(),
+                exists,
+                error,
                 contexts,
             })
         })
@@ -694,12 +726,38 @@ impl TryFrom<crate::client::CliTarget> for CliKubeconfig {
 /// whose file names another cluster alike acts on that one.
 #[tauri::command]
 pub async fn cli_kubeconfig(state: State<'_, AppState>, context: String) -> Result<CliKubeconfig> {
-    state.client_manager.cli_target(&context).await?.try_into()
+    state
+        .client_manager
+        .connected_cli_target(&context)
+        .await?
+        .try_into()
+}
+
+async fn stale_sessions(state: &AppState, mut changed: Vec<String>) -> Vec<String> {
+    let loaded = state.client_manager.selection().await;
+    let _lifecycle = state.cluster_lifecycle.lock();
+    changed.retain(|name| {
+        state
+            .client_manager
+            .needs_reconnect(&loaded, name, |generation| {
+                state.is_latest_connect_generation(generation)
+            })
+    });
+    changed
+}
+
+/// Recheck at delivery. A later sign-in may already be using the new file.
+#[tauri::command]
+pub async fn kubeconfig_reconnects(
+    state: State<'_, AppState>,
+    changed: Vec<String>,
+) -> Result<Vec<String>> {
+    Ok(stale_sessions(&state, changed).await)
 }
 
 /// The files as the window can carry them: a path that is not UTF-8 would
 /// reach a copied command with its bytes replaced, naming another file.
-fn as_text(kubeconfig: std::ffi::OsString) -> Result<String> {
+pub(super) fn as_text(kubeconfig: std::ffi::OsString) -> Result<String> {
     kubeconfig.into_string().map_err(|path| {
         Error::Config(format!(
             "The kubeconfig path {} is not text a command can carry; rename the file.",
@@ -921,23 +979,35 @@ mod lifecycle_tests {
 
     /// What an attempt at `context` holds once `/version` has answered it;
     /// nothing is dialled until the client is asked.
-    async fn reached(context: &str) -> Reached {
-        Reached {
-            info: ClusterInfo {
-                context: context.to_string(),
-                server_version: "1.31".to_string(),
-                platform: "linux/amd64".to_string(),
-                git_version: "v1.31.0".to_string(),
-                credentials_expire_at: None,
-                connected_through: ConnectionPath::Direct,
+    async fn reached(state: &AppState, context: &str) -> (Reached, tempfile::NamedTempFile) {
+        let config = kubeconfig(context);
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), serde_json::to_vec(&config).unwrap()).unwrap();
+        state
+            .client_manager
+            .load_kubeconfig_from_path(file.path().into())
+            .await
+            .unwrap();
+        (
+            Reached {
+                source: crate::client::watch::entry(&config, context).unwrap(),
+                info: ClusterInfo {
+                    context: context.to_string(),
+                    server_version: "1.31".to_string(),
+                    platform: "linux/amd64".to_string(),
+                    git_version: "v1.31.0".to_string(),
+                    credentials_expire_at: None,
+                    connected_through: ConnectionPath::Direct,
+                },
+                client: K8sClientManager::prepared_client(context, kubeconfig(context))
+                    .await
+                    .expect("client"),
+                deadline: None,
+                proxy: None,
+                profile: None,
             },
-            client: K8sClientManager::prepared_client(context, kubeconfig(context))
-                .await
-                .expect("client"),
-            deadline: None,
-            proxy: None,
-            profile: None,
-        }
+            file,
+        )
     }
 
     /// A client in the manager with no session behind it.
@@ -952,7 +1022,7 @@ mod lifecycle_tests {
     /// A connect to `context` that lands.
     async fn hold(state: &AppState, context: &str) {
         let generation = begin(state, context);
-        assert!(land(state, generation, reached(context).await)
+        assert!(land(state, generation, reached(state, context).await.0)
             .await
             .unwrap()
             .is_some());
@@ -960,6 +1030,103 @@ mod lifecycle_tests {
 
     fn current(state: &AppState) -> Option<String> {
         state.get_current_context()
+    }
+
+    /// A broken file can be fixed. Reporting a newer sign-in hides the real cause.
+    #[tokio::test]
+    async fn a_delayed_connect_surfaces_a_failed_reread_of_the_file() {
+        let state = AppState::new().unwrap();
+        let generation = begin(&state, "prod");
+        let (ready, _config) = reached(&state, "prod").await;
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), "clusters: [").unwrap();
+        let manager = &state.client_manager;
+        manager
+            .load_kubeconfig_from_path(file.path().into())
+            .await
+            .unwrap_err();
+        let why = manager.kubeconfig_error().await.unwrap();
+        assert!(
+            matches!(land(&state, generation, ready).await, Err(Error::Config(reason)) if reason == why)
+        );
+        assert!(manager.get_client("prod").is_none());
+    }
+
+    /// The browser login for B can start before the notice about A turning into B arrives.
+    #[tokio::test]
+    async fn a_file_notice_spares_only_an_attempt_or_session_already_using_the_current_entry() {
+        let state = AppState::new().unwrap();
+        let generation = begin(&state, "prod");
+        let (ready, file) = reached(&state, "prod").await;
+        let notice = || super::stale_sessions(&state, vec!["prod".into()]);
+        super::starting(&state, "prod", generation).await.unwrap();
+        assert!(notice().await.is_empty());
+        let load = |endpoint: &str| {
+            let mut next = kubeconfig("prod");
+            next.clusters[0].cluster.as_mut().unwrap().server = Some(endpoint.to_owned());
+            std::fs::write(file.path(), serde_json::to_vec(&next).unwrap()).unwrap();
+            state
+                .client_manager
+                .load_kubeconfig_from_path(file.path().into())
+        };
+        load("http://127.0.0.1:41006").await.unwrap();
+        assert_eq!(notice().await, ["prod"]);
+        assert!(super::starting(&state, "prod", generation).await.is_err());
+        let newer = begin(&state, "prod");
+        super::starting(&state, "prod", newer).await.unwrap();
+        assert!(notice().await.is_empty());
+        assert!(super::starting(&state, "prod", generation).await.is_err());
+        assert!(notice().await.is_empty());
+        let (fresh, _file) = reached(&state, "prod").await;
+        assert!(land(&state, generation, ready).await.unwrap().is_none());
+        let latest = begin(&state, "prod");
+        super::starting(&state, "prod", latest).await.unwrap();
+        assert!(land(&state, latest, fresh).await.unwrap().is_some());
+        assert!(notice().await.is_empty());
+        load("http://127.0.0.1:41007").await.unwrap();
+        assert_eq!(notice().await, ["prod"]);
+    }
+
+    /// The file may change before the fallback or while the direct probe is in flight.
+    #[tokio::test]
+    async fn a_changed_file_cannot_redirect_a_proxy_or_accept_the_previous_connection() {
+        let state = AppState::new().unwrap();
+        let generation = begin(&state, "prod");
+        let (ready, file) = reached(&state, "prod").await;
+        let mut next = kubeconfig("prod");
+        next.clusters[0].cluster.as_mut().unwrap().server = Some("http://127.0.0.1:41006".into());
+        let next = serde_json::to_vec(&next).unwrap();
+        std::fs::write(file.path(), &next).unwrap();
+        assert!(matches!(
+            super::proxy_target(&state, "prod", None, ready.source).await,
+            Err(Error::NotConnected(_))
+        ));
+        let (next_ready, file2) = reached(&state, "prod").await;
+        std::fs::write(file2.path(), &next).unwrap();
+        assert!(land(&state, generation, next_ready)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(state.client_manager.get_client("prod").is_none());
+    }
+
+    /// A connect can finish after the file already points to a different server.
+    #[tokio::test]
+    async fn a_delayed_connect_cannot_land_over_a_different_kubeconfig_entry() {
+        let state = AppState::new().unwrap();
+        let generation = begin(&state, "prod");
+        let (ready, _config) = reached(&state, "prod").await;
+        let mut next = kubeconfig("prod");
+        next.clusters[0].cluster.as_mut().unwrap().server = Some("http://127.0.0.1:41006".into());
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), serde_json::to_vec(&next).unwrap()).unwrap();
+        state
+            .client_manager
+            .load_kubeconfig_from_path(file.path().into())
+            .await
+            .unwrap();
+        assert!(land(&state, generation, ready).await.unwrap().is_none());
+        assert!(state.client_manager.get_client("prod").is_none());
     }
 
     /// Reading another cluster under the same name must not let a silent renewal inherit the old journal.
@@ -979,7 +1146,7 @@ mod lifecycle_tests {
         };
         load(&original).await;
         let generation = begin(&state, "prod");
-        let mut ready = reached("prod").await;
+        let (mut ready, _config) = reached(&state, "prod").await;
         ready.deadline = Some(crate::client::CredentialDeadline {
             at: chrono::Utc::now() + chrono::Duration::minutes(2),
             entry: crate::client::watch::entry(&original, "prod").unwrap(),
@@ -1019,7 +1186,7 @@ mod lifecycle_tests {
             ..Default::default()
         });
         let session = super::CloudSession::fixture(&file).await;
-        let mut late = reached("prod").await;
+        let (mut late, _config) = reached(&state, "prod").await;
         late.profile = Some(session);
         let mut updated = crate::config::AppConfig::default();
         updated.cloud.context_bindings.insert(
@@ -1035,7 +1202,7 @@ mod lifecycle_tests {
                 .is_none()
         );
         assert!(live(&state).is_empty());
-        let mut same = reached("prod").await;
+        let (mut same, _config) = reached(&state, "prod").await;
         same.profile = Some(super::CloudSession::fixture(&file).await);
         assert!(super::land_with_settings(
             &state,
@@ -1052,7 +1219,7 @@ mod lifecycle_tests {
     async fn a_cloud_login_cannot_land_after_the_context_was_disconnected() {
         let state = AppState::new().expect("state");
         let generation = begin(&state, "prod");
-        let late = reached("prod").await;
+        let (late, _config) = reached(&state, "prod").await;
         {
             let _guard = state.cluster_lifecycle.lock();
             super::teardown(&state, "prod");
@@ -1122,7 +1289,7 @@ mod lifecycle_tests {
             .joined("prod", taken, &crate::audit::feed_ask(None));
         let before = state.feeds.context("prod").expect("feeds").newest().id();
 
-        assert!(land(&state, generation, reached("prod").await)
+        assert!(land(&state, generation, reached(&state, "prod").await.0)
             .await
             .unwrap()
             .is_some());
@@ -1175,7 +1342,7 @@ mod lifecycle_tests {
 
         focus(&state, Some("staging"));
 
-        assert!(land(&state, generation, reached("prod-eu").await)
+        assert!(land(&state, generation, reached(&state, "prod-eu").await.0)
             .await
             .unwrap()
             .is_none());
@@ -1193,7 +1360,7 @@ mod lifecycle_tests {
 
         assert!(focus(&state, None).is_none());
 
-        assert!(land(&state, generation, reached("prod-eu").await)
+        assert!(land(&state, generation, reached(&state, "prod-eu").await.0)
             .await
             .unwrap()
             .is_none());
@@ -1371,7 +1538,7 @@ mod lifecycle_tests {
         assert!(state.client_manager.connected_contexts().is_empty());
         assert_eq!(current(&state), None);
         assert!(cancelled.try_recv().is_ok(), "its sign-in is cancelled");
-        assert!(land(&state, in_flight, reached("tab-two").await)
+        assert!(land(&state, in_flight, reached(&state, "tab-two").await.0)
             .await
             .unwrap()
             .is_none());
@@ -1492,6 +1659,7 @@ mod tests {
     #[test]
     fn a_cloud_login_keeps_the_selected_profile_in_copied_commands() {
         let target = crate::client::CliTarget {
+            source: 0,
             context: "prod".into(),
             kubeconfig: "/work/prod".into(),
             aws_profile: Some("team".into()),
@@ -1549,7 +1717,7 @@ mod tests {
         let _env = crate::client::tests::KubeconfigEnv::set(paths).await;
         let source = super::source_of(vec![]).unwrap();
         assert_eq!(source.counts.unwrap().contexts, 1);
-        assert!(!source.candidates[0].exists);
+        assert_eq!(source.candidates[0].exists, Some(false));
         assert!(source.candidates[0].contexts.is_empty());
         assert_eq!(source.candidates[1].contexts, ["team"]);
     }
@@ -1564,6 +1732,35 @@ mod tests {
         assert_eq!(source.counts.unwrap().contexts, 1);
         assert_eq!(source.candidates[0].contexts, ["team"]);
         assert!(source.candidates[1].contexts.is_empty());
+    }
+
+    /// A loop in one pin must not hide the other paths or mark that pin missing.
+    #[cfg(unix)]
+    #[test]
+    fn a_path_that_cannot_be_checked_keeps_its_place_and_its_own_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let good = file(dir.path());
+        let blocked = dir.path().join("broken \n pin ");
+        std::os::unix::fs::symlink(&blocked, &blocked).unwrap();
+        let gone = dir.path().join("gone");
+        let paths = vec![good, blocked.clone(), gone];
+        let source = super::source_of(paths.clone()).unwrap();
+
+        assert!(source.counts.is_none());
+        let path = blocked.to_str().unwrap();
+        assert!(source.error.as_deref().unwrap().contains(path));
+        assert_eq!(source.candidates.len(), paths.len());
+        for (candidate, path) in source.candidates.iter().zip(&paths) {
+            assert_eq!(candidate.path, path.to_str().unwrap());
+            assert_eq!(candidate.origin, "override");
+        }
+        let files = serde_json::to_value(source.candidates).unwrap();
+        assert_eq!(files[0]["exists"], true);
+        assert_eq!(files[0].get("error"), Some(&serde_json::Value::Null));
+        assert_eq!(files[1].get("exists"), Some(&serde_json::Value::Null));
+        assert!(files[1]["error"].as_str().unwrap().contains(path));
+        assert_eq!(files[2]["exists"], false);
+        assert_eq!(files[2].get("error"), Some(&serde_json::Value::Null));
     }
 
     /// Add reuses the reported path, so a replacement character can repin the wrong file.
@@ -1668,7 +1865,7 @@ mod tests {
         let lookup = crate::client::Lookup::new(vec!["~/.".into()], None);
         let files = super::candidates_of(&lookup, &[(String::from("shop"), home)].into()).unwrap();
         assert_eq!(files[0].path, "~/.");
-        assert!(files[0].exists);
+        assert_eq!(files[0].exists, Some(true));
         assert_eq!(files[0].contexts, ["shop"]);
     }
 

@@ -128,8 +128,20 @@ impl AppConfig {
             let content = std::fs::read_to_string(config_path)
                 .map_err(|e| Error::Config(format!("Failed to read config: {e}")))?;
 
-            let config: Self = toml::from_str(&content)
-                .map_err(|e| Error::Config(format!("Failed to parse config: {e}")))?;
+            let config: Self = toml::from_str(&content).map_err(|error| {
+                // Both the excerpt and the parser's message can include a credential.
+                let at = error
+                    .span()
+                    .and_then(|span| content.get(..span.start))
+                    .map(|before| {
+                        format!(
+                            " at line {}",
+                            before.bytes().filter(|b| *b == b'\n').count() + 1
+                        )
+                    })
+                    .unwrap_or_default();
+                Error::Config(format!("Failed to parse config.toml{at}"))
+            })?;
 
             Ok(config)
         } else {
@@ -167,11 +179,6 @@ impl AppConfig {
             Err(why) => match Self::config_path() {
                 Ok(path) if path.exists() => {
                     let (config, recovery) = Self::move_aside(&path, why.to_string());
-                    // `toml` renders the offending source line, and the
-                    // line that fails to parse is as likely as any to be a
-                    // bearer token this file exists to hold. Diagnostics still shows `recovery.why` whole,
-                    // on the reader's own screen; the log file, which
-                    // outlives the run and gets pasted into issues, does not.
                     let why = crate::auth::for_the_log(&recovery.why);
                     if let Some(backup) = &recovery.backup {
                         tracing::error!(
@@ -316,6 +323,16 @@ mod tests {
         let config = AppConfig::default();
         assert_eq!(config.theme.theme, "dark");
         assert_eq!(config.kubernetes.default_namespace, "default");
+    }
+
+    /// A TOML diagnostic quotes the failing line, which can include a credential.
+    #[test]
+    fn a_config_parse_error_locates_the_problem_without_quoting_the_source() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), "# Preferences\nvalue = \"private-test-marker").unwrap();
+        let error = AppConfig::load_from(file.path()).unwrap_err().to_string();
+        assert!(!error.contains("private-test-marker"));
+        assert!(error.contains("line 2"));
     }
 
     /// A failed lookup must not silently unpin every cluster.

@@ -1085,6 +1085,14 @@ export const ru: Catalogue = {
     openInPanel: "Открыть в боковой панели",
     copyQualifiedName: "Копировать имя с пространством имён",
     copyKubectlGet: "Копировать команду kubectl get",
+    copyCommand: "Копировать команду",
+    copyNeedsNamespace:
+      "Выберите пространство имён, чтобы скопировать команду проверки прав в нём.",
+    cliExample: "Это пример. Путь к kubeconfig скрыт.",
+    cliCopyExample:
+      "В примере путь к kubeconfig скрыт. Кнопка копирует команду с полным путём.",
+    cliTargetChanged:
+      "Подключение или его настройки изменились. Проверьте команду и повторите попытку.",
     cannotCopyContext:
       "PowerShell 5.1 искажает это имя контекста. Переименуйте контекст перед копированием команды.",
     learnMore: "Подробнее",
@@ -7092,13 +7100,21 @@ export const ru: Catalogue = {
     searchFiltersList: "всего {n}; поиск фильтрует этот список",
     kubeconfigFile: "Файл kubeconfig",
     browseKubeconfig: "Выбрать файл kubeconfig",
+    kubeconfigCarriageReturn:
+      "В имени файла есть символ возврата каретки. Нажмите «{browse}», чтобы сохранить точное имя.",
     noKubeconfig: "kubeconfig не найден",
     fileNotThere: "этого файла нет",
+    fileNotChecked: "не удалось проверить файл",
     useDefaultLookup: "Искать по умолчанию",
     useAnotherFile: "Указать другой файл",
     kubeconfigFilesTitle: "Файлы kubeconfig",
     addKubeconfigFile: "Добавить файл",
     removeKubeconfigFile: "Перестать читать этот файл",
+    chooseKubeconfigFiles: "Выбрать файлы",
+    chooseKubeconfigFilesHint:
+      "Rubick будет читать только отмеченные файлы в указанном порядке. Сами файлы на диске останутся без изменений.",
+    kubeconfigPinsChanged:
+      "Список файлов kubeconfig изменился. Перед сохранением проверьте новый список.",
     mergedFirstWins:
       "объединяются в этом порядке: контекст остаётся за первым файлом, который его назвал",
     manageToolPaths: "настроить пути к утилитам",
@@ -7275,7 +7291,7 @@ export const ru: Catalogue = {
   myAccess: {
     title: "Что вам разрешено",
     description:
-      "Правила, которые кластер считает действующими для вас, включая ClusterRoleBinding. Тот же список печатает {command}.",
+      "Правила, которые кластер считает действующими для вас, включая ClusterRoleBinding. В терминале {command} покажет тот же список.",
     perNamespace:
       "Права выдаются по пространствам имён, поэтому одного ответа для всех нет. Выберите пространство имён, и страница ответит для него.",
     couldNotAsk:

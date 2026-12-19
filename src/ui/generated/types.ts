@@ -459,7 +459,8 @@ export interface KubeconfigCounts {
 
 export interface KubeconfigCandidate {
   path: string;
-  exists: boolean;
+  exists: boolean | null;
+  error: string | null;
   origin: string;
   contexts: string[];
 }

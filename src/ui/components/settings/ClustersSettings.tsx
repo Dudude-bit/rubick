@@ -114,10 +114,10 @@ export function ClustersSettings() {
         <ContextsSkeleton />
       ) : contextsQuery.isError ? (
         <Unknown
-          className="my-3"
+          className="my-3 min-w-0 whitespace-pre-wrap wrap-anywhere"
           question={t("settings", "contextsUnread")}
           error={contextsQuery.error}
-          onRetry={() => contextsQuery.refetch()}
+          onRetry={() => kubeconfig.reload()}
         />
       ) : ordered.length === 0 ? (
         <NoContexts />

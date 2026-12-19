@@ -1088,6 +1088,14 @@ export const en = {
     openInPanel: "Open in side panel",
     copyQualifiedName: "Copy name with namespace",
     copyKubectlGet: "Copy kubectl get command",
+    copyCommand: "Copy command",
+    copyNeedsNamespace:
+      "Choose a namespace to copy the command for its access rules.",
+    cliExample: "Example only. The kubeconfig path is hidden.",
+    cliCopyExample:
+      "The example hides the kubeconfig path. Copy uses the full path.",
+    cliTargetChanged:
+      "The connection or its settings changed. Check the command and try again.",
     cannotCopyContext:
       "PowerShell 5.1 cannot pass this context name unchanged. Rename the context before copying the command.",
     learnMore: "Learn more",
@@ -6381,13 +6389,21 @@ export const en = {
     searchFiltersList: "{n} in all; search filters this list",
     kubeconfigFile: "Kubeconfig file",
     browseKubeconfig: "Browse for a kubeconfig file",
+    kubeconfigCarriageReturn:
+      "The name contains a carriage return. Use “{browse}” to keep the exact file name.",
     noKubeconfig: "no kubeconfig",
     fileNotThere: "this file is not there",
+    fileNotChecked: "could not check this file",
     useDefaultLookup: "Use the default lookup",
     useAnotherFile: "Use another file",
     kubeconfigFilesTitle: "Kubeconfig files",
     addKubeconfigFile: "Add a file",
     removeKubeconfigFile: "Stop reading this file",
+    chooseKubeconfigFiles: "Choose files to keep",
+    chooseKubeconfigFilesHint:
+      "Rubick will read only the checked files, in this order. The files on disk stay as they are.",
+    kubeconfigPinsChanged:
+      "The list of kubeconfig files changed. Check the new list before saving.",
     mergedFirstWins:
       "merged in this order: the first file to name a context keeps it",
     manageToolPaths: "manage tool paths",

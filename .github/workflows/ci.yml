@@ -185,7 +185,7 @@ jobs:
         # and a failing test prints what it captured anyway.
         shell: pwsh
         run: |
-          $filters = @('auth::interactive::cred::tests', 'terminal::adapters::auth_exec', 'commands::cluster::tests')
+          $filters = @('auth::interactive::cred::tests', 'terminal::adapters::auth_exec', 'commands::cluster::tests', 'client::tests')
           cargo test -p k8s-gui --lib --bins -- @filters 2>&1 | Tee-Object -Variable lines | Out-Host
           if ($LASTEXITCODE -ne 0) { throw "console tests failed" }
           foreach ($filter in $filters) {

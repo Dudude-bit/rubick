@@ -11,10 +11,9 @@ import type {
   What,
 } from "@/generated/types";
 import { Button } from "@/components/ui/button";
-import { useCopyToClipboard } from "@/hooks/useCopyToClipboard";
 import { parts } from "@/i18n/parts";
 import { useT } from "@/i18n/useT";
-import { cannotCopyContext, useCliTarget } from "@/lib/kubectl";
+import { cannotCopyContext, useCliCopy } from "@/lib/kubectl";
 import { cn } from "@/lib/utils";
 import { fixYaml } from "./fix-yaml";
 import {
@@ -82,17 +81,20 @@ export function RuleExplained({
   subject?: Subject;
 }) {
   const t = useT();
-  const copy = useCopyToClipboard();
-  const cli = useCliTarget();
-  const fix = fixYaml(rule, kind, finding, subject, cli);
+  const { cli, shown, copy, copyCommand } = useCliCopy();
+  const fix = fixYaml(rule, kind, finding, subject, shown);
   const command = typeof fix !== "string";
   const unsupportedContext = command && cannotCopyContext(cli);
-  const unavailable = command && (!cli.files || unsupportedContext);
+  const copyStep = (text: string, part?: "command" | "patch") => {
+    if (!part) return copy(text);
+    const full = fixYaml(rule, kind, finding, subject, cli);
+    if (typeof full !== "string" && full[part]) return copyCommand(full[part]);
+  };
   const step = (
     text: string,
     instruction: string,
     label: string,
-    disabled: boolean
+    part?: "command" | "patch"
   ) => (
     <>
       <div className="mb-0.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-caption text-fg-mut">
@@ -101,19 +103,24 @@ export function RuleExplained({
           variant="ghost"
           size="sm"
           className="h-auto shrink-0 px-1.5 py-1 text-caption"
-          disabled={disabled}
-          onClick={() => void copy(text)}
+          disabled={!!part && (!cli.files || unsupportedContext)}
+          onClick={() => void copyStep(text, part)}
         >
           {label}
         </Button>
       </div>
-      <pre className="overflow-x-auto rounded border border-hair bg-raise p-2 font-mono text-caption text-fg">
+      <pre
+        className={cn(
+          "max-w-full overflow-x-auto rounded border border-hair bg-raise p-2 font-mono text-caption text-fg",
+          part && "whitespace-pre-wrap wrap-anywhere"
+        )}
+      >
         {text}
       </pre>
     </>
   );
   return (
-    <div className="flex flex-col gap-2 text-xs">
+    <div className="flex min-w-0 flex-col gap-2 text-xs">
       <div>
         <div className="mb-0.5 text-caption font-medium text-fg-mut">
           {t("audit", "why")}
@@ -121,11 +128,18 @@ export function RuleExplained({
         <p className="text-fg">{ruleWhy(rule, t)}</p>
       </div>
       <div>
+        {command && shown.pathHidden && (
+          <p className="mb-1 text-caption text-fg-mut">
+            {unsupportedContext
+              ? t("action", "cliExample")
+              : t("action", "cliCopyExample")}
+          </p>
+        )}
         {step(
           command ? fix.command : fix,
           t("audit", "fix"),
           t("audit", "copyFix"),
-          unavailable
+          command ? "command" : undefined
         )}
         {command && fix.patch && (
           <div className="mt-2">
@@ -133,18 +147,13 @@ export function RuleExplained({
               fix.patch,
               t("audit", "patchOnceReplaced"),
               t("audit", "copyStatusPatch"),
-              unavailable
+              "patch"
             )}
           </div>
         )}
         {command && fix.chart && (
           <div className="mt-2">
-            {step(
-              fix.chart,
-              t("audit", "updateChart"),
-              t("audit", "copyYaml"),
-              false
-            )}
+            {step(fix.chart, t("audit", "updateChart"), t("audit", "copyYaml"))}
           </div>
         )}
         {unsupportedContext && (
@@ -153,7 +162,7 @@ export function RuleExplained({
           </p>
         )}
         {cli.why && command && (
-          <p className="mt-1 text-caption text-warn">
+          <p className="mt-1 text-caption whitespace-pre-wrap wrap-anywhere text-warn">
             {t("audit", "cliFilesUnread", { why: cli.why })}{" "}
             <Button
               variant="ghost"
