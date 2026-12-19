@@ -14,24 +14,13 @@ use crate::client::{
 use crate::error::{Error, Result};
 use crate::state::AppState;
 
-/// The pinned kubeconfig files, in merge order.
-///
-/// Empty on a read failure — treated as "nothing pinned" — so a corrupted
-/// config file does not lock somebody out of the default `~/.kube/config`
-/// lookup entirely.
-///
-/// The list wins where there is one; `kubeconfig_path` is what a build
-/// without several files writes, and is still read so that pinning a file
-/// in such a build and then upgrading does not silently unpin it.
-pub(crate) fn read_kubeconfig_overrides() -> Vec<std::path::PathBuf> {
-    crate::config::AppConfig::load()
-        .map(|c| {
-            pinned_files(
-                &c.kubernetes.kubeconfig_paths,
-                c.kubernetes.kubeconfig_path.as_ref(),
-            )
-        })
-        .unwrap_or_default()
+/// A failed read is not permission to switch to the default cluster.
+pub(crate) fn read_kubeconfig_overrides() -> Result<Vec<std::path::PathBuf>> {
+    let c = crate::config::AppConfig::load()?;
+    Ok(pinned_files(
+        &c.kubernetes.kubeconfig_paths,
+        c.kubernetes.kubeconfig_path.as_ref(),
+    ))
 }
 
 /// The two fields reconciled, as a rule rather than as a read of the disk.
@@ -56,7 +45,7 @@ pub async fn list_contexts(state: State<'_, AppState>) -> Result<Vec<ContextInfo
     // Ensure kubeconfig is loaded
     state
         .client_manager
-        .load_kubeconfig_resolved(read_kubeconfig_overrides())
+        .reload_current()
         .await
         .map_err(|e| crate::error::Error::Config(e.to_string()))?;
 
@@ -72,7 +61,7 @@ pub async fn list_contexts(state: State<'_, AppState>) -> Result<Vec<ContextInfo
 pub async fn get_current_context(state: State<'_, AppState>) -> Result<Option<String>> {
     state
         .client_manager
-        .load_kubeconfig_resolved(read_kubeconfig_overrides())
+        .reload_current()
         .await
         .map_err(|e| crate::error::Error::Config(e.to_string()))?;
 
@@ -104,7 +93,7 @@ pub(super) async fn connect(
     // Load kubeconfig if not already loaded
     state
         .client_manager
-        .load_kubeconfig_resolved(read_kubeconfig_overrides())
+        .reload_current()
         .await
         .map_err(|e| crate::error::Error::Config(e.to_string()))?;
 
@@ -127,7 +116,7 @@ pub(super) async fn connect(
 struct Reached {
     info: ClusterInfo,
     client: Arc<kube::Client>,
-    deadline: Option<chrono::DateTime<chrono::Utc>>,
+    deadline: Option<crate::client::CredentialDeadline>,
     proxy: Option<KubectlProxy>,
     profile: Option<CloudSession>,
 }
@@ -439,6 +428,7 @@ async fn connect_direct(
     mode: AuthMode,
 ) -> std::result::Result<Reached, (Error, bool)> {
     let before = |error: Error| (error, false);
+    let entry = crate::client::watch::entry(&kubeconfig, context).map_err(before)?;
     let prepared = prepare_kubeconfig_for_context(state, kubeconfig, context, mode)
         .await
         .map_err(|e| before(prepared_failure(e)))?;
@@ -455,7 +445,7 @@ async fn connect_direct(
     Ok(Reached {
         info,
         client,
-        deadline,
+        deadline: deadline.map(|at| crate::client::CredentialDeadline { at, entry }),
         proxy: None,
         profile: None,
     })
@@ -476,7 +466,7 @@ async fn connect_through_proxy(
     if profile.is_some() {
         state
             .client_manager
-            .load_kubeconfig_resolved(read_kubeconfig_overrides())
+            .reload_current()
             .await
             .map_err(unstarted)?;
     }
@@ -642,76 +632,40 @@ pub struct KubeconfigCounts {
 pub struct KubeconfigSource {
     /// Every path that would be read, in the order it would be read.
     pub candidates: Vec<KubeconfigCandidate>,
-    /// `$KUBECONFIG` exactly as this process sees it; `None` when unset.
+    /// The original `$KUBECONFIG` when the lookup uses the environment.
     pub kubeconfig_env: Option<String>,
     pub counts: Option<KubeconfigCounts>,
     /// The reader's own message when the read failed.
     pub error: Option<String>,
 }
 
-fn candidate(path: &std::path::Path, origin: &str) -> KubeconfigCandidate {
-    KubeconfigCandidate {
-        exists: path.exists(),
-        path: path.to_string_lossy().into_owned(),
-        origin: origin.to_string(),
-        contexts: Vec::new(),
-    }
-}
-
-/// Hand each candidate the contexts that were read from it.
-///
-/// Matched on the canonical path, because that is what the loader recorded
-/// and what a symlinked `~/.kube/config` resolves to — comparing the typed
-/// path would leave every row empty on exactly the setup where naming the
-/// file matters most.
-fn attach_contexts(
-    candidates: &mut [KubeconfigCandidate],
+fn candidates_of(
+    lookup: &crate::client::Lookup,
     origins: &std::collections::HashMap<String, std::path::PathBuf>,
-) {
-    if origins.is_empty() {
-        return;
+) -> Result<Vec<KubeconfigCandidate>> {
+    let mut by_file = std::collections::HashMap::<_, Vec<_>>::new();
+    for (name, path) in origins {
+        by_file.entry(path).or_default().push(name.clone());
     }
-    for entry in candidates.iter_mut() {
-        let canonical = std::path::Path::new(&entry.path)
-            .canonicalize()
-            .unwrap_or_else(|_| std::path::PathBuf::from(&entry.path));
-        let mut names: Vec<String> = origins
-            .iter()
-            .filter(|(_, from)| **from == canonical)
-            .map(|(context, _)| context.clone())
-            .collect();
-        names.sort();
-        entry.contexts = names;
-    }
-}
-
-/// Mirrors the lookup `load_kubeconfig_resolved` performs: a persisted
-/// override wins outright, otherwise `$KUBECONFIG` (which kube-rs splits
-/// on the platform's path separator and merges), otherwise the one
-/// default path.
-fn kubeconfig_candidates(
-    overrides: Vec<std::path::PathBuf>,
-    env: Option<&str>,
-) -> Vec<KubeconfigCandidate> {
-    if !overrides.is_empty() {
-        return overrides
-            .iter()
-            .map(|path| candidate(path, "override"))
-            .collect();
-    }
-    if let Some(value) = env.filter(|v| !v.is_empty()) {
-        let separator = if cfg!(windows) { ';' } else { ':' };
-        return value
-            .split(separator)
-            .filter(|entry| !entry.is_empty())
-            .map(|entry| candidate(std::path::Path::new(entry), "env"))
-            .collect();
-    }
-    let default = dirs::home_dir().map_or_else(
-        || std::path::PathBuf::from("~/.kube/config"),
-        |home| home.join(".kube").join("config"),
-    );
-    vec![candidate(&default, "default")]
+    lookup
+        .files
+        .iter()
+        .map(|input| {
+            let target = input
+                .target()
+                .map_err(|why| Error::Config(why.to_string()))?;
+            let mut contexts = target
+                .and_then(|path| by_file.remove(path))
+                .unwrap_or_default();
+            contexts.sort();
+            Ok(KubeconfigCandidate {
+                path: as_text(input.path.clone().into_os_string())?,
+                origin: lookup.origin.to_string(),
+                exists: target.is_some(),
+                contexts,
+            })
+        })
+        .collect()
 }
 
 #[derive(serde::Serialize)]
@@ -757,37 +711,29 @@ fn as_text(kubeconfig: std::ffi::OsString) -> Result<String> {
 /// Report the kubeconfig lookup and what it found.
 #[tauri::command]
 pub async fn get_kubeconfig_source(state: State<'_, AppState>) -> Result<KubeconfigSource> {
-    let kubeconfig_env = std::env::var("KUBECONFIG").ok();
-    let overrides = read_kubeconfig_overrides();
-    let candidates = kubeconfig_candidates(overrides.clone(), kubeconfig_env.as_deref());
-
-    // Load through the same path the rest of the app uses, so a failure
-    // here is the failure the cluster list would have hit.
-    let error = state
+    state
         .client_manager
-        .load_kubeconfig_resolved(overrides)
+        .with_current_files(|_, overrides| source_of(overrides))
         .await
+}
+
+// Looking up a path for the file picker must not retarget a live session.
+fn source_of(overrides: Vec<std::path::PathBuf>) -> Result<KubeconfigSource> {
+    let lookup = crate::client::Lookup::current(overrides);
+    let mut inspected = crate::client::LoadedKubeconfig::default();
+    let error = inspected
+        .load_selected(&lookup)
         .err()
         .map(|e| e.to_string());
-
-    let mut candidates = candidates;
-    attach_contexts(
-        &mut candidates,
-        &state.client_manager.context_origins().await,
-    );
-
-    let counts = match state.client_manager.kubeconfig_clone().await {
-        Ok(kubeconfig) => Some(KubeconfigCounts {
-            contexts: kubeconfig.contexts.len(),
-            clusters: kubeconfig.clusters.len(),
-            users: kubeconfig.auth_infos.len(),
-        }),
-        Err(_) => None,
-    };
-
+    let candidates = candidates_of(&lookup, &inspected.origins)?;
+    let counts = inspected.kubeconfig.as_ref().map(|file| KubeconfigCounts {
+        contexts: file.contexts.len(),
+        clusters: file.clusters.len(),
+        users: file.auth_infos.len(),
+    });
     Ok(KubeconfigSource {
         candidates,
-        kubeconfig_env,
+        kubeconfig_env: lookup.env.map(as_text).transpose()?,
         counts,
         error,
     })
@@ -1014,6 +960,40 @@ mod lifecycle_tests {
 
     fn current(state: &AppState) -> Option<String> {
         state.get_current_context()
+    }
+
+    /// Reading another cluster under the same name must not let a silent renewal inherit the old journal.
+    #[tokio::test]
+    async fn a_renewal_refuses_a_different_cluster_after_settings_already_reread_the_name() {
+        crate::tls::provider();
+        let state = AppState::new().unwrap();
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let original = kubeconfig("prod");
+        let load = async |config: &kube::config::Kubeconfig| {
+            std::fs::write(file.path(), serde_json::to_vec(config).unwrap()).unwrap();
+            state
+                .client_manager
+                .load_kubeconfig_from_path(file.path().into())
+                .await
+                .unwrap();
+        };
+        load(&original).await;
+        let generation = begin(&state, "prod");
+        let mut ready = reached("prod").await;
+        ready.deadline = Some(crate::client::CredentialDeadline {
+            at: chrono::Utc::now() + chrono::Duration::minutes(2),
+            entry: crate::client::watch::entry(&original, "prod").unwrap(),
+        });
+        land(&state, generation, ready).await.unwrap().unwrap();
+        state.client_manager.renewal_config("prod").await.unwrap();
+        let mut other = original.clone();
+        other.clusters[0].cluster.as_mut().unwrap().server = Some("https://127.0.0.1:41003".into());
+        load(&other).await;
+        assert!(state.client_manager.renewal_config("prod").await.is_err());
+        load(&original).await;
+        state.client_manager.renewal_config("prod").await.unwrap();
+        state.client_manager.disconnect("prod");
+        assert!(state.client_manager.credential_deadline("prod").is_none());
     }
 
     /// Two attempts can point at exactly the same context and still open two browsers.
@@ -1496,7 +1476,17 @@ mod failure_tests {
 
 #[cfg(test)]
 mod tests {
-    use super::{as_text, kubeconfig_candidates, pinned_files};
+    use super::pinned_files;
+
+    fn kubeconfig_candidates(
+        overrides: Vec<std::path::PathBuf>,
+        env: Option<&str>,
+    ) -> crate::error::Result<Vec<super::KubeconfigCandidate>> {
+        super::candidates_of(
+            &crate::client::Lookup::new(overrides, env.map(Into::into)),
+            &std::collections::HashMap::new(),
+        )
+    }
 
     /// Copying a command to a shell with a different default must keep the selection.
     #[test]
@@ -1517,6 +1507,79 @@ mod tests {
         );
     }
 
+    fn file(dir: &std::path::Path) -> std::path::PathBuf {
+        let path = dir.join("work");
+        std::fs::write(
+            &path,
+            "apiVersion: v1\nkind: Config\ncontexts:\n- name: team\n  context: {cluster: shop}\n",
+        )
+        .unwrap();
+        path
+    }
+
+    /// An unused environment variable cannot prevent adding to an explicit selection.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_pinned_file_is_read_even_if_the_env_cannot_be_displayed() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let _env =
+            crate::client::tests::KubeconfigEnv::set(std::ffi::OsString::from_vec(vec![0xff]))
+                .await;
+        let source = super::source_of(vec![file(dir.path())]).unwrap();
+        assert_eq!(source.candidates[0].origin, "override");
+        assert_eq!(source.counts.unwrap().contexts, 1);
+    }
+
+    /// Tilde expansion must not turn a second path separator into an absolute root.
+    #[test]
+    fn only_a_complete_home_component_selects_the_home_directory() {
+        let spelling = if cfg!(windows) { r"~\." } else { "~//." };
+        let files = crate::client::Lookup::new(vec![spelling.into()], None);
+        let home = dirs::home_dir().unwrap().canonicalize().unwrap();
+        assert_eq!(files.files[0].target().unwrap(), Some(&home));
+    }
+
+    /// When the first env file disappears, the surviving file must still name its contexts.
+    #[tokio::test]
+    async fn one_remaining_env_file_owns_the_contexts_it_supplies() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = std::env::join_paths([dir.path().join("gone"), file(dir.path())]).unwrap();
+        let _env = crate::client::tests::KubeconfigEnv::set(paths).await;
+        let source = super::source_of(vec![]).unwrap();
+        assert_eq!(source.counts.unwrap().contexts, 1);
+        assert!(!source.candidates[0].exists);
+        assert!(source.candidates[0].contexts.is_empty());
+        assert_eq!(source.candidates[1].contexts, ["team"]);
+    }
+
+    /// A later spelling of the same target must not take the first file's label.
+    #[test]
+    fn only_the_first_path_to_a_file_claims_its_contexts() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = file(dir.path());
+        let alias = dir.path().join(".").join("work");
+        let source = super::source_of(vec![path, alias]).unwrap();
+        assert_eq!(source.counts.unwrap().contexts, 1);
+        assert_eq!(source.candidates[0].contexts, ["team"]);
+        assert!(source.candidates[1].contexts.is_empty());
+    }
+
+    /// Add reuses the reported path, so a replacement character can repin the wrong file.
+    #[cfg(unix)]
+    #[test]
+    fn settings_refuses_to_change_a_path_that_cannot_round_trip() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir
+            .path()
+            .join("gone")
+            .join(std::ffi::OsString::from_vec(vec![0xff]));
+        assert!(kubeconfig_candidates(vec![path], None).is_err());
+    }
+
     /// A kubeconfig path whose bytes are not UTF-8 is refused, not handed to
     /// a copied command with its bytes replaced, which names another file.
     #[cfg(unix)]
@@ -1524,11 +1587,22 @@ mod tests {
     fn a_kubeconfig_path_that_is_not_text_is_refused_not_mangled() {
         use std::os::unix::ffi::OsStringExt;
         let mangled = std::ffi::OsString::from_vec(b"/tmp/k\xffube.yaml".to_vec());
-        assert!(as_text(mangled).is_err());
+        assert!(super::as_text(mangled).is_err());
         assert_eq!(
-            as_text("/tmp/kube.yaml".into()).expect("text"),
+            super::as_text("/tmp/kube.yaml".into()).expect("text"),
             "/tmp/kube.yaml"
         );
+    }
+
+    /// Windows quotes a semicolon inside a single path rather than splitting it.
+    #[test]
+    fn settings_shows_the_file_list_joined_for_the_cli() {
+        let first = "east;backup.yaml";
+        let paths = std::env::join_paths([first, "west.yaml"]).unwrap();
+        let candidates = kubeconfig_candidates(Vec::new(), paths.to_str()).unwrap();
+        assert_eq!(candidates.len(), 2);
+        assert_eq!(candidates[0].path, first);
+        assert_eq!(candidates[1].path, "west.yaml");
     }
 
     #[test]
@@ -1540,7 +1614,8 @@ mod tests {
             } else {
                 "a.yaml:b.yaml"
             }),
-        );
+        )
+        .unwrap();
         assert_eq!(candidates.len(), 2);
         assert!(candidates.iter().all(|c| c.origin == "env"));
         assert_eq!(candidates[0].path, "a.yaml");
@@ -1548,7 +1623,7 @@ mod tests {
 
     #[test]
     fn unset_kubeconfig_falls_back_to_the_one_default_path() {
-        let candidates = kubeconfig_candidates(Vec::new(), None);
+        let candidates = kubeconfig_candidates(Vec::new(), None).unwrap();
         assert_eq!(candidates.len(), 1);
         assert_eq!(candidates[0].origin, "default");
         assert!(candidates[0].path.ends_with("config"));
@@ -1557,7 +1632,7 @@ mod tests {
     #[test]
     fn empty_kubeconfig_is_treated_as_unset() {
         assert_eq!(
-            kubeconfig_candidates(Vec::new(), Some(""))[0].origin,
+            kubeconfig_candidates(Vec::new(), Some("")).unwrap()[0].origin,
             "default"
         );
     }
@@ -1570,9 +1645,31 @@ mod tests {
         let candidates = kubeconfig_candidates(
             vec![std::path::PathBuf::from("/tmp/pinned")],
             Some("a.yaml"),
-        );
+        )
+        .unwrap();
         assert_eq!(candidates.len(), 1);
         assert_eq!(candidates[0].origin, "override");
+    }
+
+    /// Add starts from the same home file the loader uses when every env entry is empty.
+    #[test]
+    fn an_env_list_with_only_separators_still_names_the_default_file() {
+        let empty = if cfg!(windows) { ";;" } else { "::" };
+        let files = kubeconfig_candidates(Vec::new(), Some(empty)).unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].origin, "default");
+        assert!(std::path::Path::new(&files[0].path).ends_with(".kube/config"));
+    }
+
+    /// Settings must describe the same tilde-expanded path the loader opened.
+    #[test]
+    fn a_tilde_path_keeps_its_spelling_and_the_contexts_of_its_target() {
+        let home = dirs::home_dir().unwrap().canonicalize().unwrap();
+        let lookup = crate::client::Lookup::new(vec!["~/.".into()], None);
+        let files = super::candidates_of(&lookup, &[(String::from("shop"), home)].into()).unwrap();
+        assert_eq!(files[0].path, "~/.");
+        assert!(files[0].exists);
+        assert_eq!(files[0].contexts, ["shop"]);
     }
 
     /// A file pinned by a build that had never heard of the list is still
@@ -1613,7 +1710,8 @@ mod tests {
                 std::path::PathBuf::from("/tmp/home"),
             ],
             Some("ignored.yaml"),
-        );
+        )
+        .unwrap();
         assert_eq!(candidates.len(), 2);
         assert_eq!(candidates[0].path, "/tmp/work");
         assert_eq!(candidates[1].path, "/tmp/home");

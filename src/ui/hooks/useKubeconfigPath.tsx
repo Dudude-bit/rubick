@@ -17,6 +17,7 @@ import {
   useQueryClient,
 } from "@tanstack/react-query";
 import { pickPath } from "@/lib/host";
+import { resetKubeconfigQueries } from "./useWatchForKubeconfig";
 
 import { ToastAction } from "@/components/ui/toast";
 import { useToast } from "@/components/ui/use-toast";
@@ -61,10 +62,7 @@ export function useKubeconfigPath() {
    * kubeconfig was active, so nothing survives the file changing.
    */
   const reload = () => {
-    void queryClient.resetQueries({ queryKey: queryKeys.kubeconfigPath() });
-    void queryClient.resetQueries({ queryKey: queryKeys.kubeconfigPaths() });
-    void queryClient.resetQueries({ queryKey: queryKeys.kubeconfigSource() });
-    void queryClient.resetQueries({ queryKey: queryKeys.contexts() });
+    resetKubeconfigQueries(queryClient);
     return useClusterStore.getState().loadContexts();
   };
 

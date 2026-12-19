@@ -166,7 +166,7 @@ jobs:
           New-Item -ItemType Directory -Force dist | Out-Null
           Set-Content dist/index.html '<!doctype html><html><head></head><body></body></html>'
 
-      - name: Console tests
+      - name: Console and kubeconfig tests
         # Filtered, not the whole suite: the rest of the Rust tests spawn
         # `/bin/sh` and have never run on Windows. These are the ones whose
         # subject *is* the platform — ConPTY hands back a rendered screen
@@ -185,7 +185,7 @@ jobs:
         # and a failing test prints what it captured anyway.
         shell: pwsh
         run: |
-          $filters = @('auth::interactive::cred::tests', 'terminal::adapters::auth_exec')
+          $filters = @('auth::interactive::cred::tests', 'terminal::adapters::auth_exec', 'commands::cluster::tests')
           cargo test -p k8s-gui --lib --bins -- @filters 2>&1 | Tee-Object -Variable lines | Out-Host
           if ($LASTEXITCODE -ne 0) { throw "console tests failed" }
           foreach ($filter in $filters) {

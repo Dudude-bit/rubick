@@ -577,6 +577,47 @@ describe("a cluster that could not be reached", () => {
 });
 
 describe("a front door whose kubeconfig could not be read", () => {
+  /** The failure can be in a later file or a disk read, even when the first file exists. */
+  it("does not claim to have read the first file or blame YAML after a failed lookup", async () => {
+    useClusterStore.setState({ contexts: [] });
+    vi.mocked(commands.getKubeconfigSource).mockResolvedValueOnce({
+      candidates: ["/first", "/last"].map((path) => ({
+        path,
+        exists: true,
+        contexts: [],
+        origin: "env",
+      })),
+      kubeconfig_env: "/first:/last",
+      counts: null,
+      error: "Cannot read /last",
+    });
+    await renderWithRouter(<ClusterFrontDoor />);
+    expect(await screen.findByText("Cannot read /last")).toBeVisible();
+    expect(screen.queryByText(t("cluster", "wasRead"))).toBeNull();
+    expect(screen.queryByText(/not valid YAML/)).toBeNull();
+  });
+
+  /** A nonempty variable made of separators still uses the default lookup. */
+  it("does not report a separator-only KUBECONFIG as unset", async () => {
+    useClusterStore.setState({ contexts: [] });
+    vi.mocked(commands.getKubeconfigSource).mockResolvedValueOnce({
+      candidates: [
+        {
+          path: "/home/dev/.kube/config",
+          exists: false,
+          contexts: [],
+          origin: "default",
+        },
+      ],
+      kubeconfig_env: "::",
+      counts: null,
+      error: "file not found",
+    });
+    await renderWithRouter(<ClusterFrontDoor />);
+    expect(await screen.findByText(t("empty", "lookedAt"))).toBeVisible();
+    expect(screen.queryByText(/\$KUBECONFIG unset/)).toBeNull();
+  });
+
   /** A pending or refused read must not claim that a pinned context came from the default lookup. */
   it("keeps the source unknown while there are still contexts to show", async () => {
     vi.mocked(commands.getKubeconfigPath).mockResolvedValueOnce(

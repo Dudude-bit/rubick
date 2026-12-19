@@ -2057,7 +2057,7 @@ export const en = {
       "Nothing to report in {scope}: everything read was checked against {rules}.",
     rulesCount: { one: "{n} rule", other: "{n} rules" },
     nothingFoundPartly:
-      "Nothing found in what could be read. What was not read is listed above, and nothing is known about it.",
+      "Nothing found in what could be read. Some checks are incomplete.",
     nothingMatches: "No finding matches these filters.",
     reading: {
       one: "{n} pod with no workload Audit reads is still being read",
@@ -5924,7 +5924,6 @@ export const en = {
     wasRead: "Read",
     originOverride: "pinned in Settings",
     originEnv: "from $KUBECONFIG",
-    originUnset: "$KUBECONFIG unset",
     connectingTo: "Connecting to {context}…",
     authPrompt:
       "Your cluster is asking who you are. This can open a browser window.",
@@ -6061,8 +6060,7 @@ export const en = {
     provenanceNothingFound: "nothing was found",
     provenancePinned: "pinned here, in this app",
     provenanceEnv: "named by $KUBECONFIG",
-    provenanceDefault:
-      "found by the default lookup, since $KUBECONFIG is unset",
+    provenanceDefault: "default lookup",
     notOnPathSearched: {
       one: "Not on PATH: {n} location searched, including the app's own.",
       other: "Not on PATH: {n} locations searched, including the app's own.",
@@ -6392,8 +6390,6 @@ export const en = {
     removeKubeconfigFile: "Stop reading this file",
     mergedFirstWins:
       "merged in this order: the first file to name a context keeps it",
-    everyContextClaimedElsewhere:
-      "every context here is also in a file above, which keeps them",
     manageToolPaths: "manage tool paths",
     helmOnlyForHelmPage:
       "Helm is only needed for the Helm page; nothing here uses it.",
@@ -8399,7 +8395,7 @@ export const en = {
       "The file above parsed, and it has nothing to connect to. Either it is not the kubeconfig you meant or its contexts were never written. Point the app at another file to check.",
     configWillNotParse: "The config file could not be read",
     configWillNotParseSub:
-      "It is on disk, but it is not valid YAML; the error below names where reading stopped. Nothing can connect until it parses.",
+      "Check the error below, then reload the configuration or choose a different file.",
     configHasNoClusters: "The config file has no clusters in it",
     configHasNoClustersSub:
       "It was read, but it lists no context to connect with.",

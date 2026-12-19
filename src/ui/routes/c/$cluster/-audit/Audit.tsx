@@ -258,7 +258,9 @@ function RulePanel({
   const [offset, setOffset] = useOffsetFor([context, scope, base, rule]);
   const query = useAuditPage({ ...base, rule, offset, limit: PAGE });
   const rows = query.data?.rows ?? [];
-  const first = rows.find((row) => row.row === "found");
+  const first = query.error
+    ? undefined
+    : rows.find((row) => row.row === "found");
   return (
     <Section>
       <SectionHeader
@@ -274,12 +276,14 @@ function RulePanel({
         }
       />
       <SectionBody className="flex flex-col gap-3 pt-2">
-        <RuleExplained
-          rule={rule}
-          kind={first?.row === "found" ? first.subject.kind : "Deployment"}
-          finding={first?.row === "found" ? first.finding : undefined}
-          subject={first?.row === "found" ? first.subject : undefined}
-        />
+        {first && (
+          <RuleExplained
+            rule={rule}
+            kind={first.subject.kind}
+            finding={first.finding}
+            subject={first.subject}
+          />
+        )}
         {query.error ? (
           <Unknown
             question={ruleTitle(rule, t)}

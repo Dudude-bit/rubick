@@ -28,10 +28,9 @@ export function SourceLine() {
   const t = useT();
   const kubeconfig = useKubeconfigPath();
   const [editing, setEditing] = React.useState(false);
-  const [typed, setTyped] = React.useState("");
+  const [typed, setTyped] = React.useState<string | null>(null);
 
   const source = kubeconfig.source;
-  const primary = source?.candidates[0];
   const contexts = source?.counts?.contexts;
   const busy = kubeconfig.isPending;
   const pinned = kubeconfig.paths;
@@ -41,9 +40,11 @@ export function SourceLine() {
   // of the two knobs put it there. Only a pinned file can be un-pinned
   // here; the app cannot unset somebody's environment variable.
   const files = source?.candidates ?? [];
+  const read = source?.counts ? files.filter((file) => file.exists) : [];
+  const primary = read[0] ?? files[0];
   const show = useShownPath();
 
-  const provenance = source ? describeProvenance(source, t) : "";
+  const provenance = source ? describeProvenance(source, read.length, t) : "";
   const visible = useSettingSearchMatch(
     primary?.path ?? "",
     provenance,
@@ -56,12 +57,9 @@ export function SourceLine() {
    * rejection and nothing changes — and a path that took is undoable from
    * the toast `useKubeconfigPath` raises.
    */
-  const apply = (path: string) => {
-    const trimmed = path.trim();
+  const apply = () => {
     setEditing(false);
-    setTyped("");
-    if (!trimmed || trimmed === (kubeconfig.overridePath ?? "")) return;
-    kubeconfig.setPath(trimmed);
+    if (typed && typed !== kubeconfig.overridePath) kubeconfig.setPath(typed);
   };
 
   return (
@@ -79,19 +77,18 @@ export function SourceLine() {
             autoFocus
             aria-label={t("settings", "kubeconfigFile")}
             placeholder={show(primary?.path ?? "/path/to/kubeconfig")}
-            value={typed}
+            value={typed ?? kubeconfig.overridePath ?? ""}
             disabled={busy}
             // Pre-filled with the path in force so it can be corrected,
             // selected so it can be replaced. Typing after an unselected
             // path silently concatenates two absolute paths.
             onFocus={(event) => event.currentTarget.select()}
             onChange={(event) => setTyped(event.target.value)}
-            onBlur={(event) => apply(event.target.value)}
+            onBlur={apply}
             onKeyDown={(event) => {
               if (event.key === "Enter") event.currentTarget.blur();
               if (event.key === "Escape") {
                 event.stopPropagation();
-                setTyped("");
                 setEditing(false);
               }
             }}
@@ -156,7 +153,7 @@ export function SourceLine() {
               type="button"
               disabled={busy}
               onClick={() => {
-                setTyped(kubeconfig.overridePath ?? "");
+                setTyped(null);
                 setEditing(true);
               }}
               className="text-info hover:underline focus-visible:outline-hidden focus-visible:ring-1 focus-visible:ring-info disabled:pointer-events-none disabled:text-fg-fnt"
@@ -170,33 +167,32 @@ export function SourceLine() {
         <Unknown
           className="w-full"
           question={t("settings", "kubeconfigUnreadable")}
-          error={
-            kubeconfig.sourceError ?? (source?.error ? show(source.error) : "")
-          }
+          error={kubeconfig.sourceError ?? source?.error}
           onRetry={() => kubeconfig.reload()}
         />
       )}
       {files.length > 1 && (
         <ul className="mt-1 w-full space-y-0.5">
-          {files.map((file) => {
+          {files.map((file, index) => {
             const path = file.path;
             const removable = pinned.includes(path);
             return (
               <li
-                key={path}
+                key={`${index}:${path}`}
                 className="group flex items-baseline gap-2 rounded px-1 py-0.5 hover:bg-hover"
               >
                 <span className="font-mono text-caption text-fg-mid">
                   {show(path)}
                 </span>
-                <span className="text-caption text-fg-fnt">
-                  {file && file.contexts.length > 0
-                    ? t("count", "contextsFromFile", {
-                        n: file.contexts.length,
-                      })
-                    : t("settings", "everyContextClaimedElsewhere")}
-                </span>
-                {!file.exists && (
+                {file.exists ? (
+                  <span className="text-caption text-fg-fnt">
+                    {source?.counts
+                      ? t("count", "contextsFromFile", {
+                          n: file.contexts.length,
+                        })
+                      : t("settings", "notRead")}
+                  </span>
+                ) : (
                   <span className="text-caption text-err">
                     {t("settings", "fileNotThere")}
                   </span>
@@ -215,9 +211,11 @@ export function SourceLine() {
               </li>
             );
           })}
-          <li className="px-1 pt-0.5 text-caption text-fg-fnt">
-            {t("settings", "mergedFirstWins")}
-          </li>
+          {read.length > 1 && (
+            <li className="px-1 pt-0.5 text-caption text-fg-fnt">
+              {t("settings", "mergedFirstWins")}
+            </li>
+          )}
         </ul>
       )}
     </div>
@@ -231,13 +229,17 @@ export function SourceLine() {
  * and a list of four have to read differently; the reader who set the
  * variable is the only person who can say which of the four is wrong.
  */
-function describeProvenance(source: KubeconfigSource, t: T): string {
+function describeProvenance(
+  source: KubeconfigSource,
+  read: number,
+  t: T
+): string {
   if (source.candidates.length === 0)
     return t("settings", "provenanceNothingFound");
   const origin = source.candidates[0].origin;
   if (origin === "override") return t("settings", "provenancePinned");
   if (origin === "env") {
-    const extra = source.candidates.length - 1;
+    const extra = read - 1;
     return extra > 0
       ? t("settings", "provenanceEnvMerged", { n: extra })
       : t("settings", "provenanceEnv");

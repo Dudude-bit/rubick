@@ -481,7 +481,7 @@ async fn renew_once(
     // renewal would offer one the provider already rotated.
     state
         .client_manager
-        .load_kubeconfig_resolved(crate::commands::cluster::read_kubeconfig_overrides())
+        .reload_current()
         .await
         .map_err(|e| crate::error::Error::Config(e.to_string()))?;
     let (kubeconfig, mode) = state
@@ -525,17 +525,22 @@ async fn replace(
         // moved while the plugin ran, or while the cluster was asked, keeps
         // what the reader now has.
         let _lifecycle = state.cluster_lifecycle.lock();
-        if stopped(stop_rx) || state.client_manager.credential_deadline(context) != Some(before) {
+        let Some(bound) = state.client_manager.credential_source(context) else {
+            return Ok(Renewed::Superseded);
+        };
+        if stopped(stop_rx) || bound.at != before {
             return Ok(Renewed::Superseded);
         }
         state.client_manager.install(context, client, None);
-        state
-            .client_manager
-            .set_credential_deadline(context, prepared.expires_at);
+        state.client_manager.set_credential_deadline(
+            context,
+            prepared
+                .expires_at
+                .map(|at| crate::client::CredentialDeadline { at, ..bound }),
+        );
+        // No new connection may take over between install and the feed handover.
+        state.client_renewed(context);
     }
-    // The holders in this process that cannot hear the event: Rust tasks
-    // that took the old client when they started.
-    state.client_renewed(context);
     // Only now: telling the holders of the old client any earlier would have
     // them rebuild onto it.
     state.emit(crate::state::AppEvent::CredentialsRenewed {
@@ -730,7 +735,13 @@ mod tests {
         let before = Utc::now() + Duration::minutes(2);
         let minted = before + Duration::minutes(15);
         let clients = &state.client_manager;
-        clients.set_credential_deadline("fake", Some(before));
+        clients.set_credential_deadline(
+            "fake",
+            Some(crate::client::CredentialDeadline {
+                at: before,
+                entry: crate::client::watch::entry(&kubeconfig, "fake").unwrap(),
+            }),
+        );
         let held = clients.get_client("fake").expect("connected");
         let refused = MetricsStatus {
             status: MetricsStatusKind::Forbidden,
@@ -790,7 +801,13 @@ mod tests {
         let before = Utc::now() + Duration::minutes(2);
         let signed_in = before + Duration::hours(1);
         let clients = &state.client_manager;
-        clients.set_credential_deadline("fake", Some(signed_in));
+        clients.set_credential_deadline(
+            "fake",
+            Some(crate::client::CredentialDeadline {
+                at: signed_in,
+                entry: crate::client::watch::entry(&kubeconfig, "fake").unwrap(),
+            }),
+        );
         let held = clients.get_client("fake").expect("connected");
         let mut told = state.subscribe();
         let (_stop, mut stop_rx) = oneshot::channel();

@@ -338,6 +338,125 @@ describe("Clusters settings", () => {
    * half of it a native file dialog keeps out of reach of a live check.
    */
   describe("several kubeconfig files", () => {
+    /** A missing file neither supplied a context nor took part in the merge. */
+    it("names the file that supplied the contexts after the first path disappeared", async () => {
+      vi.mocked(commands.getKubeconfigSource).mockResolvedValueOnce({
+        candidates: [
+          { path: "/gone", exists: false, contexts: [], origin: "env" },
+          {
+            path: "/work",
+            exists: true,
+            contexts: ["gke-shop"],
+            origin: "env",
+          },
+        ],
+        kubeconfig_env: "/gone:/work",
+        counts: { contexts: 1, clusters: 1, users: 1 },
+        error: null,
+      });
+      renderPane();
+      await screen.findByText(/named by \$KUBECONFIG/);
+      expect(
+        screen
+          .getAllByText("/work")
+          .some(
+            (node) =>
+              !node.closest("li") &&
+              node.nextElementSibling?.textContent?.includes("1 context")
+          )
+      ).toBe(true);
+      expect(screen.queryByText(/merged with|merged in this order/)).toBeNull();
+    });
+
+    /** A failed parse has no merged result to describe. */
+    it("keeps a failed merge distinct from a successful read of both files", async () => {
+      vi.mocked(commands.getKubeconfigSource).mockResolvedValueOnce({
+        candidates: ["/a", "/b"].map((path) => ({
+          path,
+          exists: true,
+          contexts: [],
+          origin: "env",
+        })),
+        kubeconfig_env: "/a:/b",
+        counts: null,
+        error: "Cannot read /b",
+      });
+      renderPane();
+      await screen.findByText(/Cannot read \/b/);
+      expect(
+        screen.queryAllByText(/merged with|merged in this order/)
+      ).toHaveLength(0);
+    });
+
+    /** Submitting the name of a different file can switch the cluster under a live context. */
+    it("keeps a trailing space in an edited filename", async () => {
+      const user = userEvent.setup();
+      renderPane();
+      await user.click(
+        await screen.findByRole("button", { name: "Use another file" })
+      );
+      await user.type(
+        screen.getByRole("textbox", { name: "Kubeconfig file" }),
+        "/tmp/prod "
+      );
+      await user.tab();
+      await waitFor(() =>
+        expect(setKubeconfigPath).toHaveBeenCalledExactlyOnceWith("/tmp/prod ")
+      );
+    });
+
+    /** A single-line input strips newlines even without a keystroke. */
+    it.each(["/tmp/prod ", "/tmp/prod\nconfig"])(
+      "leaves an untouched pin %j alone on blur",
+      async (path) => {
+        vi.mocked(commands.getKubeconfigPath).mockResolvedValueOnce(path);
+        const user = userEvent.setup();
+        const { client } = renderPane();
+        await screen.findByRole("button", { name: "Use the default lookup" });
+        await user.click(
+          screen.getByRole("button", { name: "Use another file" })
+        );
+        await user.tab();
+        await waitFor(() => expect(client.isMutating()).toBe(0));
+        expect(setKubeconfigPath).not.toHaveBeenCalled();
+      }
+    );
+
+    /** A file that is missing, empty or unreadable is not evidence that its names were duplicates. */
+    it.each([null, "file unreadable"])(
+      "describes empty and missing files without guessing about duplicates (%s)",
+      async (error) => {
+        vi.mocked(commands.getKubeconfigSource).mockResolvedValueOnce({
+          candidates: [
+            { path: "/gone", exists: false, contexts: [], origin: "env" },
+            { path: "/empty", exists: true, contexts: [], origin: "env" },
+            {
+              path: "/live",
+              exists: true,
+              contexts: error ? [] : ["gke-shop"],
+              origin: "env",
+            },
+          ],
+          kubeconfig_env: "/gone:/empty:/live",
+          counts: error ? null : { contexts: 1, clusters: 1, users: 1 },
+          error,
+        });
+        renderPane();
+        const empty = (
+          await screen.findByText("/empty", { selector: "li span" })
+        ).closest("li");
+        expect(empty).toHaveTextContent(error ? /not read/i : "0 contexts");
+        expect(
+          screen.queryAllByText(/every context here is also/)
+        ).toHaveLength(0);
+        if (!error) {
+          const [file, row] = screen.getAllByText("/live");
+          expect(file.closest("li")).toHaveTextContent("1 context");
+          expect(row).toBeVisible();
+        }
+      }
+    );
+
     /** Adding before the existing sources are known could replace all of them. */
     it("waits for the initial source instead of promising no files", async () => {
       vi.mocked(commands.getKubeconfigSource).mockImplementationOnce(
@@ -429,6 +548,55 @@ describe("Clusters settings", () => {
         await act(async () => finishWrite());
       }
       await waitFor(() => expect(add).toBeEnabled());
+    });
+
+    /** A watcher reset during Add must not lose the selection or restore the files it superseded. */
+    it("adds to the replacement source if the watcher resets a pending lookup", async () => {
+      const { open } = await import("@tauri-apps/plugin-dialog");
+      vi.mocked(open).mockResolvedValueOnce("/new" as never);
+      const { client } = renderPane();
+      const add = screen.getByRole("button", { name: "Add a file" });
+      await waitFor(() => expect(add).toBeEnabled());
+      const source = (path: string) => ({
+        candidates: [{ path, exists: true, contexts: [], origin: "env" }],
+        kubeconfig_env: path,
+        counts: null,
+        error: null,
+      });
+      let old!: () => void;
+      let refreshed!: () => void;
+      vi.mocked(commands.getKubeconfigSource)
+        .mockImplementationOnce(
+          () =>
+            new Promise((resolve) => {
+              old = () => resolve(source("/old"));
+            })
+        )
+        .mockImplementationOnce(
+          () =>
+            new Promise((resolve) => {
+              refreshed = () => resolve(source("/replacement"));
+            })
+        );
+      await userEvent.setup().click(add);
+      await waitFor(() => expect(old).toBeDefined());
+      let reset!: Promise<void>;
+      act(() => {
+        reset = client.resetQueries({ queryKey: queryKeys.kubeconfigSource() });
+      });
+      await waitFor(() => expect(refreshed).toBeDefined());
+      await act(async () => old());
+      expect(setKubeconfigPaths).not.toHaveBeenCalled();
+      await act(async () => {
+        refreshed();
+        await reset;
+      });
+      await waitFor(() =>
+        expect(setKubeconfigPaths).toHaveBeenCalledExactlyOnceWith([
+          "/replacement",
+          "/new",
+        ])
+      );
     });
 
     /** The picker can stay open across a file change. Only the new paths may be extended. */

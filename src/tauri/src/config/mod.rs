@@ -117,7 +117,10 @@ impl AppConfig {
     ///
     /// As [`load`](Self::load), less the config directory.
     pub fn load_from(config_path: &Path) -> Result<Self> {
-        if config_path.exists() {
+        if config_path
+            .try_exists()
+            .map_err(|e| Error::Config(format!("Failed to locate config: {e}")))?
+        {
             // A config written by an older version is world-readable and holds
             // credentials. Reading it is the moment we know it exists.
             private_file::harden(config_path);
@@ -313,6 +316,16 @@ mod tests {
         let config = AppConfig::default();
         assert_eq!(config.theme.theme, "dark");
         assert_eq!(config.kubernetes.default_namespace, "default");
+    }
+
+    /// A failed lookup must not silently unpin every cluster.
+    #[test]
+    fn an_unsearchable_parent_is_not_a_missing_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings");
+        std::fs::write(&path, "not a directory").unwrap();
+        assert!(AppConfig::load_from(&path.join("config.toml")).is_err());
+        assert!(AppConfig::load_from(&dir.path().join("missing.toml")).is_ok());
     }
 
     /// A config that will not parse must not be lost and must not stop the

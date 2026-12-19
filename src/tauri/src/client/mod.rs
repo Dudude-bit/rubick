@@ -186,7 +186,7 @@ pub struct LoadedKubeconfig {
     /// Which file each context's name was read from, when several pinned
     /// files were merged: the first file to name something wins, and once
     /// merged nothing in the result says where any of it came from. Empty
-    /// for a single file.
+    /// for a lookup with a single candidate.
     pub origins: HashMap<String, PathBuf>,
     /// Why the last load failed. `None` beside a `None` kubeconfig means
     /// nothing has been loaded yet, which must not be drawn as a file that
@@ -197,12 +197,98 @@ pub struct LoadedKubeconfig {
     pub source: Option<PathBuf>,
     /// Every file `kubeconfig` was read from, in merge order.
     pub files: Vec<PathBuf>,
+    /// Taken before parsing, so a replacement during or after the read is seen.
+    stamp: watch::Stamp,
+    pending: Option<watch::Looked>,
     /// What each of `files` names, in the same order. Empty for a single file.
     pub named: Vec<FileNames>,
     /// The file the load in `error` was reading, since naming the file to fix
     /// is most of the answer. Its own field: in `source` it put the parse of
     /// one file under the name of another.
     pub failed_source: Option<PathBuf>,
+}
+
+impl LoadedKubeconfig {
+    fn failed(&mut self, why: String, source: Option<PathBuf>) -> Error {
+        self.error = Some(why.clone());
+        self.failed_source = source;
+        Error::Auth(AuthError::Kubeconfig(why))
+    }
+
+    fn missing(&mut self, path: &std::path::Path) -> Error {
+        self.failed(
+            format!(
+                "Cannot resolve kubeconfig path {}: file not found",
+                path.display()
+            ),
+            Some(path.to_path_buf()),
+        )
+    }
+
+    /// Only the default lookup skips missing files. Keep them in the stamp
+    /// since one that appears later can take precedence over a file we read.
+    pub(crate) fn load(&mut self, overrides: Vec<PathBuf>) -> Result<()> {
+        self.load_selected(&Lookup::current(overrides))
+    }
+
+    pub(crate) fn load_selected(&mut self, lookup: &Lookup) -> Result<()> {
+        let mut paths = Vec::new();
+        for input in &lookup.files {
+            match input.target() {
+                Ok(Some(target)) => paths.push(target.clone()),
+                Ok(None) if lookup.origin != "override" => {}
+                Ok(None) => return Err(self.missing(&input.path)),
+                Err(why) => return Err(self.failed(why.to_string(), Some(input.path.clone()))),
+            }
+        }
+        if paths.is_empty() {
+            if let Some(first) = lookup.files.first() {
+                return Err(self.missing(&first.path));
+            }
+            let why = "Failed to read kubeconfig: there is no home directory to find it in";
+            return Err(self.failed(why.to_string(), None));
+        }
+
+        let multiple = paths.len() > 1;
+        let mut next = Self {
+            stamp: lookup.files.clone(),
+            ..Self::default()
+        };
+        for path in paths {
+            let parsed = Kubeconfig::read_from(&path).map_err(|e| {
+                self.failed(
+                    format!("Failed to read kubeconfig from {}: {e}", path.display()),
+                    Some(path.clone()),
+                )
+            })?;
+            if lookup.files.len() > 1 {
+                // kube merges first-wins. After the merge the losing file's
+                // names are no longer available to reconstruct a CLI target.
+                for context in &parsed.contexts {
+                    next.origins
+                        .entry(context.name.clone())
+                        .or_insert_with(|| path.clone());
+                }
+            }
+            if multiple {
+                next.named.push(FileNames::of(&parsed));
+            }
+            next.kubeconfig = Some(match next.kubeconfig {
+                None => parsed,
+                Some(first) => first.merge(parsed).map_err(|e| {
+                    self.failed(
+                        format!("Could not merge {}: {e}", path.display()),
+                        Some(path.clone()),
+                    )
+                })?,
+            });
+            next.files.push(path);
+        }
+        next.source = next.files.first().cloned();
+        next.note_changes(self);
+        *self = next;
+        Ok(())
+    }
 }
 
 /// What one merged file names: the merge keeps the first of each name and
@@ -318,6 +404,12 @@ impl CliTarget {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct CredentialDeadline {
+    pub at: chrono::DateTime<chrono::Utc>,
+    pub entry: u64,
+}
+
 /// Manages Kubernetes client connections for multiple clusters
 pub struct K8sClientManager {
     /// Active clients by context name
@@ -333,7 +425,7 @@ pub struct K8sClientManager {
     /// When each context's credentials stop being accepted, where the
     /// credential plugin said so. Absent for a context that named no deadline
     /// or uses none — see `ClusterInfo::credentials_expire_at`.
-    credential_deadlines: DashMap<String, chrono::DateTime<chrono::Utc>>,
+    credential_deadlines: DashMap<String, CredentialDeadline>,
 
     /// The `kubectl proxy` behind a context connected the second way. Kept
     /// here so it lives exactly as long as the client that talks through it.
@@ -455,71 +547,46 @@ impl K8sClientManager {
         }
     }
 
-    /// Load kubeconfig from default locations
+    /// Load kubeconfig from default locations.
     pub async fn load_kubeconfig(&self) -> Result<()> {
-        // `$KUBECONFIG` naming several files is the same merge pinning
-        // several files performs, so it goes down the same path — which is
-        // also the only one that records which file each context came from.
-        // `Kubeconfig::read` merges internally and the result says nothing
-        // about where any of it originated.
-        let listed = env_kubeconfig_files();
-        if listed.len() > 1 {
-            return self.load_kubeconfig_from_paths(listed).await;
-        }
-
-        // Read by path rather than by `Kubeconfig::read`, which reads every
-        // `$KUBECONFIG` entry again — failing on the missing ones dropped
-        // above — and does not say which file it read.
-        let Some(path) = listed
-            .into_iter()
-            .next()
-            .or_else(env_kubeconfig_first)
-            .or_else(|| dirs::home_dir().map(|h| h.join(".kube").join("config")))
-        else {
-            let why = "Failed to read kubeconfig: there is no home directory to find it in";
-            return Err(self.failed(why.to_string(), None).await);
-        };
-        let source = path.canonicalize().unwrap_or_else(|_| path.clone());
-        let kubeconfig = match Kubeconfig::read_from(&path) {
-            Ok(parsed) => parsed,
-            Err(e) => {
-                let why = format!("Failed to read kubeconfig: {e}");
-                return Err(self.failed(why, Some(source)).await);
-            }
-        };
-
-        *self.loaded.write().await = LoadedKubeconfig {
-            kubeconfig: Some(kubeconfig),
-            origins: HashMap::new(),
-            error: None,
-            files: vec![source.clone()],
-            source: Some(source),
-            failed_source: None,
-            named: Vec::new(),
-        };
-        Ok(())
+        self.load_kubeconfig_resolved(Vec::new()).await
     }
 
-    /// A load that failed: why, and the file it was reading. The kubeconfig
-    /// the app lives on, and the file it came from, stay as they were.
-    async fn failed(&self, why: String, source: Option<PathBuf>) -> Error {
+    /// Take the pin list under the same lock as its replacement. A lookup
+    /// that picked its files earlier could install them after Settings saved.
+    pub(crate) async fn with_current_files<T>(
+        &self,
+        read: impl FnOnce(&mut LoadedKubeconfig, Vec<PathBuf>) -> Result<T>,
+    ) -> Result<T> {
         let mut loaded = self.loaded.write().await;
-        loaded.error = Some(why.clone());
-        loaded.failed_source = source;
-        Error::Auth(AuthError::Kubeconfig(why))
+        read(
+            &mut loaded,
+            crate::commands::cluster::read_kubeconfig_overrides()?,
+        )
     }
 
-    /// `path` through [`canonicalize_kubeconfig_path`], a failure recorded.
-    async fn resolved(&self, path: &std::path::Path) -> Result<PathBuf> {
-        match canonicalize_kubeconfig_path(path) {
-            Ok(path) => Ok(path),
-            Err(Error::Auth(AuthError::Kubeconfig(why))) => {
-                Err(self.failed(why, Some(path.to_path_buf())).await)
-            }
-            Err(other) => Err(self
-                .failed(other.to_string(), Some(path.to_path_buf()))
-                .await),
-        }
+    pub(crate) async fn reload_current(&self) -> Result<()> {
+        self.with_current_files(LoadedKubeconfig::load).await
+    }
+
+    pub(crate) async fn save_selection(
+        &self,
+        paths: Vec<PathBuf>,
+        save: impl std::future::Future<Output = Result<()>>,
+    ) -> Result<()> {
+        let mut loaded = self.loaded.write().await;
+        let mut next = LoadedKubeconfig::default();
+        let pinned = !paths.is_empty();
+        next.load(paths).map_err(|e| {
+            Error::Config(if pinned {
+                format!("Invalid kubeconfig path: {e}")
+            } else {
+                e.to_string()
+            })
+        })?;
+        save.await?;
+        *loaded = next;
+        Ok(())
     }
 
     /// The kubeconfig this manager holds, as it was parsed.
@@ -545,96 +612,17 @@ impl K8sClientManager {
         self.loaded.read().await.error.clone()
     }
 
-    /// Load kubeconfig from an explicit path if `override_path` is
-    /// Some, otherwise fall back to the default `$KUBECONFIG` / `~/.kube/config`
-    /// search. The auth-flow callers route their `AppConfig.kubeconfig_path`
-    /// override through here so we don't have to fork every callsite.
+    /// An empty selection uses the normal lookup, including missing candidates.
     pub async fn load_kubeconfig_resolved(&self, overrides: Vec<PathBuf>) -> Result<()> {
-        let mut overrides = overrides.into_iter();
-        let (Some(first), rest) = (overrides.next(), overrides) else {
-            return self.load_kubeconfig().await;
-        };
-        let rest: Vec<PathBuf> = rest.collect();
-        if rest.is_empty() {
-            // One file is not a merge, and going through the merge path
-            // would leave an origin map saying what the single-file path
-            // deliberately leaves empty.
-            return self.load_kubeconfig_from_path(first).await;
-        }
-        let mut all = Vec::with_capacity(rest.len() + 1);
-        all.push(first);
-        all.extend(rest);
-        self.load_kubeconfig_from_paths(all).await
+        self.loaded.write().await.load(overrides)
     }
 
-    /// Load several pinned files as one kubeconfig.
-    ///
-    /// Merged in the order given, and the merge is kube's own — the first
-    /// file to name a context, cluster or user is the one that wins, which
-    /// is the rule `kubectl` applies to `$KUBECONFIG` and therefore the one
-    /// a reader already has in their head.
-    ///
-    /// A file that will not parse fails the whole load rather than being
-    /// skipped. Dropping it silently would leave the reader looking at a
-    /// cluster list with holes in it and nothing on screen to say which file
-    /// is broken or that one is.
+    /// Load several pinned files in merge order.
     pub async fn load_kubeconfig_from_paths(&self, paths: Vec<PathBuf>) -> Result<()> {
-        let mut merged: Option<Kubeconfig> = None;
-        let mut origins: HashMap<String, PathBuf> = HashMap::new();
-        let mut canonical: Vec<PathBuf> = Vec::new();
-        let mut named: Vec<FileNames> = Vec::new();
-
-        for path in paths {
-            let path = self.resolved(&path).await?;
-            let parsed = match Kubeconfig::read_from(&path) {
-                Ok(parsed) => parsed,
-                Err(e) => {
-                    let why = format!("Failed to read kubeconfig from {}: {e}", path.display());
-                    return Err(self.failed(why, Some(path)).await);
-                }
-            };
-
-            // Recorded before the merge, and only for names not already
-            // claimed: after merging, the winner's file is the answer and
-            // the loser's name is not in the result at all.
-            for context in &parsed.contexts {
-                origins
-                    .entry(context.name.clone())
-                    .or_insert_with(|| path.clone());
-            }
-
-            named.push(FileNames::of(&parsed));
-            merged = Some(match merged {
-                None => parsed,
-                Some(first) => match first.merge(parsed) {
-                    Ok(both) => both,
-                    Err(e) => {
-                        let why = format!("Could not merge {}: {e}", path.display());
-                        return Err(self.failed(why, Some(path)).await);
-                    }
-                },
-            });
-            canonical.push(path);
-        }
-
-        let Some(kubeconfig) = merged else {
-            // Callers filter the empty case before getting here, and there
-            // is nothing sensible to merge from no files.
+        if paths.is_empty() {
             return Err(Error::Config("No kubeconfig files to merge".to_string()));
-        };
-
-        // The first file is what a screen naming "the" kubeconfig shows; the
-        // whole list is what the settings screen lists.
-        *self.loaded.write().await = LoadedKubeconfig {
-            kubeconfig: Some(kubeconfig),
-            origins,
-            error: None,
-            source: canonical.first().cloned(),
-            files: canonical,
-            failed_source: None,
-            named,
-        };
-        Ok(())
+        }
+        self.load_kubeconfig_resolved(paths).await
     }
 
     /// Which file a context was read from, where more than one was pinned.
@@ -673,40 +661,25 @@ impl K8sClientManager {
 
     pub(crate) async fn renewal_config(&self, context: &str) -> Result<(Kubeconfig, AuthMode)> {
         let mut file = self.kubeconfig_clone().await?;
-        if let Some(session) = self.cloud_sessions.get(context) {
+        let mode = if let Some(session) = self.cloud_sessions.get(context) {
             session.apply(&mut file, context)?;
-            Ok((file, AuthMode::SilentCli))
+            AuthMode::SilentCli
         } else {
-            Ok((file, AuthMode::Silent))
+            AuthMode::Silent
+        };
+        // A renewal keeps the connection's history. A new endpoint or
+        // identity needs a full reconnect, even before the next file tick.
+        if let Some(deadline) = self.credential_source(context) {
+            if watch::entry(&file, context)? != deadline.entry {
+                return Err(Error::NotConnected(context.to_string()));
+            }
         }
+        Ok((file, mode))
     }
 
-    /// Load kubeconfig from a specific path
+    /// Load kubeconfig from a specific path.
     pub async fn load_kubeconfig_from_path(&self, path: PathBuf) -> Result<()> {
-        // Resolve symlinks and `..` segments before opening the file.
-        // Defuses both accidental misconfiguration and a class of
-        // path-traversal attacks if the path ever flows from less-
-        // trusted input. Returns a clear error if the file is missing.
-        let path = self.resolved(&path).await?;
-
-        let kubeconfig = match Kubeconfig::read_from(&path) {
-            Ok(parsed) => parsed,
-            Err(e) => {
-                let why = format!("Failed to read kubeconfig from {}: {e}", path.display());
-                return Err(self.failed(why, Some(path)).await);
-            }
-        };
-
-        *self.loaded.write().await = LoadedKubeconfig {
-            kubeconfig: Some(kubeconfig),
-            origins: HashMap::new(),
-            error: None,
-            files: vec![path.clone()],
-            source: Some(path),
-            failed_source: None,
-            named: Vec::new(),
-        };
-        Ok(())
+        self.load_kubeconfig_resolved(vec![path]).await
     }
 
     /// The kubeconfig this manager loaded, already canonicalised.
@@ -961,6 +934,7 @@ impl K8sClientManager {
     /// Disconnect from a cluster
     pub fn disconnect(&self, context: &str) {
         self.clients.remove(context);
+        self.credential_deadlines.remove(context);
         self.cloud_sessions.remove(context);
         self.paths.remove(context);
         self.served.forget(context);
@@ -1022,10 +996,10 @@ impl K8sClientManager {
 
     /// Remember when this context's credentials stop working, where the
     /// plugin that issued them said so.
-    pub fn set_credential_deadline(
+    pub(crate) fn set_credential_deadline(
         &self,
         context: &str,
-        expires_at: Option<chrono::DateTime<chrono::Utc>>,
+        expires_at: Option<CredentialDeadline>,
     ) {
         match expires_at {
             Some(at) => {
@@ -1042,7 +1016,11 @@ impl K8sClientManager {
     /// When this context's credentials stop working, if anything said.
     #[must_use]
     pub fn credential_deadline(&self, context: &str) -> Option<chrono::DateTime<chrono::Utc>> {
-        self.credential_deadlines.get(context).map(|at| *at)
+        self.credential_source(context).map(|deadline| deadline.at)
+    }
+
+    pub(crate) fn credential_source(&self, context: &str) -> Option<CredentialDeadline> {
+        self.credential_deadlines.get(context).map(|bound| *bound)
     }
 
     /// Test connection to a cluster
@@ -1186,61 +1164,63 @@ fn auth_for_user(kubeconfig: &Kubeconfig, user: &str) -> ContextAuth {
     ContextAuth::Unrecognised
 }
 
-/// Resolve a kubeconfig path: expands `~`, follows symlinks, and
-/// rejects paths whose target does not exist. Used as a chokepoint
-/// before any `Kubeconfig::read_from(...)` so a stray `..` segment
-/// or a stale symlink can't quietly load a different file than
-/// the user thinks they're loading.
-/// The files `$KUBECONFIG` names and that are actually there.
-///
-/// Missing entries are dropped rather than failing the load, which is what
-/// `kubectl` does with them: a stale path in a shell profile should not
-/// leave somebody with no clusters at all. Empty when the variable is unset
-/// or names nothing readable.
-fn env_kubeconfig_files() -> Vec<PathBuf> {
-    env_kubeconfig_entries()
-        .into_iter()
-        .filter(|path| path.exists())
-        .collect()
+/// Settings, the watcher and the loader use the same paths and the same resolved targets.
+pub(crate) struct Lookup {
+    pub origin: &'static str,
+    pub files: Vec<watch::Input>,
+    pub env: Option<std::ffi::OsString>,
 }
 
-/// The first file `$KUBECONFIG` names, there or not: where it names nothing
-/// readable, the load fails on the file it asked for rather than reading
-/// another.
-fn env_kubeconfig_first() -> Option<PathBuf> {
-    env_kubeconfig_entries().into_iter().next()
+impl Lookup {
+    pub fn current(overrides: Vec<PathBuf>) -> Self {
+        let env = if overrides.is_empty() {
+            std::env::var_os("KUBECONFIG")
+        } else {
+            None
+        };
+        Self::new(overrides, env)
+    }
+
+    pub fn new(overrides: Vec<PathBuf>, env: Option<std::ffi::OsString>) -> Self {
+        let (origin, paths) = if overrides.is_empty() {
+            let paths: Vec<_> = env
+                .iter()
+                .flat_map(std::env::split_paths)
+                .filter(|path| !path.as_os_str().is_empty())
+                .collect();
+            if paths.is_empty() {
+                (
+                    "default",
+                    dirs::home_dir()
+                        .map(|home| home.join(".kube").join("config"))
+                        .into_iter()
+                        .collect(),
+                )
+            } else {
+                ("env", paths)
+            }
+        } else {
+            ("override", overrides)
+        };
+        Self {
+            origin,
+            files: watch::stamp(paths),
+            env,
+        }
+    }
 }
 
-fn env_kubeconfig_entries() -> Vec<PathBuf> {
-    let separator = if cfg!(windows) { ';' } else { ':' };
-    std::env::var("KUBECONFIG")
-        .ok()
-        .filter(|value| !value.is_empty())
-        .map(|value| {
-            value
-                .split(separator)
-                .filter(|entry| !entry.is_empty())
-                .map(PathBuf::from)
-                .collect()
-        })
-        .unwrap_or_default()
+fn expanded_path(path: &std::path::Path) -> PathBuf {
+    if let Ok(rest) = path.strip_prefix("~") {
+        if let Some(home) = dirs::home_dir() {
+            return home.join(rest);
+        }
+    }
+    path.to_path_buf()
 }
 
 pub(crate) fn canonicalize_kubeconfig_path(path: &std::path::Path) -> Result<PathBuf> {
-    let expanded: PathBuf = if let Some(stripped) = path
-        .to_str()
-        .and_then(|s| s.strip_prefix("~/"))
-        .or_else(|| path.to_str().and_then(|s| s.strip_prefix("~")))
-    {
-        if let Some(home) = dirs::home_dir() {
-            home.join(stripped)
-        } else {
-            path.to_path_buf()
-        }
-    } else {
-        path.to_path_buf()
-    };
-
+    let expanded = expanded_path(path);
     expanded.canonicalize().map_err(|e| {
         Error::Auth(AuthError::Kubeconfig(format!(
             "Cannot resolve kubeconfig path {}: {e}",
@@ -1253,6 +1233,61 @@ pub(crate) fn canonicalize_kubeconfig_path(path: &std::path::Path) -> Result<Pat
 pub(crate) mod tests {
     use super::*;
     use std::io::Write;
+
+    /// The home shorthand names one component and works with native path bytes.
+    #[cfg(unix)]
+    #[test]
+    fn a_tilde_inside_a_filename_is_literal_and_native_bytes_round_trip() {
+        use std::os::unix::ffi::OsStringExt;
+        let literal = PathBuf::from("~backup");
+        assert_eq!(expanded_path(&literal), literal);
+        let name = std::ffi::OsString::from_vec(vec![0xff]);
+        assert_eq!(
+            expanded_path(&PathBuf::from("~").join(&name)),
+            dirs::home_dir().unwrap().join(name)
+        );
+    }
+
+    /// One unrepresentable path cannot redirect the other files to the home cluster.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_non_unicode_env_entry_keeps_the_rest_of_the_selected_files() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let wanted = write_kubeconfig(dir.path(), "wanted", &["shop"]);
+        let other = dir
+            .path()
+            .join("gone")
+            .join(std::ffi::OsString::from_vec(vec![0xff]));
+        let listed = std::env::join_paths([&wanted, &other]).unwrap();
+        let _env = KubeconfigEnv::set(listed).await;
+        let lookup = Lookup::current(vec![]);
+        assert_eq!(lookup.origin, "env");
+        let mut loaded = LoadedKubeconfig::default();
+        loaded.load_selected(&lookup).unwrap();
+        assert_eq!(loaded.files, [wanted.canonicalize().unwrap()]);
+    }
+
+    /// Re-resolving a link after recording it can leave an unrelated client under an unchanged stamp.
+    #[cfg(unix)]
+    #[test]
+    fn the_loader_uses_the_targets_it_stamped_even_if_a_link_changes_during_the_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = write_kubeconfig(dir.path(), "a", &["first"]);
+        let b = write_kubeconfig(dir.path(), "b", &["second"]);
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&a, &link).unwrap();
+        let paths = vec![link.clone()];
+        let lookup = Lookup::new(paths, None);
+        let swap = dir.path().join("swap");
+        std::os::unix::fs::symlink(&b, &swap).unwrap();
+        std::fs::rename(swap, link).unwrap();
+        let mut loaded = LoadedKubeconfig::default();
+        loaded.load_selected(&lookup).unwrap();
+        assert_eq!(loaded.files, [a.canonicalize().unwrap()]);
+        assert_eq!(loaded.kubeconfig.unwrap().contexts[0].name, "first");
+    }
 
     /// A cluster that refuses `/version` failed the connection with kube's
     /// `Debug` dump of the status on the Clusters screen. Fails if a refusal

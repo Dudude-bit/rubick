@@ -45,6 +45,8 @@ describe("the kubeconfig watcher in the window", () => {
   it.each([
     { target: "context list", key: queryKeys.contexts() },
     { target: "Settings", key: queryKeys.kubeconfigSource() },
+    { target: "the edited path", key: queryKeys.kubeconfigPath() },
+    { target: "the pinned list", key: queryKeys.kubeconfigPaths() },
     { target: "kubectl", key: queryKeys.cliKubeconfig("prod", 1) },
     { target: "cloud login", key: queryKeys.cloudLoginTarget("prod") },
   ])(

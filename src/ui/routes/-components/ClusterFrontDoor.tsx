@@ -389,8 +389,12 @@ function NoClusters({ kubeconfig }: { kubeconfig: Kubeconfig }) {
           <ReloadAct kubeconfig={kubeconfig}>{t("action", "reload")}</ReloadAct>
         </div>
         <Machine>
-          <span>{t("cluster", "wasRead")}</span>
-          <Mono>{show(readFile(source) ?? "")}</Mono>
+          {!unreadable && (
+            <>
+              <span>{t("cluster", "wasRead")}</span>
+              <Mono>{show(readFile(source) ?? "")}</Mono>
+            </>
+          )}
           {counts && (
             <span>
               · {t("count", "contexts", { n: counts.contexts })},{" "}
@@ -430,12 +434,9 @@ function NoClusters({ kubeconfig }: { kubeconfig: Kubeconfig }) {
       </div>
       <Machine>
         <span>{t("empty", "lookedAt")}</span>
-        {source?.candidates.map((candidate) => (
-          <Mono key={candidate.path}>{show(candidate.path)}</Mono>
+        {source.candidates.map((candidate, index) => (
+          <Mono key={`${index}:${candidate.path}`}>{show(candidate.path)}</Mono>
         ))}
-        {/* Which of the three lookups produced that list is the fact
-            that explains it — an unset $KUBECONFIG is why there is only
-            one path, and a set one is why there is not. */}
         <span>· {origin(source, t)}</span>
       </Machine>
     </>
@@ -452,7 +453,7 @@ function origin(
     case "env":
       return t("cluster", "originEnv");
     default:
-      return t("cluster", "originUnset");
+      return t("settings", "provenanceDefault");
   }
 }
 

@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
-import { render, screen } from "@testing-library/react";
+import { act, render, screen } from "@testing-library/react";
+import { usePrivacyStore } from "@/stores/privacyStore";
 import userEvent from "@testing-library/user-event";
 
 import {
@@ -20,6 +21,41 @@ const REFUSED =
   'Tauri command \'getConnections\' failed: endpointslices.discovery.k8s.io is forbidden: User "kirya" cannot list resource "endpointslices" in API group "discovery.k8s.io" in the namespace "shop"';
 
 describe("Unknown", () => {
+  /** A failed local read carries the same home directory as the successful path display. */
+  it.each([false, true])(
+    "hides home paths in a failed read and its title (compact %s)",
+    (compact) => {
+      const previous = usePrivacyStore.getState();
+      usePrivacyStore.setState({
+        hidePaths: true,
+        identity: {
+          roots: [{ root: "/home/lena", standIn: "~" }],
+          user: "lena",
+        },
+      });
+      try {
+        const { container } = render(
+          <Unknown
+            compact={compact}
+            question="Kubeconfig"
+            error={{
+              code: "CONFIG_ERROR",
+              message: "Cannot resolve /home/lena/work/config",
+            }}
+          />
+        );
+        expect(container).toHaveTextContent("~/work/config");
+        if (compact) expect(screen.getByTitle(/~\/work\/config/)).toBeVisible();
+        act(() => usePrivacyStore.setState({ hidePaths: false }));
+        expect(container).toHaveTextContent("/home/lena/work/config");
+        act(() => usePrivacyStore.setState({ hidePaths: true }));
+        expect(container).not.toHaveTextContent("lena");
+      } finally {
+        act(() => usePrivacyStore.setState(previous));
+      }
+    }
+  );
+
   beforeEach(() => writeText.mockClear());
 
   /** Fails if a refusal and a fault look alike, which sends the reader to retry what will be refused again. */

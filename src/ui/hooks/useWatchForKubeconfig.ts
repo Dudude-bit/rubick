@@ -1,9 +1,20 @@
 import { useEffect } from "react";
-import { useQueryClient } from "@tanstack/react-query";
+import { useQueryClient, type QueryClient } from "@tanstack/react-query";
 
 import { listenEvent } from "@/lib/events";
 import { queryKeys } from "@/lib/query-keys";
 import { useClusterStore } from "@/stores/clusterStore";
+
+/** A pending first read can otherwise restore an earlier file selection. */
+export function resetKubeconfigQueries(client: QueryClient) {
+  for (const queryKey of [
+    queryKeys.kubeconfigPath(),
+    queryKeys.kubeconfigPaths(),
+    queryKeys.kubeconfigSource(),
+    queryKeys.contexts(),
+  ])
+    void client.resetQueries({ queryKey });
+}
 
 /**
  * Installed once, by the shell. The backend looks at the kubeconfig while
@@ -15,9 +26,7 @@ export function useWatchForKubeconfig(): void {
   const client = useQueryClient();
   useEffect(() => {
     const pending = listenEvent("kubeconfig-changed", (event) => {
-      void client.resetQueries({ queryKey: queryKeys.contexts() });
-      // Invalidating a pending first read lets its old files win the race.
-      void client.resetQueries({ queryKey: queryKeys.kubeconfigSource() });
+      resetKubeconfigQueries(client);
       void useClusterStore.getState().entriesChanged(event.payload.changed);
     });
     return () => {
