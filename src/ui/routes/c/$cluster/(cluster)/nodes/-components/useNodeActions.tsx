@@ -22,6 +22,7 @@ import {
   useDrainStore,
 } from "@/stores/drainStore";
 import { useClusterStore } from "@/stores/clusterStore";
+import { refreshNodes } from "@/hooks/useDrainEndings";
 import { entryOf } from "@/lib/named";
 import { commands } from "@/lib/commands";
 import { queryKeys } from "@/lib/query-keys";
@@ -70,15 +71,6 @@ export function useNodeActions(asked: string | null): NodeActions {
   useDenied(asked ? guardedOf(ResourceType.Node, null, asked) : null);
   const rowDenied = useRowDenial(listQueryFor(ResourceType.Node), "patch");
 
-  const invalidate = () => {
-    void queryClient.invalidateQueries({
-      queryKey: queryKeys.resources(ResourceType.Node, null),
-    });
-    void queryClient.invalidateQueries({
-      queryKey: queryKeys.details(ResourceType.Node),
-    });
-  };
-
   const current = (change: Change) =>
     canStartDrain(change.context, change.sessionId);
   const blocked = () => toast({ title: t("action", "nodeChangeNotSent") });
@@ -101,7 +93,7 @@ export function useNodeActions(asked: string | null): NodeActions {
         blocked();
         return;
       }
-      if (current(change)) invalidate();
+      refreshNodes(queryClient, change.context, change.sessionId);
       const cordon = change.action === "cordon";
       toast({
         title: writeTitle(
@@ -186,7 +178,9 @@ export function useNodeActions(asked: string | null): NodeActions {
       if (
         result.phase === "done" &&
         result.outcome === "drained" &&
+        result.key !== null &&
         result.key === shown &&
+        canStartDrain(result.context, result.sessionId) &&
         entryOf(useDrainStore.getState().detached, result.key) === undefined
       )
         setOpen(null);

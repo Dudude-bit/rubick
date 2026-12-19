@@ -47,6 +47,7 @@ import type { ClusterInfo, ContextInfo } from "@/generated/types";
 import {
   hasSession,
   scopeFor,
+  subscribeToReleases,
   useClusterStore,
   wayBackTo,
 } from "./clusterStore";
@@ -64,6 +65,37 @@ beforeEach(() => {
     currentContext: "prod-eu",
     currentNamespace: "",
     namespaceScope: [],
+  });
+});
+
+describe("a confirmed release of inactive sessions", () => {
+  /** An early disconnect or a late release answer must not move a live drain to a past session. */
+  it("only notifies owners of the latest successful release and keeps held sessions", async () => {
+    const seen: string[][] = [];
+    const off = subscribeToReleases((live) => seen.push([...live]));
+    const earlier = gate();
+    const release = vi.mocked(commands.releaseClusters);
+    try {
+      release.mockImplementationOnce(async () => {
+        await earlier.promise;
+        return [];
+      });
+      const delayed = state().release();
+      release.mockRejectedValueOnce(new Error("cannot check"));
+      await state().release();
+      expect(seen).toEqual([]);
+      release.mockResolvedValueOnce(["held"]);
+      await state().release();
+      earlier.open();
+      await delayed;
+      expect(seen).toEqual([["held"]]);
+      release.mockResolvedValueOnce([]);
+      await state().release();
+      expect(seen).toEqual([["held"], []]);
+    } finally {
+      earlier.open();
+      off();
+    }
   });
 });
 

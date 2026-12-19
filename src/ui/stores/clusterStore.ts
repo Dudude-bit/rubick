@@ -198,6 +198,17 @@ const noError = {
 };
 
 let releases = 0;
+const released = new Set<(live: ReadonlySet<string>) => void>();
+
+export function subscribeToReleases(
+  listener: (live: ReadonlySet<string>) => void
+) {
+  released.add(listener);
+  return () => {
+    released.delete(listener);
+  };
+}
+
 let contextRead = 0;
 const awaitingContexts = new Set<(result: Promise<void>) => void>();
 
@@ -713,11 +724,12 @@ export const useClusterStore = create<ClusterState>((set, get) => ({
       get().connectionAttemptId !== state.connectionAttemptId
     )
       return;
-    set({
-      live: live.filter(
-        (name) => !outdated.has(name) && (letGoAt.get(name) ?? -1) < asked
-      ),
-    });
+    const remaining = live.filter(
+      (name) => !outdated.has(name) && (letGoAt.get(name) ?? -1) < asked
+    );
+    set({ live: remaining });
+    const confirmed = new Set(remaining);
+    for (const listener of released) listener(confirmed);
   },
 
   entriesChanged: async (changed: string[]) => {

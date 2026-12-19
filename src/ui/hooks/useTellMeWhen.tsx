@@ -541,9 +541,10 @@ export function useTellMeWhen() {
       );
       if (!watch) return;
       const verdict = drainVerdict(outcome, report, message);
-      if (watch.status.state === "done")
+      if (watch.status.state === "done") {
         store.setStatus(watch.id, { state: "done", verdict, at: Date.now() });
-      else settle(watch.id, verdict, coalescer.current);
+        coalescer.current?.push({ watch, verdict });
+      } else settle(watch.id, verdict, coalescer.current);
     }).then((off) => {
       offDrain = off;
     });

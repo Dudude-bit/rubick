@@ -150,11 +150,14 @@ function DrainConfirm({
       {gate.notice}
       <div className="flex flex-col gap-1.5">
         <p className="text-xs text-fg-mut">{t("empty", "drainExplained")}</p>
-        {query.isPending && node && (
-          <p className="text-caption text-fg-fnt">
-            {t("empty", "readingWhatRefusesToMove")}
-          </p>
-        )}
+        {query.isPending &&
+          query.fetchStatus === "fetching" &&
+          node &&
+          !blocked && (
+            <p className="text-caption text-fg-fnt">
+              {t("empty", "readingWhatRefusesToMove")}
+            </p>
+          )}
         {unread !== null && (
           <p className="pt-1 text-xs text-warn">
             {t("empty", "budgetsUnread", { why: unread })}

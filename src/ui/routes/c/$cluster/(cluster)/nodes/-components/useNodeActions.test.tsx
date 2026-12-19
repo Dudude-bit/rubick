@@ -33,11 +33,17 @@ import { PreviousDrains } from "@/components/DrainLive";
 import { Toaster } from "@/components/ui/toaster";
 import { useToast } from "@/components/ui/use-toast";
 import { namesRebound } from "@/lib/kept-by-name";
+import { queryKeys } from "@/lib/query-keys";
+import { ResourceType } from "@/lib/resource-registry";
 import { useClusterStore } from "@/stores/clusterStore";
 import { useClusterIdentityStore } from "@/stores/clusterIdentityStore";
 import { MAX_WATCHES_PER_CLUSTER } from "@/lib/tell-me-when";
 import { useTellMeWhenStore } from "@/stores/tellMeWhenStore";
-import { forgetDrain, useDrainStore } from "@/stores/drainStore";
+import {
+  forgetDrain,
+  type RefusedPod,
+  useDrainStore,
+} from "@/stores/drainStore";
 import { renderWithRouter } from "@/test/render";
 import { useNodeActions } from "./useNodeActions";
 
@@ -87,7 +93,12 @@ const open = (page = true) =>
   });
 
 const active = new Map<string, string>();
-const finish = (drainId: string, node: string, outcome: string) =>
+const finish = (
+  drainId: string,
+  node: string,
+  outcome: string,
+  refused: RefusedPod[] = []
+) =>
   act(() => {
     active.delete(drainId);
     for (const handler of listeners["drain-finished"] ?? []) {
@@ -98,11 +109,12 @@ const finish = (drainId: string, node: string, outcome: string) =>
           outcome,
           report: {
             evicted: 2,
+            cordonUnanswered: false,
             alreadyGone: 0,
             leaving: 0,
             daemonsetPodsLeft: 0,
             staticPodsLeft: 0,
-            refused: [],
+            refused,
           },
           message: null,
         },
@@ -198,6 +210,43 @@ describe("node scheduling on the original connection", () => {
     ["cordon", "Cordon", commands.cordonNode],
     ["uncordon", "Uncordon", commands.uncordonNode],
   ] as const) {
+    /** The write can be accepted while a file check holds the reads needed to show the change. */
+    it.each(["s1", "s2"])(
+      "refreshes an accepted " +
+        action +
+        " only on the same connection after a file check, session %s",
+      async (sessionId) => {
+        let accepted!: () => void;
+        send.mockReturnValueOnce(
+          new Promise<void>((done) => {
+            accepted = done;
+          })
+        );
+        const { client } = await open();
+        const invalidate = vi.spyOn(client, "invalidateQueries");
+        await userEvent.click(
+          screen.getByRole("button", { name: action + " node-a" })
+        );
+        await waitFor(() => expect(send).toHaveBeenCalledOnce());
+        await act(async () => {
+          useClusterStore.setState({ checkingEntries: ["prod"] });
+          accepted();
+        });
+        expect(invalidate).not.toHaveBeenCalled();
+        await act(async () => {
+          useClusterStore.setState({ sessionId, checkingEntries: [] });
+        });
+        for (const queryKey of [
+          queryKeys.resources(ResourceType.Node, null),
+          queryKeys.details(ResourceType.Node),
+        ]) {
+          if (sessionId === "s1")
+            expect(invalidate).toHaveBeenCalledWith({ queryKey });
+          else expect(invalidate).not.toHaveBeenCalledWith({ queryKey });
+        }
+      }
+    );
+
     /** A fast click can get ahead of React disabling a row, or of focus changing to another session. */
     it(`blocks a stale one-click ${action} and sends a fresh one only with its session`, async () => {
       await open();
@@ -637,4 +686,162 @@ describe("drain notices across pages and clusters", () => {
       expect(commands.nodeDrainSubscribed).not.toHaveBeenCalled();
     }
   );
+});
+
+describe("drain reports independent of session verification", () => {
+  async function closeUnknown() {
+    const { ENDING_GRACE_MS } = await import("@/stores/drainStore");
+    const { client } = await open();
+    await userEvent.click(screen.getByRole("button", { name: "drain node-a" }));
+    await userEvent.click(await screen.findByRole("button", { name: "Drain" }));
+    const stop = await screen.findByRole("button", { name: "Stop draining" });
+    vi.useFakeTimers();
+    try {
+      await act(async () => {
+        stop.click();
+        await vi.advanceTimersByTimeAsync(0);
+        await vi.advanceTimersByTimeAsync(ENDING_GRACE_MS);
+      });
+      expect(commands.cancelNodeDrain).toHaveBeenCalledExactlyOnceWith("d1");
+      expect(screen.getByText(/no drain report arrived/i)).toBeVisible();
+    } finally {
+      vi.useRealTimers();
+    }
+    await userEvent.keyboard("{Escape}");
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(Object.keys(useDrainStore.getState().drains)).toEqual([]);
+    expect(useTellMeWhenStore.getState().watches).toEqual([]);
+    return client;
+  }
+
+  /** Closing the unknown report must neither silence the answer nor close a newer dialog for this node. */
+  it.each([false, true])(
+    "announces a closed drain without a reminder, replacement %s",
+    async (replace) => {
+      const client = await closeUnknown();
+      const list = queryKeys.resources(ResourceType.Node, null);
+      client.setQueryData(list, ["before"]);
+      if (replace) {
+        await userEvent.click(
+          screen.getByRole("button", { name: "drain node-a" })
+        );
+        await userEvent.click(
+          await screen.findByRole("button", { name: "Drain" })
+        );
+        await screen.findByRole("button", { name: "Stop draining" });
+      }
+      await finish("d1", "node-a", "drained");
+      expect(
+        screen.getByText("Earlier drain · prod · node-a is drained")
+      ).toBeVisible();
+      expect(client.getQueryState(list)?.isInvalidated).toBe(true);
+      if (replace) {
+        await userEvent.click(
+          screen.getByRole("button", { name: "Stop draining" })
+        );
+        expect(commands.cancelNodeDrain.mock.calls).toEqual([["d1"], ["d2"]]);
+      } else {
+        expect(Object.keys(useDrainStore.getState().drains)).toEqual([]);
+      }
+    }
+  );
+
+  /** The old session's uncertain eviction belongs in the notice, never in the new session's cache. */
+  it("reports an unanswered eviction for a closed drain after reconnecting", async () => {
+    const client = await closeUnknown();
+    act(() => useClusterStore.setState({ sessionId: "s2" }));
+    const detail = queryKeys.details(ResourceType.Node);
+    client.setQueryData(detail, { name: "replacement" });
+    await finish("d1", "node-a", "cancelled", [
+      {
+        namespace: "demo",
+        name: "pod-a",
+        refusal: "unanswered",
+        message: "Eviction response lost",
+      },
+    ]);
+    expect(
+      screen.getByText(
+        "Earlier drain · prod · node-a drain cancelled. Check the node before draining again."
+      )
+    ).toBeVisible();
+    expect(screen.getByText("Eviction response lost")).toBeVisible();
+    expect(client.getQueryState(detail)?.isInvalidated).toBe(false);
+  });
+
+  /** Reading and closing the report cannot cancel an outstanding refresh of the original session. */
+  it.each(["s1", "s2"])(
+    "refreshes both node views after closing a report only for its original session, now %s",
+    async (sessionId) => {
+      const { client } = await open();
+      const list = queryKeys.resources(ResourceType.Node, null);
+      const detail = queryKeys.details(ResourceType.Node);
+      client.setQueryData(list, ["before"]);
+      client.setQueryData(detail, { name: "node-a" });
+      await userEvent.click(
+        screen.getByRole("button", { name: "drain node-a" })
+      );
+      await userEvent.click(
+        await screen.findByRole("button", { name: "Drain" })
+      );
+      await screen.findByRole("button", { name: "Stop draining" });
+      act(() => useClusterStore.setState({ checkingEntries: ["prod"] }));
+      await finish("d1", "node-a", "stopped");
+      expect(await screen.findByText("The drain stopped.")).toBeVisible();
+      await userEvent.keyboard("{Escape}");
+      await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+      expect(client.getQueryState(list)?.isInvalidated).toBe(false);
+      expect(client.getQueryState(detail)?.isInvalidated).toBe(false);
+      await act(async () =>
+        useClusterStore.setState({ checkingEntries: [], sessionId })
+      );
+      expect
+        .soft(client.getQueryState(list)?.isInvalidated)
+        .toBe(sessionId === "s1");
+      expect(client.getQueryState(detail)?.isInvalidated).toBe(
+        sessionId === "s1"
+      );
+    }
+  );
+
+  /** A long recheck need not delay the notice for a known result or discard the old session's report. */
+  it("names the drained node immediately and keeps its report while the session is being checked", async () => {
+    await open();
+    await drain("node-a");
+    act(() => useClusterStore.setState({ checkingEntries: ["prod"] }));
+    try {
+      await finish("d1", "node-a", "drained");
+      expect(screen.getByText("prod · node-a is drained")).toBeVisible();
+      await userEvent.click(
+        screen.getByRole("button", { name: "drain node-a" })
+      );
+      expect(await screen.findByText("The node is drained.")).toHaveClass(
+        "text-ok"
+      );
+    } finally {
+      await act(async () => useClusterStore.setState({ checkingEntries: [] }));
+    }
+  });
+
+  /** If the real success arrives after the grace period, a user outside the dialog still needs to know. */
+  it("announces a delayed success after the unknown ending and clears the old dialog", async () => {
+    const { ENDING_GRACE_MS, stopDrainByKey, drainKey } =
+      await import("@/stores/drainStore");
+    await open();
+    await drain("node-a");
+    const key = drainKey("prod", "node-a");
+    vi.useFakeTimers();
+    try {
+      await act(async () => {
+        await stopDrainByKey(key);
+        await vi.advanceTimersByTimeAsync(ENDING_GRACE_MS);
+      });
+      expect(screen.getByText(/no drain report arrived/i)).toBeVisible();
+      await finish("d1", "node-a", "drained");
+      expect(screen.getByText("Node drained")).toBeVisible();
+      expect(Object.keys(useDrainStore.getState().drains)).not.toContain(key);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

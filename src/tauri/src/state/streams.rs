@@ -78,6 +78,24 @@ impl Streams {
             .is_some_and(|gate| gate.send(()).is_ok())
     }
 
+    /// A mutation can acknowledge the same live subscription twice, but never a dropped receiver.
+    #[must_use]
+    pub(crate) fn confirm_subscriber(&self, id: &str) -> bool {
+        let Some(mut entry) = self.map.get_mut(id) else {
+            return false;
+        };
+        if entry.cancel.is_cancelled() {
+            return false;
+        }
+        if let Some(gate) = entry.subscribe.take() {
+            if gate.send(()).is_err() {
+                entry.cancel.cancel();
+                return false;
+            }
+        }
+        true
+    }
+
     /// Stop a stream. A no-op for one that has already gone.
     #[must_use]
     pub fn stop(&self, id: &str) -> bool {

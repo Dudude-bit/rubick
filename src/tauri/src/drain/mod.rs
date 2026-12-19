@@ -153,9 +153,10 @@ impl RefusedPod {
 /// waiting on one is neither a success nor a failure, and refusals joined
 /// into a single error string would put English where the catalogue cannot
 /// reach it, and leave the dialog a blob to print instead of a list to walk.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DrainReport {
+    pub cordon_unanswered: bool,
     /// Evictions accepted across all attempts, including those still leaving.
     pub evicted: u32,
     /// Pods that had already left when their turn came. Neither evicted by
@@ -356,7 +357,7 @@ impl DrainManager {
     /// Unknown ids error, which keeps a caller from poking at drains it does
     /// not own. Idempotent for one it does.
     pub fn mark_subscribed(&self, drain_id: &str) -> Result<()> {
-        if self.streams.subscribed(drain_id) || self.streams.contains(drain_id) {
+        if self.streams.confirm_subscriber(drain_id) {
             Ok(())
         } else {
             Err(Error::not_found("Drain", drain_id, ""))
@@ -387,8 +388,16 @@ impl DrainManager {
         node: String,
         options: DrainOptions,
     ) -> DrainHandle {
+        let last = parking_lot::Mutex::new(client);
         self.start_bound(
-            move || Some(renewed().unwrap_or_else(|| client.clone())),
+            move || {
+                let renewed = renewed();
+                let mut held = last.lock();
+                if let Some(client) = renewed {
+                    *held = client;
+                }
+                Some(held.clone())
+            },
             CancellationToken::new(),
             node,
             options,
@@ -408,35 +417,17 @@ impl DrainManager {
         let id = drain_id.clone();
 
         tokio::spawn(async move {
-            // Cancel first, as every stream's gate checks it.
-            if !matches!(
+            let (outcome, report, message) = if matches!(
                 tokio::time::timeout(SUBSCRIBE_GATE_TIMEOUT, opened.confirmed()).await,
                 Ok(true)
             ) {
-                // Not a bare `return`. Every drain owes exactly one terminal
-                // event: a caller that pressed Stop while the gate was still
-                // held would otherwise wait on an answer that never comes,
-                // and its dialog would sit on "starting" for good.
-                finish(
-                    &event_tx,
-                    &id,
-                    &node,
-                    DrainOutcome::Cancelled,
-                    &DrainReport {
-                        evicted: 0,
-                        already_gone: 0,
-                        leaving: 0,
-                        daemonset_pods_left: 0,
-                        static_pods_left: 0,
-                        refused: Vec::new(),
-                    },
-                    None,
-                );
-                return;
-            }
-            let (cancel, _held) = opened.split();
-
-            run(&event_tx, &id, &current, &node, options, &cancel).await;
+                run(&event_tx, &id, &current, &node, options, &opened.cancel).await
+            } else {
+                (DrainOutcome::Cancelled, DrainReport::default(), None)
+            };
+            // A bridge that loses the final event may immediately ask whether the drain is active.
+            drop(opened);
+            finish(&event_tx, &id, &node, outcome, report, message);
         });
 
         DrainHandle { drain_id }
@@ -578,37 +569,30 @@ async fn run(
     node: &str,
     options: DrainOptions,
     cancel: &CancellationToken,
-) {
-    let empty = DrainReport {
-        evicted: 0,
-        already_gone: 0,
-        leaving: 0,
-        daemonset_pods_left: 0,
-        static_pods_left: 0,
-        refused: Vec::new(),
-    };
-
-    macro_rules! bail {
-        ($outcome:expr, $report:expr, $message:expr) => {{
-            finish(event_tx, drain_id, node, $outcome, $report, $message);
-            return;
-        }};
-    }
+) -> (DrainOutcome, DrainReport, Option<String>) {
+    let mut empty = DrainReport::default();
 
     // Cordoning belongs to the drain, not to whoever starts one: a caller
     // that skipped it would leave the drain evicting pods onto a node still
     // accepting them, forever.
-    let Some(cordoned) = request(current, cancel, async |client| cordon(client, node).await).await
+    let mut sent = false;
+    let Some(cordoned) = request(current, cancel, async |client| {
+        sent = true;
+        cordon(client, node).await
+    })
+    .await
     else {
-        bail!(DrainOutcome::Cancelled, &empty, None);
+        empty.cordon_unanswered = sent;
+        return (DrainOutcome::Cancelled, empty, None);
     };
     if let Err(err) = cordoned {
         let message = crate::state::readable_cause(&err);
         tracing::warn!("Drain {drain_id} could not cordon {node}: {message}");
         if err.is_unanswered() {
-            bail!(DrainOutcome::Unanswered, &empty, Some(message));
+            empty.cordon_unanswered = true;
+            return (DrainOutcome::Unanswered, empty, Some(message));
         }
-        bail!(stopped_by(&err), &empty, Some(message));
+        return (stopped_by(&err), empty, Some(message));
     }
 
     let Some(surveyed) = request(current, cancel, async |client| {
@@ -616,7 +600,7 @@ async fn run(
     })
     .await
     else {
-        bail!(DrainOutcome::Cancelled, &empty, None);
+        return (DrainOutcome::Cancelled, empty, None);
     };
     let Survey {
         targets,
@@ -629,7 +613,7 @@ async fn run(
         Err(err) => {
             let message = crate::state::readable_cause(&err);
             tracing::warn!("Drain {drain_id} could not read {node}: {message}");
-            bail!(stopped_by(&err), &empty, Some(message));
+            return (stopped_by(&err), empty, Some(message));
         }
     };
 
@@ -640,7 +624,9 @@ async fn run(
         already_gone: 0,
     };
 
-    for attempt in 1u32.. {
+    let mut attempt = 0u32;
+    loop {
+        attempt = attempt.saturating_add(1);
         // The survey already listed for attempt 1. Later attempts look again
         // — for departures only, never for new work.
         if attempt > 1 {
@@ -650,7 +636,7 @@ async fn run(
             .await
             else {
                 let report = assemble(&progress, daemonset_pods_left, static_pods_left, &terminal);
-                bail!(DrainOutcome::Cancelled, &report, None);
+                return (DrainOutcome::Cancelled, report, None);
             };
             match seen {
                 Ok(seen) => {
@@ -667,7 +653,7 @@ async fn run(
                     let message = crate::state::readable_cause(&err);
                     let report =
                         assemble(&progress, daemonset_pods_left, static_pods_left, &terminal);
-                    bail!(stopped_by(&err), &report, Some(message));
+                    return (stopped_by(&err), report, Some(message));
                 }
             }
         }
@@ -686,14 +672,20 @@ async fn run(
             else {
                 // A previous 429 still stands until we ask again. An in-flight
                 // request could have succeeded even if we never saw its answer.
+                if sent {
+                    terminal.push(RefusedPod::new(
+                        target.namespace,
+                        target.name,
+                        DrainRefusal::Unanswered,
+                    ));
+                } else if attempt > 1 {
+                    progress.waiting.push(target);
+                }
                 if attempt > 1 {
-                    if !sent {
-                        progress.waiting.push(target);
-                    }
                     progress.waiting.extend(remaining);
                 }
                 let report = assemble(&progress, daemonset_pods_left, static_pods_left, &terminal);
-                bail!(DrainOutcome::Cancelled, &report, None);
+                return (DrainOutcome::Cancelled, report, None);
             };
 
             match outcome {
@@ -738,7 +730,7 @@ async fn run(
             } else {
                 DrainOutcome::Stopped
             };
-            bail!(outcome, &report, None);
+            return (outcome, report, None);
         }
 
         // Honour the server's `Retry-After` where a throttled eviction gave
@@ -749,7 +741,7 @@ async fn run(
         );
         tokio::select! {
             () = tokio::time::sleep(wait) => {}
-            () = cancel.cancelled() => bail!(DrainOutcome::Cancelled, &report, None),
+            () = cancel.cancelled() => return (DrainOutcome::Cancelled, report, None),
         }
     }
 }
@@ -827,6 +819,7 @@ fn assemble(
         )
     }));
     DrainReport {
+        cordon_unanswered: false,
         evicted: progress.evicted,
         already_gone: progress.already_gone,
         leaving: u32::try_from(progress.leaving.len()).unwrap_or(u32::MAX),
@@ -841,7 +834,7 @@ fn finish(
     drain_id: &str,
     node: &str,
     outcome: DrainOutcome,
-    report: &DrainReport,
+    report: DrainReport,
     message: Option<String>,
 ) {
     let outcome = if outcome != DrainOutcome::Cancelled
@@ -858,7 +851,7 @@ fn finish(
         drain_id: drain_id.to_string(),
         node: node.to_string(),
         outcome,
-        report: report.clone(),
+        report,
         message,
     });
 }
@@ -997,6 +990,7 @@ mod tests {
 
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Interruption {
+        DuringCordon,
         FirstEviction,
         BeforeRetry,
         DuringRetry,
@@ -1023,6 +1017,7 @@ mod tests {
                 pass += 1;
             }
             let reply = match path {
+                "/api/v1/nodes/node-a" if stop == Interruption::DuringCordon => None,
                 "/api/v1/nodes/node-a" => {
                     Some((200, serde_json::json!({"metadata":{"name":"node-a"}})))
                 }
@@ -1096,35 +1091,51 @@ mod tests {
         });
         let client = Client::new(service, "n");
         let current = move || held.load(Ordering::SeqCst).then(|| client.clone());
-        let (tx, mut events) = broadcast::channel(8);
-        tokio::time::timeout(
-            Duration::from_secs(8),
-            run(&tx, "id", &current, "node-a", safe(), &cancel),
-        )
+        let (manager, mut events) = manager();
+        let handle = manager.start_bound(current, cancel, "node-a".into(), safe());
+        manager.mark_subscribed(&handle.drain_id).unwrap();
+        let report = tokio::time::timeout(Duration::from_secs(8), async {
+            loop {
+                if let AppEvent::DrainFinished {
+                    outcome, report, ..
+                } = events.recv().await.unwrap()
+                {
+                    assert_eq!(
+                        outcome,
+                        if stop == Interruption::RefusedList {
+                            DrainOutcome::Refused
+                        } else {
+                            DrainOutcome::Cancelled
+                        }
+                    );
+                    return report;
+                }
+            }
+        })
         .await
         .unwrap();
-        let mut terminal = None;
-        while let Ok(event) = events.try_recv() {
-            if let AppEvent::DrainFinished {
-                outcome, report, ..
-            } = event
-            {
-                assert_eq!(
-                    outcome,
-                    if stop == Interruption::RefusedList {
-                        DrainOutcome::Refused
-                    } else {
-                        DrainOutcome::Cancelled
-                    }
-                );
-                assert!(terminal.replace(report).is_none());
+        assert!(events.try_recv().is_err());
+        let interrupted = matches!(
+            stop,
+            Interruption::FirstEviction | Interruption::DuringRetry
+        );
+        assert_eq!(
+            report
+                .refused
+                .iter()
+                .filter(|p| p.refusal == DrainRefusal::Unanswered)
+                .map(|p| (&*p.namespace, &*p.name))
+                .collect::<Vec<_>>(),
+            if interrupted {
+                vec![("n", "b")]
+            } else {
+                Vec::new()
             }
-        }
-        let report = terminal.expect("one final report");
+        );
         assert!(report
             .refused
             .iter()
-            .all(|p| p.refusal == DrainRefusal::NotNow));
+            .all(|p| matches!(p.refusal, DrainRefusal::NotNow | DrainRefusal::Unanswered)));
         report
     }
 
@@ -1132,11 +1143,145 @@ mod tests {
         report.refused.iter().map(|p| p.name.as_str()).collect()
     }
 
+    fn retry_names(report: &DrainReport) -> Vec<&str> {
+        report
+            .refused
+            .iter()
+            .filter(|p| p.refusal == DrainRefusal::NotNow)
+            .map(|p| p.name.as_str())
+            .collect()
+    }
+
+    /// Cancellation during a PATCH cannot retract it. A later list is only a read.
+    #[tokio::test]
+    async fn a_cancelled_drain_reports_only_the_cordon_that_still_had_no_reply() {
+        for (stop, unknown) in [
+            (Interruption::DuringCordon, true),
+            (Interruption::DuringList, false),
+        ] {
+            let report = interrupted_report(stop).await;
+            assert_eq!(
+                serde_json::to_value(report).unwrap()["cordonUnanswered"],
+                unknown
+            );
+        }
+    }
+
+    /// An expired receiver can leave a handle in the table until its task unwinds.
+    #[tokio::test]
+    async fn a_drain_only_acknowledges_an_open_or_previously_confirmed_gate() {
+        let (manager, _rx) = manager();
+        let mut missed = manager.streams.open("expired".into());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(5), missed.confirmed())
+                .await
+                .is_err()
+        );
+        assert!(manager.mark_subscribed("expired").is_err());
+        assert!(manager.mark_subscribed("expired").is_err());
+        let mut present = manager.streams.open("active".into());
+        manager.mark_subscribed("active").unwrap();
+        assert!(present.confirmed().await);
+        manager.mark_subscribed("active").unwrap();
+        present.cancel.cancel();
+        assert!(manager.mark_subscribed("active").is_err());
+    }
+
+    /// Inspect the table at the instant a waiting bridge is notified, even if it then loses the event.
+    #[tokio::test]
+    async fn a_drain_is_already_inactive_when_its_terminal_event_wakes_the_bridge() {
+        use std::{
+            sync::Arc,
+            task::{Context, Wake, Waker},
+        };
+        struct Check {
+            manager: Arc<DrainManager>,
+            id: String,
+            answered: tokio::sync::mpsc::UnboundedSender<bool>,
+        }
+        impl Wake for Check {
+            fn wake(self: Arc<Self>) {
+                let _ = self.answered.send(self.manager.is_active(&self.id));
+            }
+        }
+        for subscribed in [false, true] {
+            let (manager, mut events) = manager();
+            let manager = Arc::new(manager);
+            let cancel = CancellationToken::new();
+            let handle = manager.start_bound(|| None, cancel.clone(), "node".into(), safe());
+            let (answered, mut seen) = tokio::sync::mpsc::unbounded_channel();
+            let waker = Waker::from(Arc::new(Check {
+                manager: manager.clone(),
+                id: handle.drain_id.clone(),
+                answered,
+            }));
+            let mut first = Box::pin(events.recv());
+            assert!(
+                std::future::Future::poll(first.as_mut(), &mut Context::from_waker(&waker))
+                    .is_pending()
+            );
+            if subscribed {
+                manager.mark_subscribed(&handle.drain_id).unwrap();
+            } else {
+                cancel.cancel();
+            }
+            assert_eq!(
+                tokio::time::timeout(Duration::from_secs(3), seen.recv())
+                    .await
+                    .unwrap(),
+                Some(false)
+            );
+            assert!(matches!(
+                first.await.unwrap(),
+                AppEvent::DrainFinished {
+                    outcome: DrainOutcome::Cancelled,
+                    ..
+                }
+            ));
+            assert!(events.try_recv().is_err());
+        }
+    }
+
+    /// An explicit replacement outlives the notification that supplied it.
+    #[tokio::test]
+    async fn a_drain_keeps_the_last_supplied_client_between_renewals() {
+        use crate::client::served::test_server::{answering, failure};
+        let (client, calls) = answering(|path, _| match path {
+            "/api/v1/nodes/node-a" => (200, r#"{"metadata":{"name":"node-a"}}"#.into()),
+            "/api/v1/pods" => (
+                200,
+                r#"{"kind":"PodList","apiVersion":"v1","items":[]}"#.into(),
+            ),
+            _ => failure(404, "NotFound"),
+        })
+        .await;
+        let supplied = parking_lot::Mutex::new(Some(client));
+        let (manager, mut rx) = manager();
+        let handle = manager.start(
+            nowhere(),
+            move || supplied.lock().take(),
+            "node-a".into(),
+            safe(),
+        );
+        manager.mark_subscribed(&handle.drain_id).unwrap();
+        let answer = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let AppEvent::DrainFinished { outcome, .. } = rx.recv().await.unwrap() {
+                    return outcome;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(answer, DrainOutcome::Drained);
+        assert_eq!(calls.lock().unwrap().get("/api/v1/pods"), Some(&1));
+    }
+
     /// B's retry was sent, C's previous 429 still stands and D now names a different pod.
     #[tokio::test]
     async fn an_interrupted_drain_keeps_only_the_confirmed_retry_tail() {
         let report = interrupted_report(Interruption::DuringRetry).await;
-        assert_eq!(refused_names(&report), ["a", "c"]);
+        assert_eq!(retry_names(&report), ["a", "c"]);
         assert_eq!(
             (report.evicted, report.leaving, report.already_gone),
             (2, 1, 1)
@@ -1147,7 +1292,7 @@ mod tests {
     #[tokio::test]
     async fn an_interrupted_drain_keeps_a_refusal_until_the_next_request_is_sent() {
         let report = interrupted_report(Interruption::BeforeRetry).await;
-        assert_eq!(refused_names(&report), ["a", "b", "c"]);
+        assert_eq!(retry_names(&report), ["a", "b", "c"]);
         assert_eq!(
             (report.evicted, report.leaving, report.already_gone),
             (2, 1, 1)
@@ -1158,7 +1303,7 @@ mod tests {
     #[tokio::test]
     async fn an_interrupted_drain_never_invents_a_first_refusal() {
         let report = interrupted_report(Interruption::FirstEviction).await;
-        assert_eq!(refused_names(&report), ["a"]);
+        assert_eq!(retry_names(&report), ["a"]);
         assert_eq!(
             (report.evicted, report.leaving, report.already_gone),
             (1, 1, 0)
@@ -1170,7 +1315,7 @@ mod tests {
     async fn an_interrupted_drain_keeps_the_last_confirmed_counts_on_a_missing_list() {
         for stop in [Interruption::DuringList, Interruption::RefusedList] {
             let report = interrupted_report(stop).await;
-            assert_eq!(refused_names(&report), ["a", "b", "c", "d"]);
+            assert_eq!(retry_names(&report), ["a", "b", "c", "d"]);
             assert_eq!(
                 (report.evicted, report.leaving, report.already_gone),
                 (2, 2, 0)

@@ -21,12 +21,15 @@ import { useClusterStore } from "@/stores/clusterStore";
 const neighbourhood = vi.hoisted(() => ({
   answer: undefined as ResourceConnections | undefined,
   error: null as Error | null,
+  pending: false,
+  fetchStatus: "idle" as "idle" | "fetching" | "paused",
 }));
 vi.mock("@/hooks/useConnections", () => ({
   useConnections: () => ({
     data: neighbourhood.answer,
     error: neighbourhood.error,
-    isPending: false,
+    isPending: neighbourhood.pending,
+    fetchStatus: neighbourhood.fetchStatus,
   }),
 }));
 
@@ -89,6 +92,7 @@ const refused = (over: Partial<RefusedPod> = {}): RefusedPod => ({
 });
 
 const report = (over: Partial<DrainReport> = {}): DrainReport => ({
+  cordonUnanswered: false,
   evicted: 12,
   alreadyGone: 0,
   leaving: 0,
@@ -113,6 +117,35 @@ const dialog = (
 );
 
 describe("confirming a drain", () => {
+  /** TanStack can keep a disabled or paused query pending without a request in flight. */
+  it.each(["idle", "paused", "fetching"] as const)(
+    "only says it is reading for an active fetch when the query is %s",
+    async (status) => {
+      neighbourhood.pending = true;
+      neighbourhood.fetchStatus = status;
+      try {
+        await wrap(
+          dialog(
+            { phase: "idle" },
+            { blocked: status === "idle" ? "Checking connection" : undefined }
+          )
+        );
+        const reading = screen.queryByText(
+          /reading what would refuse to move/i
+        );
+        if (status === "fetching") expect(reading).toBeVisible();
+        else expect(reading).toBeNull();
+        if (status === "idle") {
+          expect(screen.getByText("Checking connection")).toBeVisible();
+          expect(screen.getByRole("button", { name: "Drain" })).toBeDisabled();
+        }
+      } finally {
+        neighbourhood.pending = false;
+        neighbourhood.fetchStatus = "idle";
+      }
+    }
+  );
+
   /**
    * The whole of the security report, as a test of the click. The old list
    * called `drainNode(node, true, true)` — both opt-ins hard on, no way to
@@ -461,6 +494,34 @@ describe("reading how a drain ended", () => {
     report: report(over),
     message: null,
   });
+
+  /** A confirmed success and an unread ending must not look alike in either report. */
+  it("uses the success tone only for a confirmed drained node", async () => {
+    await wrap(dialog(ended("drained", { refused: [] })));
+    expect(screen.getByText("The node is drained.")).toHaveClass("text-ok");
+  });
+
+  /** A stop before the first write has no uncertain cordon to warn about. */
+  it.each([true, false])(
+    "warns about a cancelled cordon only if its answer is missing, unanswered %s",
+    async (cordonUnanswered) => {
+      await wrap(
+        dialog(
+          ended("cancelled", { evicted: 0, refused: [], cordonUnanswered })
+        )
+      );
+      const warning = screen.queryByText(
+        /check the node before draining again/i
+      );
+      if (cordonUnanswered) {
+        expect(warning).toBeVisible();
+        expect(screen.queryByText(/0 pods moved off/i)).toBeNull();
+      } else expect(warning).toBeNull();
+      expect(screen.getByText("The drain was cancelled.")).toHaveClass(
+        "text-fg-mid"
+      );
+    }
+  );
 
   it("names every pod that stayed and why", async () => {
     await wrap(
@@ -817,6 +878,9 @@ describe("a drain whose ending never arrived", () => {
       })
     );
     expect(screen.getByText(/no drain report arrived/i)).toBeVisible();
+    expect(screen.getByText(/no drain report arrived/i)).toHaveClass(
+      "text-fg-mid"
+    );
     expect(
       screen.queryByText(/pods moved off|you stopped the drain/i)
     ).toBeNull();
@@ -842,6 +906,9 @@ describe("a drain whose ending never arrived", () => {
     expect(
       screen.getByText(/the report of how it ended was lost/)
     ).toBeInTheDocument();
+    expect(screen.getByText(/the report of how it ended was lost/)).toHaveClass(
+      "text-fg-mid"
+    );
     expect(screen.getByText(/api-7f9/)).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Stop draining" })).toBeNull();
     expect(screen.queryByText(/The drain stopped|You stopped/)).toBeNull();

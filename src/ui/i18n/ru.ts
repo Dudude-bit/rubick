@@ -992,6 +992,7 @@ export const ru: Catalogue = {
     nodeUncordoned: "Узел открыт для планирования",
     nodeUncordonedDetail: "На узел {name} снова можно назначать поды.",
     nodeDrained: "Узел освобождён",
+    previousDrainResult: "Предыдущее освобождение · {context} · {text}",
     nodeDrainedDetail: "Узел {name} в кластере {context} освобождён.",
     cordonFailed: "Не удалось закрыть {node} для планирования",
     uncordonFailed: "Не удалось открыть {node} для планирования",

@@ -593,6 +593,7 @@ mod tests {
 
     fn report() -> crate::drain::DrainReport {
         crate::drain::DrainReport {
+            cordon_unanswered: false,
             evicted: 1,
             already_gone: 0,
             leaving: 0,

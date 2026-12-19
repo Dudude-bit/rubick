@@ -20,6 +20,7 @@ vi.mock("@tauri-apps/api/event", () => ({
 }));
 
 const REPORT = {
+  cordonUnanswered: false,
   evicted: 0,
   alreadyGone: 0,
   leaving: 0,
@@ -48,6 +49,8 @@ const backend = vi.hoisted(() => ({
   started: 0,
 }));
 const commands = vi.hoisted(() => ({
+  focusCluster: vi.fn(),
+  releaseClusters: vi.fn(),
   startNodeDrain: vi.fn(),
   cancelNodeDrain: vi.fn(),
   nodeDrainActive: vi.fn(),
@@ -95,6 +98,7 @@ beforeEach(() => {
   listenReady = Promise.resolve();
   backend.cancelled.clear();
   backend.started = 0;
+  commands.focusCluster.mockResolvedValue(null);
   commands.startNodeDrain.mockImplementation(async () => ({
     drainId: `d${++backend.started}`,
   }));
@@ -203,8 +207,9 @@ describe("a drain started for one cluster", () => {
     vi.useFakeTimers();
     try {
       emit("event-bridge-lagged", { missed: 1 });
-      await vi.advanceTimersByTimeAsync(ENDING_GRACE_MS);
+      await vi.advanceTimersByTimeAsync(0);
       expect(commands.nodeDrainActive).toHaveBeenCalledExactlyOnceWith("d1");
+      await vi.advanceTimersByTimeAsync(ENDING_GRACE_MS);
       expect(commands.nodeDrainSubscribed).toHaveBeenCalledOnce();
       expect
         .soft(of("node-7"))
@@ -239,8 +244,30 @@ describe("a drain started for one cluster", () => {
     expect(of("node-7")).toMatchObject({ phase: "done", outcome: "cancelled" });
   });
 
-  /** A bridge-lag probe must not turn a pending subscription into permission to evict. */
-  it("holds the subscription during a recheck while leaving Stop live by id", async () => {
+  /** Rechecking before sending Start must still block all mutation commands. */
+  it("waits for the initial recheck before sending Start", async () => {
+    const { startDrain, useClusterStore } = await fresh();
+    const pending = startDrain("prod", "node-7", OPTIONS, "s1");
+    useClusterStore.setState({ checkingEntries: ["prod"] });
+    await vi.waitFor(() => expect(listeners["drain-finished"]).toHaveLength(1));
+    try {
+      expect(commands.startNodeDrain).not.toHaveBeenCalled();
+      expect(commands.nodeDrainSubscribed).not.toHaveBeenCalled();
+    } finally {
+      useClusterStore.setState({ checkingEntries: [] });
+      await pending;
+    }
+    expect(commands.startNodeDrain).toHaveBeenCalledExactlyOnceWith(
+      "prod",
+      "node-7",
+      OPTIONS,
+      "s1"
+    );
+    expect(commands.nodeDrainSubscribed).toHaveBeenCalledExactlyOnceWith("d1");
+  });
+
+  /** The backend already bound the operation to its client and expires an unacknowledged id after five seconds. */
+  it("acknowledges the returned id during a recheck while leaving Stop live", async () => {
     const { startDrain, stopDrain, useClusterStore, of } = await fresh();
     const reply = deferred<{ drainId: string }>();
     commands.startNodeDrain.mockReturnValueOnce(reply.promise);
@@ -252,22 +279,145 @@ describe("a drain started for one cluster", () => {
     reply.resolve({ drainId: "d1" });
     try {
       await vi.waitFor(() => expect(of("node-7").phase).toBe("running"));
+      expect
+        .soft(commands.nodeDrainSubscribed)
+        .toHaveBeenCalledExactlyOnceWith("d1");
       emit("event-bridge-lagged", { missed: 1 });
       expect(commands.nodeDrainActive).toHaveBeenCalledExactlyOnceWith("d1");
-      expect(commands.nodeDrainSubscribed).not.toHaveBeenCalled();
+      expect
+        .soft(commands.nodeDrainSubscribed)
+        .toHaveBeenCalledExactlyOnceWith("d1");
       stopDrain("prod", "node-7");
       expect(commands.cancelNodeDrain).toHaveBeenCalledExactlyOnceWith("d1");
     } finally {
       useClusterStore.setState({ checkingEntries: [] });
       await pending;
     }
-    expect(commands.nodeDrainSubscribed).not.toHaveBeenCalled();
+    expect(commands.nodeDrainSubscribed).toHaveBeenCalledExactlyOnceWith("d1");
     expect(of("node-7")).toMatchObject({ phase: "done", outcome: "cancelled" });
+  });
+
+  /** An early lag can make both the status query and the file recheck wait indefinitely. */
+  it("keeps a slow status query from spending the subscription deadline", async () => {
+    const { startDrain, useClusterStore } = await fresh();
+    const start = deferred<{ drainId: string }>();
+    const probe = deferred<boolean>();
+    const watching = vi.fn();
+    commands.startNodeDrain.mockReturnValueOnce(start.promise);
+    commands.nodeDrainActive.mockReturnValueOnce(probe.promise);
+    const pending = startDrain("prod", "node-7", OPTIONS, "s1", watching);
+    await vi.waitFor(() =>
+      expect(commands.startNodeDrain).toHaveBeenCalledOnce()
+    );
+    vi.useFakeTimers();
+    try {
+      useClusterStore.setState({ checkingEntries: ["prod"] });
+      emit("event-bridge-lagged", { missed: 1 });
+      start.resolve({ drainId: "late" });
+      await vi.advanceTimersByTimeAsync(500);
+      expect(commands.nodeDrainActive).toHaveBeenCalledExactlyOnceWith("late");
+      expect.soft(watching).toHaveBeenCalledExactlyOnceWith("late");
+      expect(commands.nodeDrainSubscribed).toHaveBeenCalledExactlyOnceWith(
+        "late"
+      );
+    } finally {
+      probe.resolve(true);
+      useClusterStore.setState({ checkingEntries: [] });
+      await pending;
+      vi.useRealTimers();
+    }
+  });
+
+  /** A known ending belongs to its session even while the file remains unreadable. */
+  it("publishes the known result immediately during recheck even if its report is closed", async () => {
+    const {
+      startDrain,
+      onDrainFinished,
+      forgetDrain,
+      drainKey,
+      useClusterStore,
+    } = await fresh();
+    const heard = vi.fn();
+    onDrainFinished(heard);
+    await startDrain("prod", "node-7", OPTIONS, "s1");
+    useClusterStore.setState({ checkingEntries: ["prod"] });
+    finish("d1", "node-7", "drained");
+    expect.soft(heard).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        outcome: "drained",
+        context: "prod",
+        sessionId: "s1",
+        drainId: "d1",
+      })
+    );
+    forgetDrain(drainKey("prod", "node-7"));
+    useClusterStore.setState({ checkingEntries: [] });
+    await Promise.resolve();
+    expect(heard).toHaveBeenCalledOnce();
+  });
+
+  /** Leaving the active tab is not proof of release. The other tab's session must continue. */
+  it("detaches only the missing sessions after a confirmed release", async () => {
+    const { startDrain, drainKey, useDrainStore, useClusterStore } =
+      await fresh();
+    const old = drainKey("prod", "node-7");
+    await startDrain("prod", "node-7", OPTIONS, "s1");
+    useClusterStore.setState({ currentContext: "dev", sessionId: "s2" });
+    const held = drainKey("dev", "node-7");
+    await startDrain("dev", "node-7", OPTIONS, "s2");
+    const release = deferred<string[]>();
+    commands.releaseClusters.mockReturnValueOnce(release.promise);
+    const disconnect = useClusterStore.getState().disconnect();
+    await vi.waitFor(() =>
+      expect(commands.releaseClusters).toHaveBeenCalledOnce()
+    );
+    expect(commands.cancelNodeDrain).not.toHaveBeenCalled();
+    expect(Object.keys(useDrainStore.getState().detached)).toEqual([]);
+    release.resolve(["dev"]);
+    await disconnect;
+    const { detached, drains } = useDrainStore.getState();
+    expect.soft(entryOf(detached, old)).toBe("prod");
+    expect
+      .soft(entryOf(drains, old))
+      .toMatchObject({ phase: "done", outcome: "cancelled" });
+    expect.soft(entryOf(detached, held)).toBeUndefined();
+    expect.soft(entryOf(drains, held)).toMatchObject({ phase: "running" });
+    expect(commands.cancelNodeDrain).toHaveBeenCalledExactlyOnceWith("d1");
+  });
+
+  /** A failed release cannot hide the operation, and its later answer can release an already finished report. */
+  it("keeps the previous report accessible after disconnecting and retrying an unanswered release", async () => {
+    const { startDrain, drainKey, useDrainStore, useClusterStore } =
+      await fresh();
+    const key = drainKey("prod", "node-7");
+    await startDrain("prod", "node-7", OPTIONS, "s1");
+    commands.releaseClusters
+      .mockRejectedValueOnce(new Error("bridge unavailable"))
+      .mockResolvedValueOnce([]);
+    await useClusterStore.getState().disconnect();
+    expect(entryOf(useDrainStore.getState().detached, key)).toBeUndefined();
+    expect(commands.cancelNodeDrain).not.toHaveBeenCalled();
+    finish("d1", "node-7", "stopped");
+    await useClusterStore.getState().release();
+    expect(entryOf(useDrainStore.getState().detached, key)).toBe("prod");
+    expect(entryOf(useDrainStore.getState().drains, key)).toMatchObject({
+      phase: "done",
+      outcome: "stopped",
+    });
+    expect(commands.cancelNodeDrain).not.toHaveBeenCalled();
   });
 
   /** A late id belongs to its original request. A lag must never release the old gate after Stop failed. */
   it("retains a late drain for another stop without subscribing after a failed cancellation", async () => {
-    const { startDrain, namesRebound, useClusterStore, of } = await fresh();
+    const {
+      startDrain,
+      stopDrainByKey,
+      drainKey,
+      namesRebound,
+      useClusterStore,
+      of,
+    } = await fresh();
+    const previous = drainKey("prod", "node-7");
     const reply = deferred<{ drainId: string }>();
     commands.startNodeDrain.mockReturnValueOnce(reply.promise);
     commands.cancelNodeDrain.mockRejectedValueOnce(
@@ -288,6 +438,12 @@ describe("a drain started for one cluster", () => {
     emit("event-bridge-lagged", { missed: 1 });
     expect(commands.nodeDrainSubscribed).not.toHaveBeenCalledWith("previous");
     expect(of("node-7").phase).toBe("running");
+    commands.cancelNodeDrain.mockResolvedValueOnce(undefined);
+    await stopDrainByKey(previous);
+    expect(commands.cancelNodeDrain.mock.calls).toEqual([
+      ["previous"],
+      ["previous"],
+    ]);
     finish("previous", "node-7", "cancelled");
     expect(of("node-7").phase).toBe("running");
   });
@@ -640,8 +796,63 @@ describe("a drain whose ending the event bridge dropped", () => {
   };
   const gone = () => commands.nodeDrainActive.mockResolvedValue(false);
 
+  /** The only ending may have been dropped and the first status reads can fail as well. */
+  it("retries a failed status read until absence is confirmed and the grace period expires", async () => {
+    const { of, ENDING_GRACE_MS } = await started();
+    commands.nodeDrainActive
+      .mockRejectedValueOnce(new Error("offline"))
+      .mockRejectedValueOnce(new Error("offline"))
+      .mockResolvedValue(false);
+    try {
+      await lagThenWait(0);
+      expect(commands.nodeDrainActive).toHaveBeenCalledExactlyOnceWith("d1");
+      expect(of("node-7")).toMatchObject({ phase: "running", missed: true });
+      await vi.advanceTimersByTimeAsync(30_000 + ENDING_GRACE_MS);
+      expect
+        .soft(commands.nodeDrainActive.mock.calls)
+        .toEqual([["d1"], ["d1"], ["d1"]]);
+      expect(commands.nodeDrainSubscribed).toHaveBeenCalledOnce();
+      expect(of("node-7")).toMatchObject({
+        phase: "done",
+        outcome: null,
+        report: null,
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  /** Once a fresh report or a new operation takes over, an earlier gap is no reason to keep probing. */
+  it.each(["progress", "new drain"])(
+    "drops a queued retry after %s",
+    async (why) => {
+      const { of, forgetDrain, drainKey, startDrain } = await started();
+      commands.nodeDrainActive.mockRejectedValueOnce(new Error("offline"));
+      try {
+        await lagThenWait(0);
+        if (why === "progress")
+          emit("drain-progress", {
+            drain_id: "d1",
+            node: "node-7",
+            attempt: 2,
+            report: REPORT,
+          });
+        else {
+          finish("d1", "node-7", "stopped");
+          forgetDrain(drainKey("prod", "node-7"));
+          await startDrain("prod", "node-7", OPTIONS, "s1");
+        }
+        await vi.advanceTimersByTimeAsync(30_000);
+        expect(commands.nodeDrainActive).toHaveBeenCalledExactlyOnceWith("d1");
+        expect(of("node-7")).toMatchObject({ phase: "running", missed: false });
+      } finally {
+        vi.useRealTimers();
+      }
+    }
+  );
+
   /** After the grace period the last progress is still useful, and only the real ending can correct it. */
-  it("accepts a delayed final report after a stop timed out without announcing it twice", async () => {
+  it("announces a delayed final report after a stop timed out exactly once per outcome", async () => {
     const { of, onDrainFinished, stopDrain, ENDING_GRACE_MS } = await started();
     const heard = vi.fn();
     onDrainFinished(heard);
@@ -678,7 +889,79 @@ describe("a drain whose ending the event bridge dropped", () => {
         outcome: "cancelled",
         report: REPORT,
       });
+      finish("d1", "node-7", "cancelled");
+      expect(heard.mock.calls.map(([result]) => result.outcome)).toEqual([
+        null,
+        "cancelled",
+      ]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  /** After Close, a delayed ending still belongs to the old id even if another drain owns the key. */
+  it("reports a closed drain once without writing over its replacement", async () => {
+    const {
+      of,
+      drainKey,
+      onDrainFinished,
+      stopDrainByKey,
+      forgetDrain,
+      startDrain,
+      canWatchDrain,
+      ENDING_GRACE_MS,
+    } = await started();
+    const heard = vi.fn();
+    onDrainFinished(heard);
+    const key = drainKey("prod", "node-7");
+    commands.cancelNodeDrain.mockResolvedValueOnce(undefined);
+    try {
+      await stopDrainByKey(key);
+      await vi.advanceTimersByTimeAsync(ENDING_GRACE_MS);
+      forgetDrain(key);
+      expect(of("node-7").phase).toBe("idle");
+      await startDrain("prod", "node-7", OPTIONS, "s1");
+      finish("foreign", "node-7", "failed");
+      finish("d1", "another-node", "drained");
       expect(heard).toHaveBeenCalledOnce();
+      finish("d1", "node-7", "drained");
+      finish("d1", "node-7", "drained");
+      expect(heard.mock.calls.map(([result]) => result)).toEqual([
+        expect.objectContaining({ key, drainId: "d1", outcome: null }),
+        expect.objectContaining({
+          key: null,
+          context: "prod",
+          sessionId: "s1",
+          node: "node-7",
+          drainId: "d1",
+          outcome: "drained",
+          report: REPORT,
+        }),
+      ]);
+      expect(of("node-7").phase).toBe("running");
+      expect(canWatchDrain(key, "d2")).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  /** A dropped terminal event must not keep an old session alive for the life of the window. */
+  it("expires the closed report after the outcome deadline", async () => {
+    const { OUTCOME_DEADLINE_MS } = await import("@/lib/tell-me-when");
+    const { of, onDrainFinished, forgetDrain, drainKey, ENDING_GRACE_MS } =
+      await started();
+    const heard = vi.fn();
+    onDrainFinished(heard);
+    gone();
+    try {
+      await lagThenWait(ENDING_GRACE_MS);
+      forgetDrain(drainKey("prod", "node-7"));
+      await vi.advanceTimersByTimeAsync(OUTCOME_DEADLINE_MS);
+      finish("d1", "node-7", "drained");
+      expect(heard).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ drainId: "d1", outcome: null })
+      );
+      expect(of("node-7").phase).toBe("idle");
     } finally {
       vi.useRealTimers();
     }

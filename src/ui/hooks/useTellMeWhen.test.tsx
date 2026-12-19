@@ -681,7 +681,24 @@ describe("a drain or a forward when the event bridge falls behind", () => {
       { state: "done", verdict: { says: "drainCancelled" } },
       { state: "watching" },
     ]);
-    expect(notifyMock).toHaveBeenCalledOnce();
+    expect(notifyMock).toHaveBeenCalledTimes(2);
+    expect(notifyMock).toHaveBeenLastCalledWith({
+      title: "prod · node-7 drain cancelled",
+      body: "",
+    });
+    act(() =>
+      emit("drain-finished", {
+        drain_id: "d1",
+        node: "node-7",
+        outcome: "cancelled",
+        report: { refused: [] },
+        message: null,
+      })
+    );
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(10_000);
+    });
+    expect(notifyMock).toHaveBeenCalledTimes(2);
     hook.unmount();
   });
 
@@ -806,6 +823,42 @@ describe("a drain or a forward when the event bridge falls behind", () => {
 });
 
 describe("questions the cluster does not answer through a watch", () => {
+  /** An interrupted cordon has no Pod to carry its missing reply. */
+  it.each([true, false])(
+    "distinguishes an interrupted cordon from a stop before dispatch, unanswered %s",
+    async (cordonUnanswered) => {
+      useTellMeWhenStore.setState({ watches: [drainWatch()] });
+      const hook = await mounted();
+      act(() =>
+        emit("drain-finished", {
+          drain_id: "d1",
+          node: "node-7",
+          outcome: "cancelled",
+          report: { refused: [], cordonUnanswered },
+          message: null,
+        })
+      );
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(10_000);
+      });
+      expect(useTellMeWhenStore.getState().watches[0].status).toMatchObject({
+        state: "done",
+        verdict: {
+          says: cordonUnanswered
+            ? "drainCancelledUnanswered"
+            : "drainCancelled",
+        },
+      });
+      expect(notifyMock).toHaveBeenCalledExactlyOnceWith({
+        title: cordonUnanswered
+          ? "prod · node-7 drain cancelled. Check the node before draining again."
+          : "prod · node-7 drain cancelled",
+        body: "",
+      });
+      hook.unmount();
+    }
+  );
+
   /** A dropped write response is no reason to retry an eviction from a desktop notification. */
   it.each([
     ["unanswered", "drainUnanswered", "node-7 drain outcome unknown"],

@@ -150,14 +150,15 @@ export function drainVerdict(
   message: string | null
 ) {
   const missing = report.refused.find((pod) => pod.refusal === "unanswered");
+  const unconfirmed = report.cordonUnanswered || !!missing;
   return {
-    says: missing
+    says: unconfirmed
       ? outcome === "cancelled"
         ? "drainCancelledUnanswered"
         : "drainUnanswered"
       : DRAIN_SAYS[outcome],
     detail:
-      outcome === "drained" && !missing
+      outcome === "drained" && !unconfirmed
         ? null
         : (message ?? missing?.message ?? null),
   } satisfies Verdict;

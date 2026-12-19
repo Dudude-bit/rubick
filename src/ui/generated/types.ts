@@ -347,6 +347,7 @@ export interface FileEntry {
 }
 
 export interface DrainReport {
+  cordonUnanswered: boolean;
   evicted: number;
   alreadyGone: number;
   leaving: number;

@@ -995,6 +995,7 @@ export const en = {
     nodeUncordoned: "Node uncordoned",
     nodeUncordonedDetail: "Node {name} has been uncordoned.",
     nodeDrained: "Node drained",
+    previousDrainResult: "Earlier drain · {context} · {text}",
     nodeDrainedDetail: "Node {name} has been drained on {context}.",
     cordonFailed: "Could not cordon {node}",
     uncordonFailed: "Could not uncordon {node}",

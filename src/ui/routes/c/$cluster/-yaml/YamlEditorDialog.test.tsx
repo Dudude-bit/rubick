@@ -830,9 +830,72 @@ describe("an answer that comes back after its editor is gone", () => {
     }
   );
 
+  /** A broken file can take hours to repair. Only a new write and the history update must wait. */
+  it.each(["applied", "rejected", "unanswered"] as const)(
+    "shows the %s Apply result during a check that has not answered",
+    async (outcome) => {
+      const { answer, fail } = await pending(applyManifest, true);
+      act(() => {
+        useClusterStore.setState({ checkingEntries: ["test"] });
+        namesRebound({ names: ["test"], checking: true });
+      });
+      try {
+        if (outcome === "rejected") await fail(new Error("command refused"));
+        else
+          await answer(
+            outcome === "applied"
+              ? APPLIED
+              : {
+                  documents: [
+                    {
+                      id: "deployment/shop api",
+                      outcome: { says: "unanswered", said: "timeout" },
+                    },
+                  ],
+                }
+          );
+        const editor = useYamlEditorStore.getState();
+        expect.soft(editor.isApplying).toBe(false);
+        expect
+          .soft(editor.applyResult?.verdict)
+          .toBe(
+            outcome === "applied"
+              ? "ok"
+              : outcome === "rejected"
+                ? "failed"
+                : "unanswered"
+          );
+        expect
+          .soft(editor.appliedContent === EDITED)
+          .toBe(outcome === "applied");
+        expect(addYamlHistoryEntry).not.toHaveBeenCalled();
+        expect(screen.getByRole("button", { name: /^Apply$/ })).toHaveAttribute(
+          "aria-disabled",
+          "true"
+        );
+        expect(screen.getByTestId("yaml-result")).toHaveTextContent(
+          outcome === "rejected"
+            ? "command refused"
+            : outcome === "applied"
+              ? "api"
+              : "timeout"
+        );
+      } finally {
+        await act(async () =>
+          useClusterStore.setState({ checkingEntries: [] })
+        );
+      }
+      expect(addYamlHistoryEntry).toHaveBeenCalledTimes(
+        outcome === "applied" ? 1 : 0
+      );
+    }
+  );
+
   /** A write that returned during a recheck cannot be filed under the replacement's name. */
   it("keeps an answer received during a recheck out of a replacement's history", async () => {
     const { answer } = await pending(applyManifest, true);
+    const update = vi.fn();
+    toast.mockReturnValueOnce({ id: "original", update });
     act(() => {
       useClusterStore.setState({ checkingEntries: ["test"] });
       namesRebound({ names: ["test"], checking: true });
@@ -847,7 +910,10 @@ describe("an answer that comes back after its editor is gone", () => {
       });
     }
     expect(addYamlHistoryEntry).not.toHaveBeenCalled();
-    expect(toast.mock.calls.at(-1)?.[0].title).toContain("Previous cluster");
+    expect(update).toHaveBeenCalledWith({
+      id: "original",
+      title: expect.stringContaining("Previous cluster"),
+    });
     expect(useYamlEditorStore.getState().openedConnection).toBeNull();
   });
 

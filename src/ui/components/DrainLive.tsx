@@ -178,10 +178,7 @@ export function DrainLive({
   if (!report)
     return (
       <>
-        <p
-          role="status"
-          className={neverStarted ? "text-xs text-fg-mid" : "text-xs text-warn"}
-        >
+        <p role="status" className="text-xs text-fg-mid">
           {t("empty", neverStarted ? "drainNotStarted" : "drainReportMissing")}
         </p>
         <DialogFooter>
@@ -197,9 +194,10 @@ export function DrainLive({
   const unknown = report.refused.filter((pod) => pod.refusal === "unanswered");
   const refused = held.length + stuck.length;
   const checkNode =
+    report.cordonUnanswered ||
     unknown.length > 0 ||
     (!running &&
-      (state.outcome === "cancelled" ||
+      ((state.outcome === "cancelled" && report.leaving > 0) ||
         state.outcome === "unanswered" ||
         state.outcome === null));
   const showMoved = moved > 0 || !checkNode;
@@ -247,7 +245,13 @@ export function DrainLive({
         ) : state.outcome === "refused" ? (
           <DrainEnd refused t={t} />
         ) : (
-          <p className="text-xs font-medium text-fg-mid">
+          <p
+            className={
+              state.outcome === "drained"
+                ? "text-xs font-medium text-ok"
+                : "text-xs font-medium text-fg-mid"
+            }
+          >
             {state.outcome === "cancelled" && state.stoppedByUser
               ? t("action", "drainStoppedByYou")
               : state.outcome

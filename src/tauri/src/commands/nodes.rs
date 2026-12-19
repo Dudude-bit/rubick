@@ -528,11 +528,13 @@ mod tests {
         let (replacement, next) = server(false);
         state.client_manager.install("prod", replacement, None);
         session(&state, "prod");
-        state
-            .drain_manager
-            .mark_subscribed(&handle.drain_id)
-            .unwrap();
-        let (outcome, _) = finished(&mut events, &handle.drain_id).await;
+        assert!(matches!(
+            state.drain_manager.mark_subscribed(&handle.drain_id),
+            Err(Error::NotFound { kind, name, .. }) if kind == "Drain" && name == handle.drain_id
+        ));
+        let (outcome, report) = finished(&mut events, &handle.drain_id).await;
+        assert!(!report.cordon_unanswered);
+        assert!(report.refused.is_empty());
         assert!(
             first.lock().is_empty() && next.lock().is_empty(),
             "a stale drain sent a request"

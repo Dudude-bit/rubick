@@ -1,5 +1,5 @@
 import { useEffect } from "react";
-import { useQueryClient } from "@tanstack/react-query";
+import { useQueryClient, type QueryClient } from "@tanstack/react-query";
 
 import { useToast } from "@/components/ui/use-toast";
 import { entryOf } from "@/lib/named";
@@ -8,12 +8,32 @@ import { queryKeys } from "@/lib/query-keys";
 import { ResourceType } from "@/lib/resource-registry";
 import { drainVerdict } from "@/lib/tell-me-when";
 import { SAYS_KEY } from "@/hooks/useTellMeWhen";
-import { useClusterStore } from "@/stores/clusterStore";
+import { useClusterStore, waitForKubeconfig } from "@/stores/clusterStore";
 import {
+  canStartDrain,
   forgetDrain,
   onDrainFinished,
   useDrainStore,
 } from "@/stores/drainStore";
+
+export function refreshNodes(
+  client: QueryClient,
+  context: string,
+  sessionId: string
+): void {
+  const refresh = () => {
+    if (!canStartDrain(context, sessionId)) return;
+    void client.invalidateQueries({
+      queryKey: queryKeys.resources(ResourceType.Node, null),
+    });
+    void client.invalidateQueries({
+      queryKey: queryKeys.details(ResourceType.Node),
+    });
+  };
+  if (useClusterStore.getState().checkingEntries.includes(context))
+    void waitForKubeconfig(context).then(refresh);
+  else refresh();
+}
 
 /**
  * Says how every drain ended, wherever the reader is by then.
@@ -45,34 +65,35 @@ export function useDrainEndings() {
             });
           return;
         }
-        if (entryOf(detached, result.key) !== undefined) return;
+        if (result.key !== null && entryOf(detached, result.key) !== undefined)
+          return;
+        if (!result.neverStarted)
+          refreshNodes(queryClient, result.context, result.sessionId);
         const active = useClusterStore.getState();
-        if (
-          active.isConnected &&
-          active.currentContext === result.context &&
-          !active.checkingEntries.includes(result.context)
-        ) {
-          void queryClient.invalidateQueries({
-            queryKey: queryKeys.resources(ResourceType.Node, null),
-          });
-          void queryClient.invalidateQueries({
-            queryKey: queryKeys.details(ResourceType.Node),
-          });
-        }
         const verdict =
           result.outcome &&
           result.report &&
           drainVerdict(result.outcome, result.report, result.message);
         if (
-          verdict?.says === "drainUnanswered" ||
-          verdict?.says === "drainCancelledUnanswered"
+          result.key === null ||
+          (verdict &&
+            (!active.isConnected ||
+              active.checkingEntries.includes(result.context) ||
+              verdict.says === "drainUnanswered" ||
+              verdict.says === "drainCancelledUnanswered"))
         ) {
-          if (shown !== result.key)
+          if (verdict && (result.key === null || shown !== result.key))
             toast({
-              title: t("action", "inCluster", {
-                context: result.context,
-                text: t("tell", SAYS_KEY[verdict.says], { name: result.node }),
-              }),
+              title: t(
+                "action",
+                result.key === null ? "previousDrainResult" : "inCluster",
+                {
+                  context: result.context,
+                  text: t("tell", SAYS_KEY[verdict.says], {
+                    name: result.node,
+                  }),
+                }
+              ),
               description: verdict.detail ?? undefined,
             });
           return;
