@@ -233,6 +233,30 @@ describe("restoring from YAML history", () => {
   };
   const history = () => screen.queryByRole("button", { name: /History/ });
 
+  /** Dismissing a toast must not make an unread history look like a successful empty read. */
+  it("keeps the history error in the editor until the next successful read", async () => {
+    getYamlHistory.mockRejectedValueOnce(new Error("history unavailable"));
+    await openWith(PLAIN);
+    toast.mockClear();
+    const editor = useYamlEditorStore.getState;
+    expect
+      .soft(screen.queryByText(/Could not read the edit history/))
+      .not.toBeNull();
+    expect.soft(editor().historyUnread).toBe(true);
+    expect(history()).toBeNull();
+    act(() => editor().closeEditor());
+    await act(() =>
+      editor().openEditor({
+        title: "Edit Deployment: api",
+        resourceKey: { kind: "Deployment", name: "api", namespace: "shop" },
+        fetchYaml: async () => PLAIN,
+      })
+    );
+    expect(editor().historyUnread).toBe(false);
+    expect(screen.queryByText(/Could not read the edit history/)).toBeNull();
+    expect(history()).toBeNull();
+  });
+
   /** An early restore was reported as successful and then overwritten by the pending read. */
   it("offers history only after loading the manifest and keeps the selected revision", async () => {
     getYamlHistory.mockResolvedValueOnce([previous]);
@@ -727,7 +751,11 @@ describe("an answer that comes back after its editor is gone", () => {
   };
 
   /** Sends `command` from the editor on the Deployment and holds its answer. */
-  async function pending(command: typeof applyManifest, confirm: boolean) {
+  async function pending(
+    command: typeof applyManifest,
+    confirm: boolean,
+    watch = false
+  ) {
     let answer: (value: unknown) => void = () => {};
     let fail!: (error: Error) => void;
     command.mockReturnValueOnce(
@@ -736,7 +764,7 @@ describe("an answer that comes back after its editor is gone", () => {
         fail = reject;
       })
     );
-    const user = await openWith(PLAIN);
+    const user = await openWith(PLAIN, watch);
     await user.click(
       screen.getByRole("button", { name: confirm ? /^Apply$/ : /Validate/ })
     );
@@ -748,6 +776,111 @@ describe("an answer that comes back after its editor is gone", () => {
       fail: (error: Error) => act(async () => fail(error)),
     };
   }
+
+  /** A missed notice rechecks all live clients. Only a confirmed replacement can retire an in-flight write. */
+  it.each(["during", "after", "unrelated"] as const)(
+    "keeps the write and its history when a recheck leaves the client unchanged, reply %s",
+    async (when) => {
+      useClusterStore.setState({ checkingEntries: [], kubeconfigRevision: 0 });
+      const { answer } = await pending(applyManifest, true, true);
+      const editor = useYamlEditorStore.getState;
+      const connection = editor().openedConnection;
+      let finish!: () => void;
+      const revision = when === "unrelated" ? 1 : 2;
+      reconnects.mockReturnValueOnce(
+        new Promise((resolve) => {
+          finish = () => resolve({ stale: ["dev"], revision });
+        })
+      );
+      try {
+        act(() => {
+          for (const handler of notices)
+            handler({ payload: { changed: ["dev"], revision } });
+        });
+        await waitFor(() => expect(reconnects).toHaveBeenCalledOnce());
+        expect.soft(editor().openedConnection).toBe(connection);
+        expect.soft(editor().isApplying).toBe(true);
+        if (when === "during") await answer(APPLIED);
+      } finally {
+        await act(async () => finish());
+      }
+      if (when !== "during") await answer(APPLIED);
+      await waitFor(() => expect(editor().isApplying).toBe(false));
+      expect.soft(editor().openedConnection).toBe(connection);
+      expect.soft(editor().appliedContent).toBe(EDITED);
+      expect.soft(screen.queryByText("Unsaved Changes")).toBeNull();
+      expect
+        .soft(screen.getByRole("button", { name: /Validate/ }))
+        .toBeEnabled();
+      expect
+        .soft(addYamlHistoryEntry)
+        .toHaveBeenCalledExactlyOnceWith(
+          "test:Deployment:shop:api",
+          expect.objectContaining({ content: EDITED })
+        );
+      expect
+        .soft(toast)
+        .toHaveBeenCalledWith(
+          expect.objectContaining({ title: "Apply succeeded" })
+        );
+      expect(screen.getByTestId("yaml-result")).toHaveAttribute(
+        "data-verdict",
+        "ok"
+      );
+    }
+  );
+
+  /** A write that returned during a recheck cannot be filed under the replacement's name. */
+  it("keeps an answer received during a recheck out of a replacement's history", async () => {
+    const { answer } = await pending(applyManifest, true);
+    act(() => {
+      useClusterStore.setState({ checkingEntries: ["test"] });
+      namesRebound({ names: ["test"], checking: true });
+    });
+    try {
+      await answer(APPLIED);
+      expect(addYamlHistoryEntry).not.toHaveBeenCalled();
+    } finally {
+      await act(async () => {
+        namesRebound({ names: ["test"], checking: false });
+        useClusterStore.setState({ checkingEntries: [] });
+      });
+    }
+    expect(addYamlHistoryEntry).not.toHaveBeenCalled();
+    expect(toast.mock.calls.at(-1)?.[0].title).toContain("Previous cluster");
+    expect(useYamlEditorStore.getState().openedConnection).toBeNull();
+  });
+
+  /** Losing the origin of a pending write also erases its unanswered document from Activity. */
+  it("keeps an unanswered write in the original client's log through an unrelated change", async () => {
+    const { answer } = await pending(applyManifest, true);
+    act(() => {
+      namesRebound({ names: ["test", "dev"], checking: true });
+      namesRebound({ names: ["dev"], checking: false });
+    });
+    await answer({
+      documents: [
+        {
+          id: "deployment/shop api",
+          outcome: {
+            says: "unanswered",
+            code: "NO_ANSWER",
+            said: "admission timed out",
+          },
+        },
+      ],
+    });
+    expect(await screen.findByTestId("yaml-result")).toHaveAttribute(
+      "data-verdict",
+      "unanswered"
+    );
+    act(() => namesRebound({ names: ["dev"], checking: false }));
+    expect(useWriteLog.getState().records).toMatchObject([
+      { context: "test", outcome: "unanswered", said: "admission timed out" },
+    ]);
+    act(() => namesRebound({ names: ["test"], checking: false }));
+    expect(useWriteLog.getState().records).toHaveLength(0);
+  });
 
   /** A delayed validation describes only the submitted buffer, even if the opening is unchanged. */
   it.each(["success", "refusal", "error"])(

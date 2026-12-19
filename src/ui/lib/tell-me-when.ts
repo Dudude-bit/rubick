@@ -5,6 +5,8 @@ import type {
   CustomResourceInfo,
   DaemonSetInfo,
   DeploymentInfo,
+  DrainOutcome,
+  DrainReport,
   JobInfo,
   PodInfo,
   Rollout,
@@ -76,6 +78,8 @@ export type Says =
   | "drainCancelled"
   | "drainFailed"
   | "drainRefused"
+  | "drainUnanswered"
+  | "drainCancelledUnanswered"
   | "renewed"
   | "issuanceFailed"
   | "forwardDied"
@@ -119,6 +123,8 @@ export const SAYS_TONE: Record<Says, string> = {
   drainFailed: "bg-err",
   // The cluster said no: a read we could not do, not a fault.
   drainRefused: "bg-warn",
+  drainUnanswered: "bg-fg-fnt",
+  drainCancelledUnanswered: "bg-fg-fnt",
   renewed: "bg-ok",
   issuanceFailed: "bg-err",
   forwardDied: "bg-err",
@@ -128,6 +134,34 @@ export const SAYS_TONE: Record<Says, string> = {
   // stopped being able to say. Red would call it broken.
   timedOut: "bg-warn",
 };
+
+const DRAIN_SAYS: Record<DrainOutcome, Says> = {
+  drained: "drained",
+  stopped: "drainStopped",
+  cancelled: "drainCancelled",
+  failed: "drainFailed",
+  refused: "drainRefused",
+  unanswered: "drainUnanswered",
+};
+
+export function drainVerdict(
+  outcome: DrainOutcome,
+  report: DrainReport,
+  message: string | null
+) {
+  const missing = report.refused.find((pod) => pod.refusal === "unanswered");
+  return {
+    says: missing
+      ? outcome === "cancelled"
+        ? "drainCancelledUnanswered"
+        : "drainUnanswered"
+      : DRAIN_SAYS[outcome],
+    detail:
+      outcome === "drained" && !missing
+        ? null
+        : (message ?? missing?.message ?? null),
+  } satisfies Verdict;
+}
 
 /**
  * What the last look established, so the next one can tell movement from
@@ -196,7 +230,7 @@ export interface Watch {
   startedAt: number;
   status: WatchStatus;
   baseline: Baseline | null;
-  /** PortForward only: the session the question is about. */
+  /** The specific port forward or node drain this question follows. */
   sessionId?: string;
   /** Certificate only: where the CRD is served. */
   crd?: { group: string; version: string; plural: string };

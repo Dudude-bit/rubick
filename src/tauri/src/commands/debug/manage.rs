@@ -317,6 +317,7 @@ mod tests {
         state.set_current_context(Some("fake".into()));
         state.create_session(&crate::client::ClusterInfo {
             context: "fake".into(),
+            session_id: None,
             server_version: "1.31".into(),
             platform: "linux/amd64".into(),
             git_version: "v1.31.0".into(),

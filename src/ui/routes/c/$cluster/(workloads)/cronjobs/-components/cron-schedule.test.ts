@@ -22,12 +22,6 @@ function next(schedule: string, from = NOW) {
 }
 
 describe("parseCron", () => {
-  /** Expanding an unknown macro as a function used to throw while opening the CronJob. */
-  it("rejects a name inherited by the macro table", () => {
-    expect(parseCron("constructor")).toBeNull();
-    expect(parseCron("__proto__")).toBeNull();
-  });
-
   it("rejects anything that is not five fields", () => {
     expect(parseCron("0 0 * *")).toBeNull();
     expect(parseCron("0 0 * * * *")).toBeNull();

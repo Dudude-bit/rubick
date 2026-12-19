@@ -2,9 +2,13 @@ import { useEffect } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 
 import { useToast } from "@/components/ui/use-toast";
+import { entryOf } from "@/lib/named";
 import { useT } from "@/i18n/useT";
 import { queryKeys } from "@/lib/query-keys";
 import { ResourceType } from "@/lib/resource-registry";
+import { drainVerdict } from "@/lib/tell-me-when";
+import { SAYS_KEY } from "@/hooks/useTellMeWhen";
+import { useClusterStore } from "@/stores/clusterStore";
 import {
   forgetDrain,
   onDrainFinished,
@@ -26,30 +30,78 @@ export function useDrainEndings() {
   useEffect(
     () =>
       onDrainFinished((result) => {
-        void queryClient.invalidateQueries({
-          queryKey: queryKeys.resources(ResourceType.Node, null),
-        });
-        void queryClient.invalidateQueries({
-          queryKey: queryKeys.details(ResourceType.Node),
-        });
-        // A node that emptied has nothing left to read. Every other ending
-        // left a list of pods and a reason each, which is not a story a
-        // toast can hold: it stays for the dialog, and the toast only says
-        // so when nobody is looking at that dialog.
+        const { detached, shown, readingPrevious } = useDrainStore.getState();
+        const where = { name: result.node, context: result.context };
+        if (result.phase === "failed") {
+          if (shown !== result.key && readingPrevious !== result.key)
+            toast({
+              title: t(
+                "action",
+                result.refused ? "drainStartRefused" : "drainStartFailed",
+                where
+              ),
+              description: result.message,
+              variant: result.refused ? "default" : "destructive",
+            });
+          return;
+        }
+        if (entryOf(detached, result.key) !== undefined) return;
+        const active = useClusterStore.getState();
+        if (
+          active.isConnected &&
+          active.currentContext === result.context &&
+          !active.checkingEntries.includes(result.context)
+        ) {
+          void queryClient.invalidateQueries({
+            queryKey: queryKeys.resources(ResourceType.Node, null),
+          });
+          void queryClient.invalidateQueries({
+            queryKey: queryKeys.details(ResourceType.Node),
+          });
+        }
+        const verdict =
+          result.outcome &&
+          result.report &&
+          drainVerdict(result.outcome, result.report, result.message);
+        if (
+          verdict?.says === "drainUnanswered" ||
+          verdict?.says === "drainCancelledUnanswered"
+        ) {
+          if (shown !== result.key)
+            toast({
+              title: t("action", "inCluster", {
+                context: result.context,
+                text: t("tell", SAYS_KEY[verdict.says], { name: result.node }),
+              }),
+              description: verdict.detail ?? undefined,
+            });
+          return;
+        }
         if (result.outcome === "drained") {
           forgetDrain(result.key);
           toast({
             title: t("action", "nodeDrained"),
-            description: t("action", "nodeDrainedDetail", {
-              name: result.node,
-            }),
+            description: t("action", "nodeDrainedDetail", where),
           });
           return;
         }
-        if (useDrainStore.getState().shown !== result.key) {
+        if (shown !== result.key) {
           toast({
             title: t("action", "drainEnded", { name: result.node }),
-            description: t("action", "reopenTheNodeToRead"),
+            description:
+              result.neverStarted || result.outcome === null
+                ? t("action", "inCluster", {
+                    context: result.context,
+                    text: t(
+                      "empty",
+                      result.neverStarted
+                        ? "drainNotStarted"
+                        : result.report
+                          ? "drainEndingMissed"
+                          : "drainReportMissing"
+                    ),
+                  })
+                : t("action", "reopenTheNodeToRead", where),
           });
         }
       }),

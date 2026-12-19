@@ -486,6 +486,7 @@ export interface ConnectAttempt {
 
 export interface ClusterInfo {
   context: string;
+  session_id: string | null;
   server_version: string;
   platform: string;
   git_version: string;
@@ -3742,6 +3743,7 @@ export type DrainOutcome =
   | "drained"
   | "stopped"
   | "cancelled"
+  | "unanswered"
   | "failed"
   | "refused";
 
@@ -3749,6 +3751,7 @@ export type DrainRefusal =
   | "notNow"
   | "nothingWouldReplaceIt"
   | "holdsLocalData"
+  | "unanswered"
   | "other";
 
 export type AuthOutcome =

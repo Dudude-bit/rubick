@@ -162,22 +162,13 @@ export function CustomResourceList({
         });
       }
     } else {
-      // Keep saved widths by id, but give a colliding heading a distinct id
-      // that no lowercased heading can produce.
-      const used = new Map([
-        ["namespace", 1],
-        ["actions", 1],
-        ["_actions", 1],
-      ]);
+      // Fallback to printer columns from CRD
       for (const pc of printerColumns) {
         if (drawnSeparately(pc.name)) continue;
-        const slug = pc.name.toLowerCase().replace(/\s+/g, "-");
-        const occurrence = used.get(slug) ?? 0;
-        const id = occurrence ? `printerColumn-${occurrence}-${slug}` : slug;
-        used.set(slug, occurrence + 1);
+
         cols.push({
           size: UNKNOWN_COLUMN_SIZE,
-          id,
+          id: pc.name.toLowerCase().replace(/\s+/g, "-"),
           header: pc.name,
           cell: ({ row }) => {
             const cell = printerCell(row.original, pc.jsonPath);

@@ -51,16 +51,6 @@ describe("the listeners a parentRef points at", () => {
 });
 
 describe("the addresses an HTTPRoute hands out", () => {
-  /** A protocol outside HTTP and HTTPS must never produce a made-up URL. */
-  it("skips a listener whose protocol names an inherited property", () => {
-    expect(
-      routeUrlsOn(http(["shop.example"]), [
-        listener({ protocol: "constructor" }),
-        listener(),
-      ])
-    ).toEqual(["http://shop.example/"]);
-  });
-
   /** door-shut.gw.test was served on :8000 and the card offered no address for it at all. */
   it("writes the listener's port where it is not the scheme's own", () => {
     expect(

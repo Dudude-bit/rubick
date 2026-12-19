@@ -37,7 +37,10 @@ import {
   credentialsRestored,
   readExpiredCredentials,
 } from "@/lib/credentials";
-import { keptByName } from "@/lib/kept-by-name";
+import { keptByName, namesRebound } from "@/lib/kept-by-name";
+import { inFlightOnce } from "@/lib/in-flight";
+import { recordWriteFailure, useWriteLog } from "./writeLogStore";
+import { commandOrigin, fromCommand } from "@/lib/command-origin";
 import { SCOPE_LIMIT } from "@/lib/namespace-scope";
 import { currentConnection } from "@/lib/refusals";
 import type { ClusterInfo, ContextInfo } from "@/generated/types";
@@ -61,6 +64,68 @@ beforeEach(() => {
     currentContext: "prod-eu",
     currentNamespace: "",
     namespaceScope: [],
+  });
+});
+
+describe("a connection that lands before the file notice", () => {
+  /** A delayed file check now finds the replacement already current and has nothing left to release. */
+  it.each([false, true])(
+    "retires the original writes and reads before the new client can use the name, missed notice %s",
+    async (missed) => {
+      const context = missed ? "late-recheck" : "late-notice";
+      const connect = async (session_id: string) => {
+        vi.mocked(commands.connectCluster).mockResolvedValueOnce({
+          context,
+          session_id,
+        } as ClusterInfo);
+        await state().connect(context);
+      };
+      useWriteLog.setState({ records: [] });
+      await connect("first");
+      const old = commandOrigin();
+      const pending = gate();
+      let count = 0;
+      const read = inFlightOnce(async () => {
+        const request = ++count;
+        await pending.promise;
+        return request;
+      });
+      const first = read();
+      recordWriteFailure("first", new Error("first failed"));
+      expect(useWriteLog.getState().records.map((r) => r.title)).toEqual([
+        "first",
+      ]);
+      await state().disconnect();
+      await connect("replacement");
+      recordWriteFailure("replacement", new Error("new failure"));
+      recordWriteFailure("late", fromCommand(new Error("late refusal"), old));
+      const second = read();
+      namesRebound({ names: [context], checking: true, missed });
+      await state().entriesChanged([]);
+      expect.soft(read()).toBe(second);
+      expect
+        .soft(useWriteLog.getState().records.map((r) => r.title))
+        .toEqual(["replacement"]);
+      pending.open();
+      expect(await Promise.all([first, second])).toEqual([1, 2]);
+      useWriteLog.setState({ records: [] });
+    }
+  );
+
+  /** Focusing a live tab is not a reconnect. */
+  it("keeps a write with the session when a second tab returns to it", async () => {
+    const context = "return-to-tab";
+    const info = { context, session_id: "same" } as ClusterInfo;
+    vi.mocked(commands.connectCluster).mockResolvedValueOnce(info);
+    await state().connect(context);
+    recordWriteFailure("held write", new Error("refused"));
+    await state().connect("other");
+    useClusterStore.setState({ live: [context, "other"] });
+    vi.mocked(commands.focusCluster).mockResolvedValueOnce(info);
+    await state().connect(context);
+    expect(state().sessionId).toBe("same");
+    expect(useWriteLog.getState().records[0]?.title).toBe("held write");
+    useWriteLog.setState({ records: [] });
   });
 });
 
@@ -925,6 +990,27 @@ describe("switching clusters keeps the one left until the new one lands", () => 
     );
     vi.mocked(commands.releaseClusters).mockImplementation(async () => []);
     vi.mocked(commands.connectionAttempt).mockImplementation(async () => null);
+  });
+
+  /** A drain authorized before a switch must not inherit another login to a namesake cluster. */
+  it("binds the window to the landed session on both connect and focus, and clears it during a switch", async () => {
+    vi.mocked(commands.connectCluster).mockResolvedValueOnce({
+      context: "ops",
+      session_id: "ops-session",
+    } as ClusterInfo);
+    await state().connect("ops");
+    expect.soft(state().sessionId).toBe("ops-session");
+    useClusterStore.setState({ live: ["ops", "acme-staging"] });
+    vi.mocked(commands.focusCluster).mockResolvedValueOnce({
+      context: "acme-staging",
+      session_id: "staging-session",
+    } as ClusterInfo);
+    const focusing = state().connect("acme-staging");
+    expect.soft(state().sessionId).toBeNull();
+    await focusing;
+    expect.soft(state().sessionId).toBe("staging-session");
+    await state().disconnect();
+    expect(state().sessionId).toBeNull();
   });
 
   /**

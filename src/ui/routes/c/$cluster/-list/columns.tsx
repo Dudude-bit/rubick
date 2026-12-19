@@ -26,7 +26,6 @@ import {
 import { parseCPU, parseMemory } from "@/lib/k8s-quantity";
 import { formatUsage, notMeasured } from "@/lib/metric-format";
 import { cn } from "@/lib/utils";
-import { entryOf } from "@/lib/named";
 import type { ResourceKind } from "@/lib/resource-registry";
 import { ResourceRef } from "@/components/object/ResourceRef";
 import { CopyName } from "../-object/CopyName";
@@ -413,7 +412,7 @@ export function createAccessModesColumn<
           <TooltipContent>
             {modes.map((mode) => (
               <div key={mode} className="text-xs">
-                {entryOf(ACCESS_MODE_NAME, mode) ?? mode}
+                {ACCESS_MODE_NAME[mode] ?? mode}
               </div>
             ))}
           </TooltipContent>

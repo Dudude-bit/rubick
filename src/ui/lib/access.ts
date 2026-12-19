@@ -185,13 +185,6 @@ function questionWords(asked: Asked): string {
 const checkOf = (asked: Asked, cli: CliTarget) =>
   cliLine("kubectl", cli, `auth can-i ${questionWords(asked)}`);
 
-const explainCheck = (t: T, cli: CliTarget, reason: string) => {
-  if (cli.pathHidden) return `${reason} ${t("action", "cliExample")}`;
-  if (cli.why)
-    return `${reason} ${t("audit", "cliFilesUnread", { why: cli.why })}`;
-  return reason;
-};
-
 /** Why `verb` on `on` is not this user's to run, as `kubectl auth can-i` would ask it. */
 export function deniedWords(
   t: T,
@@ -199,11 +192,7 @@ export function deniedWords(
   on: Guarded,
   cli: CliTarget
 ): string {
-  return explainCheck(
-    t,
-    cli,
-    t("action", "notPermitted", { check: checkOf({ ...on, verb }, cli) })
-  );
+  return t("action", "notPermitted", { check: checkOf({ ...on, verb }, cli) });
 }
 
 /**
@@ -304,14 +293,10 @@ export function usePodDenied(
   const proxy = useProxyRefusal();
   const debug =
     asks?.[0] && asks[1] && ephemeral && copy
-      ? explainCheck(
-          t,
-          cli,
-          t("action", "notPermittedEither", {
-            check: checkOf(asks[0], cli),
-            other: checkOf(asks[1], cli),
-          })
-        )
+      ? t("action", "notPermittedEither", {
+          check: checkOf(asks[0], cli),
+          other: checkOf(asks[1], cli),
+        })
       : undefined;
   return {
     ephemeral: proxy ?? ephemeral,

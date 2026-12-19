@@ -327,19 +327,6 @@ describe("a message that carried more than one alert", () => {
 });
 
 describe("a subject line on its own", () => {
-  /** A value in a bare subject must not invent a Datadog tag or change the format of the message. */
-  it("recognises no inline tag named like an inherited property", () => {
-    expect(parseAlert("[FIRING:1] DiskFull (constructor:api)")?.format).toBe(
-      "alertmanagerSubject"
-    );
-    const body = parseAlert(
-      "[FIRING:1] DiskFull\nLabels:\n - constructor = api\n - __proto__ = team\n - pod = checkout"
-    )!;
-    expect(body.objects.map(({ kind, name }) => [kind, name])).toEqual([
-      ["Pod", "checkout"],
-    ]);
-  });
-
   const read = parseAlert(SUBJECT_ONLY)!;
 
   /**

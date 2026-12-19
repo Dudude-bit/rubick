@@ -79,8 +79,29 @@ impl TokenFile {
             fresh.refresh_token.as_deref(),
             &self.original,
         )?;
-        manager.accept_oidc_rotation(&loaded, &self.user, &self.sessions, issued);
-        loaded.recheck().map(|_| ()).map_err(|_| changed())
+        self.confirm(manager, &mut loaded, issued)
+    }
+
+    fn confirm(
+        &self,
+        manager: &crate::client::K8sClientManager,
+        loaded: &mut crate::client::LoadedKubeconfig,
+        issued: crate::client::watch::OidcStamp,
+    ) -> Result<()> {
+        let prior = loaded.clone();
+        let fresh = loaded.recheck().map_err(|_| changed())?;
+        let stored = fresh
+            .auth_infos
+            .iter()
+            .find(|user| user.name == self.user)
+            .and_then(|entry| entry.auth_info.as_ref()?.auth_provider.as_ref())
+            .filter(|provider| provider.name == "oidc")
+            .map(crate::client::watch::OidcStamp::from_provider);
+        if stored != Some(issued) || loaded.user_file(&self.user) != Some(self.path.as_path()) {
+            return Err(changed());
+        }
+        manager.accept_oidc_rotation(&prior, &self.user, &self.sessions, issued);
+        Ok(())
     }
 }
 
@@ -587,6 +608,50 @@ users:
         let path = dir.join(name);
         std::fs::write(&path, body).expect("write");
         path
+    }
+
+    /// Another login can replace the file between the rename and its readback.
+    #[tokio::test]
+    async fn a_rotation_never_acknowledges_a_pair_replaced_before_confirmation() {
+        use crate::client::{watch, K8sClientManager};
+        use std::sync::Arc;
+        let dir = tempfile::tempdir().unwrap();
+        let path = write(dir.path(), "config", CONFIG);
+        let manager = K8sClientManager::new();
+        manager
+            .load_kubeconfig_from_path(path.clone())
+            .await
+            .unwrap();
+        let mut loaded = manager.selection().await;
+        let before = loaded.clone();
+        let file = before.checked().unwrap();
+        let client = kube::Client::new(
+            tower::service_fn(|_: http::Request<kube::client::Body>| async {
+                Ok::<_, std::convert::Infallible>(http::Response::new(kube::client::Body::empty()))
+            }),
+            "default",
+        );
+        manager.install_from(
+            "demo",
+            Arc::new(client),
+            None,
+            Some(watch::entry(file, "demo").unwrap()),
+            before.bind_oidc("demo", watch::oidc(file, "demo")),
+        );
+        let provider = provider_in(CONFIG, "alice").unwrap();
+        let edit = TokenFile::prepare(&manager, &mut loaded, "alice", &provider).unwrap();
+        let issued = watch::OidcStamp::new(Some("new-id"), Some("new-refresh"));
+        let stored = rendered(CONFIG, "alice", "new-id", Some("new-refresh")).unwrap();
+        for field in ["new-id", "new-refresh"] {
+            std::fs::write(&path, stored.replace(field, "different")).unwrap();
+            assert!(edit.confirm(&manager, &mut loaded, issued).is_err());
+            assert!(manager.oidc_sessions(&before, "alice").contains_key("demo"));
+            std::fs::write(&path, CONFIG).unwrap();
+            loaded.recheck().unwrap();
+        }
+        std::fs::write(&path, stored).unwrap();
+        edit.confirm(&manager, &mut loaded, issued).unwrap();
+        assert!(manager.oidc_sessions(&loaded, "alice").contains_key("demo"));
     }
 
     /// The normal loader has already seen the first user. A second parser

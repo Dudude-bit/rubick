@@ -48,4 +48,10 @@ export const useAlertArrivalStore = create<AlertArrivalState>((set) => ({
   dismiss: () => set({ reading: null, at: null }),
 }));
 
-keptByName(() => useAlertArrivalStore.getState().dismiss());
+keptByName(
+  (released) => {
+    const alert = useAlertArrivalStore.getState();
+    if (alert.at && released(alert.at.context)) alert.dismiss();
+  },
+  { unheld: true }
+);

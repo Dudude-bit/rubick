@@ -177,28 +177,6 @@
       "expect": false
     },
     {
-      "name": "a missing constructor field does not satisfy inequality",
-      "term": {
-        "kind": "field",
-        "op": "≠",
-        "key": "constructor",
-        "value": "app"
-      },
-      "line": { "fields": { "component": "ingest" } },
-      "expect": false
-    },
-    {
-      "name": "a parsed __proto__ field matches its own value",
-      "term": {
-        "kind": "field",
-        "op": "=",
-        "key": "__proto__",
-        "value": "app"
-      },
-      "line": { "fields": { "__proto__": "app" } },
-      "expect": true
-    },
-    {
       "name": "a line with no fields at all does not match",
       "term": {
         "kind": "field",

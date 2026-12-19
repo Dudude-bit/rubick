@@ -824,15 +824,31 @@ export const ru: Catalogue = {
     uncordonNamed: "Разрешить планирование на {name}?",
     drainAnyway: "Всё равно освободить",
     stopDraining: "Остановить",
+    previousDrain: "Прежнее подключение · {context} · {name}",
+    inCluster: "{context} · {text}",
+    drainStartRefused: "Кластер {context} отказал в освобождении узла {name}.",
+    drainStartFailed:
+      "Не удалось начать освобождение узла {name} в кластере {context}.",
+    drainChecking: "Проверяем подключение перед освобождением узла…",
+    checkingNodeConnection: "Проверяем подключение к кластеру…",
+    nodeChangeNotSent:
+      "Команда не отправлена. Проверьте подключение к кластеру и повторите попытку.",
+    drainNoSession: "Чтобы освободить узел, подключитесь к кластеру заново.",
+    drainStopUnconfirmed:
+      "Не удалось подтвердить остановку. Попробуйте остановить освобождение узла ещё раз.",
+    drainStopping: "Запросили остановку. Ждём итоговый отчёт…",
     drainRunning: "Узел освобождается",
     drainEnded: "Освобождение {name} закончилось",
-    reopenTheNodeToRead: "Откройте узел снова, чтобы прочитать, что осталось.",
+    reopenTheNodeToRead:
+      "Откройте узел {name} в кластере {context}, чтобы прочитать отчёт об освобождении.",
     drainingAttempt: "Спрашиваем снова, попытка {n}",
     nodeIsDrained: "Узел освобождён.",
     drainStopped: "Освобождение остановилось.",
-    drainCancelled: "Вы остановили освобождение.",
+    drainCancelled: "Освобождение узла отменено.",
+    drainStoppedByYou: "Вы остановили освобождение.",
     drainFailed: "Освобождение сломалось.",
     drainRefused: "Кластер отказал в освобождении.",
+    drainUnanswered: "Результат освобождения узла неизвестен.",
     evictUnmanagedPods: "Двигать и поды, которые никто не пересоздаст",
     evictPodsWithLocalData: "Двигать и поды с локальными данными",
     openTheNodeFirst: "Сначала открыть узел",
@@ -976,8 +992,7 @@ export const ru: Catalogue = {
     nodeUncordoned: "Узел открыт для планирования",
     nodeUncordonedDetail: "На узел {name} снова можно назначать поды.",
     nodeDrained: "Узел освобождён",
-    nodeDrainedDetail:
-      "С узла {name} вытеснены все поды, которые можно перенести.",
+    nodeDrainedDetail: "Узел {name} в кластере {context} освобождён.",
     cordonFailed: "Не удалось закрыть {node} для планирования",
     uncordonFailed: "Не удалось открыть {node} для планирования",
     viewLogs: "Открыть логи",
@@ -3970,6 +3985,10 @@ export const ru: Catalogue = {
     saysDrainCancelled: "{name}: освобождение отменено",
     saysDrainFailed: "{name}: освобождение не удалось",
     saysDrainRefused: "{name}: кластер отказал в освобождении",
+    saysDrainUnanswered:
+      "Результат освобождения узла {name} неизвестен. Перед повторной попыткой проверьте состояние узла.",
+    saysDrainCancelledUnanswered:
+      "Освобождение узла {name} отменено. Перед повторной попыткой проверьте состояние узла.",
     saysRenewed: "{name}: сертификат обновлён",
     saysIssuanceFailed: "{name}: выпуск сертификата не удался",
     saysForwardDied: "Проброс к {name} оборвался",
@@ -6259,6 +6278,7 @@ export const ru: Catalogue = {
     refusalNothingWouldReplaceIt: "Некому пересоздать",
     refusalHoldsLocalData: "Держит локальные данные",
     refusalOther: "Отказано",
+    refusalUnanswered: "Нет ответа на запрос о выселении",
     nameMissingParens: "{name} (отсутствует)",
     noClusterSelected: "Кластер не выбран",
     criticalNoticeTitle: "Критическая инфраструктура",
@@ -8137,10 +8157,17 @@ export const ru: Catalogue = {
       "То, что лежит в их emptyDir, переезда не переживёт.",
     waitingOnTheseExplained:
       "Они уедут сами, как только кластер позволит. Если закрыть окно, освобождение не прервётся.",
+    drainFirstReportMissing:
+      "Нет ни одного отчёта о ходе освобождения. Возможно, оно уже закончилось.",
     drainReportsMissed:
       "Часть сообщений этого освобождения потерялась по дороге в окно, так что оно, возможно, уже закончилось. Здесь показано последнее, что дошло.",
     drainEndingMissed:
       "Освобождение закончилось, а сообщение о том, чем именно, потерялось по дороге в окно. Здесь показано последнее, что дошло.",
+    drainReportMissing:
+      "Отчёт об освобождении не пришёл. Результат неизвестен. Перед повторной попыткой проверьте состояние узла.",
+    drainNotStarted: "Освобождение отменено до запуска.",
+    drainCheckNode:
+      "Кластер ещё может выполнить отправленный запрос. Перед повторной попыткой проверьте состояние узла.",
     stoppedExplained:
       "Здесь ожидание ничего не изменит: на каждого нужен ответ, который можете дать только вы.",
     notNowExplained:
@@ -11003,11 +11030,17 @@ export const ru: Catalogue = {
     typeFilterLeavesRest: "фильтр по типу не показывает остальные события",
     latestKept: "из последних {n}",
     inThoseStories: "в этих историях",
-    podsStayedOnTheNode: {
-      one: "На узле остался {n} под.",
-      few: "На узле осталось {n} пода.",
-      many: "На узле осталось {n} подов.",
-      other: "На узле осталось {n} пода.",
+    podsRefusedOrSkipped: {
+      one: "Для {n} пода выселение отклонено или пропущено.",
+      few: "Для {n} подов выселение отклонено или пропущено.",
+      many: "Для {n} подов выселение отклонено или пропущено.",
+      other: "Для {n} пода выселение отклонено или пропущено.",
+    },
+    unansweredEvictions: {
+      one: "Нет ответа на {n} запрос о выселении.",
+      few: "Нет ответа на {n} запроса о выселении.",
+      many: "Нет ответа на {n} запросов о выселении.",
+      other: "Нет ответа на {n} запроса о выселении.",
     },
     waitingOnPods: {
       one: "Ждём {n} под.",

@@ -31,6 +31,9 @@ import { listQueryFor, type ResourceKind } from "@/lib/resource-registry";
 import type { ListQuery } from "@/generated/types";
 import { entryOf } from "@/lib/named";
 
+/** What the authorizer said, for the rows that carry a kind. */
+export type ListAccessMap = Partial<Record<ResourceKind, boolean>>;
+
 /**
  * A review is worth re-asking when the reader's rights could have changed,
  * which is rarely — and never inside the seconds a nav row is on screen.
@@ -38,6 +41,16 @@ import { entryOf } from "@/lib/named";
  * the rest of it without asking nineteen questions on every render.
  */
 const REVIEW_FRESH_MS = 5 * 60 * 1000;
+
+export function useListAccess(kinds: ResourceKind[]): ListAccessMap {
+  const allowed = useResourceAccess(kinds.map(listQueryFor));
+  const marks: ListAccessMap = {};
+  for (const kind of kinds) {
+    const mark = allowed.get(listQueryFor(kind));
+    if (mark !== undefined) marks[kind] = mark;
+  }
+  return marks;
+}
 
 /**
  * Answers held per kind, and read back only with the question itself: a

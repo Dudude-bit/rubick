@@ -58,7 +58,7 @@ import {
   liveReplicaMove,
   withheldKeysIn,
 } from "./manifest-reads";
-import { useClusterStore } from "@/stores/clusterStore";
+import { useClusterStore, waitForKubeconfig } from "@/stores/clusterStore";
 import {
   editorSession,
   hasUnsavedYaml,
@@ -377,6 +377,7 @@ export function YamlEditorDialog() {
         editedContent,
         resourceKey?.namespace || currentNamespace || null
       );
+      await waitForKubeconfig(openedOn);
       const origin = knownOrigin(sent);
       const sameConnection =
         origin !== null &&
@@ -463,6 +464,7 @@ export function YamlEditorDialog() {
       }
     } catch (error) {
       // The command itself failed: nothing was sent, or the session is over.
+      await waitForKubeconfig(openedOn);
       const errorMessage = errorToShow(error);
       if (mine())
         setApplyResult(
@@ -607,6 +609,11 @@ export function YamlEditorDialog() {
             )}
           </div>
 
+          {editor.historyUnread && (
+            <p role="status" className="text-xs text-warn">
+              {t("action", "historyUnread")}
+            </p>
+          )}
           {carriesWithheld && (
             <p role="status" className="py-2 text-xs text-warn">
               {carriesWithheld}

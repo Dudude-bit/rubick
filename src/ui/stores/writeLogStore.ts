@@ -37,11 +37,17 @@ export const useWriteLog = create<WriteLogState>((set) => ({
     })),
 }));
 
-keptByName(() => {
-  useWriteLog.setState({ records: [] });
-  if (useActivityPanelStore.getState().unseen === "writes")
-    useActivityPanelStore.setState({ unseen: null, unseenContext: null });
-});
+keptByName(
+  (released) => {
+    useWriteLog.setState(({ records }) => ({
+      records: records.filter((row) => !released(row.context)),
+    }));
+    const { unseen, unseenContext } = useActivityPanelStore.getState();
+    if (unseen === "writes" && released(unseenContext))
+      useActivityPanelStore.setState({ unseen: null, unseenContext: null });
+  },
+  { unheld: true }
+);
 
 /**
  * A write that did not go through, kept after its toast is gone. The same

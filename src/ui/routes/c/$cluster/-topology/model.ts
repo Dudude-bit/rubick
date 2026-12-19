@@ -15,7 +15,6 @@ import type { T } from "@/i18n/useT";
 import type { MapTone } from "@/integrations";
 import { describeUsages, onlyOptional } from "@/lib/connections";
 import { drawnCrd } from "@/lib/links";
-import { entryOf } from "@/lib/named";
 import { reachWords } from "@/lib/network-policy";
 import { serviceHealthWords } from "@/lib/service-health";
 import { cronStatusWord, ownStatusWord } from "@/lib/status-words";
@@ -343,7 +342,7 @@ export function modelOf(
           : sub,
         tone,
         badge: settings.policies ? coverBadge(node, t) : undefined,
-        rank: entryOf(RANK, kind) ?? WORKLOAD_RANK,
+        rank: RANK[kind] ?? WORKLOAD_RANK,
       };
       memo.nodes.set(node, { graph, optional, says });
     }

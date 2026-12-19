@@ -237,6 +237,7 @@ export const queryKeys = {
     "budget",
     name,
   ],
+  nodeScheduling: (): string[] => ["node", "scheduling"],
   /**
    * One object's neighbourhood. `routeReads` is the Gateway API read
    * versions the backend drew route hops with, `null` where none is served.

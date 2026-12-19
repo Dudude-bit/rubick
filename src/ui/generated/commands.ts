@@ -1645,24 +1645,42 @@ export async function getNode(name: string): Promise<NodeInfo> {
   return invoke<NodeInfo>("get_node", { name });
 }
 
-export async function cordonNode(name: string): Promise<void> {
-  return invoke<void>("cordon_node", { name });
+export async function cordonNode(
+  context: string,
+  name: string,
+  sessionId: string
+): Promise<void> {
+  return invoke<void>("cordon_node", { context, name, sessionId });
 }
 
-export async function uncordonNode(name: string): Promise<void> {
-  return invoke<void>("uncordon_node", { name });
+export async function uncordonNode(
+  context: string,
+  name: string,
+  sessionId: string
+): Promise<void> {
+  return invoke<void>("uncordon_node", { context, name, sessionId });
 }
 
 export async function startNodeDrain(
   context: string,
   name: string,
-  options: DrainOptions
+  options: DrainOptions,
+  sessionId: string
 ): Promise<DrainHandle> {
-  return invoke<DrainHandle>("start_node_drain", { context, name, options });
+  return invoke<DrainHandle>("start_node_drain", {
+    context,
+    name,
+    options,
+    sessionId,
+  });
 }
 
 export async function nodeDrainSubscribed(drainId: string): Promise<void> {
   return invoke<void>("node_drain_subscribed", { drainId });
+}
+
+export async function nodeDrainActive(drainId: string): Promise<boolean> {
+  return invoke<boolean>("node_drain_active", { drainId });
 }
 
 export async function cancelNodeDrain(drainId: string): Promise<void> {

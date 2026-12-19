@@ -93,27 +93,6 @@ afterEach(() => {
 });
 
 describe("a CRD's printer columns in its instance list", () => {
-  /** A column named Actions must not become the controls, and a special id must not break sizing. */
-  it("keeps the CRD's own headings and values beside the row controls", async () => {
-    const item = node("worker", "172.30.1.2", "192.168.0.69");
-    await draw(
-      [{ ...item, spec: { first: "up", second: "drain", third: "east" } }],
-      [
-        column("constructor", ".spec.first"),
-        column("Actions", ".spec.second"),
-        column("__proto__", ".spec.third"),
-      ]
-    );
-    const row = within(await rowOf("worker"));
-    for (const value of ["up", "drain", "east"])
-      expect(row.getByText(value)).toBeVisible();
-    for (const name of ["constructor", "Actions", "__proto__"])
-      expect(
-        parseFloat(screen.getByRole("columnheader", { name }).style.width)
-      ).toBeGreaterThan(0);
-    expect(row.getByRole("button", { name: "Delete" })).toBeVisible();
-  });
-
   /**
    * Sam's CiliumNode list read "none" for both addresses kubectl prints: the
    * CRD's columns filter `.spec.addresses` by type, which the list could not

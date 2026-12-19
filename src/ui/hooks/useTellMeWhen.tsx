@@ -18,6 +18,7 @@ import {
   isOpen,
   judge,
   detailWords,
+  drainVerdict,
   LOST_SIGHT_MS,
   outOfTimeVerdict,
   type Says,
@@ -26,11 +27,11 @@ import {
 } from "@/lib/tell-me-when";
 import { useActivityPanelStore } from "@/stores/activityPanelStore";
 import { useClusterStore } from "@/stores/clusterStore";
+import { onDrainFinished } from "@/stores/drainStore";
 import { useRenewals } from "@/hooks/useCredentialRenewal";
 import { useTellMeWhenStore } from "@/stores/tellMeWhenStore";
 import { useT, type T } from "@/i18n/useT";
 import type { en } from "@/i18n/catalogue";
-import type { DrainOutcome } from "@/generated/types";
 
 export interface Answer {
   watch: Watch;
@@ -52,26 +53,14 @@ export const SAYS_KEY: Record<Says, keyof typeof en.tell> = {
   drainCancelled: "saysDrainCancelled",
   drainFailed: "saysDrainFailed",
   drainRefused: "saysDrainRefused",
+  drainUnanswered: "saysDrainUnanswered",
+  drainCancelledUnanswered: "saysDrainCancelledUnanswered",
   renewed: "saysRenewed",
   issuanceFailed: "saysIssuanceFailed",
   forwardDied: "saysForwardDied",
   gone: "saysGone",
   lostSight: "saysLostSight",
   timedOut: "saysTimedOut",
-};
-
-/**
- * Each drain outcome as its own verdict. Stopped (the node would not empty
- * and needs an opt-in) and Cancelled (the reader stopped it) are explicitly
- * not failures — folding them into `drainFailed` painted an expected ending
- * red, the third state collapsing into the second.
- */
-const DRAIN_SAYS: Record<DrainOutcome, Says> = {
-  drained: "drained",
-  stopped: "drainStopped",
-  cancelled: "drainCancelled",
-  failed: "drainFailed",
-  refused: "drainRefused",
 };
 
 export function answerLine(answer: Answer, t: T): string {
@@ -83,7 +72,12 @@ export function notice(
   answers: Answer[],
   t: T
 ): { title: string; body: string } {
-  const lines = answers.map((a) => answerLine(a, t));
+  const lines = answers.map((a) => {
+    const text = answerLine(a, t);
+    return a.watch.kind === "Node"
+      ? t("action", "inCluster", { context: a.watch.context, text })
+      : text;
+  });
   if (answers.length === 1) {
     return {
       title: lines[0],
@@ -225,18 +219,27 @@ export function useTellMeWhen() {
   useEffect(() => {
     deliver.current = (answers) => {
       const { title, body } = notice(answers, t);
+      const onThisCluster = () => {
+        const { currentContext, isConnected } = useClusterStore.getState();
+        return (
+          isConnected &&
+          answers.every(({ watch }) => watch.context === currentContext)
+        );
+      };
       void notify({ title, body });
       toast({
         title,
         description: body || undefined,
-        action: (
+        action: onThisCluster() ? (
           <ToastAction
             altText={t("tell", "openWatching")}
-            onClick={() => openActivityOn("watching")}
+            onClick={() => {
+              if (onThisCluster()) openActivityOn("watching");
+            }}
           >
             {t("tell", "openWatching")}
           </ToastAction>
-        ),
+        ) : undefined,
       });
     };
   }, [t, toast, openActivityOn]);
@@ -488,35 +491,59 @@ export function useTellMeWhen() {
     let offDrain: null | (() => void) = null;
     let offProgress: null | (() => void) = null;
     let offForward: null | (() => void) = null;
+    const offEnding = onDrainFinished((result) => {
+      if (result.phase !== "done" || result.outcome !== null || !result.drainId)
+        return;
+      const watch = useTellMeWhenStore
+        .getState()
+        .watches.find(
+          (w) =>
+            w.kind === "Node" && w.sessionId === result.drainId && isOpen(w)
+        );
+      if (watch)
+        settle(
+          watch.id,
+          { says: "lostSight", detail: null },
+          watch.status.state === "lost" && watch.status.told
+            ? null
+            : coalescer.current,
+          true
+        );
+    });
     void listenEvent("drain-progress", (event) => {
       const watch = useTellMeWhenStore
         .getState()
         .watches.find(
-          (w) => w.kind === "Node" && w.name === event.payload.node && isOpen(w)
+          (w) =>
+            w.kind === "Node" &&
+            w.sessionId === event.payload.drain_id &&
+            isOpen(w)
         );
       if (watch) regainSight(watch.id, aside.current.get(watch.id));
     }).then((off) => {
       offProgress = off;
     });
     void listenEvent("drain-finished", (event) => {
-      const { node, outcome, message } = event.payload;
+      const { drain_id, outcome, report, message } = event.payload;
       // No current-context filter: the payload carries no context and the
       // drain keeps running across a cluster switch, so match by identity
       // the way the port-forward handler below does. Filtering by the shown
       // context silently dropped the answer after a switch — the one thing
       // this feature exists to prevent.
-      const watch = useTellMeWhenStore
-        .getState()
-        .watches.find((w) => w.kind === "Node" && w.name === node && isOpen(w));
-      if (!watch) return;
-      settle(
-        watch.id,
-        {
-          says: DRAIN_SAYS[outcome],
-          detail: outcome === "drained" ? null : (message ?? null),
-        },
-        coalescer.current
+      const store = useTellMeWhenStore.getState();
+      const watch = store.watches.find(
+        (w) =>
+          w.kind === "Node" &&
+          w.sessionId === drain_id &&
+          (isOpen(w) ||
+            (w.status.state === "done" &&
+              w.status.verdict.says === "lostSight"))
       );
+      if (!watch) return;
+      const verdict = drainVerdict(outcome, report, message);
+      if (watch.status.state === "done")
+        store.setStatus(watch.id, { state: "done", verdict, at: Date.now() });
+      else settle(watch.id, verdict, coalescer.current);
     }).then((off) => {
       offDrain = off;
     });
@@ -544,6 +571,7 @@ export function useTellMeWhen() {
       offForward = off;
     });
     return () => {
+      offEnding();
       offDrain?.();
       offProgress?.();
       offForward?.();

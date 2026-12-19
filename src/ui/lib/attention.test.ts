@@ -645,6 +645,21 @@ describe("what Needs attention lists beyond pods", () => {
       'pods is forbidden: User "jane" cannot list resource "pods" in API group "" in the namespace "shop"',
   };
 
+  /** A service's last confirmed fault survives a change confined to another cluster. */
+  it("keeps only the unaffected cluster's last Service verdicts across a rebind", () => {
+    const prod = "tenant\nprod\nshop";
+    const dev = "dev\nshop";
+    for (const key of [prod, dev])
+      servicesKept(key, [nothingPublished(false)], 1000, []);
+    namesRebound({ names: ["dev"], checking: false });
+    expect
+      .soft(servicesKept(prod, [], 2000, "reading"))
+      .toMatchObject([{ at: 1000, namespace: "shop" }]);
+    expect(servicesKept(dev, [], 2000, "reading")).toEqual([]);
+    namesRebound({ names: ["tenant\nprod"], checking: false });
+    expect(servicesKept(prod, [], 3000, "reading")).toEqual([]);
+  });
+
   /**
    * With pods refused the Overview said "Services could not be read in api
    * and gmp-system", with a triangle: the Services were read, the pods
@@ -2075,6 +2090,27 @@ describe("a problem whose read went unread since it was told", () => {
     overview({
       unread: [{ kind: "Pod", namespace, code: "KUBE_API_ERROR", message: "" }],
     });
+
+  /** The current overview cannot reconstruct a held problem when listing its kind is refused. */
+  it("keeps the checked client's last problem and forgets a released name after a missed change", () => {
+    const prod = "tenant\nprod\n*";
+    const old = "released\n*";
+    for (const key of [prod, old]) problemsKept(key, told, 1000);
+    namesRebound({
+      names: ["tenant\nprod", "dev"],
+      checking: true,
+      missed: true,
+    });
+    namesRebound({ names: ["dev"], checking: false });
+    expect
+      .soft(problemsKept(prod, refused, 2000))
+      .toMatchObject([
+        { name: "node-5skbg", lastKnown: { at: 1000, refused: true } },
+      ]);
+    expect(problemsKept(old, refused, 2000)).toEqual([]);
+    namesRebound({ names: ["tenant\nprod"], checking: false });
+    expect(problemsKept(prod, refused, 3000)).toEqual([]);
+  });
 
   /**
    * With pods refused the pod's row turned green "Running" and its peek lost

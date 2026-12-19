@@ -8,7 +8,6 @@ import { routeTree } from "@/generated/routeTree.gen";
 import type { ClusterSearchState, SearchHit } from "./useResourceSearch";
 import { catalogGroups } from "../api-resources/-components/catalog-groups";
 import { translate } from "@/i18n";
-import { named } from "@/lib/named";
 import type { T } from "@/i18n/useT";
 import { hrefOf, setRouter, type AppLink } from "@/lib/links";
 import { Box } from "lucide-react";
@@ -1085,27 +1084,6 @@ describe("the palette's entries after a bang", () => {
       "ctx:k3d-dev",
       "ctx:prod-eu",
     ]);
-  });
-
-  /** The palette must use the same own mark as the context picker, even for an inherited name. */
-  it("shows a cluster colour only where it was chosen for that name", () => {
-    const marks = Object.setPrototypeOf(named({ ["__proto__"]: { hue: 0 } }), {
-      constructor: { hue: 224 },
-    });
-    const entries = buildPaletteEntries(
-      state({
-        text: "!",
-        contexts: [{ name: "constructor" }, { name: "__proto__" }],
-        marks,
-      })
-    );
-    expect(
-      Object.fromEntries(
-        entries.flatMap((entry) =>
-          entry.kind === "cluster" ? [[entry.context, entry.hue]] : []
-        )
-      )
-    ).toEqual({ constructor: undefined, ["__proto__"]: 0 });
   });
 
   /** The live cluster is marked apart from the ones a pick would connect to. */

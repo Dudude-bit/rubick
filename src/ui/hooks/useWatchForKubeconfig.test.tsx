@@ -8,6 +8,7 @@ import {
 import type { ReactNode } from "react";
 
 import { queryKeys } from "@/lib/query-keys";
+import { inFlightOnce } from "@/lib/in-flight";
 
 type Heard = (event: {
   payload: { changed: string[]; revision: number };
@@ -87,6 +88,51 @@ function oldFailure() {
 }
 
 describe("the kubeconfig watcher in the window", () => {
+  /** After a missed change a released name cannot share a pending response with its new owner. */
+  it("retires the released cluster's pending read without duplicating a held client's request", async () => {
+    const page = watch();
+    const settle: Array<(answer: string) => void> = [];
+    const read = inFlightOnce(
+      () => new Promise<string>((resolve) => settle.push(resolve))
+    );
+    reconnects.mockResolvedValueOnce({ stale: [], revision: 1 });
+    try {
+      held.currentContext = "released";
+      const previous = read();
+      held.currentContext = "prod";
+      const current = read();
+      for (const lag of lagged) lag(1, 0);
+      await waitFor(() => expect(entriesChanged).toHaveBeenCalledOnce());
+      expect.soft(read()).toBe(current);
+      held.currentContext = "released";
+      expect(read()).not.toBe(previous);
+    } finally {
+      held.currentContext = "prod";
+      settle.forEach((resolve) => resolve("finished"));
+      page.unmount();
+    }
+  });
+
+  /** A missed notice can concern a released name, leaving the held client and its write log intact. */
+  it("keeps the checked client's write log while forgetting a released name on a lost change", async () => {
+    const page = watch();
+    oldFailure();
+    const [old] = useWriteLog.getState().records;
+    useWriteLog.setState({
+      records: [old, { ...old, id: 2, context: "prod" }],
+    });
+    reconnects.mockResolvedValueOnce({ stale: [], revision: 1 });
+    try {
+      for (const lag of lagged) lag(1, 0);
+      await waitFor(() => expect(entriesChanged).toHaveBeenCalledOnce());
+      expect(
+        useWriteLog.getState().records.map((record) => record.context)
+      ).toEqual(["prod"]);
+    } finally {
+      page.unmount();
+    }
+  });
+
   /** An early reload may repopulate the source cache before the lost revision becomes known. */
   it("discards a source read before the reconnect check discovers a missed revision", async () => {
     const client = new QueryClient();

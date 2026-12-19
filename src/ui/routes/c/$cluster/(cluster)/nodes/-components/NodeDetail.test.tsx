@@ -697,6 +697,12 @@ describe("a pod on the node changing", () => {
 
 describe("the header actions", () => {
   beforeEach(() => {
+    useClusterStore.setState({
+      currentContext: "prod",
+      isConnected: true,
+      sessionId: "node-session",
+      checkingEntries: [],
+    });
     budgetMock.mockImplementation(async () => buildBudget());
   });
 
@@ -720,7 +726,7 @@ describe("the header actions", () => {
   });
 
   /**
-   * Cordon and Uncordon take the same one argument, so each wired to the
+   * Cordon and Uncordon take the same arguments, so each wired to the
    * other's command compiles and does the opposite of its label. Fails if
    * either button calls anything but its own command, on the page's node.
    */
@@ -733,7 +739,11 @@ describe("the header actions", () => {
     const { unmount } = await renderPage();
     fireEvent.click(screen.getByRole("button", { name: "Cordon" }));
     await waitFor(() =>
-      expect(commands.cordonNode).toHaveBeenCalledWith("test-node-1")
+      expect(commands.cordonNode).toHaveBeenCalledWith(
+        "prod",
+        "test-node-1",
+        "node-session"
+      )
     );
     expect(commands.uncordonNode).not.toHaveBeenCalled();
     unmount();
@@ -746,7 +756,11 @@ describe("the header actions", () => {
     await renderPage();
     fireEvent.click(screen.getByRole("button", { name: "Uncordon" }));
     await waitFor(() =>
-      expect(commands.uncordonNode).toHaveBeenCalledWith("test-node-1")
+      expect(commands.uncordonNode).toHaveBeenCalledWith(
+        "prod",
+        "test-node-1",
+        "node-session"
+      )
     );
     expect(commands.cordonNode).toHaveBeenCalledTimes(1);
   });

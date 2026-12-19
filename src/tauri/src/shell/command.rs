@@ -4,12 +4,47 @@
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
-use std::process::Stdio;
+use std::process::{ExitStatus, Stdio};
 use std::time::Duration;
 use thiserror::Error;
-use tokio::process::Command;
+use tokio::process::{Child, Command};
 
 use super::path::get_user_path;
+
+pub(crate) trait ManagedChild: Send + 'static {
+    fn stop(&mut self);
+    fn try_status(&mut self) -> std::io::Result<Option<ExitStatus>>;
+    fn exited(&mut self) -> impl std::future::Future<Output = std::io::Result<ExitStatus>> + Send;
+}
+
+impl ManagedChild for Child {
+    fn stop(&mut self) {
+        let _ = self.start_kill();
+    }
+
+    fn try_status(&mut self) -> std::io::Result<Option<ExitStatus>> {
+        self.try_wait()
+    }
+
+    async fn exited(&mut self) -> std::io::Result<ExitStatus> {
+        self.wait().await
+    }
+}
+
+// On Windows registration for an exit notification can fail while the child is alive.
+pub(crate) async fn confirmed_exit(child: &mut impl ManagedChild) -> std::io::Result<ExitStatus> {
+    if let Ok(status) = child.exited().await {
+        return Ok(status);
+    }
+    loop {
+        match child.try_status() {
+            Ok(Some(status)) => return Ok(status),
+            #[cfg(unix)]
+            Err(error) if error.raw_os_error() == Some(libc::ECHILD) => return Err(error),
+            Ok(None) | Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
+        }
+    }
+}
 
 /// `CREATE_NO_WINDOW` — a console app spawned from a GUI gets no console of
 /// its own.
@@ -222,7 +257,7 @@ impl ShellCommand {
         let out = child.stdout.take();
         let err = child.stderr.take();
         let result = tokio::time::timeout(self.timeout, async {
-            tokio::try_join!(child.wait(), read(out), read(err))
+            tokio::try_join!(confirmed_exit(&mut child), read(out), read(err))
         })
         .await;
         let failure = match result {
@@ -237,7 +272,7 @@ impl ShellCommand {
             Err(_) => ShellError::Timeout(self.timeout),
         };
         let _ = child.start_kill();
-        let _ = child.wait().await;
+        let _ = confirmed_exit(&mut child).await;
         Err(failure)
     }
 

@@ -63,6 +63,8 @@ interface ClusterState {
    */
   lastContext: string | null;
   currentContext: string | null;
+  sessionId: string | null;
+  lastSessions: Named<string>;
   /**
    * The one namespace to ask the API server for, or `""` for the whole
    * cluster. Derived from {@link namespaceScope} and never set on its own —
@@ -294,6 +296,8 @@ export const useClusterStore = create<ClusterState>((set, get) => ({
   checkingEntries: [],
   lastContext: null,
   currentContext: null,
+  sessionId: null,
+  lastSessions: named(),
   currentNamespace: "", // Empty string means all namespaces
   namespaceScope: [],
   savedScopes: named(),
@@ -404,6 +408,7 @@ export const useClusterStore = create<ClusterState>((set, get) => ({
     const changed = previousContext !== null && previousContext !== context;
     set({
       currentContext: context,
+      ...(previousContext !== context && { sessionId: null }),
       ...scopeFor(get(), context, changed),
       ...noError,
     });
@@ -491,6 +496,7 @@ export const useClusterStore = create<ClusterState>((set, get) => ({
       currentContext: targetContext,
       ...scopeFor(before, targetContext, changed),
       isConnected: false,
+      sessionId: null,
       connectedThrough: null,
       connectionAttemptId: attemptId,
       wayBack:
@@ -500,6 +506,10 @@ export const useClusterStore = create<ClusterState>((set, get) => ({
 
     const landed = (info: ClusterInfo) => {
       const connectedContext = info.context || targetContext;
+      const previous = entryOf(get().lastSessions, connectedContext);
+      // Reconnecting can beat the file notice. The new client would pass that check.
+      if (previous !== undefined && previous !== info.session_id)
+        namesRebound({ names: [connectedContext], checking: false });
       // On the way in, not on the attempt: a failed connect left the reader
       // where they were.
       const arrived =
@@ -511,6 +521,10 @@ export const useClusterStore = create<ClusterState>((set, get) => ({
         lastConnected: connectedContext,
         contextSwitches: get().contextSwitches + (arrived ? 1 : 0),
         currentContext: connectedContext,
+        sessionId: info.session_id ?? null,
+        lastSessions: info.session_id
+          ? withEntry(get().lastSessions, connectedContext, info.session_id)
+          : withoutEntry(get().lastSessions, connectedContext),
         isConnected: true,
         connectedThrough: info.connected_through,
         isLoading: false,
@@ -643,6 +657,7 @@ export const useClusterStore = create<ClusterState>((set, get) => ({
         isAuthenticating: false,
         isConnected: false,
         connectedThrough: null,
+        sessionId: null,
         pendingContext: null,
         pendingLogin: null,
         connectStartedAt: null,
@@ -656,6 +671,7 @@ export const useClusterStore = create<ClusterState>((set, get) => ({
     leaving(get());
     set({
       isConnected: false,
+      sessionId: null,
       connectedThrough: null,
       currentContext: null,
       // Leaving a cluster on purpose: the front door must not send the
@@ -729,6 +745,7 @@ export const useClusterStore = create<ClusterState>((set, get) => ({
         connectionAttemptId: before.connectionAttemptId + 1,
         pendingContext: currentContext,
         pendingLogin: null,
+        sessionId: null,
         connectedThrough: null,
         isConnected: false,
       }),
@@ -770,10 +787,12 @@ export const useClusterStore = create<ClusterState>((set, get) => ({
     const attempt = before.connectionAttemptId + 1;
     namesRebound();
     set({
+      lastSessions: named(),
       live: [],
       paths: named(),
       wayBack: null,
       isConnected: false,
+      sessionId: null,
       connectedThrough: null,
       ...(reload && {
         contexts: [],
@@ -809,7 +828,21 @@ export const useClusterStore = create<ClusterState>((set, get) => ({
 
 followConnections(() => useClusterStore.getState().connectionAttemptId);
 followCommandContext(() => useClusterStore.getState().currentContext);
-keptByName(forgetCommandOrigins);
+keptByName(forgetCommandOrigins, { unheld: true });
+
+/** An answer about a write belongs to the client that sent it, even when a recheck is pending. */
+export async function waitForKubeconfig(context: string | null) {
+  if (context === null) return;
+  while (useClusterStore.getState().checkingEntries.includes(context)) {
+    await new Promise<void>((resolve) => {
+      const off = useClusterStore.subscribe(({ checkingEntries }) => {
+        if (checkingEntries.includes(context)) return;
+        off();
+        resolve();
+      });
+    });
+  }
+}
 
 // Quitting is the last moment the cluster on screen was in use.
 if (typeof window !== "undefined")

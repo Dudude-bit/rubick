@@ -127,6 +127,23 @@ describe("a tab holds a route", () => {
     expect(state().tabs.flatMap((tab) => tab.searches ?? [])).toEqual([]);
   });
 
+  /** One tab can remember searches across several clusters. A recheck cannot erase unrelated work. */
+  it("keeps searches until a confirmed replacement and clears only that cluster's filters", () => {
+    live("prod");
+    state().recordHref("/c/prod/pods?q=web");
+    live("dev");
+    state().recordHref("/c/dev/pods?q=worker");
+    const terms = () =>
+      state()
+        .tabs[0].searches?.map(({ q }) => q)
+        .sort();
+    expect(terms()).toEqual(["web", "worker"]);
+    namesRebound({ names: ["prod", "dev"], checking: true });
+    expect.soft(terms()).toEqual(["web", "worker"]);
+    namesRebound({ names: ["prod"], checking: false });
+    expect(terms()).toEqual(["worker"]);
+  });
+
   it("keeps a sidebar search with its list, cluster, namespace and tab only, until cleared", () => {
     seed(
       [tab({ id: "a", context: "prod" }), tab({ id: "b", context: "prod" })],

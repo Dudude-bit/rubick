@@ -65,6 +65,7 @@ interface YamlEditorState {
 
   // History (per resource, stored by key)
   history: Named<HistoryEntry[]>;
+  historyUnread: boolean;
 
   // Actions
   openEditor: (params: {
@@ -153,6 +154,7 @@ export const useYamlEditorStore = create<YamlEditorState>((set, get) => ({
   validationResult: null,
   applyResult: null,
   history: named(),
+  historyUnread: false,
 
   openEditor: async ({ title, resourceKey, fetchYaml, readOnly = false }) => {
     const previous = get();
@@ -179,6 +181,7 @@ export const useYamlEditorStore = create<YamlEditorState>((set, get) => ({
       openedConnection: connection,
       readOnly,
       history: withoutEntry(previous.history, key),
+      historyUnread: false,
       originalContent: "",
       editedContent: "",
       appliedContent: null,
@@ -204,6 +207,7 @@ export const useYamlEditorStore = create<YamlEditorState>((set, get) => ({
           }));
         } catch (error) {
           if (!stillOpen()) return;
+          set({ historyUnread: true });
           toast({
             title: translate(currentLocale(), "action", "historyUnread"),
             description: errorToShow(error),
@@ -237,6 +241,7 @@ export const useYamlEditorStore = create<YamlEditorState>((set, get) => ({
       openedOn: null,
       openedConnection: null,
       readOnly: false,
+      historyUnread: false,
       originalContent: "",
       editedContent: "",
       appliedContent: null,
@@ -367,27 +372,41 @@ export const useYamlEditorStore = create<YamlEditorState>((set, get) => ({
   },
 }));
 
-// Invalidate outstanding confirmations, never the reader's unsaved work.
-keptByName((change) => {
-  const editor = useYamlEditorStore.getState();
-  if (
-    !editor.open ||
-    (change &&
-      editor.openedOn !== null &&
-      !change.names.includes(editor.openedOn))
-  )
-    return;
-  if (editor.isLoading || (!change?.checking && !hasUnsavedYaml(editor))) {
-    editor.closeEditor();
-    return;
+keptByName(
+  (released) => {
+    const editor = useYamlEditorStore.getState();
+    if (!editor.open || !released(editor.openedOn)) return;
+    if (editor.isLoading || !hasUnsavedYaml(editor)) {
+      editor.closeEditor();
+      return;
+    }
+    opening++;
+    useYamlEditorStore.setState({
+      openedConnection: null,
+      isApplying: false,
+      isValidating: false,
+      validationResult: null,
+      applyResult: null,
+    });
+  },
+  {
+    checking(names) {
+      const { open, openedOn, isApplying, isLoading } =
+        useYamlEditorStore.getState();
+      if (
+        !open ||
+        isApplying ||
+        isLoading ||
+        !openedOn ||
+        !names.includes(openedOn)
+      )
+        return;
+      // Retire the confirmation, never a write already sent to a client being checked.
+      opening++;
+      useYamlEditorStore.setState({
+        isValidating: false,
+        validationResult: null,
+      });
+    },
   }
-  opening++;
-  useYamlEditorStore.setState({
-    openedConnection:
-      change?.checking && !editor.isApplying ? editor.openedConnection : null,
-    isApplying: false,
-    isValidating: false,
-    validationResult: null,
-    applyResult: null,
-  });
-});
+);

@@ -493,6 +493,21 @@ async fn renew_once(
     replace(&state, context, before, prepared, stop_rx).await
 }
 
+// Startup and the version probe have their own limits. Only the credential
+// can shorten those waits.
+fn proxy_window(expires: Option<DateTime<Utc>>, now: DateTime<Utc>) -> Option<std::time::Duration> {
+    expires.map(|at| (at - now).to_std().unwrap_or_default())
+}
+
+pub(crate) fn require_current(expires: Option<DateTime<Utc>>) -> crate::error::Result<()> {
+    if expires.is_some_and(|at| at <= Utc::now()) {
+        return Err(crate::error::Error::Timeout(
+            "The credential expired while connecting. Reconnect.".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Put what the plugin minted in place of the credentials in use, once the
 /// cluster has accepted it.
 ///
@@ -522,14 +537,14 @@ async fn replace(
         let oidc = prepared
             .oidc
             .ok_or_else(|| crate::error::Error::NotConnected(context.to_owned()))?;
-        tokio::time::timeout(
-            std::time::Duration::from_secs(10),
-            crate::commands::cluster::renew_oidc_proxy(state, context, bound.entry, oidc),
-        )
-        .await
-        .map_err(|_| {
-            crate::error::Error::Timeout("The replacement proxy did not answer in time.".into())
-        })??
+        let start = crate::commands::cluster::renew_oidc_proxy(state, context, bound.entry, oidc);
+        if let Some(window) = proxy_window(prepared.expires_at, Utc::now()) {
+            tokio::time::timeout(window, start).await.map_err(|_| {
+                crate::error::Error::Timeout("The replacement proxy did not answer in time.".into())
+            })??
+        } else {
+            start.await?
+        }
     } else {
         let client = K8sClientManager::prepared_client(context, prepared.kubeconfig).await?;
         K8sClientManager::ask_version(
@@ -563,6 +578,7 @@ async fn replace(
             // A temporary move of the file does not cancel the current client's timer.
             return Err(crate::error::Error::NotConnected(context.to_owned()));
         };
+        require_current(prepared.expires_at)?;
         state.client_manager.install_from(
             context,
             client,
@@ -749,6 +765,20 @@ mod tests {
         assert_eq!(manager.outcome("no-plugin"), Renewal::Unknown);
     }
 
+    /// An eleven-second startup is valid, but no probe can make an expired token valid.
+    #[test]
+    fn a_replacement_proxy_keeps_its_normal_startup_time_only_inside_the_new_deadline() {
+        let now = Utc::now();
+        for seconds in [75, 4, 0, -1] {
+            let until = now + Duration::seconds(seconds);
+            assert_eq!(
+                proxy_window(Some(until), now),
+                Some(Duration::seconds(seconds).to_std().unwrap_or_default())
+            );
+        }
+        assert!(proxy_window(None, now).is_none());
+    }
+
     /// The plugin mints a token, and the one request that confirms it fails:
     /// a network blip, a 5xx. Thirty seconds on, a plugin that caches hands
     /// back the same token. Fails if the unconfirmed client or its deadline
@@ -808,6 +838,17 @@ mod tests {
         assert!(Arc::ptr_eq(&now, &held), "the client the cluster accepted");
         assert_eq!(clients.credential_deadline("fake"), Some(before));
         assert!(told.try_recv().is_err(), "nothing was renewed");
+
+        let mut expired = prepared();
+        expired.expires_at = Some(Utc::now() - Duration::seconds(1));
+        let too_late = replace(&state, "fake", before, expired, &mut stop_rx).await;
+        assert!(
+            too_late.is_err(),
+            "the credential expired while the probe was out"
+        );
+        assert!(clients.still_holds("fake", &held));
+        assert_eq!(clients.credential_deadline("fake"), Some(before));
+        assert!(told.try_recv().is_err());
 
         // What `run` reads on its way round again.
         let before = clients.credential_deadline("fake").expect("a deadline");

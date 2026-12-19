@@ -37,8 +37,18 @@ export function ownersOf(data: unknown): KnownOwners {
 
 /** Enough for every pod a long session reads; the oldest goes first. */
 const KEPT = 2000;
-const lastRead = new Map<string, Owner[] | null>();
-keptByName(() => lastRead.clear());
+const lastRead = new Map<
+  string,
+  { context: string | null; owners: Owner[] | null }
+>();
+keptByName(
+  (released) => {
+    for (const [key, entry] of lastRead) {
+      if (released(entry.context)) lastRead.delete(key);
+    }
+  },
+  { unheld: true }
+);
 
 interface Named {
   kind: string;
@@ -69,15 +79,15 @@ export function useRememberOwners(target: Named, read: unknown): void {
     const owners = ownersOf(read);
     if (owners === undefined) return;
     lastRead.delete(key);
-    lastRead.set(key, owners);
+    lastRead.set(key, { context, owners });
     if (lastRead.size > KEPT) lastRead.delete(lastRead.keys().next().value!);
-  }, [key, read]);
+  }, [context, key, read]);
 }
 
 /** The owners the last read of this object named, whenever that was. */
 export function useLastOwners(target: Named): KnownOwners {
   const context = useClusterStore((state) => state.currentContext);
-  return lastRead.get(keyOf(context, target));
+  return lastRead.get(keyOf(context, target))?.owners;
 }
 
 /** For tests: a fresh session, with nothing read yet. */

@@ -331,7 +331,7 @@ fn land_with_settings(
     let Reached {
         browser_oidc,
         oidc,
-        info,
+        mut info,
         client,
         source,
         deadline,
@@ -343,6 +343,7 @@ fn land_with_settings(
     } else {
         loaded.bind_oidc(&info.context, oidc)
     };
+    crate::auth::renew::require_current(deadline.map(|d| d.at))?;
     state
         .client_manager
         .install_from(&info.context, client, proxy, Some(source), oidc);
@@ -358,14 +359,17 @@ fn land_with_settings(
     // taken before it, moves to this one.
     state.client_replaced(&info.context);
     state.set_current_context(Some(info.context.clone()));
-    state.create_session(&info);
+    info.session_id = Some(state.create_session(&info).id);
     Ok(Some(info))
 }
 
 /// A context's session as it stands, if the window still holds one.
 fn held(state: &AppState, context: &str) -> Option<ClusterInfo> {
     state.client_manager.get_client(context)?;
-    let mut info = state.sessions.get(context)?.info.clone();
+    let session = state.sessions.get(context)?;
+    let mut info = session.info.clone();
+    info.session_id = Some(session.id.clone());
+    drop(session);
     info.credentials_expire_at = state
         .client_manager
         .credential_deadline(context)
@@ -617,11 +621,7 @@ fn proxy_deadline(
     deadline: Option<chrono::DateTime<chrono::Utc>>,
     entry: u64,
 ) -> Result<Option<crate::client::CredentialDeadline>> {
-    if deadline.is_some_and(|at| at <= chrono::Utc::now()) {
-        return Err(Error::Config(
-            "The OIDC token expired while the proxy was connecting. Reconnect.".into(),
-        ));
-    }
+    crate::auth::renew::require_current(deadline)?;
     Ok(deadline.map(|at| crate::client::CredentialDeadline { at, entry }))
 }
 
@@ -1125,6 +1125,7 @@ mod lifecycle_tests {
                 source: crate::client::watch::entry(&config, context).unwrap(),
                 info: ClusterInfo {
                     context: context.to_string(),
+                    session_id: None,
                     server_version: "1.31".to_string(),
                     platform: "linux/amd64".to_string(),
                     git_version: "v1.31.0".to_string(),
@@ -1140,6 +1141,21 @@ mod lifecycle_tests {
             },
             file,
         )
+    }
+
+    /// A successful probe can wait behind a login until the credential expires.
+    #[tokio::test]
+    async fn an_expired_answer_never_becomes_a_session_at_handover() {
+        let state = AppState::new().unwrap();
+        let generation = begin(&state, "prod");
+        let (mut ready, _file) = reached(&state, "prod").await;
+        ready.deadline = Some(crate::client::CredentialDeadline {
+            at: chrono::Utc::now() - chrono::Duration::seconds(1),
+            entry: ready.source,
+        });
+        assert!(land(&state, generation, ready).await.is_err());
+        assert!(!state.sessions.contains_key("prod"));
+        assert!(state.client_manager.get_client("prod").is_none());
     }
 
     /// A client in the manager with no session behind it.
@@ -1947,6 +1963,24 @@ mod lifecycle_tests {
             Err(Error::NotConnected(context)) if context == "prod-eu"
         ));
         assert_eq!(live(&state), vec!["staging".to_string()]);
+    }
+
+    /// Focus returns the original drain target. A new login must never inherit it.
+    #[tokio::test]
+    async fn a_drain_can_follow_focus_but_not_a_replacement_with_the_same_name() {
+        let state = AppState::new().unwrap();
+        let mut last = None;
+        for _ in 0..2 {
+            let generation = begin(&state, "prod");
+            let (ready, _path) = reached(&state, "prod").await;
+            let connected = land(&state, generation, ready).await.unwrap().unwrap();
+            let key = connected.session_id.expect("connected session");
+            assert_ne!(last.as_ref(), Some(&key));
+            let focused = focus(&state, Some("prod")).unwrap();
+            assert_eq!(focused.session_id.as_ref(), Some(&key));
+            assert_eq!(state.sessions.get("prod").unwrap().id, key);
+            last = Some(key);
+        }
     }
 
     /// Going back after a failed switch is the session already held, not a

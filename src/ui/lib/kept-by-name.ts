@@ -8,8 +8,13 @@ import { logError } from "@/lib/logger";
  * holder named here lets go when one does. A holder not named here goes on
  * answering for the cluster that had the name before.
  */
-type Rebind = { names: readonly string[]; checking: boolean };
-type Holder = (change?: Rebind) => void;
+type Rebind = { names: readonly string[]; checking: boolean; missed?: boolean };
+export type Released = (context: string | null) => boolean;
+interface Holder {
+  forget: (released: Released) => void;
+  checking?: (names: readonly string[]) => void;
+  unheld?: boolean;
+}
 const holders = new Set<Holder>();
 
 /** One holder let go: a throw from it, a store whose write failed, is logged and the rest are still told. */
@@ -25,14 +30,28 @@ function tell<T extends unknown[]>(forget: (...args: T) => void, ...args: T) {
 }
 
 /** Names a holder, and returns how to take it off again. */
-export function keptByName(forget: Holder): () => void {
-  holders.add(forget);
-  return () => void holders.delete(forget);
+export function keptByName(
+  forget: Holder["forget"],
+  options?: Omit<Holder, "forget">
+): () => void {
+  const holder = { forget, ...options };
+  holders.add(holder);
+  return () => void holders.delete(holder);
 }
 
 /** Without a scope every session was released. A notice alone can precede verification. */
 export function namesRebound(change?: Rebind): void {
-  for (const forget of [...holders]) tell(forget, change);
+  const names = new Set(change?.names);
+  const released: Released = (name) =>
+    !change || (name !== null && names.has(name));
+  // When a change was lost, there is no client left to verify a closed tab's name.
+  const unheld: Released = (name) => name !== null && !names.has(name);
+  for (const holder of [...holders]) {
+    if (change?.checking) {
+      if (holder.checking) tell(holder.checking, change.names);
+      if (change.missed && holder.unheld) tell(holder.forget, unheld);
+    } else tell(holder.forget, released);
+  }
 }
 
 const persisted = new Set<(context: string) => void>();

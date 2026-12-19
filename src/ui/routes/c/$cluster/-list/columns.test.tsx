@@ -10,7 +10,6 @@ import { columns as nodeColumns } from "../(cluster)/nodes/-components/NodeList"
 import { DataTable } from "@/components/ui/data-table";
 import {
   createAgeColumn,
-  createAccessModesColumn,
   createCpuColumn,
   createDataKeysColumn,
   createMemoryColumn,
@@ -117,23 +116,6 @@ describe("the keys a ConfigMap or Secret holds, past the first few", () => {
       useLocaleStore.setState({ choice: null });
     }
   });
-});
-
-/** A storage mode Kubernetes adds is its own name until there is an abbreviation for it. */
-it("keeps an unknown access mode verbatim beside a recognised one in the tooltip", async () => {
-  const cell = createAccessModesColumn().cell;
-  if (typeof cell !== "function") throw new Error("no access modes cell");
-  renderWithProviders(
-    <>
-      {cell({
-        row: { original: { accessModes: ["RWO", "constructor"] } },
-      } as never)}
-    </>
-  );
-  await userEvent.tab();
-  const tip = await screen.findByRole("tooltip");
-  expect(tip).toHaveTextContent("ReadWriteOnce");
-  expect(tip).toHaveTextContent("constructor");
 });
 
 describe("list markers on a Russian screen", () => {

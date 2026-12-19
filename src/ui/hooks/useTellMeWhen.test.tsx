@@ -13,7 +13,7 @@ import {
 import type { DeploymentInfo } from "@/generated/types";
 import { queryKeys } from "@/lib/query-keys";
 import { workloadStatus } from "@/lib/workload-status";
-import { LOST_SIGHT_MS, type Watch } from "@/lib/tell-me-when";
+import { LOST_SIGHT_MS, SAYS_TONE, type Watch } from "@/lib/tell-me-when";
 import { testQueryClient } from "@/test/render";
 import { useClusterStore } from "@/stores/clusterStore";
 import { useTellMeWhenStore } from "@/stores/tellMeWhenStore";
@@ -38,6 +38,10 @@ vi.mock("@tauri-apps/api/event", () => ({
 
 vi.mock("@/lib/commands", () => ({
   commands: {
+    startNodeDrain: vi.fn(async () => ({ drainId: "d1" })),
+    nodeDrainActive: vi.fn(async () => true),
+    nodeDrainSubscribed: vi.fn(async () => undefined),
+    cancelNodeDrain: vi.fn(async () => undefined),
     subscribeObjectWatch: vi.fn(async () => "stream-1"),
     subscribeCustomObjectWatch: vi.fn(async () => "stream-2"),
     resourceWatchSubscribed: vi.fn(async () => undefined),
@@ -51,8 +55,9 @@ vi.mock("@/lib/notify", () => ({
   notify: (notice: unknown) => notifyMock(notice),
 }));
 
+const toastMock = vi.fn();
 vi.mock("@/components/ui/use-toast", () => ({
-  useToast: () => ({ toast: vi.fn() }),
+  useToast: () => ({ toast: toastMock }),
 }));
 
 import { commands } from "@/lib/commands";
@@ -600,6 +605,7 @@ describe("the event bridge falling behind", () => {
 const drainWatch = (): Watch => ({
   ...rollout(),
   id: "w-drain",
+  sessionId: "d1",
   kind: "Node",
   namespace: null,
   name: "node-7",
@@ -623,6 +629,105 @@ async function mounted() {
 }
 
 describe("a drain or a forward when the event bridge falls behind", () => {
+  /** A successful Stop may keep the only final report out of both the dialog and its reminder. */
+  it("ends only the lost drain's reminder without lag and accepts a late correction", async () => {
+    const { startDrain, stopDrainByKey, drainKey, ENDING_GRACE_MS } =
+      await import("@/stores/drainStore");
+    useClusterStore.setState({ sessionId: "s1" });
+    useTellMeWhenStore.setState({
+      watches: [
+        drainWatch(),
+        { ...drainWatch(), id: "other", sessionId: "d2" },
+      ],
+    });
+    const hook = await mounted();
+    await act(async () => {
+      await startDrain(
+        "prod",
+        "node-7",
+        {
+          ignoreDaemonsets: true,
+          evictUnmanagedPods: false,
+          evictPodsWithEmptydir: false,
+        },
+        "s1"
+      );
+      await stopDrainByKey(drainKey("prod", "node-7"));
+      await vi.advanceTimersByTimeAsync(ENDING_GRACE_MS);
+    });
+    const states = () =>
+      useTellMeWhenStore.getState().watches.map((w) => w.status);
+    expect(states()).toMatchObject([
+      { state: "done", verdict: { says: "lostSight" } },
+      { state: "watching" },
+    ]);
+    expect(notifyMock).toHaveBeenCalledWith({
+      title: "prod · Lost sight of node-7",
+      body: "",
+    });
+    act(() =>
+      emit("drain-finished", {
+        drain_id: "d1",
+        node: "node-7",
+        outcome: "cancelled",
+        report: { refused: [] },
+        message: null,
+      })
+    );
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(10_000);
+    });
+    expect(states()).toMatchObject([
+      { state: "done", verdict: { says: "drainCancelled" } },
+      { state: "watching" },
+    ]);
+    expect(notifyMock).toHaveBeenCalledOnce();
+    hook.unmount();
+  });
+
+  /** A namesake node on another cluster, or a previous attempt, reports a different drain id. */
+  it("does not revive or finish a different drain of the same node", async () => {
+    useTellMeWhenStore.setState({ watches: [drainWatch()] });
+    const hook = await mounted();
+    act(() => emit("event-bridge-lagged", { missed: 1 }));
+    act(() =>
+      emit("drain-progress", {
+        drain_id: "old",
+        node: "node-7",
+        attempt: 2,
+        report: { refused: [] },
+      })
+    );
+    expect
+      .soft(useTellMeWhenStore.getState().watches[0].status.state)
+      .toBe("lost");
+    act(() =>
+      emit("drain-finished", {
+        drain_id: "old",
+        node: "node-7",
+        outcome: "drained",
+        report: { refused: [] },
+        message: null,
+      })
+    );
+    expect
+      .soft(useTellMeWhenStore.getState().watches[0].status.state)
+      .toBe("lost");
+    act(() =>
+      emit("drain-finished", {
+        drain_id: "d1",
+        node: "node-7",
+        outcome: "cancelled",
+        report: { refused: [] },
+        message: null,
+      })
+    );
+    expect(useTellMeWhenStore.getState().watches[0].status).toMatchObject({
+      state: "done",
+      verdict: { says: "drainCancelled" },
+    });
+    hook.unmount();
+  });
   /** The lag can drop `drain-finished`, and a drain cannot be asked again; left on "watching", the row waited a day for an answer already thrown away. Fails if the lag skips Node watches. */
   it("loses sight of a drain and says so when it is not heard from again", async () => {
     useTellMeWhenStore.setState({ watches: [drainWatch()] });
@@ -634,7 +739,7 @@ describe("a drain or a forward when the event bridge falls behind", () => {
       await vi.advanceTimersByTimeAsync(LOST_SIGHT_MS + 10_000);
     });
     expect(notifyMock).toHaveBeenCalledWith({
-      title: "Lost sight of node-7",
+      title: "prod · Lost sight of node-7",
       body: "",
     });
     hook.unmount();
@@ -651,7 +756,7 @@ describe("a drain or a forward when the event bridge falls behind", () => {
         drain_id: "d1",
         node: "node-7",
         attempt: 3,
-        report: {},
+        report: { refused: [] },
       })
     );
     expect(useTellMeWhenStore.getState().watches[0].status.state).toBe(
@@ -701,12 +806,56 @@ describe("a drain or a forward when the event bridge falls behind", () => {
 });
 
 describe("questions the cluster does not answer through a watch", () => {
+  /** A dropped write response is no reason to retry an eviction from a desktop notification. */
+  it.each([
+    ["unanswered", "drainUnanswered", "node-7 drain outcome unknown"],
+    ["cancelled", "drainCancelledUnanswered", "node-7 drain cancelled"],
+  ] as const)(
+    "keeps the %s drain reminder neutral when an eviction has no reply",
+    async (outcome, says, title) => {
+      useTellMeWhenStore.setState({ watches: [drainWatch()] });
+      const hook = await mounted();
+      act(() =>
+        emit("drain-finished", {
+          drain_id: "d1",
+          node: "node-7",
+          outcome,
+          message: null,
+          report: {
+            refused: [
+              {
+                namespace: "shop",
+                name: "cart",
+                refusal: "unanswered",
+                message: "gateway returned 503",
+              },
+            ],
+          },
+        })
+      );
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(10_000);
+      });
+      expect(useTellMeWhenStore.getState().watches[0].status).toMatchObject({
+        state: "done",
+        verdict: { says, detail: "gateway returned 503" },
+      });
+      expect(SAYS_TONE[says]).toBe("bg-fg-fnt");
+      expect(notifyMock).toHaveBeenCalledWith({
+        title: `prod · ${title}. Check the node before draining again.`,
+        body: "gateway returned 503",
+      });
+      hook.unmount();
+    }
+  );
+
   it("answers a drain from the drain's own ending", async () => {
     useTellMeWhenStore.setState({
       watches: [
         {
           ...rollout(),
           id: "w-drain",
+          sessionId: "d1",
           kind: "Node",
           namespace: null,
           name: "node-7",
@@ -723,7 +872,7 @@ describe("questions the cluster does not answer through a watch", () => {
         drain_id: "d1",
         node: "node-7",
         outcome: "failed",
-        report: {},
+        report: { refused: [] },
         message: "pod shop/payments-0 would not be evicted",
       })
     );
@@ -731,7 +880,7 @@ describe("questions the cluster does not answer through a watch", () => {
       await vi.advanceTimersByTimeAsync(10_000);
     });
     expect(notifyMock).toHaveBeenCalledWith({
-      title: "node-7 drain broke",
+      title: "prod · node-7 drain broke",
       body: "pod shop/payments-0 would not be evicted",
     });
     expect(commands.subscribeObjectWatch).not.toHaveBeenCalled();
@@ -744,8 +893,8 @@ describe("questions the cluster does not answer through a watch", () => {
    * ending red; each keeps its own verdict. Fails if DRAIN_SAYS collapses them.
    */
   it.each([
-    ["stopped", "node-7 drain stopped"] as const,
-    ["cancelled", "node-7 drain cancelled"] as const,
+    ["stopped", "prod · node-7 drain stopped"] as const,
+    ["cancelled", "prod · node-7 drain cancelled"] as const,
   ])(
     "says a %s drain in its own words, not as a failure",
     async (outcome, title) => {
@@ -754,6 +903,7 @@ describe("questions the cluster does not answer through a watch", () => {
           {
             ...rollout(),
             id: "w-drain",
+            sessionId: "d1",
             kind: "Node",
             namespace: null,
             name: "node-7",
@@ -770,7 +920,7 @@ describe("questions the cluster does not answer through a watch", () => {
           drain_id: "d1",
           node: "node-7",
           outcome,
-          report: {},
+          report: { refused: [] },
           message: null,
         })
       );
@@ -797,6 +947,7 @@ describe("questions the cluster does not answer through a watch", () => {
         {
           ...rollout(),
           id: "w-drain",
+          sessionId: "d1",
           context: "prod",
           kind: "Node",
           namespace: null,
@@ -814,7 +965,7 @@ describe("questions the cluster does not answer through a watch", () => {
         drain_id: "d1",
         node: "node-7",
         outcome: "drained",
-        report: {},
+        report: { refused: [] },
         message: null,
       })
     );
@@ -822,9 +973,44 @@ describe("questions the cluster does not answer through a watch", () => {
       await vi.advanceTimersByTimeAsync(10_000);
     });
     expect(notifyMock).toHaveBeenCalledWith({
-      title: "node-7 is drained",
+      title: "prod · node-7 is drained",
       body: "",
     });
+    expect(toastMock).toHaveBeenCalledWith(
+      expect.objectContaining({ title: "prod · node-7 is drained" })
+    );
+    expect(toastMock.mock.calls[0][0].action).toBeUndefined();
+    hook.unmount();
+  });
+
+  /** A batch can include two nodes of the same name on different clusters. */
+  it("names each drain's own cluster in a mixed notification", async () => {
+    useTellMeWhenStore.setState({
+      watches: [
+        drainWatch(),
+        { ...drainWatch(), context: "staging", id: "other", sessionId: "d2" },
+      ],
+    });
+    const hook = await mounted();
+    act(() => {
+      for (const id of ["d1", "d2"])
+        emit("drain-finished", {
+          drain_id: id,
+          node: "node-7",
+          outcome: "drained",
+          report: { refused: [] },
+          message: null,
+        });
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(10_000);
+    });
+    expect(notifyMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        body: "prod · node-7 is drained\nstaging · node-7 is drained",
+      })
+    );
+    expect(toastMock.mock.calls[0][0].action).toBeUndefined();
     hook.unmount();
   });
 

@@ -13,15 +13,20 @@
  * page is left, and a drain the window forgot is one nobody can see or stop.
  *
  * The order is search's: the listeners are up before a drain is started, and
- * only then is the backend told it is subscribed. It holds its first event
- * until that call, so a fast cluster cannot answer into a window that is not
- * listening yet.
+ * only then is the backend told it is subscribed. A cancelled session can
+ * still answer before the start returns its id.
  */
 
 import { create } from "zustand";
 
 import { commands } from "@/lib/commands";
-import { errorToShow, isRefusal } from "@/lib/error-utils";
+import {
+  structuredErrorCode,
+  ERROR_CODES,
+  errorToShow,
+  isRefusal,
+} from "@/lib/error-utils";
+import { useClusterStore, waitForKubeconfig } from "@/stores/clusterStore";
 import type {
   DrainOptions,
   DrainOutcome,
@@ -45,12 +50,15 @@ export type {
   RefusedPod,
 } from "@/generated/types";
 
+type Stop = "requested" | "failed";
+
 export type DrainState =
   | { phase: "idle" }
   /** Started, and nothing has come back yet. */
-  | { phase: "starting"; node: string }
+  | { phase: "starting"; node: string; stop?: Stop }
   | {
       phase: "running";
+      stop?: Stop;
       node: string;
       attempt: number;
       report: DrainReport;
@@ -59,10 +67,13 @@ export type DrainState =
     }
   | {
       phase: "done";
+      drainId?: string | null;
+      stoppedByUser?: boolean;
+      neverStarted?: boolean;
       node: string;
       /** `null` for a drain the backend no longer runs whose ending never arrived. */
       outcome: DrainOutcome | null;
-      report: DrainReport;
+      report: DrainReport | null;
       message: string | null;
     }
   /** The command itself was refused — no drain ever started. */
@@ -80,35 +91,55 @@ const EMPTY: DrainReport = {
 };
 
 /** What a listener is told the moment a drain ends. */
-export interface DrainFinished {
-  /** Which drain of the store it was. See `drainKey`. */
+export type DrainFinished = Extract<
+  DrainState,
+  { phase: "done" | "failed" }
+> & {
   key: string;
-  node: string;
-  outcome: DrainOutcome | null;
-  report: DrainReport;
-  message: string | null;
-}
+  context: string;
+};
+
+type Ending = Pick<
+  Extract<DrainState, { phase: "done" }>,
+  "node" | "outcome" | "report" | "message"
+>;
 
 /** How long an ending still on its way is waited for before it is called lost. */
 export const ENDING_GRACE_MS = 2000;
 
-/** A node's name is unique in one cluster only. */
-export const drainKey = (context: string, node: string) =>
-  `${context}\u0000${node}`;
+/** A replacement can have the same context and node names. */
+export const drainKey = (
+  context: string,
+  node: string,
+  sessionId = useClusterStore.getState().sessionId
+) => JSON.stringify([context, node, sessionId]);
 
 interface DrainStore {
   drains: Named<DrainState>;
+  detached: Named<string>;
   /** The drain whose dialog is open, so its ending is not also said in a toast. */
   shown: string | null;
+  readingPrevious: string | null;
 }
 
 export const useDrainStore = create<DrainStore>(() => ({
   drains: named(),
+  detached: named(),
   shown: null,
+  readingPrevious: null,
 }));
 
 interface Handle {
+  context: string;
+  node: string;
+  sessionId: string;
+  finished?: boolean;
+  stopByUser?: boolean;
   drainId: string | null;
+  pending?: Map<string, Ending>;
+  missedBeforeId?: boolean;
+  ending?: boolean;
+  stopAttempt: number;
   /**
    * Stop was pressed before there was anything to stop.
    *
@@ -116,7 +147,7 @@ interface Handle {
    * it — with a Stop button that did nothing, which is worse than no button.
    * The wish is remembered and spent the moment the handle arrives.
    */
-  wantsStop: boolean;
+  stop?: Stop;
 }
 
 const handles = new Map<string, Handle>();
@@ -128,33 +159,117 @@ const put = (key: string, state: DrainState) =>
 const keyOf = (drainId: string) =>
   [...handles].find(([, handle]) => handle.drainId === drainId)?.[0];
 
-function ended(key: string, result: Omit<DrainFinished, "key">) {
-  handles.delete(key);
-  put(key, { phase: "done", ...result });
-  for (const tell of [...finishedBy]) tell({ key, ...result });
+function announce(key: string, handle: Handle) {
+  if (handles.get(key) !== handle) return;
+  const state = entryOf(useDrainStore.getState().drains, key);
+  if (state?.phase !== "done" && state?.phase !== "failed") return;
+  for (const tell of [...finishedBy])
+    tell({ key, context: handle.context, ...state });
+}
+
+function ended(key: string, result: Ending) {
+  const handle = handles.get(key);
+  if (!handle || (handle.finished && !handle.drainId)) return;
+  const correcting = handle.finished;
+  const { drainId } = handle;
+  const neverStarted = !handle.drainId && !handle.pending;
+  handle.finished = true;
+  if (result.outcome !== null) handle.drainId = null;
+  const stoppedByUser =
+    !!handle.stopByUser &&
+    !handle.pending &&
+    handle.stop !== "failed" &&
+    entryOf(useDrainStore.getState().detached, key) === undefined;
+  put(key, { phase: "done", ...result, drainId, stoppedByUser, neverStarted });
+  if (correcting) return;
+  // Session teardown can send its ending before the recheck names the replaced client.
+  if (
+    result.outcome !== null &&
+    useClusterStore.getState().checkingEntries.includes(handle.context)
+  )
+    void waitForKubeconfig(handle.context).then(() => announce(key, handle));
+  else announce(key, handle);
+}
+
+function waitForEnding(key: string, handle: Handle) {
+  if (handles.get(key) !== handle || handle.finished || handle.ending) return;
+  handle.ending = true;
+  setTimeout(() => {
+    const state = entryOf(useDrainStore.getState().drains, key);
+    if (handles.get(key) !== handle || state?.phase !== "running") return;
+    const report = state.attempt === 0 ? null : state.report;
+    ended(key, { node: state.node, outcome: null, report, message: null });
+  }, ENDING_GRACE_MS);
+}
+
+async function checkActive(key: string, handle: Handle, id: string) {
+  try {
+    if ((await commands.nodeDrainActive(id)) === false)
+      waitForEnding(key, handle);
+  } catch {
+    // The gap remains visible until another report or a confirmed ending.
+  }
+}
+
+async function subscribe(key: string, handle: Handle, id: string) {
+  await waitForKubeconfig(handle.context);
+  if (
+    handles.get(key) !== handle ||
+    handle.stop ||
+    handle.finished ||
+    handle.ending
+  )
+    return;
+  try {
+    await commands.nodeDrainSubscribed(id);
+  } catch (error) {
+    if (handles.get(key) !== handle || handle.stop || handle.finished) return;
+    if (structuredErrorCode(error) === ERROR_CODES.NOT_FOUND) {
+      waitForEnding(key, handle);
+      return;
+    }
+    const state = entryOf(useDrainStore.getState().drains, key);
+    if (state?.phase === "running") put(key, { ...state, missed: true });
+  }
 }
 
 let listening: Promise<unknown> | null = null;
 
 /** Up from the first drain on and never taken down: a drain outlives the page that started it. */
 function listen(): Promise<unknown> {
-  listening ??= listenAll([
+  if (listening) return listening;
+  const off = useClusterStore.subscribe(
+    ({ currentContext, sessionId, isConnected }, before) => {
+      if (!isConnected || !sessionId || sessionId === before.sessionId) return;
+      for (const [key, handle] of handles) {
+        if (handle.context === currentContext && handle.sessionId !== sessionId)
+          detach(key, handle);
+      }
+    }
+  );
+  listening = listenAll([
     listenEvent("drain-progress", ({ payload }) => {
       const key = keyOf(payload.drain_id);
-      if (key === undefined) return;
+      if (key === undefined || handles.get(key)?.finished) return;
       put(key, {
         phase: "running",
         node: payload.node,
         attempt: payload.attempt,
         report: payload.report,
+        stop: handles.get(key)?.stop,
         missed: false,
       });
     }),
     listenEvent("drain-finished", ({ payload }) => {
       const key = keyOf(payload.drain_id);
-      if (key === undefined) return;
       const { node, outcome, report, message } = payload;
-      ended(key, { node, outcome, report, message });
+      const ending = { node, outcome, report, message };
+      if (key !== undefined) ended(key, ending);
+      else {
+        for (const handle of handles.values())
+          if (handle.node === node)
+            handle.pending?.set(payload.drain_id, ending);
+      }
     }),
     listenEvent("event-bridge-lagged", () => {
       useDrainStore.setState((s) => ({
@@ -165,24 +280,15 @@ function listen(): Promise<unknown> {
           ])
         ),
       }));
-      // The lag can have dropped an ending, and nothing sends one twice. The
-      // backend knows a running drain by its id: one it no longer knows has
-      // ended, and is held here as running for good unless that is asked.
+      // A lag starts a kubeconfig recheck too. Looking up an id must never release the gate.
       for (const [key, handle] of handles) {
-        if (!handle.drainId) continue;
-        commands.nodeDrainSubscribed(handle.drainId).catch(() => {
-          setTimeout(() => {
-            const state = entryOf(useDrainStore.getState().drains, key);
-            if (handles.get(key) !== handle || state?.phase !== "running") {
-              return;
-            }
-            const { node, report } = state;
-            ended(key, { node, outcome: null, report, message: null });
-          }, ENDING_GRACE_MS);
-        });
+        if (handle.pending) handle.missedBeforeId = true;
+        else if (handle.drainId && !handle.finished && !handle.ending)
+          void checkActive(key, handle, handle.drainId);
       }
     }),
   ]).catch((error: unknown) => {
+    off();
     listening = null;
     throw error;
   });
@@ -194,71 +300,181 @@ export const drainOf = (
   drains: Named<DrainState>,
   context: string,
   node: string | null
-): DrainState => (node && entryOf(drains, drainKey(context, node))) || IDLE;
+): DrainState => {
+  if (!node) return IDLE;
+  const key = drainKey(context, node);
+  if (entryOf(useDrainStore.getState().detached, key) !== undefined)
+    return IDLE;
+  return entryOf(drains, key) ?? IDLE;
+};
+
+export function canStartDrain(context: string, sessionId: string | null) {
+  const current = useClusterStore.getState();
+  return (
+    !!sessionId &&
+    current.isConnected &&
+    current.currentContext === context &&
+    current.sessionId === sessionId &&
+    !current.checkingEntries.includes(context)
+  );
+}
+
+export function canWatchDrain(key: string, drainId: string): boolean {
+  const handle = handles.get(key);
+  return (
+    handle?.drainId === drainId &&
+    !handle.finished &&
+    !handle.ending &&
+    entryOf(useDrainStore.getState().detached, key) === undefined
+  );
+}
 
 export async function startDrain(
   context: string,
   node: string,
-  options: DrainOptions
+  options: DrainOptions,
+  sessionId: string | null,
+  watching?: (drainId: string) => void
 ): Promise<void> {
-  const key = drainKey(context, node);
-  const handle: Handle = { drainId: null, wantsStop: false };
+  const key = drainKey(context, node, sessionId);
+  if (!sessionId || !canStartDrain(context, sessionId) || handles.has(key))
+    return;
+  const handle: Handle = {
+    context,
+    node,
+    sessionId,
+    drainId: null,
+    stopAttempt: 0,
+  };
   handles.set(key, handle);
   put(key, { phase: "starting", node });
 
   try {
     await listen();
-    const { drainId } = await commands.startNodeDrain(context, node, options);
-    handle.drainId = drainId;
-    // The name was let go while the start was in flight: nothing holds this drain.
-    if (handles.get(key) !== handle) {
-      await commands.cancelNodeDrain(drainId).catch(() => {});
+    if (handle.finished) return;
+    await waitForKubeconfig(context);
+    if (handles.get(key) !== handle || handle.finished) return;
+    if (
+      !canStartDrain(context, sessionId) ||
+      entryOf(useDrainStore.getState().detached, key) !== undefined
+    ) {
+      ended(key, { node, outcome: "cancelled", report: null, message: null });
       return;
     }
+    handle.pending = new Map();
+    try {
+      const { drainId } = await commands.startNodeDrain(
+        context,
+        node,
+        options,
+        sessionId
+      );
+      handle.drainId = drainId;
+      const ending = handle.pending.get(drainId);
+      if (ending) {
+        ended(key, ending);
+        return;
+      }
+    } finally {
+      delete handle.pending;
+    }
+    const { drainId } = handle;
     put(key, {
       phase: "running",
       node,
+      stop: handle.stop,
       attempt: 0,
       report: EMPTY,
-      missed: false,
+      missed: !!handle.missedBeforeId,
     });
     // A stop pressed before the handle is spent now; the `drain-finished`
     // it is answered with is what ends the dialog.
-    if (handle.wantsStop) {
-      await commands.cancelNodeDrain(drainId).catch(() => {});
+    if (handle.stop) {
+      if (handle.missedBeforeId) void checkActive(key, handle, drainId);
+      await requestStop(key, false);
       return;
     }
-    // Release the backend's gate. A stop that won the race took the gate
-    // with it, and its ending is on the way.
-    await commands.nodeDrainSubscribed(drainId).catch((error) => {
-      if (!handle.wantsStop) throw error;
-    });
+    if (handle.missedBeforeId) await checkActive(key, handle, drainId);
+    await waitForKubeconfig(context);
+    if (
+      handles.get(key) !== handle ||
+      handle.stop ||
+      handle.finished ||
+      handle.ending
+    )
+      return;
+    watching?.(drainId);
+    await subscribe(key, handle, drainId);
   } catch (error) {
-    if (handles.get(key) !== handle) return;
-    if (handle.drainId === null) handles.delete(key);
+    if (handles.get(key) !== handle || handle.finished) return;
+    if (handle.drainId) {
+      await requestStop(key, false);
+      return;
+    }
+    handle.finished = true;
     put(key, {
       phase: "failed",
       node,
       message: errorToShow(error),
       refused: isRefusal(error),
     });
+    announce(key, handle);
   }
 }
 
 /** Stop asking. What has already been evicted stays evicted. */
 export function stopDrain(context: string, node: string): void {
-  const handle = handles.get(drainKey(context, node));
-  if (!handle) return;
-  handle.wantsStop = true;
-  // Nothing to cancel yet; `startDrain` spends it.
-  if (handle.drainId) commands.cancelNodeDrain(handle.drainId).catch(() => {});
+  void stopDrainByKey(drainKey(context, node));
+}
+
+export function stopDrainByKey(key: string) {
+  return requestStop(key, true);
+}
+
+async function requestStop(key: string, byUser: boolean) {
+  const handle = handles.get(key);
+  if (!handle || handle.finished) return;
+  if (!handle.stop) handle.stopByUser = byUser;
+  const attempt = ++handle.stopAttempt;
+  const mark = (stop: Stop) => {
+    const state = entryOf(useDrainStore.getState().drains, key);
+    if (
+      handles.get(key) !== handle ||
+      attempt !== handle.stopAttempt ||
+      (state?.phase !== "running" && state?.phase !== "starting")
+    )
+      return;
+    handle.stop = stop;
+    put(key, { ...state, stop });
+  };
+  mark("requested");
+  if (!handle.drainId) {
+    if (!handle.pending)
+      ended(key, {
+        node: handle.node,
+        outcome: "cancelled",
+        report: null,
+        message: null,
+      });
+    return;
+  }
+  try {
+    await commands.cancelNodeDrain(handle.drainId);
+    waitForEnding(key, handle);
+  } catch {
+    if (!handle.ending) mark("failed");
+  }
 }
 
 /** Lets a report go once it has been read. A drain still running is kept: forgetting it would not stop it. */
 export function forgetDrain(key: string): void {
-  if (handles.has(key)) return;
+  const handle = handles.get(key);
+  if (handle && !handle.finished) return;
+  handles.delete(key);
   useDrainStore.setState((s) => ({
     drains: withoutEntry(s.drains, key),
+    detached: withoutEntry(s.detached, key),
+    readingPrevious: s.readingPrevious === key ? null : s.readingPrevious,
   }));
 }
 
@@ -270,13 +486,21 @@ export function onDrainFinished(
   return () => void finishedBy.delete(tell);
 }
 
-// The name may be another cluster's now, and the backend takes the client of
-// each pass by that name: a drain is stopped rather than left asking a
-// cluster nobody chose, under a row that is no longer its node.
-keptByName(() => {
-  for (const { drainId } of handles.values()) {
-    if (drainId) commands.cancelNodeDrain(drainId).catch(() => {});
+// Keep the report and the old id until the ending, even after the page is gone.
+function detach(key: string, handle: Handle, reset = false) {
+  if (entryOf(useDrainStore.getState().detached, key) !== undefined) {
+    if (!reset || handle.ending) return;
+  } else {
+    useDrainStore.setState(({ detached }) => ({
+      detached: withEntry(detached, key, handle.context),
+    }));
   }
-  handles.clear();
-  useDrainStore.setState({ drains: {}, shown: null });
+  void requestStop(key, false);
+}
+
+keptByName((released) => {
+  const reset = released(null);
+  for (const [key, handle] of handles) {
+    if (released(handle.context)) detach(key, handle, reset);
+  }
 });

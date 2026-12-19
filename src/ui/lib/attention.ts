@@ -512,7 +512,6 @@ interface ServiceAnswer {
 }
 
 const checkedBy = new Map<string, ServiceAnswer>();
-keptByName(() => checkedBy.clear());
 
 /** Only the names now left unanswered keep an earlier fault, even where one group split in two. */
 function keptServices(
@@ -604,7 +603,18 @@ const toldBy = new Map<
     regained: Regained;
   }
 >();
-keptByName(() => toldBy.clear());
+keptByName(
+  (released) => {
+    for (const cache of [checkedBy, toldBy]) {
+      for (const key of cache.keys()) {
+        // Only the context, never a namespace in the final scope, can contain a newline.
+        const scope = key.lastIndexOf("\n");
+        if (released(scope < 0 ? key : key.slice(0, scope))) cache.delete(key);
+      }
+    }
+  },
+  { unheld: true }
+);
 
 /** Where a kind the overview had lost was read again, and when: by {@link reachKey}. */
 export type Regained = ReadonlyMap<string, number>;

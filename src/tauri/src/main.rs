@@ -361,6 +361,7 @@ fn main() {
             commands::nodes::uncordon_node,
             commands::nodes::start_node_drain,
             commands::nodes::node_drain_subscribed,
+            commands::nodes::node_drain_active,
             commands::nodes::cancel_node_drain,
             // Event commands
             commands::events::list_events,
@@ -1081,7 +1082,7 @@ mod tests {
     /// touch only memory, or if one of these names a way to the disk.
     #[test]
     fn a_command_on_the_window_thread_touches_only_memory() {
-        const ON_THE_WINDOW_THREAD: [&str; 31] = [
+        const ON_THE_WINDOW_THREAD: [&str; 32] = [
             "cancel_auth_session",
             "cancel_node_drain",
             "cancel_resource_search",
@@ -1098,6 +1099,7 @@ mod tests {
             "list_port_forwards",
             "list_terminal_sessions",
             "log_stream_subscribed",
+            "node_drain_active",
             "node_drain_subscribed",
             "pod_rows_subscribed",
             "port_forward_subscribed",

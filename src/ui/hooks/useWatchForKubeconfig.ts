@@ -34,13 +34,13 @@ export function useWatchForKubeconfig(): void {
     const checking = new Set(initial.checkingEntries);
     let retry: ReturnType<typeof setTimeout> | null = null;
     let lagged: ReturnType<typeof setTimeout> | null = null;
-    const publish = (changed = false) => {
+    const publish = (changed = false, missed = false) => {
       const names = [...checking];
       useClusterStore.setState({
         checkingEntries: names,
         kubeconfigRevision: revision,
       });
-      if (changed) namesRebound({ names, checking: true });
+      if (changed) namesRebound({ names, checking: true, missed });
     };
     const includeHeld = () => {
       const { currentContext, pendingContext, live } =
@@ -70,7 +70,7 @@ export function useWatchForKubeconfig(): void {
         if (answer.revision > revision) {
           revision = answer.revision;
           includeHeld();
-          publish(true);
+          publish(true, true);
           resetKubeconfigQueries(client);
         }
         if (now.connectionAttemptId !== before) {
@@ -95,7 +95,7 @@ export function useWatchForKubeconfig(): void {
       if (retry !== null) clearTimeout(retry);
       for (const name of changed) checking.add(name);
       if (catchUp) includeHeld();
-      publish(observed);
+      publish(observed, catchUp);
       void apply(++notice);
     };
     const pending = listenEvent("kubeconfig-changed", ({ payload }) => {

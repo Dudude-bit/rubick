@@ -14,11 +14,10 @@ use std::time::Duration;
 
 use serde::Serialize;
 use tokio::io::{AsyncBufReadExt, BufReader};
-use tokio::process::Child;
 use tokio::sync::oneshot;
 
 use super::ProcessLease;
-use crate::shell::ShellCommand;
+use crate::shell::{confirmed_exit, ManagedChild, ShellCommand};
 
 /// How long the proxy gets to answer `/version` before it is given up on.
 const READY_WITHIN: Duration = Duration::from_secs(20);
@@ -34,28 +33,13 @@ pub struct KubectlProxy {
     stderr: Arc<Mutex<String>>,
 }
 
-trait ProxyChild: Send + 'static {
-    fn stop(&mut self);
-    fn exited(&mut self) -> impl std::future::Future<Output = std::io::Result<ExitStatus>> + Send;
-}
-
-impl ProxyChild for Child {
-    fn stop(&mut self) {
-        let _ = self.start_kill();
-    }
-
-    async fn exited(&mut self) -> std::io::Result<ExitStatus> {
-        self.wait().await
-    }
-}
-
 struct ProxyProcess {
     stop: Option<oneshot::Sender<()>>,
     exit: tokio::task::JoinHandle<std::io::Result<ExitStatus>>,
 }
 
 impl ProxyProcess {
-    fn watch(mut child: impl ProxyChild, lease: Option<ProcessLease>) -> Self {
+    fn watch(mut child: impl ManagedChild, lease: Option<ProcessLease>) -> Self {
         let (stop, dropped) = oneshot::channel();
         let exit = tokio::spawn(async move {
             // The child can finish before its owner, or outlive a stop request.
@@ -68,12 +52,12 @@ impl ProxyProcess {
                 }
             };
             tokio::select! {
-                status = child.exited() => return status,
+                status = confirmed_exit(&mut child) => return status,
                 _ = dropped => {},
                 () = shutdown => {},
             }
             child.stop();
-            child.exited().await
+            confirmed_exit(&mut child).await
         });
         Self {
             stop: Some(stop),
@@ -270,14 +254,23 @@ mod tests {
     struct StandIn {
         stop: Option<oneshot::Sender<()>>,
         ended: oneshot::Receiver<()>,
+        wait_failed: Option<oneshot::Sender<()>>,
     }
 
-    impl ProxyChild for StandIn {
+    impl ManagedChild for StandIn {
         fn stop(&mut self) {
             self.stop.take().unwrap().send(()).unwrap();
         }
 
+        fn try_status(&mut self) -> std::io::Result<Option<ExitStatus>> {
+            Ok(self.ended.try_recv().ok().map(|()| ExitStatus::default()))
+        }
+
         async fn exited(&mut self) -> std::io::Result<ExitStatus> {
+            if let Some(sent) = self.wait_failed.take() {
+                sent.send(()).unwrap();
+                return Err(std::io::Error::other("could not register the process wait"));
+            }
             (&mut self.ended).await.unwrap();
             Ok(ExitStatus::default())
         }
@@ -291,6 +284,10 @@ mod tests {
     }
 
     fn running() -> (ProxyProcess, Control) {
+        start(None)
+    }
+
+    fn start(wait_failed: Option<oneshot::Sender<()>>) -> (ProxyProcess, Control) {
         let (stop, stopped) = oneshot::channel();
         let (end, ended) = oneshot::channel();
         let (closing, receiver) = tokio::sync::watch::channel(false);
@@ -300,6 +297,7 @@ mod tests {
             StandIn {
                 stop: Some(stop),
                 ended,
+                wait_failed,
             },
             Some(ProcessLease {
                 file,
@@ -315,6 +313,27 @@ mod tests {
                 end,
             },
         )
+    }
+
+    /// Windows can fail to register a wait while the proxy continues to read the file.
+    #[tokio::test]
+    async fn a_failed_process_wait_is_not_confirmation_that_the_proxy_exited() {
+        let (notify, failed) = oneshot::channel();
+        let (child, control) = start(Some(notify));
+        failed.await.unwrap();
+        assert!(control.path.exists());
+        assert!(!child.exit.is_finished());
+        drop(child);
+        tokio::time::timeout(Duration::from_secs(2), control.stopped)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(control.path.exists());
+        control.end.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), control.closing.closed())
+            .await
+            .unwrap();
+        assert!(!control.path.exists());
     }
 
     /// A proxy can exit while its client is still installed in the manager.

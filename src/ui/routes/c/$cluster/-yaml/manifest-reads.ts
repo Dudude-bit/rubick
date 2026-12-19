@@ -10,7 +10,6 @@ import { load, loadAll } from "js-yaml";
 import type { DryRunDocument } from "@/generated/types";
 import type { DeliveryQuery } from "@/integrations";
 import { deliveryOf } from "@/lib/delivery";
-import { stringRecordOf } from "@/lib/named";
 import {
   WITHHELD_MARKER,
   withheldCopyIn,
@@ -51,8 +50,8 @@ export function deliveryOfManifest(text: string): DeliveryQuery | null {
     name,
     namespace:
       typeof metadata.namespace === "string" ? metadata.namespace : null,
-    labels: stringRecordOf(metadata.labels),
-    annotations: stringRecordOf(metadata.annotations),
+    labels: stringsOf(metadata.labels),
+    annotations: stringsOf(metadata.annotations),
     ownerReferences: Array.isArray(metadata.ownerReferences)
       ? metadata.ownerReferences.flatMap((ref: unknown) =>
           isRecord(ref) &&
@@ -75,6 +74,16 @@ export function deliveryOfManifest(text: string): DeliveryQuery | null {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/** Only the string-valued entries: a label with a number in it is not one. */
+function stringsOf(value: unknown): Record<string, string> {
+  if (!isRecord(value)) return {};
+  const out: Record<string, string> = {};
+  for (const [key, entry] of Object.entries(value)) {
+    if (typeof entry === "string") out[key] = entry;
+  }
+  return out;
 }
 
 /**
@@ -102,7 +111,7 @@ export function withheldCopiesIn(text: string): WithheldCopy[] {
   if (!text.includes(WITHHELD_MARKER)) return [];
   return (documentsIn(text) ?? []).flatMap((doc) => {
     const metadata = isRecord(doc.metadata) ? doc.metadata : {};
-    return Object.entries(stringRecordOf(metadata.annotations))
+    return Object.entries(stringsOf(metadata.annotations))
       .map(([annotation, value]) => ({
         annotation,
         keys: withheldCopyIn(value),

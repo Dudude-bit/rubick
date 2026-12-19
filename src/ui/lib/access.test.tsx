@@ -6,10 +6,7 @@ import { renderWithProviders } from "@/test/render";
 
 const checkAccess = vi.fn();
 vi.mock("@/lib/commands", () => ({
-  commands: {
-    checkAccess: (...args: unknown[]) => checkAccess(...args),
-    cliKubeconfig: async () => ({ files: "/home/me/.kube/config" }),
-  },
+  commands: { checkAccess: (...args: unknown[]) => checkAccess(...args) },
 }));
 
 const { useDenied, useNodeDebugDenied, usePodDenied } =
@@ -17,7 +14,6 @@ const { useDenied, useNodeDebugDenied, usePodDenied } =
 const { credentialsRenewed } = await import("@/lib/credentials");
 const { forgetRefusals } = await import("@/lib/refusals");
 const { useClusterStore } = await import("@/stores/clusterStore");
-const { usePrivacyStore } = await import("@/stores/privacyStore");
 
 function Delete() {
   const denied = useDenied({ group: "", resource: "pods", namespace: "shop" });
@@ -25,37 +21,6 @@ function Delete() {
 }
 
 describe("a refused action asked again", () => {
-  /** A disabled action's explanation includes the local file read by kubectl. */
-  it("redraws the refusal when path hiding changes", async () => {
-    const before = usePrivacyStore.getState();
-    usePrivacyStore.setState({
-      hidePaths: true,
-      identity: { roots: [{ root: "/home/me", standIn: "~" }], user: "me" },
-    });
-    useClusterStore.setState({ isConnected: true, currentContext: "prod" });
-    checkAccess.mockResolvedValue([{ allowed: false }, { allowed: false }]);
-    try {
-      renderWithProviders(<Delete />);
-      expect(
-        await screen.findByText(/~\/\.kube\/config.*delete pods/)
-      ).toBeVisible();
-      expect(document.body).not.toHaveTextContent("/home/me");
-      expect(screen.getByText(/delete pods/)).toHaveTextContent(
-        /example.*hidden/i
-      );
-      act(() => usePrivacyStore.setState({ hidePaths: false }));
-      expect(screen.getByText(/delete pods/)).not.toHaveTextContent(
-        /example.*hidden/i
-      );
-      expect(screen.getByText(/delete pods/)).toHaveTextContent(
-        "/home/me/.kube/config"
-      );
-    } finally {
-      usePrivacyStore.setState(before);
-      checkAccess.mockReset();
-    }
-  });
-
   /**
    * Read again drops every kept refusal; a review cached forever is never
    * asked again, and the still refused Delete loses its mark.
@@ -191,38 +156,6 @@ describe("a session that reaches the cluster through kubectl proxy", () => {
     checkAccess.mockImplementation(async (asked: unknown[]) =>
       asked.map(() => ({ allowed: true }))
     );
-
-  /** Debug quotes two checks together, apart from the reason shown for either one. */
-  it("labels both hidden-path alternatives as examples", async () => {
-    const before = usePrivacyStore.getState();
-    usePrivacyStore.setState({
-      hidePaths: true,
-      identity: { roots: [{ root: "/home/me", standIn: "~" }], user: "me" },
-    });
-    const connection = useClusterStore.getState().connectionAttemptId;
-    useClusterStore.setState({
-      isConnected: true,
-      currentContext: "prod",
-      connectedThrough: "direct",
-      connectionAttemptId: connection + 1,
-    });
-    checkAccess.mockImplementation(async (asked: unknown[]) =>
-      asked.map(() => ({ allowed: false }))
-    );
-    const { unmount } = renderWithProviders(<Ways />);
-    try {
-      const debug = await screen.findByText(
-        /^debug: .*auth can-i .*auth can-i/
-      );
-      await waitFor(() => expect(debug).toHaveTextContent(/example.*hidden/i));
-      expect(debug).not.toHaveTextContent("/home/me");
-    } finally {
-      unmount();
-      usePrivacyStore.setState(before);
-      checkAccess.mockReset();
-      useClusterStore.setState({ connectionAttemptId: connection });
-    }
-  });
 
   /**
    * kubectl proxy answers every exec and attach with a bare 403 by its

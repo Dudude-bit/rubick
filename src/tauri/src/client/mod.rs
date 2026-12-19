@@ -1540,6 +1540,7 @@ impl K8sClientManager {
 
         Ok(ClusterInfo {
             context: context.to_string(),
+            session_id: None,
             server_version: format!("{}.{}", version.major, version.minor),
             platform: version.platform,
             git_version: version.git_version,
@@ -1559,6 +1560,8 @@ impl Default for K8sClientManager {
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ClusterInfo {
     pub context: String,
+    /// Assigned on landing, stable across credential renewals. A probe has none.
+    pub session_id: Option<String>,
     pub server_version: String,
     pub platform: String,
     pub git_version: String,

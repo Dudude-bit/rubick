@@ -1,17 +1,28 @@
+import type { Released } from "@/lib/kept-by-name";
+
 // ClusterStore calls commands itself. It supplies the context without an import cycle.
 let current: () => string | null = () => null;
-let generation = 0;
+const generations = new Map<string | null, number>();
+let next = 0;
 
 export function followCommandContext(read: typeof current) {
   current = read;
 }
 
-export function forgetCommandOrigins() {
-  generation++;
+export function forgetCommandOrigins(released: Released = () => true) {
+  for (const context of generations.keys()) {
+    if (released(context)) generations.delete(context);
+  }
 }
 
 export function commandOrigin() {
-  return { context: current(), generation };
+  const context = current();
+  let generation = generations.get(context);
+  if (generation === undefined) {
+    generation = ++next;
+    generations.set(context, generation);
+  }
+  return { context, generation };
 }
 
 export type Origin = ReturnType<typeof commandOrigin>;
@@ -35,7 +46,7 @@ export function sendingFrom() {
 }
 
 export function isCurrentOrigin(sent: Origin) {
-  return sent.generation === generation && sent.context === current();
+  return sent.context === current() && knownOrigin(sent) !== null;
 }
 
 export function fromCommand(error: Error, origin: Origin): Error {
@@ -45,7 +56,7 @@ export function fromCommand(error: Error, origin: Origin): Error {
 
 /** A different kubeconfig may put another cluster behind the very same name. */
 export function knownOrigin(sent: Origin): Origin | null {
-  return sent.generation === generation ? sent : null;
+  return sent.generation === generations.get(sent.context) ? sent : null;
 }
 
 export function failureOrigin(error: unknown): Origin | null {
