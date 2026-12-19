@@ -577,6 +577,53 @@ describe("a cluster that could not be reached", () => {
 });
 
 describe("a front door whose kubeconfig could not be read", () => {
+  /** A pending or refused read must not claim that a pinned context came from the default lookup. */
+  it("keeps the source unknown while there are still contexts to show", async () => {
+    vi.mocked(commands.getKubeconfigPath).mockResolvedValueOnce(
+      "/fixture/pinned"
+    );
+    let refuse!: () => void;
+    vi.mocked(commands.getKubeconfigSource).mockImplementationOnce(
+      () =>
+        new Promise((_, reject) => {
+          refuse = () => reject(new Error("not readable"));
+        })
+    );
+    await mount();
+    expect(await screen.findByText(NAMES[0])).toBeVisible();
+    expect(await screen.findByText(t("action", "useTheDefault"))).toBeVisible();
+    expect.soft(screen.queryByText(t("cluster", "defaultLookup"))).toBeNull();
+    expect.soft(screen.queryByText(t("settings", "readingFile"))).toBeVisible();
+    await act(async () => refuse());
+    expect(
+      await screen.findByText(t("settings", "kubeconfigUnreadable"))
+    ).toBeVisible();
+    expect(screen.queryByText(t("cluster", "defaultLookup"))).toBeNull();
+  });
+
+  /** A path that exists can still have failed to parse. */
+  it("names a failed parse beside the contexts from the last successful read", async () => {
+    vi.mocked(commands.getKubeconfigSource).mockResolvedValueOnce({
+      candidates: [
+        {
+          path: "/fixture/pinned",
+          exists: true,
+          contexts: [],
+          origin: "override",
+        },
+      ],
+      error: "invalid yaml",
+      kubeconfig_env: null,
+      counts: null,
+    });
+    await mount();
+    expect(
+      await screen.findByText(t("settings", "kubeconfigUnreadable"))
+    ).toBeVisible();
+    expect(screen.queryByText(t("cluster", "readFrom"))).toBeNull();
+    expect(screen.getByText(NAMES[0])).toBeVisible();
+  });
+
   /**
    * A failed source read left `source` undefined, which the screen took for
    * "no kubeconfig found" and sent the reader to install a cluster. Fails if

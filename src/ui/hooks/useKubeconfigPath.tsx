@@ -10,7 +10,12 @@
  * @module hooks/useKubeconfigPath
  */
 
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  useIsMutating,
+  useMutation,
+  useQuery,
+  useQueryClient,
+} from "@tanstack/react-query";
 import { pickPath } from "@/lib/host";
 
 import { ToastAction } from "@/components/ui/toast";
@@ -21,6 +26,11 @@ import { shownPath } from "@/lib/hide-paths";
 import { queryKeys } from "@/lib/query-keys";
 import { useClusterStore } from "@/stores/clusterStore";
 import { toastError } from "@/lib/toast-error";
+
+type Change =
+  | { kind: "set" | "remove"; path: string }
+  | { kind: "list" | "add" | "restore"; paths: string[] }
+  | { kind: "clear" };
 
 export function useKubeconfigPath() {
   const { toast } = useToast();
@@ -68,101 +78,102 @@ export function useKubeconfigPath() {
     await useClusterStore.getState().sessionsDropped();
   };
 
-  const failed = (title: string) => (error: unknown) =>
-    toastError(title, error);
-
-  /**
-   * Put back whatever was in force before. Both surfaces apply a path
-   * without asking for confirmation, so both owe the reader a way back
-   * that does not require having memorised the old value.
-   */
-  const restore = async (list: string[]) => {
-    try {
-      if (list.length > 0) await commands.setKubeconfigPaths(list);
-      else await commands.clearKubeconfigPath();
+  // The picker can outlive a file change. Read the current paths after it
+  // closes, inside the same mutation as the write, even across a remount.
+  const key = queryKeys.kubeconfigPaths();
+  const isPending = useIsMutating({ mutationKey: key }) > 0;
+  const write = useMutation({
+    mutationKey: key,
+    scope: { id: "kubeconfig-paths" },
+    mutationFn: async (change: Change) => {
+      if (change.kind === "restore") {
+        if (change.paths.length)
+          await commands.setKubeconfigPaths(change.paths);
+        else await commands.clearKubeconfigPath();
+        return [];
+      }
+      if (change.kind === "add") {
+        const [pins, active] = await Promise.all([
+          pinned.refetch(),
+          source.refetch(),
+        ]);
+        if (!pins.isSuccess || !active.isSuccess) return null;
+        const current =
+          pins.data.length > 0
+            ? pins.data
+            : active.data.candidates
+                .filter((file) => file.exists)
+                .map((file) => file.path);
+        const merged = [...current];
+        for (const path of change.paths) {
+          if (!merged.includes(path)) merged.push(path);
+        }
+        if (merged.length === current.length) return null;
+        await commands.setKubeconfigPaths(merged);
+        return pins.data;
+      }
+      const previous = await commands.getKubeconfigPaths();
+      switch (change.kind) {
+        case "set":
+          await commands.setKubeconfigPath(change.path);
+          break;
+        case "clear":
+          await commands.clearKubeconfigPath();
+          break;
+        case "list":
+          await commands.setKubeconfigPaths(change.paths);
+          break;
+        case "remove":
+          if (!previous.includes(change.path)) return null;
+          await commands.setKubeconfigPaths(
+            previous.filter((path) => path !== change.path)
+          );
+          break;
+      }
+      return previous;
+    },
+    onSuccess: async (previous, change) => {
+      if (!previous) return;
       await changed();
-      toast({
-        title: t("settings", "kubeconfigRestored"),
-        description:
-          list.length > 0
-            ? shownPath(list.join(", "))
+      if (change.kind === "restore") {
+        toast({
+          title: t("settings", "kubeconfigRestored"),
+          description: change.paths.length
+            ? shownPath(change.paths.join(", "))
             : t("settings", "backToDefaultLookup"),
-      });
-    } catch (error) {
-      failed(t("settings", "restorePreviousFailed"))(error);
-    }
-  };
-
-  const undo = (previous: string[]) => (
-    <ToastAction
-      altText={t("settings", "undoKubeconfigChange")}
-      onClick={() => void restore(previous)}
-    >
-      {t("action", "undo")}
-    </ToastAction>
-  );
-
-  /**
-   * Every file in force before a change, which is what Undo owes back: the
-   * single-path field holds only the first of several. Captured before the
-   * write, because the query it comes from is invalidated by `reload`
-   * before the toast is built.
-   */
-  const before = async () => ({
-    previous:
-      queryClient.getQueryData<string[]>(queryKeys.kubeconfigPaths()) ??
-      (await commands.getKubeconfigPaths()),
-  });
-  const was = (previous: string[]) =>
-    previous.length > 0
-      ? t("settings", "wasPath", { path: shownPath(previous.join(", ")) })
-      : t("settings", "wasDefaultLookup");
-
-  const setPath = useMutation({
-    mutationFn: (path: string) => commands.setKubeconfigPath(path),
-    onMutate: before,
-    onSuccess: async (_result, _path, context) => {
-      await changed();
+        });
+        return;
+      }
       toast({
         title: t("settings", "kubeconfigUpdated"),
-        description: was(context.previous),
-        action: undo(context.previous),
-      });
-    },
-    onError: failed(t("settings", "setKubeconfigFailed")),
-  });
-
-  /**
-   * The whole list at once, which is the only statement that says what the
-   * app will read: the files merge, and merging depends on the order.
-   */
-  const setPaths = useMutation({
-    mutationFn: (paths: string[]) => commands.setKubeconfigPaths(paths),
-    onMutate: before,
-    onSuccess: async (_result, _paths, context) => {
-      await changed();
-      toast({
-        title: t("settings", "kubeconfigUpdated"),
-        description: was(context.previous),
-        action: undo(context.previous),
-      });
-    },
-    onError: failed(t("settings", "setKubeconfigFailed")),
-  });
-
-  const clearPath = useMutation({
-    mutationFn: () => commands.clearKubeconfigPath(),
-    onMutate: before,
-    onSuccess: async (_result, _vars, context) => {
-      await changed();
-      toast({
-        title: t("settings", "kubeconfigUpdated"),
-        description: t("settings", "revertedToDefault"),
+        description:
+          change.kind === "clear"
+            ? t("settings", "revertedToDefault")
+            : previous.length > 0
+              ? t("settings", "wasPath", {
+                  path: shownPath(previous.join(", ")),
+                })
+              : t("settings", "wasDefaultLookup"),
         action:
-          context.previous.length > 0 ? undo(context.previous) : undefined,
+          change.kind === "clear" && !previous.length ? undefined : (
+            <ToastAction
+              altText={t("settings", "undoKubeconfigChange")}
+              onClick={() => write.mutate({ kind: "restore", paths: previous })}
+            >
+              {t("action", "undo")}
+            </ToastAction>
+          ),
       });
     },
-    onError: failed(t("settings", "clearKubeconfigFailed")),
+    onError: (error, change) =>
+      toastError(
+        change.kind === "clear"
+          ? t("settings", "clearKubeconfigFailed")
+          : change.kind === "restore"
+            ? t("settings", "restorePreviousFailed")
+            : t("settings", "setKubeconfigFailed"),
+        error
+      ),
   });
 
   /** Pick a file and pin the app to it. A cancelled dialog changes nothing. */
@@ -172,7 +183,8 @@ export function useKubeconfigPath() {
       directory: false,
       title: t("settings", "selectKubeconfigFile"),
     }).catch(() => null);
-    if (typeof selected === "string") setPath.mutate(selected);
+    if (typeof selected === "string")
+      write.mutate({ kind: "set", path: selected });
     return typeof selected === "string" ? selected : null;
   };
 
@@ -195,31 +207,7 @@ export function useKubeconfigPath() {
       : typeof selected === "string"
         ? [selected]
         : [];
-    if (chosen.length === 0) return;
-    // The native picker can outlive a file change. Never turn Add into
-    // Replace by using an old or unanswered lookup as the starting list.
-    const [pins, active] = await Promise.all([
-      pinned.refetch(),
-      source.refetch(),
-    ]);
-    if (!pins.isSuccess || !active.isSuccess) return;
-    const current =
-      pins.data.length > 0
-        ? pins.data
-        : active.data.candidates
-            .filter((candidate) => candidate.exists)
-            .map((candidate) => candidate.path);
-    const merged = [...current];
-    for (const path of chosen) {
-      if (!merged.includes(path)) merged.push(path);
-    }
-    if (merged.length !== current.length) setPaths.mutate(merged);
-  };
-
-  /** Stop reading this file. Removing the last one goes back to the lookup. */
-  const remove = (path: string) => {
-    const rest = (pinned.data ?? []).filter((entry) => entry !== path);
-    setPaths.mutate(rest);
+    if (chosen.length > 0) write.mutate({ kind: "add", paths: chosen });
   };
 
   return {
@@ -237,13 +225,13 @@ export function useKubeconfigPath() {
       source.isSuccess &&
       !source.isFetching,
     isLoading: override.isLoading || source.isLoading || pinned.isLoading,
-    isPending: setPath.isPending || clearPath.isPending || setPaths.isPending,
+    isPending,
     choose,
     add,
-    remove,
-    setPath: setPath.mutate,
-    setPaths: setPaths.mutate,
-    clearPath: clearPath.mutate,
+    remove: (path: string) => write.mutate({ kind: "remove", path }),
+    setPath: (path: string) => write.mutate({ kind: "set", path }),
+    setPaths: (paths: string[]) => write.mutate({ kind: "list", paths }),
+    clearPath: () => write.mutate({ kind: "clear" }),
     reload,
   };
 }

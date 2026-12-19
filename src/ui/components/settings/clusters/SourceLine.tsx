@@ -100,6 +100,7 @@ export function SourceLine() {
           <button
             type="button"
             aria-label={t("settings", "browseKubeconfig")}
+            disabled={busy}
             onMouseDown={(event) => event.preventDefault()}
             onClick={() => {
               setEditing(false);
@@ -147,17 +148,18 @@ export function SourceLine() {
               type="button"
               onClick={() => void kubeconfig.add()}
               disabled={busy || !kubeconfig.canAdd}
-              className="text-info hover:underline focus-visible:outline-hidden focus-visible:ring-1 focus-visible:ring-info"
+              className="text-info hover:underline focus-visible:outline-hidden focus-visible:ring-1 focus-visible:ring-info disabled:pointer-events-none disabled:text-fg-fnt"
             >
               {t("settings", "addKubeconfigFile")}
             </button>
             <button
               type="button"
+              disabled={busy}
               onClick={() => {
                 setTyped(kubeconfig.overridePath ?? "");
                 setEditing(true);
               }}
-              className="text-info hover:underline focus-visible:outline-hidden focus-visible:ring-1 focus-visible:ring-info"
+              className="text-info hover:underline focus-visible:outline-hidden focus-visible:ring-1 focus-visible:ring-info disabled:pointer-events-none disabled:text-fg-fnt"
             >
               {t("settings", "useAnotherFile")}
             </button>

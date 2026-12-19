@@ -366,6 +366,71 @@ describe("Clusters settings", () => {
       expect(screen.getByRole("button", { name: "Add a file" })).toBeEnabled();
     });
 
+    /** A second write during Add's source read can undo a removal or lose the new path. */
+    it("keeps all file edits disabled from picking through the write", async () => {
+      const paths = ["/one", "/two"];
+      const source = {
+        candidates: paths.map((path) => ({
+          path,
+          exists: true,
+          contexts: [],
+          origin: "override",
+        })),
+        kubeconfig_env: null,
+        counts: null,
+        error: null,
+      };
+      getKubeconfigPaths.mockResolvedValue(paths);
+      vi.mocked(commands.getKubeconfigPath).mockResolvedValueOnce(paths[0]);
+      vi.mocked(commands.getKubeconfigSource).mockResolvedValueOnce(source);
+      const { open } = await import("@tauri-apps/plugin-dialog");
+      vi.mocked(open).mockResolvedValueOnce("/three" as never);
+      renderPane();
+      const add = screen.getByRole("button", { name: "Add a file" });
+      await waitFor(() => expect(add).toBeEnabled());
+      const remove = screen.getAllByRole("button", {
+        name: "Stop reading this file",
+      })[1];
+      const clear = screen.getByRole("button", {
+        name: "Use the default lookup",
+      });
+      const replace = screen.getByRole("button", { name: "Use another file" });
+      let finishRead!: () => void;
+      let finishWrite!: () => void;
+      vi.mocked(commands.getKubeconfigSource).mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            finishRead = () => resolve(source);
+          })
+      );
+      setKubeconfigPaths.mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            finishWrite = () => resolve(undefined);
+          })
+      );
+      await userEvent.setup().click(add);
+      await waitFor(() => expect(finishRead).toBeDefined());
+      try {
+        for (const action of [add, remove, clear, replace])
+          expect.soft(action).toBeDisabled();
+      } finally {
+        await act(async () => finishRead());
+      }
+      await waitFor(() => expect(finishWrite).toBeDefined());
+      try {
+        expect(setKubeconfigPaths).toHaveBeenCalledExactlyOnceWith([
+          ...paths,
+          "/three",
+        ]);
+        for (const action of [add, remove, clear, replace])
+          expect.soft(action).toBeDisabled();
+      } finally {
+        await act(async () => finishWrite());
+      }
+      await waitFor(() => expect(add).toBeEnabled());
+    });
+
     /** The picker can stay open across a file change. Only the new paths may be extended. */
     it("adds to the paths in force when the picker returns", async () => {
       const { open } = await import("@tauri-apps/plugin-dialog");

@@ -275,7 +275,7 @@ function ReloadAct({
   const [busy, setBusy] = useState(false);
   return (
     <Act
-      disabled={busy}
+      disabled={busy || kubeconfig.isPending}
       onClick={() => {
         setBusy(true);
         void Promise.resolve(kubeconfig.reload())
@@ -299,10 +299,20 @@ function SourceLine({ kubeconfig }: { kubeconfig: Kubeconfig }) {
 
   return (
     <div className="mt-5 flex flex-wrap items-baseline gap-x-3 gap-y-1 border-t border-hair pt-2.5 text-caption text-fg-fnt">
-      <span>{t("cluster", "readFrom")}</span>
-      <span className="break-all font-mono text-fg-mut">
-        {read ? show(read) : t("cluster", "defaultLookup")}
-      </span>
+      {kubeconfig.sourceError || kubeconfig.source?.error ? (
+        <span className="text-warn">
+          {t("settings", "kubeconfigUnreadable")}
+        </span>
+      ) : !kubeconfig.source ? (
+        <span>{t("settings", "readingFile")}</span>
+      ) : (
+        <>
+          <span>{t("cluster", "readFrom")}</span>
+          <span className="break-all font-mono text-fg-mut">
+            {read ? show(read) : t("cluster", "defaultLookup")}
+          </span>
+        </>
+      )}
       <Act
         onClick={() => void kubeconfig.choose()}
         disabled={kubeconfig.isPending}
