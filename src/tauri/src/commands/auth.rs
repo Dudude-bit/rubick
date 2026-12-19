@@ -68,6 +68,27 @@ fn complete_wait(state: &AppState, context: &str, generation: u64, target: &Clou
     }
 }
 
+async fn ready_to_sign_in(
+    state: &AppState,
+    context: &str,
+    generation: u64,
+    read: Result<()>,
+) -> Result<bool> {
+    let start = match read {
+        Ok(()) => super::cluster::starting(state, context, generation)
+            .await
+            .map(|_| ()),
+        Err(error) => Err(error),
+    };
+    if let Err(error) = start {
+        if !state.is_latest_connect_generation(generation) {
+            return Ok(false);
+        }
+        return Err(error);
+    }
+    Ok(true)
+}
+
 /// The plugin may still be waiting for input. Its late answer must not win
 /// over this sign-in, nor should a late browser answer undo a disconnect.
 #[tauri::command]
@@ -82,6 +103,10 @@ pub async fn cloud_login(
     let Some(generation) = super::cluster::begin_cloud(&state, &context) else {
         return Ok(Cancelled);
     };
+    let read = state.client_manager.reload_current().await;
+    if !ready_to_sign_in(&state, &context, generation, read).await? {
+        return Ok(Cancelled);
+    }
     let Some((id, cancelled)) = state.create_auth_session(&context, "cloud", Some(generation))
     else {
         return Ok(Cancelled);
@@ -161,6 +186,23 @@ pub fn cancel_auth_session(session_id: String, state: State<'_, AppState>) -> Re
 mod tests {
     use super::*;
     use crate::auth::cloud_login::CloudLoginProvider;
+
+    /// A late file error belongs to the login that has already been abandoned.
+    #[tokio::test]
+    async fn a_cloud_read_failure_is_cancelled_only_for_a_superseded_login() {
+        let state = AppState::new().unwrap();
+        let old = state.next_connect_generation();
+        let current = state.next_connect_generation();
+        let unread = || Err(crate::error::Error::Config("file unavailable".into()));
+        assert!(matches!(
+            ready_to_sign_in(&state, "prod", current, unread()).await,
+            Err(crate::error::Error::Config(reason)) if reason == "file unavailable"
+        ));
+        assert!(matches!(
+            ready_to_sign_in(&state, "prod", old, unread()).await,
+            Ok(false)
+        ));
+    }
 
     #[test]
     fn a_late_check_cannot_finish_a_different_sign_in() {

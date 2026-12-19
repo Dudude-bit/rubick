@@ -8,7 +8,9 @@ import { logError } from "@/lib/logger";
  * holder named here lets go when one does. A holder not named here goes on
  * answering for the cluster that had the name before.
  */
-const holders = new Set<() => void>();
+type Rebind = { names: readonly string[]; checking: boolean };
+type Holder = (change?: Rebind) => void;
+const holders = new Set<Holder>();
 
 /** One holder let go: a throw from it, a store whose write failed, is logged and the rest are still told. */
 function tell<T extends unknown[]>(forget: (...args: T) => void, ...args: T) {
@@ -23,14 +25,14 @@ function tell<T extends unknown[]>(forget: (...args: T) => void, ...args: T) {
 }
 
 /** Names a holder, and returns how to take it off again. */
-export function keptByName(forget: () => void): () => void {
+export function keptByName(forget: Holder): () => void {
   holders.add(forget);
   return () => void holders.delete(forget);
 }
 
-/** The kubeconfig files changed: no name is known to be the cluster it was. */
-export function namesRebound(): void {
-  for (const forget of [...holders]) tell(forget);
+/** Without a scope every session was released. A notice alone can precede verification. */
+export function namesRebound(change?: Rebind): void {
+  for (const forget of [...holders]) tell(forget, change);
 }
 
 const persisted = new Set<(context: string) => void>();

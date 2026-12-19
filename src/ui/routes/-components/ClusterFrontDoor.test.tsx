@@ -7,7 +7,7 @@
  * disagreed: the screen simply said "42 contexts" over three rows.
  */
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, screen } from "@testing-library/react";
+import { act, screen, waitFor } from "@testing-library/react";
 import { RouterProvider } from "@tanstack/react-router";
 import userEvent from "@testing-library/user-event";
 import {
@@ -25,6 +25,7 @@ import { useClusterIdentityStore } from "@/stores/clusterIdentityStore";
 import { useClusterRecencyStore } from "@/stores/clusterRecencyStore";
 import { useClusterStore } from "@/stores/clusterStore";
 import { useLocaleStore } from "@/stores/localeStore";
+import { usePrivacyStore } from "@/stores/privacyStore";
 import type {
   CloudLoginOffer,
   ConnectAttempt,
@@ -34,11 +35,19 @@ import { renderWithRouter, testRouter } from "@/test/render";
 
 vi.mock("@/lib/commands", () => ({
   commands: {
-    getKubeconfigPath: vi.fn(async () => null),
+    forgetDiscovery: vi.fn(async () => undefined),
+    listContexts: vi.fn(async () => []),
+    getCurrentContext: vi.fn(async () => null),
+    getClusterPreferences: vi.fn(async () => ({ lastContext: null })),
     getKubeconfigPaths: vi.fn(async () => []),
     getKubeconfigSource: vi.fn(async () => ({
       candidates: [
-        { path: "/home/dev/.kube/config", exists: true, origin: "unset" },
+        {
+          path: "/home/dev/.kube/config",
+          exists: true,
+          error: null,
+          origin: "unset",
+        },
       ],
       counts: null,
       error: null,
@@ -577,6 +586,218 @@ describe("a cluster that could not be reached", () => {
 });
 
 describe("a front door whose kubeconfig could not be read", () => {
+  /** A space and a line feed can name two different files that otherwise look identical. */
+  it.each([
+    { hasContexts: true, exists: true },
+    { hasContexts: false, exists: true },
+    { hasContexts: false, exists: false },
+  ])(
+    "preserves whitespace in the masked path with contexts = $hasContexts and exists = $exists",
+    async ({ hasContexts, exists }) => {
+      if (!hasContexts) useClusterStore.setState({ contexts: [] });
+      const identity = usePrivacyStore.getState();
+      usePrivacyStore.setState({
+        hidePaths: true,
+        identity: {
+          roots: [{ root: "/home/lena", standIn: "~" }],
+          user: "lena",
+        },
+      });
+      const path = "/home/lena/a  b\nconfig";
+      vi.mocked(commands.getKubeconfigSource).mockResolvedValueOnce({
+        candidates: [
+          { path, origin: "env", exists, error: null, contexts: [] },
+        ],
+        kubeconfig_env: path,
+        counts: exists ? { contexts: 0, clusters: 0, users: 0 } : null,
+        error: exists ? null : "file not found",
+      });
+      const view = await mount();
+      try {
+        const file = await screen.findByText("~/a b config");
+        expect(file.textContent).toBe("~/a  b\nconfig");
+        expect(file).toHaveClass("whitespace-pre-wrap", "wrap-anywhere");
+        expect(document.body.innerHTML).not.toContain("/home/lena");
+      } finally {
+        view.unmount();
+        usePrivacyStore.setState(identity);
+      }
+    }
+  );
+
+  /** The saved file list may arrive after the source or even after the contexts. */
+  it.each([true, false])(
+    "waits for the pins before changing files with contexts = %s",
+    async (hasContexts) => {
+      if (!hasContexts) useClusterStore.setState({ contexts: [] });
+      let finish!: () => void;
+      vi.mocked(commands.getKubeconfigPaths).mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            finish = () => resolve(["/before"]);
+          })
+      );
+      await mount();
+      const change = await screen.findByRole("button", {
+        name: t("action", hasContexts ? "change" : "chooseDifferentFile"),
+      });
+      expect.soft(change).toBeDisabled();
+      await act(async () => finish());
+      await waitFor(() => expect(change).toBeEnabled());
+      if (hasContexts)
+        expect(
+          await screen.findByRole("button", {
+            name: t("action", "useTheDefault"),
+          })
+        ).toBeEnabled();
+    }
+  );
+
+  /** A lookup refusal must leave a route back to a checked selection. */
+  it("keeps the file picker disabled until a refused read is retried", async () => {
+    useClusterStore.setState({ contexts: [] });
+    vi.mocked(commands.getKubeconfigPaths).mockRejectedValueOnce(
+      new Error("saved paths unreadable")
+    );
+    await mount();
+    await screen.findByText(/saved paths unreadable/);
+    expect
+      .soft(screen.getByRole("button", { name: t("action", "chooseFile") }))
+      .toBeDisabled();
+    await userEvent.click(
+      screen.getByRole("button", { name: "Try the read again" })
+    );
+    expect(
+      await screen.findByRole("button", {
+        name: t("action", "chooseDifferentFile"),
+      })
+    ).toBeEnabled();
+  });
+
+  /** Nobody knows whether an unresolved file exists, even when the other candidate is missing. */
+  it("reports an unchecked path instead of sending the reader to install a cluster", async () => {
+    useClusterStore.setState({ contexts: [] });
+    vi.mocked(commands.getKubeconfigSource).mockResolvedValueOnce({
+      candidates: [
+        {
+          path: "/absent",
+          origin: "env",
+          exists: false,
+          error: null,
+          contexts: [],
+        },
+        {
+          path: "/locked",
+          origin: "env",
+          exists: null,
+          error: "Cannot check /locked",
+          contexts: [],
+        },
+      ],
+      kubeconfig_env: "/absent:/locked",
+      counts: null,
+      error: "Cannot read the selection",
+    });
+    await renderWithRouter(<ClusterFrontDoor />);
+    await screen.findByText(/locked/);
+    expect(screen.queryByText(t("empty", "noKubeconfigFound"))).toBeNull();
+    expect(screen.getByText(/Cannot check \/locked/)).toBeVisible();
+    expect(
+      screen.getByRole("button", { name: "Try the read again" })
+    ).toBeEnabled();
+  });
+
+  /** The failure can be in a later file or a disk read, even when the first file exists. */
+  it("does not claim to have read the first file or blame YAML after a failed lookup", async () => {
+    useClusterStore.setState({ contexts: [] });
+    vi.mocked(commands.getKubeconfigSource).mockResolvedValueOnce({
+      candidates: ["/first", "/last"].map((path) => ({
+        path,
+        exists: true,
+        error: null,
+        contexts: [],
+        origin: "env",
+      })),
+      kubeconfig_env: "/first:/last",
+      counts: null,
+      error: "Cannot read /last",
+    });
+    await renderWithRouter(<ClusterFrontDoor />);
+    expect(await screen.findByText("Cannot read /last")).toBeVisible();
+    expect(screen.queryByText(t("cluster", "wasRead"))).toBeNull();
+    expect(screen.queryByText(/not valid YAML/)).toBeNull();
+  });
+
+  /** A nonempty variable made of separators still uses the default lookup. */
+  it("does not report a separator-only KUBECONFIG as unset", async () => {
+    useClusterStore.setState({ contexts: [] });
+    vi.mocked(commands.getKubeconfigSource).mockResolvedValueOnce({
+      candidates: [
+        {
+          path: "/home/dev/.kube/config",
+          exists: false,
+          error: null,
+          contexts: [],
+          origin: "default",
+        },
+      ],
+      kubeconfig_env: "::",
+      counts: null,
+      error: "file not found",
+    });
+    await renderWithRouter(<ClusterFrontDoor />);
+    expect(await screen.findByText(t("empty", "lookedAt"))).toBeVisible();
+    expect(screen.queryByText(/\$KUBECONFIG unset/)).toBeNull();
+  });
+
+  /** A pending or refused read must not claim that a pinned context came from the default lookup. */
+  it("keeps the source unknown while there are still contexts to show", async () => {
+    vi.mocked(commands.getKubeconfigPaths).mockResolvedValueOnce([
+      "/fixture/pinned",
+    ]);
+    let refuse!: () => void;
+    vi.mocked(commands.getKubeconfigSource).mockImplementationOnce(
+      () =>
+        new Promise((_, reject) => {
+          refuse = () => reject(new Error("not readable"));
+        })
+    );
+    await mount();
+    expect(await screen.findByText(NAMES[0])).toBeVisible();
+    expect(await screen.findByText(t("action", "useTheDefault"))).toBeVisible();
+    expect.soft(screen.queryByText(t("cluster", "defaultLookup"))).toBeNull();
+    expect.soft(screen.queryByText(t("settings", "readingFile"))).toBeVisible();
+    await act(async () => refuse());
+    expect(
+      await screen.findByText(t("settings", "kubeconfigUnreadable"))
+    ).toBeVisible();
+    expect(screen.queryByText(t("cluster", "defaultLookup"))).toBeNull();
+  });
+
+  /** A path that exists can still have failed to parse. */
+  it("names a failed parse beside the contexts from the last successful read", async () => {
+    vi.mocked(commands.getKubeconfigSource).mockResolvedValueOnce({
+      candidates: [
+        {
+          path: "/fixture/pinned",
+          exists: true,
+          error: null,
+          contexts: [],
+          origin: "override",
+        },
+      ],
+      error: "invalid yaml",
+      kubeconfig_env: null,
+      counts: null,
+    });
+    await mount();
+    expect(
+      await screen.findByText(t("settings", "kubeconfigUnreadable"))
+    ).toBeVisible();
+    expect(screen.queryByText(t("cluster", "readFrom"))).toBeNull();
+    expect(screen.getByText(NAMES[0])).toBeVisible();
+  });
+
   /**
    * A failed source read left `source` undefined, which the screen took for
    * "no kubeconfig found" and sent the reader to install a cluster. Fails if

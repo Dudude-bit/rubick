@@ -65,6 +65,18 @@ describe("the keys a manifest still withholds", () => {
 });
 
 describe("the delivery question read out of the document itself", () => {
+  /** Losing a string key makes the editor and the object page ask different delivery questions. */
+  it("keeps the manifest's own labels and annotations even when they name object properties", () => {
+    const query = deliveryOfManifest(
+      "apiVersion: v1\nkind: Pod\nmetadata:\n  name: api\n  labels: {__proto__: team}\n  annotations: {constructor: app, __proto__: note}\n"
+    );
+    expect(Object.entries(query!.labels)).toEqual([["__proto__", "team"]]);
+    expect(Object.entries(query!.annotations)).toEqual([
+      ["constructor", "app"],
+      ["__proto__", "note"],
+    ]);
+  });
+
   it("takes the group from apiVersion, which no table has to know", () => {
     expect(
       deliveryOfManifest(

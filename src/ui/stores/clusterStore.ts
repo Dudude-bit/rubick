@@ -53,6 +53,10 @@ interface ClusterState {
   contexts: ContextInfo[];
   /** The kubeconfig was read: `contexts` is its answer, not an empty start. */
   contextsKnown: boolean;
+  /** A saved file selection is a new arrival even when the tab's address did not change. */
+  selectionRevision: number;
+  kubeconfigRevision: number;
+  checkingEntries: string[];
   /**
    * Where the launch sends the window: the cluster it was last connected
    * to, else the kubeconfig's current context. `null` once it was left.
@@ -168,7 +172,7 @@ interface ClusterState {
    * files still name it, and left where they do not. Either way a name may
    * be another cluster now, and what was kept under one is let go.
    */
-  sessionsDropped: () => Promise<void>;
+  sessionsDropped: (reload?: () => Promise<void>) => Promise<void>;
   /**
    * The kubeconfig changed on disk, and these contexts' entries with it: a
    * server, a CA or credentials. A held one is let go, and the one on screen
@@ -193,6 +197,25 @@ const noError = {
 
 let releases = 0;
 let contextRead = 0;
+const awaitingContexts = new Set<(result: Promise<void>) => void>();
+
+// A repin and a watch can both be waiting for the list. Only the latest
+// read publishes it, so only that read can release either caller.
+function latestContextRead(
+  load: (read: number) => Promise<void>
+): Promise<void> {
+  const read = ++contextRead;
+  const ready = new Promise<void>((resolve) => awaitingContexts.add(resolve));
+  const result = load(read);
+  const settle = () => {
+    if (read !== contextRead) return;
+    for (const resolve of awaitingContexts) resolve(result);
+    awaitingContexts.clear();
+  };
+  void result.then(settle, settle);
+  return ready;
+}
+
 /**
  * Held sessions made from a kubeconfig entry that has since changed, until
  * they are let go or the reader connects the name afresh. None is fit to
@@ -266,6 +289,9 @@ export const hasSession = (s: ClusterState): boolean =>
 export const useClusterStore = create<ClusterState>((set, get) => ({
   contexts: [],
   contextsKnown: false,
+  selectionRevision: 0,
+  kubeconfigRevision: 0,
+  checkingEntries: [],
   lastContext: null,
   currentContext: null,
   currentNamespace: "", // Empty string means all namespaces
@@ -288,89 +314,90 @@ export const useClusterStore = create<ClusterState>((set, get) => ({
   paths: named(),
   turnedAt: 0,
 
-  loadContexts: async () => {
-    const read = ++contextRead;
-    const opening = get();
-    set({ isLoading: true, ...noError });
-    try {
-      const contexts = await commands.listContexts();
-      let lastContext = await commands.getCurrentContext();
-      let savedScopes: Named<string[]> | undefined;
-
-      // Restore saved cluster preferences
+  loadContexts: () =>
+    latestContextRead(async (read) => {
+      const opening = get();
+      set({ isLoading: true, ...noError });
       try {
-        const prefs = await commands.getClusterPreferences();
-        if (
-          prefs.lastContext &&
-          contexts.some((c) => c.name === prefs.lastContext)
-        ) {
-          // Restore the saved scope if there is one. What is stored here is
-          // one namespace or none — see `lib/namespace-scope.ts` — so this is
-          // the same window every build has always reopened; `decodeScope`
-          // covers the joined values earlier builds of this feature wrote.
-          // Every context's selection, not only the one being reopened:
-          // the first switch to another cluster has to restore without a
-          // round-trip.
-          // The list wins where there is one — `namespaces` only ever holds
-          // a single namespace, so a selection of three reads as one there.
-          savedScopes = named<string[]>([
-            ...entriesOf(named(prefs.namespaces)).map(
-              ([context, stored]): [string, string[]] => [
-                context,
-                clampScope(decodeScope(stored)),
-              ]
-            ),
-            ...entriesOf(named(prefs.scopes ?? {})).map(
-              ([context, stored]): [string, string[]] => [
-                context,
-                clampScope(stored),
-              ]
-            ),
-            // A local choice can be newer than the pending read, including "all".
-            ...entriesOf(get().savedScopes),
-          ]);
-          lastContext = prefs.lastContext;
+        const contexts = await commands.listContexts();
+        let lastContext = await commands.getCurrentContext();
+        let savedScopes: Named<string[]> | undefined;
+
+        // Restore saved cluster preferences
+        try {
+          const prefs = await commands.getClusterPreferences();
+          if (
+            prefs.lastContext &&
+            contexts.some((c) => c.name === prefs.lastContext)
+          ) {
+            // Restore the saved scope if there is one. What is stored here is
+            // one namespace or none — see `lib/namespace-scope.ts` — so this is
+            // the same window every build has always reopened; `decodeScope`
+            // covers the joined values earlier builds of this feature wrote.
+            // Every context's selection, not only the one being reopened:
+            // the first switch to another cluster has to restore without a
+            // round-trip.
+            // The list wins where there is one — `namespaces` only ever holds
+            // a single namespace, so a selection of three reads as one there.
+            savedScopes = named<string[]>([
+              ...entriesOf(named(prefs.namespaces)).map(
+                ([context, stored]): [string, string[]] => [
+                  context,
+                  clampScope(decodeScope(stored)),
+                ]
+              ),
+              ...entriesOf(named(prefs.scopes ?? {})).map(
+                ([context, stored]): [string, string[]] => [
+                  context,
+                  clampScope(stored),
+                ]
+              ),
+              // A local choice can be newer than the pending read, including "all".
+              ...entriesOf(get().savedScopes),
+            ]);
+            lastContext = prefs.lastContext;
+          }
+        } catch {
+          // Ignore errors loading preferences - not critical
         }
-      } catch {
-        // Ignore errors loading preferences - not critical
+        // The address decides which cluster to connect to; this only says
+        // which one the front door sends the window back to. Said once, by
+        // the launch's read: Reload or another file picked at the door read
+        // the kubeconfig again, and sent the window into a cluster before the
+        // list was drawn, the one just left on purpose included.
+        if (read !== contextRead) return;
+        const now = get();
+        const launch =
+          !now.contextsKnown &&
+          now.connectionAttemptId === 0 &&
+          now.currentContext === null &&
+          now.connectionAttemptId === opening.connectionAttemptId;
+        const scope =
+          launch &&
+          lastContext &&
+          savedScopes &&
+          now.namespaceScope === opening.namespaceScope
+            ? entryOf(savedScopes, lastContext)
+            : undefined;
+        set({
+          contexts,
+          contextsKnown: true,
+          lastContext: launch ? lastContext : now.lastContext,
+          savedScopes: savedScopes ?? now.savedScopes,
+          ...(scope && {
+            namespaceScope: scope,
+            currentNamespace: wireNamespace(scope),
+          }),
+          isLoading: false,
+        });
+      } catch (error) {
+        if (read !== contextRead) return;
+        set({
+          error: errorToShow(error),
+          isLoading: false,
+        });
       }
-      // The address decides which cluster to connect to; this only says
-      // which one the front door sends the window back to. Said once, by
-      // the launch's read: Reload or another file picked at the door read
-      // the kubeconfig again, and sent the window into a cluster before the
-      // list was drawn, the one just left on purpose included.
-      if (read !== contextRead) return;
-      const now = get();
-      const launch =
-        !now.contextsKnown &&
-        now.currentContext === null &&
-        now.connectionAttemptId === opening.connectionAttemptId;
-      const scope =
-        launch &&
-        lastContext &&
-        savedScopes &&
-        now.namespaceScope === opening.namespaceScope
-          ? entryOf(savedScopes, lastContext)
-          : undefined;
-      set({
-        contexts,
-        contextsKnown: true,
-        lastContext: launch ? lastContext : now.lastContext,
-        savedScopes: savedScopes ?? now.savedScopes,
-        ...(scope && {
-          namespaceScope: scope,
-          currentNamespace: wireNamespace(scope),
-        }),
-        isLoading: false,
-      });
-    } catch (error) {
-      if (read !== contextRead) return;
-      set({
-        error: errorToShow(error),
-        isLoading: false,
-      });
-    }
-  },
+    }),
 
   switchContext: async (context: string) => {
     const previousContext = get().currentContext;
@@ -680,7 +707,8 @@ export const useClusterStore = create<ClusterState>((set, get) => ({
   entriesChanged: async (changed: string[]) => {
     // Contexts added or gone, none of them changed: the list is all.
     if (changed.length === 0) return get().loadContexts();
-    namesRebound();
+    // An editor can open on the old client while the backend checks the file.
+    namesRebound({ names: changed, checking: false });
     const moved = new Set(changed);
     const before = get();
     const { currentContext, pendingContext } = before;
@@ -688,15 +716,12 @@ export const useClusterStore = create<ClusterState>((set, get) => ({
       currentContext !== null &&
       moved.has(currentContext) &&
       (before.isConnected || pendingContext === currentContext);
-    const held = before.live.filter(
-      (name) => moved.has(name) && name !== currentContext
-    );
-    // Neither a browser answer nor a held tab's focus can land during the re-read.
-    if (reconnect) {
-      outdated.add(currentContext);
-      if (pendingContext === currentContext) held.unshift(currentContext);
+    // The backend already released these clients under the same lock as
+    // the comparison. A second disconnect by name could remove a new login.
+    for (const name of changed) {
+      outdated.add(name);
+      letGoAt.set(name, releases);
     }
-    for (const name of held) outdated.add(name);
     // Out of `live` before the first wait: a switch to one of them meanwhile
     // connects it afresh, where `live` would focus the old entry's client.
     set({
@@ -714,22 +739,12 @@ export const useClusterStore = create<ClusterState>((set, get) => ({
           : before.wayBack,
     });
     const attemptId = get().connectionAttemptId;
-    const read = get().loadContexts();
-    for (const name of held) {
-      // One the reader connected afresh meanwhile is theirs now, on screen
-      // or left for another.
-      if (!outdated.has(name)) continue;
-      await commands
-        .disconnectCluster(name)
-        .then(() => {
-          outdated.delete(name);
-          letGoAt.set(name, releases);
-        })
-        .catch(() => null);
+    await get().loadContexts();
+    for (const name of changed) {
+      if (outdated.delete(name)) letGoAt.set(name, releases);
     }
-    await read;
     const now = get();
-    // The reader connected elsewhere while those were let go: the window
+    // The reader connected elsewhere during the read: the window
     // follows them, not the cluster it showed when the file changed.
     if (
       !reconnect ||
@@ -745,23 +760,49 @@ export const useClusterStore = create<ClusterState>((set, get) => ({
     await get().connect(currentContext, { keepRoute: true });
   },
 
-  sessionsDropped: async () => {
-    const { currentContext, contexts, isConnected, isAuthenticating } = get();
+  sessionsDropped: async (reload) => {
+    const before = get();
+    const { currentContext } = before;
+    const reconnect =
+      before.isConnected ||
+      before.isAuthenticating ||
+      before.pendingContext !== null;
+    const attempt = before.connectionAttemptId + 1;
     namesRebound();
-    set({ live: [], paths: named(), wayBack: null });
-    if (!currentContext || (!isConnected && !isAuthenticating)) return;
-    if (!contexts.some((c) => c.name === currentContext)) {
+    set({
+      live: [],
+      paths: named(),
+      wayBack: null,
+      isConnected: false,
+      connectedThrough: null,
+      ...(reload && {
+        contexts: [],
+        contextsKnown: false,
+        lastContext: null,
+        selectionRevision: before.selectionRevision + 1,
+      }),
+      pendingContext: reconnect ? currentContext : null,
+      pendingLogin: null,
+      connectStartedAt: null,
+      ...noError,
+      isAuthenticating: false,
+      connectionAttemptId: attempt,
+    });
+    if (reload) await reload();
+    const now = get();
+    if (
+      !reconnect ||
+      !currentContext ||
+      now.currentContext !== currentContext ||
+      now.connectionAttemptId !== attempt
+    )
+      return;
+    set({ pendingContext: null });
+    if (now.error) return;
+    if (!now.contexts.some((c) => c.name === currentContext)) {
       await get().disconnect();
       return;
     }
-    // A connect in flight was dropped with the rest, so it is not the
-    // attempt `connect` would wait on.
-    set({
-      pendingContext: null,
-      pendingLogin: null,
-      ...noError,
-      isAuthenticating: false,
-    });
     await get().connect(currentContext, { keepRoute: true });
   },
 }));

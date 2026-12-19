@@ -5,6 +5,7 @@ import userEvent from "@testing-library/user-event";
 import { ContextRow } from "./ContextRow";
 import type { ContextInfo } from "@/generated/types";
 import { useClusterIdentityStore } from "@/stores/clusterIdentityStore";
+import { usePrivacyStore } from "@/stores/privacyStore";
 import { entryOf, named } from "@/lib/named";
 
 const PROD = "prod-eu-1";
@@ -41,6 +42,39 @@ afterEach(() => {
   useClusterIdentityStore.setState({ marks: {} });
 });
 
+/** Long matching prefixes and whitespace-only differences must not hide which file owns a context. */
+it("names the context with the full masked path and keeps its distinct tail visible", () => {
+  const identity = usePrivacyStore.getState();
+  usePrivacyStore.setState({
+    hidePaths: true,
+    identity: { roots: [{ root: "/home/lena", standIn: "~" }], user: "lena" },
+  });
+  const rest = "/" + "x".repeat(200) + "/a  b\nconfig";
+  const view = render(
+    <ContextRow
+      context={ctx(PROD)}
+      binding={undefined}
+      binaries={new Map()}
+      connected={false}
+      onBind={() => {}}
+      fromFile={"/home/lena" + rest}
+    />
+  );
+  try {
+    const file = screen.getByText(/~\/xxx/);
+    expect(file.textContent).toBe("~" + rest);
+    expect.soft(file).toHaveClass("whitespace-pre-wrap", "wrap-anywhere");
+    expect.soft(file).not.toHaveClass("truncate");
+    expect(
+      screen.getByRole("group", { name: /prod-eu-1.*~\/x{200}.*config$/s })
+    ).toBeVisible();
+    expect(document.body.innerHTML).not.toContain("/home/lena");
+  } finally {
+    view.unmount();
+    usePrivacyStore.setState(identity);
+  }
+});
+
 describe("the critical checkbox on a context row", () => {
   /**
    * Unticking has to return the cluster to undecided, not write an explicit
@@ -64,6 +98,25 @@ describe("the critical checkbox on a context row", () => {
 });
 
 describe("the status word on a context row", () => {
+  /** A local plugin is not a cloud provider just because a lookup returned a function. */
+  it("offers no profile binding for a plugin named constructor", () => {
+    render(
+      <ContextRow
+        context={{
+          ...ctx(PROD),
+          auth: { kind: "exec" },
+          exec_command: "/tools/constructor",
+        }}
+        binding={null}
+        binaries={new Map()}
+        connected={false}
+        onBind={() => {}}
+      />
+    );
+    expect(screen.queryByRole("button", { name: "Bind one" })).toBeNull();
+    expect(screen.getByText("constructor")).toBeInTheDocument();
+  });
+
   /**
    * Nothing in Settings contacts an API server, so a context the app is not
    * connected to has never been shown to answer; calling it "ready" told an

@@ -9,14 +9,18 @@ import { useClusterStore } from "@/stores/clusterStore";
  * page, says why and offers the retry.
  */
 export function useConnectTo(cluster: string, ready: boolean): void {
-  const arrivedAt = useRef<string | null>(null);
+  const revision = useClusterStore((s) => s.selectionRevision);
+  const arrivedAt = useRef({ cluster, revision });
   const asked = useRef(false);
   useEffect(() => {
     // Coming back is arriving again, wherever the address was meanwhile: a
     // stay at a cluster the kubeconfig lacks asks nothing, and left the
     // cluster before it remembered as asked.
-    if (arrivedAt.current !== cluster) {
-      arrivedAt.current = cluster;
+    if (
+      arrivedAt.current.cluster !== cluster ||
+      arrivedAt.current.revision !== revision
+    ) {
+      arrivedAt.current = { cluster, revision };
       asked.current = false;
     }
     if (!ready || asked.current) return;
@@ -28,5 +32,5 @@ export function useConnectTo(cluster: string, ready: boolean): void {
     )
       return;
     void s.connect(cluster, { keepRoute: true });
-  }, [cluster, ready]);
+  }, [cluster, ready, revision]);
 }

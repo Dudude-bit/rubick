@@ -20,11 +20,10 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { PointMenu } from "@/components/ui/point-menu";
 import type { QuickAction } from "@/components/ui/quick-actions";
-import { useCopyToClipboard } from "@/hooks/useCopyToClipboard";
 import { usePeek, type PeekTarget } from "@/hooks/usePeek";
 import { useT } from "@/i18n/useT";
 import { buildDeepLink } from "@/lib/deep-link";
-import { cannotCopyContext, kubectlGet, useCliTarget } from "@/lib/kubectl";
+import { cannotCopyContext, kubectlGet, useCliCopy } from "@/lib/kubectl";
 import { clusterOf } from "@/lib/links";
 import { formatShortcut } from "@/lib/platform";
 import { cn } from "@/lib/utils";
@@ -37,7 +36,7 @@ interface Entry {
   key: string;
   label: string;
   icon: LucideIcon;
-  run: () => void;
+  run: (event: Event) => void;
   /** Why it cannot run; the item stays, greyed, and says so. */
   reason?: string;
   disabled?: boolean;
@@ -69,13 +68,12 @@ export function RowMenu<Row extends Listed>({
   onClose: () => void;
 }) {
   const t = useT();
-  const copy = useCopyToClipboard();
+  const { cli, copy, copyCommand } = useCliCopy();
   const navigate = useNavigate();
   const { open: openPeek } = usePeek();
   const openTab = useScopeTabStore((state) => state.openTab);
 
   const qualified = row.namespace ? `${row.namespace}/${row.name}` : null;
-  const cli = useCliTarget();
   const command = kind ? kubectlGet({ kind, ...row }, cli) : null;
   const link = href && clusterOf(href) ? buildDeepLink(href) : null;
   const copyText = (text: string) =>
@@ -137,7 +135,20 @@ export function RowMenu<Row extends Listed>({
             reason: cannotCopyContext(cli)
               ? t("action", "cannotCopyContext")
               : (cli.why ?? undefined),
-            run: () => copyText(command),
+            run: () => void copyCommand(command),
+          },
+        ]
+      : []),
+    ...(command && cli.why && !cannotCopyContext(cli)
+      ? [
+          {
+            key: "kubectl-read",
+            label: t("action", "askAgain"),
+            icon: RefreshCw,
+            run: (event: Event) => {
+              event.preventDefault();
+              cli.retry();
+            },
           },
         ]
       : []),
@@ -243,7 +254,7 @@ export function RowMenu<Row extends Listed>({
                 <span className="flex min-w-0 flex-col">
                   {entry.label}
                   {entry.reason && (
-                    <span className="text-caption text-fg-fnt">
+                    <span className="text-caption whitespace-pre-wrap wrap-anywhere text-fg-fnt">
                       {entry.reason}
                     </span>
                   )}

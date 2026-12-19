@@ -481,14 +481,13 @@ async fn renew_once(
     // renewal would offer one the provider already rotated.
     state
         .client_manager
-        .load_kubeconfig_resolved(crate::commands::cluster::read_kubeconfig_overrides())
+        .reload_current()
         .await
         .map_err(|e| crate::error::Error::Config(e.to_string()))?;
-    let (kubeconfig, mode) = state
-        .client_manager
-        .renewal_config(context)
-        .await
-        .map_err(|e| crate::error::Error::Config(e.to_string()))?;
+    if state.client_manager.get_client(context).is_none() {
+        return Ok(Renewed::Superseded);
+    }
+    let (kubeconfig, mode) = state.client_manager.renewal_config(context).await?;
     let prepared =
         crate::auth::prepare_kubeconfig_for_context(&state, kubeconfig, context, mode).await?;
     replace(&state, context, before, prepared, stop_rx).await
@@ -512,30 +511,74 @@ async fn replace(
     if prepared.expires_at == Some(before) {
         return Ok(Renewed::Unchanged);
     }
-    let client = K8sClientManager::prepared_client(context, prepared.kubeconfig).await?;
-    K8sClientManager::ask_version(
-        context,
-        &client,
-        prepared.expires_at,
-        ConnectionPath::Direct,
-    )
-    .await?;
+    let via_proxy = state.client_manager.path_of(context) == Some(ConnectionPath::KubectlProxy);
+    let (client, proxy) = if via_proxy {
+        let Some(bound) = state.client_manager.credential_source(context) else {
+            return Ok(Renewed::Superseded);
+        };
+        if bound.at != before || stopped(stop_rx) {
+            return Ok(Renewed::Superseded);
+        }
+        let oidc = prepared
+            .oidc
+            .ok_or_else(|| crate::error::Error::NotConnected(context.to_owned()))?;
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            crate::commands::cluster::renew_oidc_proxy(state, context, bound.entry, oidc),
+        )
+        .await
+        .map_err(|_| {
+            crate::error::Error::Timeout("The replacement proxy did not answer in time.".into())
+        })??
+    } else {
+        let client = K8sClientManager::prepared_client(context, prepared.kubeconfig).await?;
+        K8sClientManager::ask_version(
+            context,
+            &client,
+            prepared.expires_at,
+            ConnectionPath::Direct,
+        )
+        .await?;
+        (client, None)
+    };
     {
         // Under the lock a connect and a disconnect take: a context that
         // moved while the plugin ran, or while the cluster was asked, keeps
         // what the reader now has.
+        let mut loaded = state.client_manager.selection().await;
         let _lifecycle = state.cluster_lifecycle.lock();
-        if stopped(stop_rx) || state.client_manager.credential_deadline(context) != Some(before) {
+        let Some(bound) = state.client_manager.credential_source(context) else {
+            return Ok(Renewed::Superseded);
+        };
+        if stopped(stop_rx) || bound.at != before {
             return Ok(Renewed::Superseded);
         }
-        state.client_manager.install(context, client, None);
-        state
+        if crate::client::watch::oidc(loaded.recheck()?, context) != prepared.oidc {
+            return Err(crate::error::Error::NotConnected(context.to_owned()));
+        }
+        let Some(source) = state
             .client_manager
-            .set_credential_deadline(context, prepared.expires_at);
+            .renewal_source(&loaded, context, bound)?
+        else {
+            // A temporary move of the file does not cancel the current client's timer.
+            return Err(crate::error::Error::NotConnected(context.to_owned()));
+        };
+        state.client_manager.install_from(
+            context,
+            client,
+            proxy,
+            Some(source),
+            loaded.bind_oidc(context, prepared.oidc),
+        );
+        state.client_manager.set_credential_deadline(
+            context,
+            prepared
+                .expires_at
+                .map(|at| crate::client::CredentialDeadline { at, ..bound }),
+        );
+        // No new connection may take over between install and the feed handover.
+        state.client_renewed(context);
     }
-    // The holders in this process that cannot hear the event: Rust tasks
-    // that took the old client when they started.
-    state.client_renewed(context);
     // Only now: telling the holders of the old client any earlier would have
     // them rebuild onto it.
     state.emit(crate::state::AppEvent::CredentialsRenewed {
@@ -730,7 +773,19 @@ mod tests {
         let before = Utc::now() + Duration::minutes(2);
         let minted = before + Duration::minutes(15);
         let clients = &state.client_manager;
-        clients.set_credential_deadline("fake", Some(before));
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), serde_json::to_vec(&kubeconfig).unwrap()).unwrap();
+        clients
+            .load_kubeconfig_from_path(file.path().into())
+            .await
+            .unwrap();
+        clients.set_credential_deadline(
+            "fake",
+            Some(crate::client::CredentialDeadline {
+                at: before,
+                entry: crate::client::watch::entry(&kubeconfig, "fake").unwrap(),
+            }),
+        );
         let held = clients.get_client("fake").expect("connected");
         let refused = MetricsStatus {
             status: MetricsStatusKind::Forbidden,
@@ -741,6 +796,8 @@ mod tests {
         let mut told = state.subscribe();
         let (_stop, mut stop_rx) = oneshot::channel();
         let prepared = || PreparedContext {
+            browser_oidc: false,
+            oidc: None,
             kubeconfig: kubeconfig.clone(),
             expires_at: Some(minted),
         };
@@ -772,6 +829,80 @@ mod tests {
         );
     }
 
+    /// The file may change while the already prepared client waits for its probe.
+    #[tokio::test]
+    async fn a_renewal_cannot_land_over_a_reloaded_endpoint_with_the_same_expiry() {
+        use crate::auth::PreparedContext;
+        use crate::client::served::{test_server::reconnectable, ServedIndex};
+        crate::tls::provider();
+        let version = r#"{"major":"1","minor":"31","gitVersion":"v1.31.0","gitCommit":"","gitTreeState":"","buildDate":"","goVersion":"","compiler":"","platform":"linux/amd64"}"#;
+        let (state, _, kubeconfig) =
+            reconnectable(ServedIndex::default(), move |path, _| match path {
+                "/version" => (200, version.to_string()),
+                _ => (404, "{}".to_string()),
+            })
+            .await;
+        let before = Utc::now() + Duration::minutes(2);
+        let clients = &state.client_manager;
+        clients.set_credential_deadline(
+            "fake",
+            Some(crate::client::CredentialDeadline {
+                at: before,
+                entry: crate::client::watch::entry(&kubeconfig, "fake").unwrap(),
+            }),
+        );
+        let held = clients.get_client("fake").unwrap();
+        let mut told = state.subscribe();
+        let (_stop, mut stop_rx) = oneshot::channel();
+        let prepared = || PreparedContext {
+            browser_oidc: false,
+            oidc: None,
+            kubeconfig: kubeconfig.clone(),
+            expires_at: Some(before + Duration::hours(1)),
+        };
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), "clusters: [").unwrap();
+        clients
+            .load_kubeconfig_from_path(file.path().into())
+            .await
+            .unwrap_err();
+        let retry = replace(&state, "fake", before, prepared(), &mut stop_rx).await;
+        assert!(
+            matches!(retry, Err(crate::error::Error::Config(_))),
+            "a transient failure must be retried"
+        );
+        assert!(clients.still_holds("fake", &held));
+        let mut other = kubeconfig.clone();
+        other.clusters[0].cluster.as_mut().unwrap().server = Some("http://127.0.0.1:41007".into());
+        std::fs::write(file.path(), serde_json::to_vec(&other).unwrap()).unwrap();
+        clients
+            .load_kubeconfig_from_path(file.path().into())
+            .await
+            .unwrap();
+        let answer = replace(&state, "fake", before, prepared(), &mut stop_rx).await;
+        assert!(
+            matches!(answer, Err(crate::error::Error::NotConnected(_))),
+            "the current owner needs a retry"
+        );
+        assert!(clients.still_holds("fake", &held));
+        assert_eq!(clients.credential_deadline("fake"), Some(before));
+        assert!(told.try_recv().is_err());
+        std::fs::write(file.path(), serde_json::to_vec(&kubeconfig).unwrap()).unwrap();
+        clients
+            .load_kubeconfig_from_path(file.path().into())
+            .await
+            .unwrap();
+        std::fs::write(file.path(), serde_json::to_vec(&other).unwrap()).unwrap();
+        let unseen = replace(&state, "fake", before, prepared(), &mut stop_rx).await;
+        assert!(matches!(unseen, Err(crate::error::Error::NotConnected(_))));
+        assert!(clients.still_holds("fake", &held));
+        assert!(told.try_recv().is_err());
+        std::fs::write(file.path(), serde_json::to_vec(&kubeconfig).unwrap()).unwrap();
+        let again = replace(&state, "fake", before, prepared(), &mut stop_rx).await;
+        assert!(matches!(again, Ok(Renewed::Replaced(Some(_)))));
+        assert!(!clients.still_holds("fake", &held));
+    }
+
     /// A reader signed in again while the plugin ran, or while the cluster
     /// was asked. Fails if the renewal lays its token over the session they
     /// now have, or announces a renewal of it.
@@ -790,11 +921,19 @@ mod tests {
         let before = Utc::now() + Duration::minutes(2);
         let signed_in = before + Duration::hours(1);
         let clients = &state.client_manager;
-        clients.set_credential_deadline("fake", Some(signed_in));
+        clients.set_credential_deadline(
+            "fake",
+            Some(crate::client::CredentialDeadline {
+                at: signed_in,
+                entry: crate::client::watch::entry(&kubeconfig, "fake").unwrap(),
+            }),
+        );
         let held = clients.get_client("fake").expect("connected");
         let mut told = state.subscribe();
         let (_stop, mut stop_rx) = oneshot::channel();
         let prepared = PreparedContext {
+            browser_oidc: false,
+            oidc: None,
             kubeconfig,
             expires_at: Some(before + Duration::minutes(15)),
         };

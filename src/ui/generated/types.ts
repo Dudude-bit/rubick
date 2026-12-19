@@ -459,9 +459,15 @@ export interface KubeconfigCounts {
 
 export interface KubeconfigCandidate {
   path: string;
-  exists: boolean;
+  exists: boolean | null;
+  error: string | null;
   origin: string;
   contexts: string[];
+}
+
+export interface KubeconfigRecheck {
+  stale: string[];
+  revision: number;
 }
 
 export interface CliKubeconfig {
@@ -3258,7 +3264,7 @@ export type AppEvent =
       why: AuthOutcome | null;
     }
   | { channel: "credentials-renewed"; context: string }
-  | { channel: "kubeconfig-changed"; changed: string[] }
+  | { channel: "kubeconfig-changed"; changed: string[]; revision: number }
   | {
       channel: "auth-terminal-session-created";
       auth_session_id: string;

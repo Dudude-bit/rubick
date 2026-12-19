@@ -6,6 +6,7 @@ import { T } from "@/i18n/T";
 import type { T as Translate } from "@/i18n/useT";
 import { useT } from "@/i18n/useT";
 import { useShownPath } from "@/lib/hide-paths";
+import { entryOf } from "@/lib/named";
 
 /**
  * What a context row is allowed to claim, read from the file and from PATH.
@@ -61,7 +62,9 @@ export function binaryLabel(binary: string): string {
 }
 
 export function vendorOf(binary: string | null): ProfileVendor | "aws" | null {
-  return binary ? (VENDOR_BY_BINARY[binaryLabel(binary)] ?? null) : null;
+  return binary
+    ? (entryOf(VENDOR_BY_BINARY, binaryLabel(binary)) ?? null)
+    : null;
 }
 
 const MONO = "font-mono text-fg-mid";

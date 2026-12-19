@@ -217,6 +217,7 @@ fn main() {
             commands::cluster::credential_renewal,
             commands::cluster::get_kubeconfig_source,
             commands::cluster::cli_kubeconfig,
+            commands::cluster::kubeconfig_reconnects,
             commands::access::check_list_access,
             commands::access::check_access,
             commands::access::check_namespace_access,
@@ -460,7 +461,6 @@ fn main() {
             commands::settings::get_cli_paths,
             commands::settings::save_cli_paths,
             // Kubeconfig override
-            commands::settings::get_kubeconfig_path,
             commands::settings::set_kubeconfig_path,
             commands::settings::set_kubeconfig_paths,
             commands::settings::get_kubeconfig_paths,
@@ -993,13 +993,12 @@ mod tests {
     /// recording read while the cluster reads among them took the time.
     #[test]
     fn every_list_and_get_command_that_reads_the_cluster_is_timed() {
-        const NOT_THE_CLUSTER: [&str; 25] = [
+        const NOT_THE_CLUSTER: [&str; 24] = [
             "get_app_info",
             "get_cli_paths",
             "get_cluster_preferences",
             "get_context_binding",
             "get_current_context",
-            "get_kubeconfig_path",
             "get_kubeconfig_paths",
             "get_kubeconfig_source",
             "get_loki_connection",

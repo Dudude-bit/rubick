@@ -88,6 +88,7 @@ import type {
   JobDetailInfo,
   JobInfo,
   Kept,
+  KubeconfigRecheck,
   KubeconfigSource,
   LatestEvents,
   Lineage,
@@ -446,24 +447,26 @@ export async function saveCliPaths(cliPaths: CliPathsConfig): Promise<void> {
   return invoke<void>("save_cli_paths", { cliPaths });
 }
 
-export async function getKubeconfigPath(): Promise<string | null> {
-  return invoke<string | null>("get_kubeconfig_path");
-}
-
 export async function getKubeconfigPaths(): Promise<string[]> {
   return invoke<string[]>("get_kubeconfig_paths");
 }
 
-export async function setKubeconfigPath(path: string): Promise<void> {
-  return invoke<void>("set_kubeconfig_path", { path });
+export async function setKubeconfigPath(
+  path: string,
+  expected: string[]
+): Promise<void> {
+  return invoke<void>("set_kubeconfig_path", { path, expected });
 }
 
-export async function setKubeconfigPaths(paths: string[]): Promise<void> {
-  return invoke<void>("set_kubeconfig_paths", { paths });
+export async function setKubeconfigPaths(
+  paths: string[],
+  expected: string[]
+): Promise<void> {
+  return invoke<void>("set_kubeconfig_paths", { paths, expected });
 }
 
-export async function clearKubeconfigPath(): Promise<void> {
-  return invoke<void>("clear_kubeconfig_path");
+export async function clearKubeconfigPath(expected: string[]): Promise<void> {
+  return invoke<void>("clear_kubeconfig_path", { expected });
 }
 
 export async function getAppInfo(): Promise<AppInfo> {
@@ -2125,6 +2128,12 @@ export async function getClusterInfo(context: string): Promise<ClusterInfo> {
 
 export async function cliKubeconfig(context: string): Promise<CliKubeconfig> {
   return invoke<CliKubeconfig>("cli_kubeconfig", { context });
+}
+
+export async function kubeconfigReconnects(
+  changed: string[]
+): Promise<KubeconfigRecheck> {
+  return invoke<KubeconfigRecheck>("kubeconfig_reconnects", { changed });
 }
 
 export async function getKubeconfigSource(): Promise<KubeconfigSource> {

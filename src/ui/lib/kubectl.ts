@@ -1,9 +1,16 @@
 import { useMemo } from "react";
-import { useQuery } from "@tanstack/react-query";
+import {
+  isCancelledError,
+  useQuery,
+  useQueryClient,
+} from "@tanstack/react-query";
 
 import { commands } from "@/lib/commands";
 import type { CliKubeconfig } from "@/generated/types";
+import { useCopyToClipboard } from "@/hooks/useCopyToClipboard";
+import { useT } from "@/i18n/useT";
 import { errorToShow } from "@/lib/error-utils";
+import { useShownPath } from "@/lib/hide-paths";
 import { queryKeys } from "@/lib/query-keys";
 import { kindFacts } from "@/lib/resource-registry";
 import { isWindows } from "@/lib/platform";
@@ -17,6 +24,7 @@ import { useClusterStore } from "@/stores/clusterStore";
 export interface CliTarget extends Partial<Omit<CliKubeconfig, "files">> {
   context: string | null;
   files: string | null;
+  pathHidden?: boolean;
   /** Why the files could not be named, where the last ask failed. */
   why?: string | null;
   /** Asks for the files again. */
@@ -125,24 +133,24 @@ export function cliPipe(
   return `& { $was = $env:KUBECONFIG; ${save}$console = [Console]::OutputEncoding; try { $env:KUBECONFIG = ${psWord(files)}; ${set}$OutputEncoding = [Console]::OutputEncoding = New-Object Text.UTF8Encoding $false; ${pipe} } finally { ${restore}$env:KUBECONFIG = $was; [Console]::OutputEncoding = $console } }`;
 }
 
-/** The cluster on screen and the files it was read from, for {@link cliLine}. */
-export function useCliTarget(): CliTarget {
+function useCliRead() {
   const context = useClusterStore((s) => s.currentContext);
   const connection = useClusterStore((s) => s.connectionAttemptId);
-  const connecting = useClusterStore((s) => s.isAuthenticating);
+  const ready = useClusterStore((s) => s.isConnected && !s.isAuthenticating);
+  const show = useShownPath();
   const files = useQuery({
     queryKey: queryKeys.cliKubeconfig(context, connection),
     queryFn: () => commands.cliKubeconfig(context!),
-    enabled: context !== null && !connecting,
+    enabled: context !== null && ready,
     staleTime: Infinity,
+    retry: false,
   });
   // After a failed ask the last answer is held still, and may name files
   // the app no longer reads the context from: no files, and why.
-  const read =
-    files.isError || files.isFetching || connecting ? null : files.data;
-  const why = files.isError ? errorToShow(files.error) : null;
+  const read = files.isError || files.isFetching || !ready ? null : files.data;
+  const why = files.isError ? show(errorToShow(files.error)) : null;
   const { refetch } = files;
-  return useMemo(
+  const cli = useMemo(
     () => ({
       ...read,
       context,
@@ -152,6 +160,59 @@ export function useCliTarget(): CliTarget {
     }),
     [context, read, why, refetch]
   );
+  // Hide the path before shell quoting splits names that contain an apostrophe.
+  const shown = useMemo(() => {
+    const files = cli.files ? show(cli.files) : cli.files;
+    return { ...cli, files, pathHidden: files !== cli.files };
+  }, [cli, show]);
+  return { cli, shown, connection, refetch };
+}
+
+/** The target as it may be shown. An executable copy uses {@link useCliCopy}. */
+export function useCliTarget(): CliTarget {
+  return useCliRead().shown;
+}
+
+/** A file can be replaced before its watcher reports the change. Verify on Copy, too. */
+export function useCliCopy() {
+  const { cli, shown, connection, refetch } = useCliRead();
+  const client = useQueryClient();
+  const copy = useCopyToClipboard();
+  const t = useT();
+  const copyCommand = (text: string) =>
+    copy(async () => {
+      const queryKey = queryKeys.cliKubeconfig(cli.context, connection);
+      const matchingRead = () => {
+        const state = useClusterStore.getState();
+        const query = client.getQueryState<CliKubeconfig>(queryKey);
+        return state.isConnected &&
+          !state.isAuthenticating &&
+          state.currentContext === cli.context &&
+          state.connectionAttemptId === connection &&
+          query?.status === "success" &&
+          query.fetchStatus === "idle" &&
+          !query.isInvalidated &&
+          !!cli.files &&
+          query.data?.files === cli.files &&
+          query.data.awsProfile === cli.awsProfile &&
+          query.data.googleAccount === cli.googleAccount &&
+          query.data.azureTenant === cli.azureTenant
+          ? query.dataUpdateCount
+          : null;
+      };
+      const before = matchingRead();
+      if (before !== null) {
+        try {
+          // A reset can replace the in-flight read even when the new paths look identical.
+          await refetch({ throwOnError: true });
+          if (matchingRead() === before + 1) return text;
+        } catch (error) {
+          if (!isCancelledError(error)) throw error;
+        }
+      }
+      throw new Error(t("action", "cliTargetChanged"));
+    });
+  return { cli, shown, copy, copyCommand };
 }
 
 /** Groups kubectl resolves by the bare kind; anything else could be two CRDs. */

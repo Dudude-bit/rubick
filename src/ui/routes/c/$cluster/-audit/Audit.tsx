@@ -243,14 +243,24 @@ function useOffsetFor(question: unknown): [number, (offset: number) => void] {
 }
 
 /** One rule opened: why, how, and the objects it found, a page at a time. */
-function RulePanel({ rule, base }: { rule: RuleId; base: AuditQuery }) {
+function RulePanel({
+  rule,
+  base,
+  worst,
+}: {
+  rule: RuleId;
+  base: AuditQuery;
+  worst: AuditSeverity | null | undefined;
+}) {
   const t = useT();
   const context = useClusterStore((s) => s.currentContext);
   const scope = useNamespaceScope();
   const [offset, setOffset] = useOffsetFor([context, scope, base, rule]);
   const query = useAuditPage({ ...base, rule, offset, limit: PAGE });
   const rows = query.data?.rows ?? [];
-  const first = rows.find((row) => row.row === "found");
+  const first = query.error
+    ? undefined
+    : rows.find((row) => row.row === "found");
   return (
     <Section>
       <SectionHeader
@@ -258,18 +268,22 @@ function RulePanel({ rule, base }: { rule: RuleId; base: AuditQuery }) {
         description={
           <RuleHeading
             rule={rule}
-            severity={RULE_META[rule].severity}
+            severity={
+              worst === undefined ? (first?.finding.severity ?? null) : worst
+            }
             showTitle={false}
           />
         }
       />
       <SectionBody className="flex flex-col gap-3 pt-2">
-        <RuleExplained
-          rule={rule}
-          kind={first?.row === "found" ? first.subject.kind : "Deployment"}
-          finding={first?.row === "found" ? first.finding : undefined}
-          subject={first?.row === "found" ? first.subject : undefined}
-        />
+        {first && (
+          <RuleExplained
+            rule={rule}
+            kind={first.subject.kind}
+            finding={first.finding}
+            subject={first.subject}
+          />
+        )}
         {query.error ? (
           <Unknown
             question={ruleTitle(rule, t)}
@@ -671,7 +685,13 @@ export function Audit() {
             className="scroll-mt-2 outline-none"
             data-testid="audit-opened-rule"
           >
-            {view === "rule" && rule && <RulePanel rule={rule} base={base} />}
+            {view === "rule" && rule && (
+              <RulePanel
+                rule={rule}
+                base={base}
+                worst={ruleRows.find((row) => row.rule === rule)?.worst}
+              />
+            )}
           </div>
           <div
             ref={openedObject}

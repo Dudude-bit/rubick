@@ -72,6 +72,29 @@ vi.mock("@/lib/commands", () => ({
           total: 1,
           next: null,
         });
+      if (query.rule === "autoscaler-target-missing")
+        return Promise.resolve({
+          revision: 1,
+          summary,
+          rows: [
+            {
+              row: "blind",
+              subject: {
+                kind: "HorizontalPodAutoscaler",
+                namespace: "shop",
+                name: "api",
+              },
+              unchecked: {
+                rule: query.rule,
+                kind: "Deployment",
+                namespace: "shop",
+                why: { says: "refused", message: "forbidden" },
+              },
+            },
+          ],
+          total: 1,
+          next: null,
+        });
       if (query.rule === "no-disruption-budget")
         return Promise.resolve({
           revision: 1,
@@ -189,9 +212,33 @@ describe("the Audit page", () => {
       ).toBeInTheDocument()
     );
     expect(screen.getByText("keeps 3 replicas")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Copy" })).toBeVisible();
     expect(asked.some((query) => query.rule === "no-disruption-budget")).toBe(
       true
     );
+  });
+
+  /** A deprecated version still in storage raises the finding above the rule's default. */
+  it("keeps the severity of the rule row in its open panel", async () => {
+    moreRules.push({
+      row: "rule",
+      rule: "crd-version-deprecated",
+      worst: "medium",
+      objects: 1,
+      unchecked: 0,
+    });
+    await renderWithRouter(<Audit />, {
+      at: "/c/prod/audit",
+      route: "/c/$cluster/audit",
+    });
+    await userEvent
+      .setup()
+      .click(
+        await screen.findByText("A custom resource version marked deprecated")
+      );
+    const panel = within(screen.getByTestId("audit-opened-rule"));
+    expect(await panel.findByText("Medium")).toBeVisible();
+    expect(panel.queryByText("Low")).toBeNull();
   });
 
   /**
@@ -230,7 +277,7 @@ describe("the Audit page", () => {
    * A rule that found nothing and only could not check is not a finding of
    * its severity. Fails if its row wears the rule's red High badge.
    */
-  it("draws a rule that only could not check as not checked, with no severity", async () => {
+  it("offers no severity or fix for a rule with only unchecked objects", async () => {
     moreRules.push({
       row: "rule",
       rule: "autoscaler-target-missing",
@@ -249,6 +296,15 @@ describe("the Audit page", () => {
     expect(
       within(row as HTMLElement).getByLabelText("Not checked here")
     ).toBeInTheDocument();
+    await userEvent.setup().click(title);
+    const panel = within(screen.getByTestId("audit-opened-rule"));
+    expect(
+      await panel.findByText("Deployment in shop: refused: forbidden")
+    ).toBeVisible();
+    expect(await panel.findByLabelText("Not checked here")).toBeVisible();
+    expect(panel.queryByText("High")).toBeNull();
+    expect(panel.queryByText("How to fix")).toBeNull();
+    expect(panel.queryByRole("button", { name: "Copy" })).toBeNull();
   });
 
   /**

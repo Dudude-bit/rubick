@@ -18,6 +18,8 @@
  * formats.
  */
 
+import { entryOf } from "@/lib/named";
+
 /** Where a recognised value came from, so a wrong read is visible before it opens. */
 export type Provenance =
   /** A `name = value` line, the only unambiguous case. */
@@ -327,14 +329,14 @@ function keyedValues(text: string): Map<string, string> {
     const raw = match[1].toLowerCase();
     const value = match[2].replace(/^["']|["',]$/g, "").trim();
     if (value === "" || value.includes(" ")) continue;
-    const key = DATADOG_KEYS[raw] ?? raw;
+    const key = entryOf(DATADOG_KEYS, raw) ?? raw;
     if (!found.has(key)) found.set(key, value);
   }
   for (const match of text.matchAll(
     /\b([a-z_][a-z0-9_]*):([a-z0-9][a-z0-9._-]*)\b/gi
   )) {
     const raw = match[1].toLowerCase();
-    const key = DATADOG_KEYS[raw];
+    const key = entryOf(DATADOG_KEYS, raw);
     if (key && !found.has(key)) found.set(key, match[2]);
   }
   return found;
@@ -373,8 +375,8 @@ function objectsOf(
   labels: Map<string, string>,
   alertName: string | null
 ): AlertObject[] {
-  const named = [...labels.entries()].filter(
-    ([key]) => KIND_OF_KEY[key] !== undefined
+  const named = [...labels.entries()].filter(([key]) =>
+    Object.hasOwn(KIND_OF_KEY, key)
   );
   if (named.length === 0) return [];
 
