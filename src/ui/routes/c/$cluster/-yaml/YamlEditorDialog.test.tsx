@@ -1397,6 +1397,103 @@ describe("applying where the cluster says this user may not", () => {
 });
 
 describe("a manifest read from a cluster the window has left", () => {
+  /** The confirmation is a second dialog. Closing the editor must dismiss both. */
+  it("drops the confirmation and its dry run as soon as the editor is released", async () => {
+    checkAccess.mockReset();
+    useClusterStore.setState((s) => ({
+      connectionAttemptId: s.connectionAttemptId + 1,
+    }));
+    const user = await openWith(PLAIN);
+    await user.click(screen.getByRole("button", { name: /^Apply$/ }));
+    await screen.findByText("Apply Changes?");
+    await waitFor(() => expect(dryRunManifest).toHaveBeenCalledTimes(1));
+    act(() => namesRebound());
+    expect(screen.queryAllByRole("dialog")).toHaveLength(0);
+    expect(dryRunManifest).toHaveBeenCalledTimes(1);
+    expect(applyManifest).not.toHaveBeenCalled();
+  });
+
+  /** Importing the formatter can finish after a new edit or even another editor opening. */
+  it.each(["edit", "reopen"])(
+    "never replaces a later buffer when formatting finishes after %s",
+    async (change) => {
+      await openWith(PLAIN);
+      const editor = useYamlEditorStore.getState;
+      const updated = "kind: ConfigMap\nmetadata: { name: new }\n";
+      let success: boolean | undefined;
+      await act(async () => {
+        const formatted = editor().formatYaml();
+        if (change === "reopen") {
+          editor().closeEditor();
+          await editor().openEditor({
+            title: "Settings",
+            resourceKey: {
+              kind: "ConfigMap",
+              name: "settings",
+              namespace: "shop",
+            },
+            fetchYaml: async () => updated,
+          });
+        } else editor().setEditedContent(updated);
+        success = await formatted;
+      });
+      expect(editor().editedContent).toBe(updated);
+      expect(success).toBe(false);
+    }
+  );
+
+  /** Returning to a name cannot restore a session that was replaced. */
+  it("asks the reader to reopen the manifest when both the name and connection have changed", async () => {
+    checkAccess.mockReset();
+    useClusterStore.setState((s) => ({
+      connectionAttemptId: s.connectionAttemptId + 1,
+    }));
+    const user = await openWith(PLAIN);
+    act(() =>
+      useClusterStore.setState((s) => ({
+        currentContext: "prod",
+        connectionAttemptId: s.connectionAttemptId + 1,
+      }))
+    );
+    const apply = screen.getByRole("button", { name: /^Apply$/ });
+    await user.hover(apply);
+    expect(
+      (await screen.findAllByText(/reopen the manifest/i)).length
+    ).toBeGreaterThan(0);
+    expect(apply).toHaveAttribute("aria-disabled", "true");
+  });
+
+  /** A dropped file notice can leave an editor open under the same name on another connection. */
+  it("keeps the edit but sends nothing when another connection takes the same context name", async () => {
+    checkAccess.mockReset();
+    useClusterStore.setState((s) => ({
+      connectionAttemptId: s.connectionAttemptId + 1,
+    }));
+    const user = await openWith(PLAIN);
+    const draft = useYamlEditorStore.getState().editedContent;
+    await user.click(screen.getByRole("button", { name: /^Apply$/ }));
+    expect(await screen.findByText("Apply Changes?")).toBeInTheDocument();
+    act(() =>
+      useClusterStore.setState((s) => ({
+        connectionAttemptId: s.connectionAttemptId + 1,
+      }))
+    );
+    expect(screen.queryByText("Apply Changes?")).toBeNull();
+    expect(useYamlEditorStore.getState().editedContent).toBe(draft);
+    const apply = screen.getByRole("button", { name: /^Apply$/ });
+    expect(apply).toHaveAttribute("aria-disabled", "true");
+    const validate = screen.getByRole("button", { name: /Validate/ });
+    expect(validate).toBeDisabled();
+    await user.hover(apply);
+    expect(
+      (await screen.findAllByText(/connection changed/i)).length
+    ).toBeGreaterThan(0);
+    await user.click(apply);
+    expect(applyManifest).not.toHaveBeenCalled();
+    expect(validateManifest).not.toHaveBeenCalled();
+    expect(screen.queryByText("Apply Changes?")).toBeNull();
+  });
+
   /**
    * The editor sits over the whole shell, so Ctrl+Tab moved the window to
    * prod under a staging manifest and Apply sent it to prod. Fails if Apply

@@ -13,7 +13,7 @@ pub mod cloud_login;
 mod gcp_gke;
 mod interactive;
 
-pub(crate) use interactive::for_the_log;
+pub(crate) use interactive::{for_the_log, oidc_expiry, oidc_token_usable};
 mod kubeconfig_tokens;
 mod oidc;
 pub mod renew;

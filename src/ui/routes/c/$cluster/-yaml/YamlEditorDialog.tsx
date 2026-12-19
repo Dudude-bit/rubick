@@ -119,6 +119,15 @@ function applyShown(applied: Applied, t: T): ResultShown {
   };
 }
 
+function stillHere() {
+  const { open, openedConnection, openedOn } = useYamlEditorStore.getState();
+  return (
+    open &&
+    openedConnection === currentConnection() &&
+    openedOn === useClusterStore.getState().currentContext
+  );
+}
+
 export function YamlEditorDialog() {
   const asking = useAsk();
   const t = useT();
@@ -130,6 +139,7 @@ export function YamlEditorDialog() {
     title,
     resourceKey,
     openedOn,
+    openedConnection,
     originalContent,
     editedContent,
     isLoading,
@@ -153,7 +163,13 @@ export function YamlEditorDialog() {
     formatYaml,
   } = useYamlEditorStore();
 
-  const [showApplyConfirm, setShowApplyConfirm] = useState(false);
+  const [confirmingSession, setConfirmingSession] = useState<number | null>(
+    null
+  );
+  const showApplyConfirm = open && confirmingSession === editorSession();
+  const setShowApplyConfirm = useCallback((show: boolean) => {
+    setConfirmingSession(show ? editorSession() : null);
+  }, []);
   // Counts the openings of the confirmation: each one asks the server anew.
   const [asked, setAsked] = useState(0);
   // Applying an edited manifest replaces the whole object — the most powerful
@@ -164,11 +180,15 @@ export function YamlEditorDialog() {
   // The manifest belongs to the cluster it was read from, and every command
   // below goes to the window's: with the window moved on, nothing is sent.
   const cluster = useClusterStore((state) => state.currentContext);
+  const attempt = useClusterStore((state) => state.connectionAttemptId);
   const elsewhere =
     open && openedOn !== cluster
       ? t("action", "yamlFromAnotherCluster", { cluster: openedOn ?? "" })
-      : undefined;
-  if (elsewhere && showApplyConfirm) setShowApplyConfirm(false);
+      : open && openedConnection !== attempt
+        ? t("action", "yamlConnectionChanged")
+        : undefined;
+  if (confirmingSession !== null && (!showApplyConfirm || elsewhere))
+    setShowApplyConfirm(false);
   // A private key reads here as a placeholder, and a ConfigMap would store
   // the placeholder as the key: said while editing, not after confirming.
   const withheld = useMemo(
@@ -216,7 +236,7 @@ export function YamlEditorDialog() {
         editedContent,
         resourceKey?.namespace || currentNamespace || null
       ),
-    enabled: showApplyConfirm,
+    enabled: showApplyConfirm && !elsewhere,
     retry: false,
     staleTime: Infinity,
     gcTime: 0,
@@ -278,6 +298,7 @@ export function YamlEditorDialog() {
   }, [editedContent, toast, t]);
 
   const handleValidate = useCallback(async () => {
+    if (!stillHere()) return;
     const session = editorSession();
     const mine = () => session === editorSession();
     setIsValidating(true);
@@ -319,6 +340,7 @@ export function YamlEditorDialog() {
   ]);
 
   const handleApply = useCallback(async () => {
+    if (!stillHere()) return;
     // The answer can outlast the editor: closed, or opened on another object
     // since, it is told in the toast and filed under the object it was
     // applied to, and the editor on screen is left alone.
@@ -438,6 +460,7 @@ export function YamlEditorDialog() {
     resourceKey,
     openedOn,
     currentNamespace,
+    setShowApplyConfirm,
     setIsApplying,
     setApplyResult,
     addHistoryEntry,
@@ -471,7 +494,7 @@ export function YamlEditorDialog() {
       <Dialog open={open} onOpenChange={(next) => !next && closeEditor()}>
         <DialogContent className="max-w-5xl h-[85vh] flex flex-col">
           <DialogHeader>
-            <DialogTitle className="flex items-center gap-2">
+            <DialogTitle className="flex flex-wrap items-center gap-2 pr-6 wrap-anywhere">
               {title}
               {hasChanges && !readOnly && (
                 <Badge variant="outline" className="ml-2">
@@ -495,7 +518,7 @@ export function YamlEditorDialog() {
           </DialogHeader>
 
           {/* Toolbar */}
-          <div className="flex items-center justify-between gap-2 py-2 border-b">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b py-2">
             <YamlEditorToolbar
               showFormat={!readOnly}
               showCopy={true}
@@ -514,7 +537,7 @@ export function YamlEditorDialog() {
             />
 
             {!readOnly && (
-              <div className="flex items-center gap-2">
+              <div className="ml-auto flex flex-wrap items-center justify-end gap-2">
                 <Button
                   variant="outline"
                   size="sm"
@@ -536,7 +559,7 @@ export function YamlEditorDialog() {
                     variant="default"
                     size="sm"
                     onClick={() => {
-                      if (applyDenied) return;
+                      if (applyDenied || !stillHere()) return;
                       setAsked((n) => n + 1);
                       setShowApplyConfirm(true);
                     }}

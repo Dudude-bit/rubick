@@ -26,6 +26,7 @@ const OUTPUT_CAP: usize = 8 * 1024;
 /// A running `kubectl proxy`, killed when dropped.
 pub struct KubectlProxy {
     child: Child,
+    snapshot: Option<tempfile::TempPath>,
     pub port: u16,
     pub kubectl: String,
     stdout: Arc<Mutex<String>>,
@@ -42,6 +43,15 @@ pub struct ProxyFailure {
 }
 
 impl KubectlProxy {
+    pub(crate) async fn start_for_login(
+        kubectl: &str,
+        target: super::ProcessTarget,
+    ) -> std::result::Result<Self, ProxyFailure> {
+        let mut proxy = Self::start(kubectl, &target.cli).await?;
+        proxy.snapshot = Some(target.file);
+        Ok(proxy)
+    }
+
     /// The address a client talks to.
     #[must_use]
     pub fn url(&self) -> String {
@@ -105,6 +115,7 @@ impl KubectlProxy {
 
         let mut proxy = Self {
             child,
+            snapshot: None,
             port,
             kubectl: kubectl.to_string(),
             stdout,

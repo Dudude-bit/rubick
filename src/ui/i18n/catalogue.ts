@@ -873,8 +873,10 @@ export const en = {
     viewYamlManifest: "View the YAML manifest",
     editYamlManifestHint:
       "Edit the YAML manifest and apply changes to the cluster",
+    yamlConnectionChanged:
+      "The connection changed. Copy your edits and reopen the manifest before applying them.",
     yamlFromAnotherCluster:
-      "Read from {cluster}, and the window is on another cluster now. Go back to {cluster} to apply it.",
+      "Read from {cluster}, and the window is on another cluster now. Copy your edits and reopen the manifest on {cluster}.",
     yamlCarriesWithheld:
       "Withheld: {keys}. The app never shows a private key, so the manifest holds a placeholder there, and applying would write the placeholder as the value. Remove what is withheld from the manifest to apply the rest: the preview shows whether the cluster keeps it.",
     yamlCopyWithheld:

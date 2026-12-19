@@ -3,7 +3,7 @@
 //! shells out to the helm binary instead of the API server.
 
 use crate::cli::CliAvailability;
-use crate::client::CliTarget;
+use crate::client::{CliTarget, ProcessTarget};
 use crate::error::{Error, PluginError, Result};
 use crate::shell::ShellCommand;
 use crate::state::AppState;
@@ -36,22 +36,24 @@ async fn exec_helm_on_cluster(
     args: &[&str],
     timeout_secs: u64,
 ) -> Result<String> {
-    run(prepare_helm(state, helm(args, timeout_secs)).await?).await
+    let (command, _snapshot) = prepare_helm(state, helm(args, timeout_secs)).await?;
+    run(command).await
 }
 
 async fn prepare_helm(
     state: &AppState,
     lookup: impl std::future::Future<Output = Result<ShellCommand>>,
-) -> Result<ShellCommand> {
+) -> Result<(ShellCommand, tempfile::TempPath)> {
     let here = state.here()?;
     let command = lookup.await?;
     let target = current_target(state).await?;
     here.check_client()?;
-    if here.context != target.context || state.get_current_context().as_ref() != Some(&here.context)
+    if here.context != target.cli.context
+        || state.get_current_context().as_ref() != Some(&here.context)
     {
         return Err(Error::NotConnected(here.context));
     }
-    Ok(aimed(command, &target))
+    Ok((aimed(command, &target.cli), target.file))
 }
 
 async fn helm(args: &[&str], timeout_secs: u64) -> Result<ShellCommand> {
@@ -77,11 +79,14 @@ async fn run(cmd: ShellCommand) -> Result<String> {
 
 /// The cluster a mutation is for. No current context is an error, never a
 /// helm left to pick its own.
-async fn current_target(state: &AppState) -> Result<CliTarget> {
+async fn current_target(state: &AppState) -> Result<ProcessTarget> {
     let context = state
         .get_current_context()
         .ok_or_else(|| Error::Internal(crate::error::messages::NO_CLUSTER.to_string()))?;
-    state.client_manager.connected_cli_target(&context).await
+    state
+        .client_manager
+        .connected_process_target(&context)
+        .await
 }
 
 /// The context by name, in the files the app read it from.
@@ -89,7 +94,9 @@ fn aimed(cmd: ShellCommand, target: &CliTarget) -> ShellCommand {
     let cmd = target
         .cloud_environment()
         .fold(cmd, |cmd, (key, value)| cmd.env(key, value));
-    cmd.arg("--kube-context")
+    // Helm's own server and identity overrides take precedence over KUBECONFIG.
+    cmd.without_env_prefix("HELM_KUBE")
+        .arg("--kube-context")
         .arg(&target.context)
         .env("KUBECONFIG", &target.kubeconfig)
 }
@@ -293,6 +300,156 @@ pub async fn helm_upgrade(
 mod tests {
     use super::*;
 
+    fn cluster_target() -> CliTarget {
+        CliTarget {
+            source: 0,
+            context: "prod".into(),
+            kubeconfig: "/selected/config".into(),
+            aws_profile: Some("selected".into()),
+            google_account: Some("team@example.org".into()),
+            azure_tenant: Some("team".into()),
+        }
+    }
+
+    /// Helm's environment can replace the server, identity and TLS settings of a pinned file.
+    #[test]
+    fn a_helm_environment_cannot_redirect_a_cluster_command() {
+        use std::ffi::OsString;
+        let inherited = [
+            "HELM_KUBEAPISERVER",
+            "HELM_KUBEASGROUPS",
+            "HELM_KUBEASUSER",
+            "HELM_KUBECAFILE",
+            "HELM_KUBECONTEXT",
+            "HELM_KUBEINSECURE_SKIP_TLS_VERIFY",
+            "HELM_KUBETLS_SERVER_NAME",
+            "HELM_KUBETOKEN",
+            "HELM_KUBE_FUTURE",
+            "Helm_KubeMixedCase",
+        ];
+        let unrelated = [
+            "HELM_NAMESPACE",
+            "HELM_REPOSITORY_CACHE",
+            "KUBE_EDITOR",
+            "HTTP_PROXY",
+        ];
+        let command = aimed(
+            ShellCommand::new("helm").arg("uninstall"),
+            &cluster_target(),
+        )
+        .prepared(|| inherited.into_iter().chain(unrelated).map(OsString::from));
+        for key in inherited {
+            assert!(
+                command
+                    .as_std()
+                    .get_envs()
+                    .any(|(name, value)| name == key && value.is_none()),
+                "still inherits {key}"
+            );
+        }
+        for key in unrelated {
+            assert!(
+                !command.as_std().get_envs().any(|(name, _)| name == key),
+                "changed {key}"
+            );
+        }
+    }
+
+    /// Tool configuration must not put a server override back after inheritance was filtered.
+    #[test]
+    fn a_helm_environment_cannot_restore_an_override_from_the_builder() {
+        let configured = ShellCommand::new("helm")
+            .arg("upgrade")
+            .env("HELM_KUBEAPISERVER", "different-server")
+            .env("HELM_KUBETOKEN", "fixture")
+            .env("HELM_REPOSITORY_CONFIG", "local-repositories")
+            .env("PATH", "tools");
+        let command = aimed(configured, &cluster_target()).prepared(std::iter::empty);
+        let env = |name: &str| {
+            command
+                .as_std()
+                .get_envs()
+                .find(|(key, _)| *key == name)
+                .and_then(|(_, value)| value)
+        };
+        for key in ["HELM_KUBEAPISERVER", "HELM_KUBETOKEN"] {
+            assert!(env(key).is_none());
+        }
+        for (key, value) in [
+            ("PATH", "tools"),
+            ("KUBECONFIG", "/selected/config"),
+            ("HELM_REPOSITORY_CONFIG", "local-repositories"),
+            ("AWS_PROFILE", "selected"),
+            ("AWS_DEFAULT_PROFILE", "selected"),
+            ("CLOUDSDK_CORE_ACCOUNT", "team@example.org"),
+            ("AZURE_TENANT_ID", "team"),
+        ] {
+            assert!(env(key).is_some_and(|v| v == value), "missing {key}");
+        }
+    }
+
+    /// Repository commands and unrelated tools retain their normal environment.
+    #[test]
+    fn a_helm_environment_is_only_filtered_for_cluster_operations() {
+        for tool in ["helm", "other"] {
+            let command = ShellCommand::new(tool)
+                .arg("repo")
+                .env("HELM_KUBEAPISERVER", "fixture")
+                .prepared(|| std::iter::once("HELM_KUBETOKEN".into()));
+            let mut env = command.as_std().get_envs();
+            assert!(!env.any(|(name, _)| name == "HELM_KUBETOKEN"));
+            assert!(command
+                .as_std()
+                .get_envs()
+                .any(|(name, value)| name == "HELM_KUBEAPISERVER"
+                    && value.is_some_and(|v| v == "fixture")));
+        }
+    }
+
+    /// A replacement after lookup must not move an uninstall to the next cluster.
+    #[tokio::test]
+    async fn a_process_snapshot_keeps_helm_on_the_verified_cluster() {
+        crate::tls::provider();
+        let state = AppState::new().unwrap();
+        let config = tempfile::NamedTempFile::new().unwrap();
+        let before = "clusters: [{name: c, cluster: {server: 'http://127.0.0.1:41001'}}]\ncontexts: [{name: prod, context: {cluster: c}}]\n";
+        std::fs::write(config.path(), before).unwrap();
+        state
+            .client_manager
+            .load_kubeconfig_from_path(config.path().into())
+            .await
+            .unwrap();
+        state.set_current_context(Some("prod".into()));
+        state.client_manager.connect("prod").await.unwrap();
+        let copied = state
+            .client_manager
+            .connected_cli_target("prod")
+            .await
+            .unwrap();
+        assert_eq!(
+            copied.kubeconfig,
+            config.path().canonicalize().unwrap().as_os_str()
+        );
+        let prepared = prepare_helm(&state, async { Ok(ShellCommand::new("helm")) })
+            .await
+            .unwrap();
+        let path = std::path::PathBuf::from(&prepared.0.envs["KUBECONFIG"]);
+        std::fs::write(config.path(), before.replace("41001", "41002")).unwrap();
+        let snapshot = kube::config::Kubeconfig::read_from(&path).unwrap();
+        assert_eq!(
+            snapshot.clusters[0]
+                .cluster
+                .as_ref()
+                .unwrap()
+                .server
+                .as_deref(),
+            Some("http://127.0.0.1:41001")
+        );
+        drop(prepared);
+        assert!(!path.exists());
+        assert!(config.path().exists());
+    }
+
     /// The window can still name a cluster while its next login is in progress.
     #[tokio::test]
     async fn a_helm_mutation_waits_for_the_connection_to_land() {
@@ -311,11 +468,12 @@ mod tests {
         );
         state.client_manager.connect("prod").await.unwrap();
         let target = current_target(&state).await.unwrap();
-        assert_eq!(target.context, "prod");
-        assert_eq!(
-            target.kubeconfig,
+        assert_eq!(target.cli.context, "prod");
+        assert_ne!(
+            target.cli.kubeconfig,
             config.path().canonicalize().unwrap().as_os_str()
         );
+        assert_eq!(target.file.as_os_str(), target.cli.kubeconfig);
     }
 
     /// A delayed lookup must not move an uninstall to the next session of the same name.

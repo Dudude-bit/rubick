@@ -66,6 +66,7 @@ pub struct ShellCommand {
     pub(crate) program: OsString,
     pub(crate) args: Vec<OsString>,
     pub(crate) envs: HashMap<String, OsString>,
+    excluded_env_prefix: Option<&'static str>,
     pub(crate) timeout: Duration,
     pub(crate) current_dir: Option<PathBuf>,
 }
@@ -78,6 +79,7 @@ impl ShellCommand {
             program: program.as_ref().to_owned(),
             args: Vec::new(),
             envs: HashMap::new(),
+            excluded_env_prefix: None,
             timeout: Duration::from_secs(30),
             current_dir: None,
         }
@@ -106,6 +108,12 @@ impl ShellCommand {
     #[must_use]
     pub fn env(mut self, key: impl Into<String>, val: impl Into<OsString>) -> Self {
         self.envs.insert(key.into(), val.into());
+        self
+    }
+
+    #[must_use]
+    pub(crate) fn without_env_prefix(mut self, prefix: &'static str) -> Self {
+        self.excluded_env_prefix = Some(prefix);
         self
     }
 
@@ -138,8 +146,10 @@ impl ShellCommand {
         }
     }
 
-    /// Execute the command and return output.
-    pub async fn run(self) -> Result<CommandOutput> {
+    pub(crate) fn prepared<I>(&self, inherited_keys: impl FnOnce() -> I) -> Command
+    where
+        I: Iterator<Item = OsString>,
+    {
         let mut cmd = Command::new(&self.program);
 
         cmd.args(&self.args);
@@ -165,12 +175,30 @@ impl ShellCommand {
             cmd.env(key, val);
         }
 
+        if let Some(prefix) = self.excluded_env_prefix {
+            for name in inherited_keys().chain(self.envs.keys().map(OsString::from)) {
+                // Windows names are case insensitive. The suffix need not be UTF-8.
+                if name
+                    .as_encoded_bytes()
+                    .get(..prefix.len())
+                    .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
+                {
+                    cmd.env_remove(name);
+                }
+            }
+        }
+
         // Set working directory if specified
         if let Some(dir) = &self.current_dir {
             cmd.current_dir(dir);
         }
 
-        // Execute with timeout
+        cmd
+    }
+
+    /// Execute the command and return output.
+    pub async fn run(self) -> Result<CommandOutput> {
+        let mut cmd = self.prepared(|| std::env::vars_os().map(|(key, _)| key));
         let output = tokio::time::timeout(self.timeout, cmd.output())
             .await
             .map_err(|_| ShellError::Timeout(self.timeout))?

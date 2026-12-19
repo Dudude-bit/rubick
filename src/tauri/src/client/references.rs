@@ -34,7 +34,7 @@ fn text(bytes: &[u8]) -> io::Result<Cow<'_, str>> {
 
 fn resolve(value: &mut String, base: &Path) -> io::Result<bool> {
     let path = Path::new(value);
-    if path.is_absolute() {
+    if value.is_empty() || path.is_absolute() {
         return Ok(false);
     }
     let joined = base.join(path);
@@ -125,5 +125,42 @@ impl References {
             })
             .map(|named| named.name.clone())
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An empty optional path must not become a directory or take CLI access away.
+    #[test]
+    fn empty_kubeconfig_references_do_not_turn_into_directories() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("config");
+        std::fs::write(
+            &path,
+            r"
+clusters: [{name: c, cluster: {certificate-authority: '', certificate-authority-data: YWJj}}]
+users: [{name: u, user: {tokenFile: '', client-certificate: '', client-key: ''}}]
+contexts: [{name: p, context: {cluster: c, user: u}}]
+",
+        )
+        .unwrap();
+        let mut refs = References::default();
+        let file = refs.read(&path, &folder.path().join("links")).unwrap();
+        assert!(refs.changed_contexts(&file).is_empty());
+        assert_eq!(
+            file.clusters[0]
+                .cluster
+                .as_ref()
+                .unwrap()
+                .certificate_authority
+                .as_deref(),
+            Some("")
+        );
+        let user = file.auth_infos[0].auth_info.as_ref().unwrap();
+        for field in [&user.token_file, &user.client_certificate, &user.client_key] {
+            assert_eq!(field.as_deref(), Some(""));
+        }
     }
 }

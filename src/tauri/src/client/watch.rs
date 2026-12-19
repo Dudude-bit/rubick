@@ -125,6 +125,74 @@ pub(super) fn stamp(paths: Vec<PathBuf>) -> Stamp {
         .collect()
 }
 
+/// Refreshed tokens need not move a watch. A command, however, must use
+/// the credentials that were actually issued to the connected client.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct OidcStamp {
+    id: Option<[u8; 32]>,
+    refresh: Option<[u8; 32]>,
+}
+
+impl std::fmt::Debug for OidcStamp {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str("OidcStamp")
+    }
+}
+
+impl OidcStamp {
+    pub(crate) fn from_provider(provider: &kube::config::AuthProviderConfig) -> Self {
+        let field = |key| provider.config.get(key).map(String::as_str);
+        Self::new(field("id-token"), field("refresh-token"))
+    }
+
+    pub(crate) fn issued(
+        provider: &kube::config::AuthProviderConfig,
+        result: &crate::auth::AuthResult,
+    ) -> Self {
+        Self::new(
+            Some(&result.token),
+            result
+                .refresh_token
+                .as_deref()
+                .or_else(|| provider.config.get("refresh-token").map(String::as_str)),
+        )
+    }
+
+    pub(crate) fn new(id: Option<&str>, refresh: Option<&str>) -> Self {
+        use sha2::{Digest, Sha256};
+        let stamp = |text: &str| Sha256::digest(text.as_bytes()).into();
+        Self {
+            id: id.map(stamp),
+            refresh: refresh.map(stamp),
+        }
+    }
+}
+
+pub(super) fn user_name<'a>(file: &'a Kubeconfig, name: &str) -> Option<&'a str> {
+    let entry = file
+        .contexts
+        .iter()
+        .find(|c| c.name == name)?
+        .context
+        .as_ref()?;
+    entry.user.as_deref()
+}
+
+pub(crate) fn user<'a>(file: &'a Kubeconfig, name: &str) -> Option<&'a kube::config::AuthInfo> {
+    let name = user_name(file, name)?;
+    file.auth_infos
+        .iter()
+        .find(|u| u.name == name)?
+        .auth_info
+        .as_ref()
+}
+
+pub(crate) fn oidc(file: &Kubeconfig, name: &str) -> Option<OidcStamp> {
+    let user = user(file, name).filter(|user| user.exec.is_none())?;
+    let provider = user.auth_provider.as_ref().filter(|p| p.name == "oidc")?;
+    Some(OidcStamp::from_provider(provider))
+}
+
 /// The entry that supplied a client, excluding tokens rewritten by its own refresh.
 fn print(kubeconfig: &Kubeconfig, named: &kube::config::NamedContext) -> u64 {
     let value = |item: Option<serde_json::Value>| item.unwrap_or(serde_json::Value::Null);

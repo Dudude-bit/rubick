@@ -215,12 +215,52 @@ pub struct LoadedKubeconfig {
 
 #[derive(Debug, Clone)]
 struct Starting {
+    oidc: Option<BoundOidc>,
     generation: u64,
     context: String,
     source: u64,
 }
 
 impl LoadedKubeconfig {
+    /// Only the loader knows every claimant, including users lost in the merge.
+    pub(crate) fn user_file(&self, user: &str) -> Option<&std::path::Path> {
+        let file = self.checked().ok()?;
+        if let [path] = self.files.as_slice() {
+            let mut matching = file.auth_infos.iter().filter(|entry| entry.name == user);
+            matching.next()?;
+            return matching.next().is_none().then_some(path.as_path());
+        }
+        if self.files.len() != self.named.len() {
+            return None;
+        }
+        let mut owner = None;
+        for (path, names) in self.files.iter().zip(&self.named) {
+            let mut matching = names.users.iter().filter(|name| *name == user);
+            if matching.next().is_some() {
+                if matching.next().is_some() || owner.is_some_and(|other| other != path.as_path()) {
+                    return None;
+                }
+                owner = Some(path.as_path());
+            }
+        }
+        owner
+    }
+
+    pub(crate) fn bind_oidc(
+        &self,
+        context: &str,
+        stamp: Option<watch::OidcStamp>,
+    ) -> Option<BoundOidc> {
+        let stamp = stamp?;
+        let path = self
+            .checked()
+            .ok()
+            .and_then(|file| watch::user_name(file, context))
+            .and_then(|user| self.user_file(user))
+            .map(std::path::Path::to_owned);
+        Some(BoundOidc { stamp, path })
+    }
+
     pub(crate) fn for_attempt(
         &mut self,
         context: &str,
@@ -228,20 +268,55 @@ impl LoadedKubeconfig {
     ) -> Result<(Kubeconfig, u64)> {
         let file = self.checked()?;
         let source = watch::entry(file, context)?;
+        let oidc = self.bind_oidc(context, watch::oidc(file, context));
         if let Some(started) = &self.starting {
             if started.generation == generation
-                && (started.context != context || started.source != source)
+                && (started.context != context || started.source != source || started.oidc != oidc)
             {
                 return Err(Error::NotConnected(context.to_owned()));
             }
         }
         let file = file.clone();
         self.starting = Some(Starting {
+            oidc,
             generation,
             context: context.to_owned(),
             source,
         });
         Ok((file, source))
+    }
+
+    pub(crate) fn may_land(
+        &self,
+        context: &str,
+        generation: u64,
+        source: u64,
+        issued: Option<watch::OidcStamp>,
+    ) -> Result<bool> {
+        let file = self.checked()?;
+        if watch::find_entry(file, context) != Some(source) {
+            return Ok(false);
+        }
+        let current = self.bind_oidc(context, watch::oidc(file, context));
+        if current.is_none() && issued.is_none() {
+            return Ok(true);
+        }
+        let Some(start) = self
+            .starting
+            .as_ref()
+            .filter(|s| s.generation == generation && s.context == context && s.source == source)
+        else {
+            return Ok(false);
+        };
+        // Browser credentials need not have been written back to the file.
+        Ok(start.oidc == current
+            || current.as_ref().is_some_and(|now| {
+                Some(now.stamp) == issued
+                    && start
+                        .oidc
+                        .as_ref()
+                        .is_some_and(|prior| prior.path == now.path)
+            }))
     }
 
     pub(crate) fn checked(&self) -> Result<&Kubeconfig> {
@@ -337,6 +412,12 @@ impl LoadedKubeconfig {
         };
         let mut references = references::References::default();
         for (path, base) in paths {
+            // Settings opens the resolved file. KUBECONFIG and the default open the selected name.
+            let base = if next.pinned {
+                path.parent().unwrap_or(base)
+            } else {
+                base
+            };
             let parsed = references.read(&path, base).map_err(|e| {
                 self.failed(
                     format!("Failed to read kubeconfig from {}: {e}", path.display()),
@@ -491,15 +572,52 @@ impl CliTarget {
     }
 }
 
+/// The private file stays with the child even when its session is replaced.
+#[derive(Debug)]
+pub(crate) struct ProcessTarget {
+    pub oidc: Option<watch::OidcStamp>,
+    pub cli: CliTarget,
+    pub file: tempfile::TempPath,
+    pub oidc_expires_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct CredentialDeadline {
     pub at: chrono::DateTime<chrono::Utc>,
     pub entry: u64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BoundOidc {
+    stamp: watch::OidcStamp,
+    path: Option<PathBuf>,
+}
+
+pub(crate) type OidcSessions = Vec<(String, std::sync::Weak<Client>)>;
+
 struct Connected {
     client: Arc<Client>,
+    oidc: Option<BoundOidc>,
     source: Option<u64>,
+}
+
+impl Connected {
+    fn matches(&self, loaded: &LoadedKubeconfig, context: &str, source: u64) -> bool {
+        self.source == Some(source)
+            && loaded.checked().is_ok_and(|file| {
+                self.oidc == loaded.bind_oidc(context, watch::oidc(file, context))
+            })
+    }
+
+    fn uses_oidc(&self, loaded: &LoadedKubeconfig, context: &str, user: &str) -> bool {
+        let Ok(file) = loaded.checked() else {
+            return false;
+        };
+        self.oidc.is_some()
+            && watch::user_name(file, context) == Some(user)
+            && watch::find_entry(file, context)
+                .is_some_and(|source| self.matches(loaded, context, source))
+    }
 }
 
 /// Manages Kubernetes client connections for multiple clusters
@@ -528,7 +646,7 @@ pub struct K8sClientManager {
 
     /// What the last connect to each context found, both ways, under the
     /// number of the attempt that found it.
-    attempts: DashMap<String, (u64, ConnectAttempt)>,
+    attempts: DashMap<String, (u64, Option<ConnectAttempt>)>,
 
     /// Where custom kinds are served, per context.
     served: served::ServedIndex,
@@ -720,10 +838,36 @@ impl K8sClientManager {
         })
     }
 
-    fn connected_to(&self, context: &str, entry: u64) -> bool {
-        self.clients
-            .get(context)
-            .is_some_and(|held| held.source == Some(entry))
+    pub(crate) fn check_oidc_login(
+        &self,
+        loaded: &LoadedKubeconfig,
+        context: &str,
+        user: &str,
+        provider: &kube::config::AuthProviderConfig,
+        mode: AuthMode,
+    ) -> Result<()> {
+        let file = loaded.checked()?;
+        let source = watch::entry(file, context)?;
+        let current = watch::oidc(file, context);
+        let same = if let Some(generation) = mode.generation() {
+            loaded.starting.as_ref().is_some_and(|start| {
+                start.generation == generation
+                    && start.context == context
+                    && start.source == source
+                    && start.oidc == loaded.bind_oidc(context, current)
+            })
+        } else {
+            self.clients
+                .get(context)
+                .is_some_and(|held| held.matches(loaded, context, source))
+        };
+        if !same
+            || watch::user_name(file, context) != Some(user)
+            || current != Some(watch::OidcStamp::from_provider(provider))
+        {
+            return Err(Error::NotConnected(context.to_owned()));
+        }
+        Ok(())
     }
 
     /// Why the last load failed, if it did.
@@ -765,8 +909,43 @@ impl K8sClientManager {
         self.cloud_sessions.insert(context.to_owned(), profile);
     }
 
+    pub(crate) fn oidc_sessions(&self, loaded: &LoadedKubeconfig, user: &str) -> OidcSessions {
+        self.clients
+            .iter()
+            .filter(|held| held.uses_oidc(loaded, held.key(), user))
+            .map(|held| (held.key().clone(), Arc::downgrade(&held.client)))
+            .collect()
+    }
+
+    // One stored refresh token can back several independent connection timers.
+    pub(crate) fn accept_oidc_rotation(
+        &self,
+        loaded: &LoadedKubeconfig,
+        user: &str,
+        sessions: &OidcSessions,
+        issued: watch::OidcStamp,
+    ) {
+        for (context, owner) in sessions {
+            if let Some(mut held) = self.clients.get_mut(context) {
+                if owner.ptr_eq(&Arc::downgrade(&held.client))
+                    && held.uses_oidc(loaded, context, user)
+                {
+                    held.oidc = loaded.bind_oidc(context, Some(issued));
+                }
+            }
+        }
+    }
+
     pub(crate) async fn renewal_config(&self, context: &str) -> Result<(Kubeconfig, AuthMode)> {
-        let mut file = self.kubeconfig_clone().await?;
+        let loaded = self.loaded.read().await;
+        let mut file = loaded.checked()?.clone();
+        if self
+            .clients
+            .get(context)
+            .is_some_and(|held| held.oidc != loaded.bind_oidc(context, watch::oidc(&file, context)))
+        {
+            return Err(Error::NotConnected(context.to_owned()));
+        }
         let mode = if let Some(session) = self.cloud_sessions.get(context) {
             session.apply(&mut file, context)?;
             AuthMode::SilentCli
@@ -814,6 +993,24 @@ impl K8sClientManager {
     }
 
     pub(crate) async fn connected_cli_target(&self, context: &str) -> Result<CliTarget> {
+        self.with_connected_target(context, |loaded, session, held| {
+            self.target_from(loaded, context, session, Some(held))
+        })
+        .await
+    }
+
+    pub(crate) async fn connected_process_target(&self, context: &str) -> Result<ProcessTarget> {
+        self.with_connected_target(context, |loaded, session, held| {
+            self.process_target_from(loaded, context, session, Some(held))
+        })
+        .await
+    }
+
+    async fn with_connected_target<T>(
+        &self,
+        context: &str,
+        build: impl FnOnce(&LoadedKubeconfig, Option<&CloudSession>, &Connected) -> Result<T>,
+    ) -> Result<T> {
         let offline = || Error::NotConnected(context.to_owned());
         let client = self.get_client(context).ok_or_else(offline)?;
         let mut loaded = self.selection().await;
@@ -823,9 +1020,10 @@ impl K8sClientManager {
             return Err(offline());
         }
         let session = self.cloud_sessions.get(context);
-        self.target_from(&loaded, context, session.as_deref(), Some(&held))
+        build(&loaded, session.as_deref(), &held)
     }
 
+    #[cfg(test)]
     pub(crate) async fn cli_target_for_login(
         &self,
         context: &str,
@@ -836,6 +1034,46 @@ impl K8sClientManager {
         self.target_from(&loaded, context, session, None)
     }
 
+    pub(crate) async fn process_target_for_login(
+        &self,
+        context: &str,
+        session: Option<&CloudSession>,
+    ) -> Result<ProcessTarget> {
+        let mut loaded = self.selection().await;
+        loaded.recheck()?;
+        self.process_target_from(&loaded, context, session, None)
+    }
+
+    fn checked_target<'a>(
+        loaded: &'a LoadedKubeconfig,
+        context: &str,
+        held: Option<&Connected>,
+    ) -> Result<(&'a Kubeconfig, u64, Vec<PathBuf>)> {
+        let file = loaded.checked()?;
+        let files = files_for(context, loaded)?;
+        let source = watch::entry(file, context)?;
+        if held.is_some_and(|client| !client.matches(loaded, context, source)) {
+            return Err(Error::NotConnected(context.to_string()));
+        }
+        if files.is_empty() {
+            return Err(Error::Config("Kubeconfig not loaded".to_string()));
+        }
+        Ok((file, source, files))
+    }
+
+    fn process_target_from(
+        &self,
+        loaded: &LoadedKubeconfig,
+        context: &str,
+        session: Option<&CloudSession>,
+        held: Option<&Connected>,
+    ) -> Result<ProcessTarget> {
+        let (file, source, _) = Self::checked_target(loaded, context, held)?;
+        self.cli_files
+            .lock()
+            .process_target(file, context, source, session)
+    }
+
     fn target_from(
         &self,
         loaded: &LoadedKubeconfig,
@@ -843,15 +1081,7 @@ impl K8sClientManager {
         session: Option<&CloudSession>,
         held: Option<&Connected>,
     ) -> Result<CliTarget> {
-        let file = loaded.checked()?;
-        let files = files_for(context, loaded)?;
-        let source = watch::entry(file, context)?;
-        if held.is_some_and(|client| client.source != Some(source)) {
-            return Err(Error::NotConnected(context.to_string()));
-        }
-        if files.is_empty() {
-            return Err(Error::Config("Kubeconfig not loaded".to_string()));
-        }
+        let (file, source, files) = Self::checked_target(loaded, context, held)?;
         let kubeconfig = std::env::join_paths(&files)
             .map_err(|e| Error::Config(format!("kubeconfig paths cannot be joined: {e}")))?;
         let mut target = CliTarget {
@@ -864,6 +1094,11 @@ impl K8sClientManager {
         };
         if let Some(session) = session {
             session.aim(file, &mut target, &mut self.cli_files.lock())?;
+        }
+        if target.kubeconfig == kubeconfig {
+            if let Some(user) = watch::user(file, context) {
+                CliFiles::check_original_identity(user)?;
+            }
         }
         if loaded.needs_cli_copy(context) && target.kubeconfig == kubeconfig {
             return Err(Error::Config(
@@ -940,8 +1175,11 @@ impl K8sClientManager {
         // Built before the old one is let go: a failure between the two
         // used to leave the context with no client at all.
         let source = watch::entry(&kubeconfig, context)?;
+        let oidc = watch::oidc(&kubeconfig, context);
         let client = Self::prepared_client(context, kubeconfig).await?;
-        self.install_from(context, client.clone(), None, Some(source));
+        let loaded = self.loaded.read().await;
+        let oidc = loaded.bind_oidc(context, oidc);
+        self.install_from(context, client.clone(), None, Some(source), oidc);
         tracing::info!("Connected to cluster with prepared config: {}", context);
         Ok(client)
     }
@@ -969,7 +1207,7 @@ impl K8sClientManager {
     /// Make `client` the one `context` is reached with: through `proxy`
     /// where there is one, which then lives as long as the client does.
     pub fn install(&self, context: &str, client: Arc<Client>, proxy: Option<KubectlProxy>) {
-        self.install_from(context, client, proxy, None);
+        self.install_from(context, client, proxy, None, None);
     }
 
     pub(crate) fn install_from(
@@ -978,9 +1216,16 @@ impl K8sClientManager {
         client: Arc<Client>,
         proxy: Option<KubectlProxy>,
         source: Option<u64>,
+        oidc: Option<BoundOidc>,
     ) {
-        self.clients
-            .insert(context.to_string(), Connected { client, source });
+        self.clients.insert(
+            context.to_string(),
+            Connected {
+                client,
+                oidc,
+                source,
+            },
+        );
         if let Some(proxy) = proxy {
             self.paths
                 .insert(context.to_string(), ConnectionPath::KubectlProxy);
@@ -1021,25 +1266,30 @@ impl K8sClientManager {
         self.paths.get(context).map(|p| *p)
     }
 
+    pub(crate) fn begin_attempt(&self, context: &str, generation: u64) {
+        self.attempts.insert(context.to_owned(), (generation, None));
+    }
+
     /// File what the attempt numbered `generation` found. One that returns
     /// after a later attempt at the same context has filed is not the last.
     pub fn record_attempt(&self, generation: u64, attempt: ConnectAttempt) {
         let mut filed = self
             .attempts
             .entry(attempt.context.clone())
-            .or_insert_with(|| (generation, attempt.clone()));
+            .or_insert((generation, None));
         if filed.0 <= generation {
-            *filed = (generation, attempt);
+            *filed = (generation, Some(attempt));
         }
     }
 
     pub fn attempt_for(&self, context: &str) -> Option<ConnectAttempt> {
-        self.attempts.get(context).map(|a| a.1.clone())
+        self.attempts.get(context).and_then(|a| a.1.clone())
     }
 
     /// Every context's last attempt, newest first.
     pub fn attempts(&self) -> Vec<ConnectAttempt> {
-        let mut all: Vec<ConnectAttempt> = self.attempts.iter().map(|a| a.1.clone()).collect();
+        let mut all: Vec<ConnectAttempt> =
+            self.attempts.iter().filter_map(|a| a.1.clone()).collect();
         all.sort_by(|a, b| b.at.cmp(&a.at));
         all
     }
@@ -1165,7 +1415,11 @@ impl K8sClientManager {
         let Some(source) = watch::find_entry(file, context) else {
             return Ok(None);
         };
-        if !self.connected_to(context, source) {
+        if !self
+            .clients
+            .get(context)
+            .is_some_and(|held| held.matches(loaded, context, source))
+        {
             return Ok(None);
         }
         let effective = if let Some(profile) = self.cloud_sessions.get(context) {
@@ -1497,10 +1751,10 @@ pub(crate) mod tests {
         ] {
             std::fs::write(&target, bytes).unwrap();
             #[cfg(unix)]
-            let lookup = Lookup::new(vec![input.clone()], None);
+            let lookup = Lookup::new(vec![], Some(input.clone().into_os_string()));
             #[cfg(not(unix))]
             let lookup = {
-                let mut lookup = Lookup::new(vec![target.clone()], None);
+                let mut lookup = Lookup::new(vec![], Some(target.clone().into_os_string()));
                 lookup.files[0].path = input.clone();
                 lookup.files[0].set_base(links.clone());
                 lookup
@@ -1545,6 +1799,49 @@ pub(crate) mod tests {
         }
     }
 
+    /// Settings has always read a pinned file at its real location. A single
+    /// KUBECONFIG entry is opened at the selected name instead.
+    #[cfg(unix)]
+    #[test]
+    fn a_pinned_link_and_an_environment_link_keep_their_own_certificate_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let real = root.join("real");
+        std::fs::create_dir(&real).unwrap();
+        let config = real.join("config");
+        let link = root.join("chosen");
+        std::fs::write(
+            &config,
+            r"
+clusters: [{name: c, cluster: {certificate-authority: ca.pem}}]
+users: [{name: u, user: {tokenFile: session}}]
+contexts: [{name: test, context: {cluster: c, user: u}}]
+",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&config, &link).unwrap();
+        let mut loaded = LoadedKubeconfig::default();
+        for (lookup, folder, moved) in [
+            (Lookup::new(vec![link.clone()], None), &real, false),
+            (
+                Lookup::new(vec![], Some(link.into_os_string())),
+                &root,
+                true,
+            ),
+        ] {
+            loaded.load_selected(&lookup).unwrap();
+            let file = loaded.checked().unwrap();
+            let cluster = file.clusters[0].cluster.as_ref().unwrap();
+            assert_eq!(
+                cluster.certificate_authority.as_deref(),
+                folder.join("ca.pem").to_str()
+            );
+            let user = file.auth_infos[0].auth_info.as_ref().unwrap();
+            assert_eq!(user.token_file.as_deref(), folder.join("session").to_str());
+            assert_eq!(loaded.needs_cli_copy("test"), moved);
+        }
+    }
+
     /// A later file's paths must not disqualify an earlier context, cluster
     /// or user. A context in another file can still need that user's paths.
     #[cfg(unix)]
@@ -1580,7 +1877,11 @@ contexts: [{name: kept, context: {cluster: c, user: local}}]
         .unwrap();
         std::os::unix::fs::symlink(&second, &link).unwrap();
         let mut loaded = LoadedKubeconfig::default();
-        loaded.load(vec![first.clone(), link.clone()]).unwrap();
+        let environment =
+            |paths: &[&PathBuf]| Lookup::new(vec![], Some(std::env::join_paths(paths).unwrap()));
+        loaded
+            .load_selected(&environment(&[&first, &link]))
+            .unwrap();
         assert!(!loaded.needs_cli_copy("kept"));
         assert!(loaded.needs_cli_copy("split"));
         let manager = K8sClientManager::new();
@@ -1591,7 +1892,9 @@ contexts: [{name: kept, context: {cluster: c, user: local}}]
                 .kubeconfig,
             first.canonicalize().unwrap().as_os_str(),
         );
-        loaded.load(vec![link, first]).unwrap();
+        loaded
+            .load_selected(&environment(&[&link, &first]))
+            .unwrap();
         assert!(loaded.needs_cli_copy("kept"));
         let refused = manager
             .target_from(&loaded, "kept", None, None)
@@ -1623,11 +1926,11 @@ contexts: [{name: kept, context: {cluster: c, user: local}}]
         }
         let link = root.join("user");
         symlink(&first, &link).unwrap();
-        let before = Lookup::new(vec![link.join("config")], None);
+        let before = Lookup::new(vec![], Some(link.join("config").into_os_string()));
         let swap = root.join("swap");
         symlink(&second, &swap).unwrap();
         std::fs::rename(swap, &link).unwrap();
-        let after = Lookup::new(vec![link.join("config")], None);
+        let after = Lookup::new(vec![], Some(link.join("config").into_os_string()));
         assert_ne!(before.files, after.files, "the parents differ");
         for (lookup, parent) in [(before, first), (after, second)] {
             let mut loaded = LoadedKubeconfig::default();
@@ -1652,13 +1955,13 @@ contexts: [{name: kept, context: {cluster: c, user: local}}]
         let dir = tempfile::tempdir().unwrap();
         let native = dir.path().join(std::ffi::OsString::from_vec(vec![0xff]));
         let file = write_kubeconfig(dir.path(), "config", &["first"]);
-        let mut lookup = Lookup::new(vec![file.clone()], None);
+        let mut lookup = Lookup::new(vec![], Some(file.clone().into_os_string()));
         lookup.files[0].path = native.join("config");
         lookup.files[0].set_base(native.clone());
         let mut loaded = LoadedKubeconfig::default();
         loaded.load_selected(&lookup).unwrap();
         std::fs::write(&file, "users: [{name: u, user: {tokenFile: session}}]").unwrap();
-        let mut lookup = Lookup::new(vec![file], None);
+        let mut lookup = Lookup::new(vec![], Some(file.into_os_string()));
         lookup.files[0].path = native.join("config");
         lookup.files[0].set_base(native);
         assert!(loaded.load_selected(&lookup).is_err());

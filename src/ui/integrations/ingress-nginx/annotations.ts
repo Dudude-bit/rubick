@@ -1,5 +1,4 @@
 import type { T } from "@/i18n/useT";
-import { entryOf } from "@/lib/named";
 /**
  * ingress-nginx's behaviour is a program written in annotations, and this
  * reads the part of it that can be read exactly: an Ingress carrying twelve
@@ -93,11 +92,8 @@ function list(value: string): string | null {
 }
 
 /** One of a fixed set, case-insensitively — or nothing, which means raw. */
-export function oneOf(
-  value: string,
-  options: Record<string, string>
-): string | null {
-  return entryOf(options, value.trim().toLowerCase()) ?? null;
+function oneOf(value: string, options: Record<string, string>): string | null {
+  return options[value.trim().toLowerCase()] ?? null;
 }
 
 const seconds = (value: string, t: T) => {

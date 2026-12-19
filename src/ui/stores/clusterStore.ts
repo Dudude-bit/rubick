@@ -703,6 +703,8 @@ export const useClusterStore = create<ClusterState>((set, get) => ({
   entriesChanged: async (changed: string[]) => {
     // Contexts added or gone, none of them changed: the list is all.
     if (changed.length === 0) return get().loadContexts();
+    // An editor can open on the old client while the backend checks the file.
+    namesRebound();
     const moved = new Set(changed);
     const before = get();
     const { currentContext, pendingContext } = before;
@@ -710,15 +712,12 @@ export const useClusterStore = create<ClusterState>((set, get) => ({
       currentContext !== null &&
       moved.has(currentContext) &&
       (before.isConnected || pendingContext === currentContext);
-    const held = before.live.filter(
-      (name) => moved.has(name) && name !== currentContext
-    );
-    // Neither a browser answer nor a held tab's focus can land during the re-read.
-    if (reconnect) {
-      outdated.add(currentContext);
-      if (pendingContext === currentContext) held.unshift(currentContext);
+    // The backend already released these clients under the same lock as
+    // the comparison. A second disconnect by name could remove a new login.
+    for (const name of changed) {
+      outdated.add(name);
+      letGoAt.set(name, releases);
     }
-    for (const name of held) outdated.add(name);
     // Out of `live` before the first wait: a switch to one of them meanwhile
     // connects it afresh, where `live` would focus the old entry's client.
     set({
@@ -736,22 +735,12 @@ export const useClusterStore = create<ClusterState>((set, get) => ({
           : before.wayBack,
     });
     const attemptId = get().connectionAttemptId;
-    const read = get().loadContexts();
-    for (const name of held) {
-      // One the reader connected afresh meanwhile is theirs now, on screen
-      // or left for another.
-      if (!outdated.has(name)) continue;
-      await commands
-        .disconnectCluster(name)
-        .then(() => {
-          outdated.delete(name);
-          letGoAt.set(name, releases);
-        })
-        .catch(() => null);
+    await get().loadContexts();
+    for (const name of changed) {
+      if (outdated.delete(name)) letGoAt.set(name, releases);
     }
-    await read;
     const now = get();
-    // The reader connected elsewhere while those were let go: the window
+    // The reader connected elsewhere during the read: the window
     // follows them, not the cluster it showed when the file changed.
     if (
       !reconnect ||

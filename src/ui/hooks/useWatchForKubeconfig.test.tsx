@@ -11,8 +11,13 @@ import { queryKeys } from "@/lib/query-keys";
 
 type Heard = (event: { payload: { changed: string[] } }) => void;
 const heard = new Set<Heard>();
+const lagged = new Set<(missed: number, waitMs: number) => void>();
 
 vi.mock("@/lib/events", () => ({
+  listenBridgeLag: (handler: (missed: number, waitMs: number) => void) => {
+    lagged.add(handler);
+    return Promise.resolve(() => lagged.delete(handler));
+  },
   listenEvent: (_channel: string, handler: Heard) => {
     heard.add(handler);
     return Promise.resolve(() => heard.delete(handler));
@@ -31,13 +36,42 @@ vi.mock("@/lib/commands", () => ({
 vi.mock("@/lib/kept-by-name", () => ({ namesRebound }));
 vi.mock("@/stores/clusterStore", () => ({
   useClusterStore: {
-    getState: () => ({ entriesChanged, connectionAttemptId: attempt }),
+    getState: () => ({
+      entriesChanged,
+      connectionAttemptId: attempt,
+      currentContext: "prod",
+      pendingContext: null,
+      live: ["prod", "dev"],
+    }),
   },
 }));
 
 const { useWatchForKubeconfig } = await import("./useWatchForKubeconfig");
 
 describe("the kubeconfig watcher in the window", () => {
+  /** The bridge cannot replay a kubeconfig notice lost behind a burst of watch events. */
+  it("checks active and held contexts after the bridge loses events", async () => {
+    const client = new QueryClient();
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <QueryClientProvider client={client}>{children}</QueryClientProvider>
+    );
+    reconnects.mockClear().mockResolvedValueOnce(["dev"]);
+    entriesChanged.mockClear();
+    const page = renderHook(() => useWatchForKubeconfig(), { wrapper });
+    try {
+      await act(async () => {
+        for (const lag of lagged) lag(1, 0);
+      });
+      await waitFor(() =>
+        expect(reconnects).toHaveBeenCalledExactlyOnceWith(["prod", "dev"])
+      );
+      expect(entriesChanged).toHaveBeenCalledExactlyOnceWith(["dev"]);
+    } finally {
+      page.unmount();
+      reconnects.mockReset();
+    }
+  });
+
   /** A delayed notification can describe the very entry an in-flight sign-in already chose. */
   it("retires the old name without tearing down the new login", async () => {
     const client = new QueryClient();
@@ -124,13 +158,25 @@ describe("the kubeconfig watcher in the window", () => {
       <QueryClientProvider client={client}>{children}</QueryClientProvider>
     );
     renderHook(() => useWatchForKubeconfig(), { wrapper });
-    reconnects.mockReset().mockRejectedValueOnce(new Error("not available"));
+    reconnects
+      .mockReset()
+      .mockRejectedValueOnce(new Error("not available"))
+      .mockResolvedValueOnce(["old"]);
     entriesChanged.mockClear();
-    await act(async () => {
-      for (const handler of heard) handler({ payload: { changed: ["old"] } });
-    });
-    expect(reconnects).toHaveBeenCalledExactlyOnceWith(["old"]);
-    expect(entriesChanged).toHaveBeenCalledExactlyOnceWith(["old"]);
+    vi.useFakeTimers();
+    try {
+      await act(async () => {
+        for (const handler of heard) handler({ payload: { changed: ["old"] } });
+      });
+      expect(reconnects).toHaveBeenCalledExactlyOnceWith(["old"]);
+      expect(entriesChanged).not.toHaveBeenCalled();
+      await act(async () => vi.advanceTimersByTimeAsync(2000).then(() => {}));
+      expect(reconnects).toHaveBeenCalledTimes(2);
+      expect(reconnects).toHaveBeenLastCalledWith(["old"]);
+      expect(entriesChanged).toHaveBeenCalledExactlyOnceWith(["old"]);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   /** Settings must let go of a previously cached source even while it is closed. */

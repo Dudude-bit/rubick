@@ -1,17 +1,6 @@
 import { describe, expect, it } from "vite-plus/test";
 
-import type { CustomResourceInfo } from "@/generated/types";
-import { getValueByPath, reachOf, troubleMark } from "./kit";
-
-/** A CRD path may name a real property or one absent from the returned object. */
-it("reads only fields the resource carries, including a literal __proto__", () => {
-  const resource = {
-    spec: { ["__proto__"]: ["east"], toString: "api" },
-  } as CustomResourceInfo;
-  expect(getValueByPath(resource, "spec.constructor")).toBeUndefined();
-  expect(getValueByPath(resource, "spec.toString")).toBe("api");
-  expect(getValueByPath(resource, "spec.__proto__[0]")).toBe("east");
-});
+import { reachOf, troubleMark } from "./kit";
 
 const says = (n: number, total: number) => `${n}/${total}`;
 

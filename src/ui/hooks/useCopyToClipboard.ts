@@ -1,45 +1,34 @@
 import { useCallback } from "react";
-import { useToast } from "@/components/ui/use-toast";
+import { toast } from "@/components/ui/use-toast";
 import { useT } from "@/i18n/useT";
-import { copyText } from "@/lib/host";
+import { writeClipboard } from "@/lib/clipboard";
 import { toastError } from "@/lib/toast-error";
 
-// A later choice can come from another menu after the first one unmounted.
-let latestCopy = 0;
-
-export function useCopyToClipboard() {
-  const { toast } = useToast();
+export function useCopyToClipboard(via: "browser" | "desktop" = "browser") {
   const t = useT();
 
   return useCallback(
     async (
       text: string | (() => Promise<string>),
-      successMessage = t("action", "copiedToClipboard"),
+      success: string | { title: string; description?: string } = t(
+        "action",
+        "copiedToClipboard"
+      ),
       onCopied?: () => void
     ) => {
-      const choice = ++latestCopy;
-      const deferred = typeof text !== "string";
       try {
-        if (!deferred) {
-          await navigator.clipboard.writeText(text);
-        } else {
-          const checked = await text();
-          if (choice !== latestCopy) return;
-          // WebKit can lose user activation while the command is checked.
-          await copyText(checked);
-        }
-        if (deferred && choice !== latestCopy) return;
-        toast({
-          title: t("action", "copied"),
-          description: successMessage,
-        });
+        if (!(await writeClipboard(text, via))) return;
+        toast(
+          typeof success === "string"
+            ? { title: t("action", "copied"), description: success }
+            : success
+        );
       } catch (error) {
-        if (!deferred || choice === latestCopy)
-          toastError(t("action", "copyFailed"), error);
+        toastError(t("action", "copyFailed"), error);
         return;
       }
       onCopied?.();
     },
-    [toast, t]
+    [via, t]
   );
 }

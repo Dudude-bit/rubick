@@ -39,6 +39,7 @@ interface YamlEditorState {
   resourceKey: ResourceKey | null;
   /** The cluster the manifest was read from, the only one it may be applied to. */
   openedOn: string | null;
+  openedConnection: number | null;
   readOnly: boolean;
 
   // Content
@@ -114,6 +115,7 @@ export const useYamlEditorStore = create<YamlEditorState>((set, get) => ({
   title: "",
   resourceKey: null,
   openedOn: null,
+  openedConnection: null,
   readOnly: false,
   originalContent: "",
   editedContent: "",
@@ -140,6 +142,7 @@ export const useYamlEditorStore = create<YamlEditorState>((set, get) => ({
       title,
       resourceKey,
       openedOn,
+      openedConnection: connection,
       readOnly,
       originalContent: "",
       editedContent: "",
@@ -197,6 +200,7 @@ export const useYamlEditorStore = create<YamlEditorState>((set, get) => ({
       title: "",
       resourceKey: null,
       openedOn: null,
+      openedConnection: null,
       readOnly: false,
       originalContent: "",
       editedContent: "",
@@ -299,8 +303,11 @@ export const useYamlEditorStore = create<YamlEditorState>((set, get) => ({
 
   formatYaml: async () => {
     const { editedContent } = get();
+    const session = editorSession();
     try {
       const { dump, load } = await import("js-yaml");
+      if (session !== editorSession() || get().editedContent !== editedContent)
+        return false;
       const parsed = load(editedContent);
       const formatted = dump(parsed, {
         indent: 2,

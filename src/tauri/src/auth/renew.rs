@@ -484,6 +484,9 @@ async fn renew_once(
         .reload_current()
         .await
         .map_err(|e| crate::error::Error::Config(e.to_string()))?;
+    if state.client_manager.get_client(context).is_none() {
+        return Ok(Renewed::Superseded);
+    }
     let (kubeconfig, mode) = state
         .client_manager
         .renewal_config(context)
@@ -512,14 +515,36 @@ async fn replace(
     if prepared.expires_at == Some(before) {
         return Ok(Renewed::Unchanged);
     }
-    let client = K8sClientManager::prepared_client(context, prepared.kubeconfig).await?;
-    K8sClientManager::ask_version(
-        context,
-        &client,
-        prepared.expires_at,
-        ConnectionPath::Direct,
-    )
-    .await?;
+    let via_proxy = state.client_manager.path_of(context) == Some(ConnectionPath::KubectlProxy);
+    let (client, proxy) = if via_proxy {
+        let Some(bound) = state.client_manager.credential_source(context) else {
+            return Ok(Renewed::Superseded);
+        };
+        if bound.at != before || stopped(stop_rx) {
+            return Ok(Renewed::Superseded);
+        }
+        let oidc = prepared
+            .oidc
+            .ok_or_else(|| crate::error::Error::NotConnected(context.to_owned()))?;
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            crate::commands::cluster::renew_oidc_proxy(state, context, bound.entry, oidc),
+        )
+        .await
+        .map_err(|_| {
+            crate::error::Error::Timeout("The replacement proxy did not answer in time.".into())
+        })??
+    } else {
+        let client = K8sClientManager::prepared_client(context, prepared.kubeconfig).await?;
+        K8sClientManager::ask_version(
+            context,
+            &client,
+            prepared.expires_at,
+            ConnectionPath::Direct,
+        )
+        .await?;
+        (client, None)
+    };
     {
         // Under the lock a connect and a disconnect take: a context that
         // moved while the plugin ran, or while the cluster was asked, keeps
@@ -534,15 +559,23 @@ async fn replace(
             return Ok(Renewed::Superseded);
         }
         current?;
+        if crate::client::watch::oidc(loaded.checked()?, context) != prepared.oidc {
+            return Err(crate::error::Error::NotConnected(context.to_owned()));
+        }
         let Some(source) = state
             .client_manager
             .renewal_source(&loaded, context, bound)?
         else {
-            return Ok(Renewed::Superseded);
+            // A temporary move of the file does not cancel the current client's timer.
+            return Err(crate::error::Error::NotConnected(context.to_owned()));
         };
-        state
-            .client_manager
-            .install_from(context, client, None, Some(source));
+        state.client_manager.install_from(
+            context,
+            client,
+            proxy,
+            Some(source),
+            loaded.bind_oidc(context, prepared.oidc),
+        );
         state.client_manager.set_credential_deadline(
             context,
             prepared
@@ -769,6 +802,7 @@ mod tests {
         let mut told = state.subscribe();
         let (_stop, mut stop_rx) = oneshot::channel();
         let prepared = || PreparedContext {
+            oidc: None,
             kubeconfig: kubeconfig.clone(),
             expires_at: Some(minted),
         };
@@ -826,6 +860,7 @@ mod tests {
         let mut told = state.subscribe();
         let (_stop, mut stop_rx) = oneshot::channel();
         let prepared = || PreparedContext {
+            oidc: None,
             kubeconfig: kubeconfig.clone(),
             expires_at: Some(before + Duration::hours(1)),
         };
@@ -849,10 +884,21 @@ mod tests {
             .await
             .unwrap();
         let answer = replace(&state, "fake", before, prepared(), &mut stop_rx).await;
-        assert!(matches!(answer, Ok(Renewed::Superseded)));
+        assert!(
+            matches!(answer, Err(crate::error::Error::NotConnected(_))),
+            "the current owner needs a retry"
+        );
         assert!(clients.still_holds("fake", &held));
         assert_eq!(clients.credential_deadline("fake"), Some(before));
         assert!(told.try_recv().is_err());
+        std::fs::write(file.path(), serde_json::to_vec(&kubeconfig).unwrap()).unwrap();
+        clients
+            .load_kubeconfig_from_path(file.path().into())
+            .await
+            .unwrap();
+        let again = replace(&state, "fake", before, prepared(), &mut stop_rx).await;
+        assert!(matches!(again, Ok(Renewed::Replaced(Some(_)))));
+        assert!(!clients.still_holds("fake", &held));
     }
 
     /// A reader signed in again while the plugin ran, or while the cluster
@@ -884,6 +930,7 @@ mod tests {
         let mut told = state.subscribe();
         let (_stop, mut stop_rx) = oneshot::channel();
         let prepared = PreparedContext {
+            oidc: None,
             kubeconfig,
             expires_at: Some(before + Duration::minutes(15)),
         };

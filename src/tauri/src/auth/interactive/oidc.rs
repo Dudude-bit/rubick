@@ -3,17 +3,18 @@
 //! a token via `OidcAuth`.
 
 use super::AuthMode;
-use crate::auth::kubeconfig_tokens::{
-    can_replace, can_write_tokens, file_defining_user, write_tokens,
-};
+use crate::auth::kubeconfig_tokens::TokenFile;
 use crate::auth::{AuthProvider as _, AuthResult, OidcAuth};
+use crate::client::K8sClientManager;
 use crate::error::{AuthError, Error, Result};
 use crate::state::{AppEvent, AppState, AuthOutcome};
 use base64::Engine as _;
 use kube::config::AuthProviderConfig;
 use std::collections::HashMap;
+use std::sync::{Arc, Weak};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
+use tokio::sync::watch;
 use tokio::time::Duration;
 use url::Url;
 
@@ -48,72 +49,164 @@ const TOKEN_SKEW_SECS: i64 = 60;
 /// Reads through `cred::read_jwt` rather than decoding again: a token damaged
 /// by the console it was drawn on must not look merely undated here while the
 /// exec path refuses it, or the same token is judged two ways.
-fn expiry_of(token: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+pub(crate) fn expiry_of(token: &str) -> Option<chrono::DateTime<chrono::Utc>> {
     match super::cred::read_jwt(token) {
         super::cred::TokenReading::Jwt { expires_at } => expires_at,
         super::cred::TokenReading::Opaque | super::cred::TokenReading::Damaged { .. } => None,
     }
 }
 
-fn still_usable(token: &str) -> bool {
+pub(crate) fn still_usable(token: &str) -> bool {
     expiry_of(token)
         .is_some_and(|exp| exp > chrono::Utc::now() + chrono::Duration::seconds(TOKEN_SKEW_SECS))
 }
 
-/// Trade the refresh token for a live one and write both back, or `None` when
-/// that cannot be done safely — no refresh token, nowhere certain to write, or
-/// the provider refused.
-///
-/// Every `None` here falls through to the browser, which is the honest
-/// outcome: it asks for something rather than silently spending a credential
-/// somebody else still needs.
+async fn exchange(
+    limit: Duration,
+    provider: impl std::future::Future<Output = Result<AuthResult>>,
+) -> Result<AuthResult> {
+    tokio::time::timeout(limit, provider)
+        .await
+        .map_err(|_| refresh_timeout())?
+}
+
 async fn refreshed(
-    config: &HashMap<String, String>,
+    manager: &K8sClientManager,
     user: &str,
-    files: &[std::path::PathBuf],
-) -> Option<AuthResult> {
-    let refresh_token = config.get("refresh-token").filter(|t| !t.is_empty())?;
-    let issuer_url = config.get("idp-issuer-url")?.clone();
-    let client_id = config.get("client-id")?.clone();
-
-    let path = file_defining_user(files, user)?;
-    // Asked before the token is spent, not after: a refresh token is
-    // single-use, so nowhere to put the replacement has to mean no refresh.
-    if !can_replace(&path) || !can_write_tokens(&path, user) {
-        tracing::info!(
-            path = %path.display(),
-            "kubeconfig cannot be rewritten; asking for a browser rather than              spending a refresh token whose replacement could not be stored"
-        );
-        return None;
-    }
-
-    let auth = OidcAuth::new(
-        issuer_url,
-        client_id,
-        config.get("client-secret").cloned(),
-        parse_scopes(config),
-    )
-    .with_idp_ca(idp_ca(config));
-    let spent = AuthResult {
-        token: String::new(),
-        expires_at: None,
-        refresh_token: Some(refresh_token.clone()),
-        token_type: "Bearer".to_string(),
+    provider: &AuthProviderConfig,
+    check: impl FnOnce(&crate::client::LoadedKubeconfig) -> Result<()>,
+) -> Result<Option<AuthResult>> {
+    let config = &provider.config;
+    let (Some(refresh), Some(issuer), Some(client)) = (
+        config.get("refresh-token").filter(|t| !t.is_empty()),
+        config.get("idp-issuer-url"),
+        config.get("client-id"),
+    ) else {
+        return Ok(None);
     };
-    let fresh = match auth.refresh(&spent).await {
-        Ok(fresh) => fresh,
-        Err(err) => {
-            tracing::info!(%err, "OIDC refresh declined; falling back to the browser");
-            return None;
+    refresh_in_file(manager, user, provider, check, async {
+        let auth = OidcAuth::new(
+            issuer.clone(),
+            client.clone(),
+            config.get("client-secret").cloned(),
+            parse_scopes(config),
+        )
+        .with_idp_ca(idp_ca(config));
+        let spent = AuthResult {
+            token: String::new(),
+            expires_at: None,
+            refresh_token: Some(refresh.clone()),
+            token_type: "Bearer".to_string(),
+        };
+        auth.refresh(&spent).await
+    })
+    .await
+}
+
+#[derive(Clone)]
+enum Reply {
+    Issued(Arc<AuthResult>),
+    Declined,
+    TimedOut,
+    Unconfirmed,
+}
+
+impl Reply {
+    fn result(self) -> Result<Option<AuthResult>> {
+        match self {
+            Self::Issued(fresh) => Ok(Some(Arc::unwrap_or_clone(fresh))),
+            Self::Declined => Ok(None),
+            Self::TimedOut => Err(refresh_timeout()),
+            Self::Unconfirmed => Err(Error::Auth(AuthError::Kubeconfig(
+                "Saving the renewed OIDC credentials could not be confirmed. Check the kubeconfig and sign in again.".into(),
+            ))),
+        }
+    }
+}
+
+fn refresh_timeout() -> Error {
+    Error::Timeout("The OIDC provider did not finish renewing the session in time.".into())
+}
+
+struct Rotation {
+    target: TokenFile,
+    done: watch::Sender<Option<Reply>>,
+}
+
+enum Turn {
+    Exchange(Arc<Rotation>),
+    Wait(watch::Receiver<Option<Reply>>),
+}
+
+impl Rotation {
+    fn register(target: TokenFile) -> Result<Turn> {
+        // Only the active task owns a snapshot. A cancelled owner closes
+        // every waiter and the registry cannot keep its credentials alive.
+        static ACTIVE: parking_lot::Mutex<Vec<Weak<Rotation>>> =
+            parking_lot::Mutex::new(Vec::new());
+        let mut active = ACTIVE.lock();
+        active.retain(|entry| entry.strong_count() > 0);
+        for pending in active.iter().filter_map(Weak::upgrade) {
+            if pending.target.shares_rotation(&target)? {
+                return Ok(Turn::Wait(pending.done.subscribe()));
+            }
+        }
+        let current = Arc::new(Self {
+            target,
+            done: watch::Sender::new(None),
+        });
+        active.push(Arc::downgrade(&current));
+        Ok(Turn::Exchange(current))
+    }
+}
+
+async fn refresh_in_file(
+    manager: &K8sClientManager,
+    user: &str,
+    provider: &AuthProviderConfig,
+    check: impl FnOnce(&crate::client::LoadedKubeconfig) -> Result<()>,
+    request: impl std::future::Future<Output = Result<AuthResult>>,
+) -> Result<Option<AuthResult>> {
+    let turn = {
+        let mut loaded = manager.selection().await;
+        let target = TokenFile::prepare(manager, &mut loaded, user, provider);
+        check(&loaded)?;
+        let Some(target) = target else {
+            return Ok(None);
+        };
+        Rotation::register(target)?
+    };
+    let current = match turn {
+        Turn::Exchange(current) => current,
+        Turn::Wait(mut reply) => {
+            let received = reply
+                .wait_for(Option::is_some)
+                .await
+                .ok()
+                .and_then(|value| value.clone())
+                .unwrap_or(Reply::Unconfirmed);
+            return received.result();
         }
     };
-
-    if let Err(err) = write_tokens(&path, user, &fresh.token, fresh.refresh_token.as_deref()) {
-        // The token just spent is gone either way; saying so is the only thing
-        // that explains why `kubectl` may now ask for a fresh login too.
-        tracing::warn!(%err, path = %path.display(), "refreshed the OIDC token but could not write it back");
-    }
-    Some(fresh)
+    let answer = match exchange(
+        Duration::from_secs(super::exec::SILENT_FLOW_TIMEOUT_SECS),
+        request,
+    )
+    .await
+    {
+        Ok(fresh) => {
+            if current.target.save(manager, &fresh).await.is_ok() {
+                Reply::Issued(Arc::new(fresh))
+            } else {
+                Reply::Unconfirmed
+            }
+        }
+        Err(Error::Timeout(_)) => Reply::TimedOut,
+        Err(_) => Reply::Declined,
+    };
+    current.done.send_replace(Some(answer.clone()));
+    drop(current);
+    answer.result()
 }
 
 /// The provider's CA, as the kubeconfig gives it: inline base64 first, then a
@@ -171,10 +264,12 @@ pub(super) async fn run_oidc_auth(
     // moment it is spent, so refreshing without being able to write the
     // replacement back would leave the file holding a dead token and break the
     // `kubectl` beside us. No single file to write means no refresh.
-    // The files this session read the user from, every one of them: asked of
-    // the settings again, only the first pinned file was looked in.
-    let files = state.client_manager.loaded().await.files;
-    if let Some(result) = refreshed(config, user, &files).await {
+    let manager = &state.client_manager;
+    if let Some(result) = refreshed(manager, user, provider, |loaded| {
+        manager.check_oidc_login(loaded, context, user, provider, mode)
+    })
+    .await?
+    {
         return Ok(result);
     }
 
@@ -375,6 +470,18 @@ async fn wait_for_oidc_callback(listener: TcpListener) -> Result<OidcCallback> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The provider can stop after its headers. The schedule must get a
+    /// timeout instead of waiting forever for the rest of the response.
+    #[tokio::test]
+    async fn a_refresh_stops_waiting_for_a_provider_that_never_answers() {
+        let result = tokio::time::timeout(
+            Duration::from_secs(1),
+            exchange(Duration::ZERO, std::future::pending()),
+        )
+        .await;
+        assert!(matches!(result, Ok(Err(Error::Timeout(_)))));
+    }
 
     /// A JWT shaped the way a provider issues one, expiring `secs` from now.
     /// Only the payload matters here — nothing verifies the other two parts.
@@ -634,7 +741,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let first = dir.path().join("a");
         let second = dir.path().join("b");
-        let other = "apiVersion: v1\nkind: Config\nusers:\n- name: somebody-else\n  user: {}\n";
+        let other = "apiVersion: v1\nkind: Config\nclusters: [{name: c, cluster: {server: 'https://test.invalid'}}]\ncontexts: [{name: ctx, context: {cluster: c, user: second-file-user}}]\nusers:\n- name: somebody-else\n  user: {}\n";
         std::fs::write(&first, other).expect("write");
         std::fs::write(
             &second,
@@ -652,6 +759,7 @@ mod tests {
             .load_kubeconfig_resolved(vec![first.clone(), second.clone()])
             .await
             .expect("both files load");
+        install_test_sessions(&state.client_manager, &["ctx"]).await;
         let provider = AuthProviderConfig {
             name: "oidc".to_string(),
             config: HashMap::from([
@@ -678,6 +786,458 @@ mod tests {
         assert!(written.contains(&format!("id-token: {fresh}")), "{written}");
         assert!(written.contains("refresh-token: next"), "{written}");
         assert_eq!(std::fs::read_to_string(&first).expect("read"), other);
+    }
+
+    /// A browser or another client can sign a different user in under the same name.
+    #[tokio::test]
+    async fn a_refresh_cannot_spend_or_replace_credentials_for_another_login() {
+        let issuer = String::from("https://issuer.example");
+        let old = HashMap::from([
+            ("idp-issuer-url".into(), issuer.clone()),
+            ("client-id".into(), "kubernetes".into()),
+            ("id-token".into(), "before".into()),
+            ("refresh-token".into(), "first".into()),
+        ]);
+        let original = format!("users:\n- name: test\n  user:\n    auth-provider:\n      name: oidc\n      config:\n        client-id: kubernetes\n        idp-issuer-url: {issuer}\n        id-token: different\n        refresh-token: second\n");
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), &original).unwrap();
+        let manager = K8sClientManager::new();
+        manager
+            .load_kubeconfig_from_path(file.path().to_owned())
+            .await
+            .unwrap();
+        let provider = AuthProviderConfig {
+            name: "oidc".into(),
+            config: old,
+            other: std::collections::BTreeMap::new(),
+        };
+        let reply = refresh_in_file(&manager, "test", &provider, |_| Ok(()), async {
+            panic!("a different provider's token must not be spent");
+        })
+        .await
+        .unwrap();
+        let after = std::fs::read_to_string(file.path()).unwrap();
+        assert!(after == original, "a later login was overwritten");
+        assert!(reply.is_none());
+    }
+
+    fn account(name: &str) -> String {
+        format!("- name: {name}\n  user:\n    auth-provider:\n      name: oidc\n      config:\n        id-token: {name}-old\n        refresh-token: {name}-once\n")
+    }
+
+    fn provider_for(name: &str) -> AuthProviderConfig {
+        AuthProviderConfig {
+            name: "oidc".into(),
+            config: HashMap::from([
+                ("id-token".into(), format!("{name}-old")),
+                ("refresh-token".into(), format!("{name}-once")),
+            ]),
+            other: std::collections::BTreeMap::new(),
+        }
+    }
+
+    fn next_pair(name: &str) -> AuthResult {
+        AuthResult {
+            token: format!("{name}-new"),
+            refresh_token: Some(format!("{name}-next")),
+            token_type: "Bearer".into(),
+            expires_at: None,
+        }
+    }
+
+    /// Two providers reply from the same initial file. Neither exchange
+    /// may hold the selection lock while waiting for the other to start.
+    #[tokio::test]
+    async fn a_refresh_shares_a_pinned_file_with_another_in_flight_rotation() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("first");
+        let second = dir.path().join("second");
+        let original = format!("users:\n{}{}", account("alice"), account("bob"));
+        std::fs::write(&first, "users: []\n").unwrap();
+        std::fs::write(&second, &original).unwrap();
+        let manager = K8sClientManager::new();
+        manager
+            .load_kubeconfig_resolved(vec![first.clone(), second.clone()])
+            .await
+            .unwrap();
+        let both = tokio::sync::Barrier::new(2);
+        let rotate = async |name: &str| {
+            refresh_in_file(&manager, name, &provider_for(name), |_| Ok(()), async {
+                both.wait().await;
+                Ok(next_pair(name))
+            })
+            .await
+            .unwrap()
+            .expect("a unique and writable user")
+        };
+        tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(rotate("alice"), rotate("bob"));
+        })
+        .await
+        .expect("neither exchange waits under the write lock");
+        let expected = original.replace("-old", "-new").replace("-once", "-next");
+        assert!(
+            std::fs::read_to_string(second).unwrap() == expected,
+            "both rotations must be saved"
+        );
+        assert_eq!(std::fs::read_to_string(first).unwrap(), "users: []\n");
+    }
+
+    async fn shared_sessions(path: &std::path::Path) -> K8sClientManager {
+        shared_login(path, None).await
+    }
+
+    async fn shared_login(path: &std::path::Path, issuer: Option<&str>) -> K8sClientManager {
+        let mut alice = account("alice");
+        if let Some(issuer) = issuer {
+            use std::fmt::Write as _;
+            writeln!(
+                alice,
+                "        client-id: kubernetes\n        idp-issuer-url: {issuer}"
+            )
+            .unwrap();
+        }
+        let file = format!(
+            "clusters: [{{name: c, cluster: {{server: 'https://test.invalid'}}}}]\n\
+             contexts:\n\
+             - {{name: one, context: {{cluster: c, user: alice}}}}\n\
+             - {{name: two, context: {{cluster: c, user: alice}}}}\n\
+             - {{name: separate, context: {{cluster: c, user: bob}}}}\n\
+             users:\n{}{}",
+            alice,
+            alice.replacen("name: alice", "name: bob", 1)
+        );
+        std::fs::write(path, file).unwrap();
+        let manager = K8sClientManager::new();
+        manager
+            .load_kubeconfig_from_path(path.into())
+            .await
+            .unwrap();
+        install_test_sessions(&manager, &["one", "two", "separate"]).await;
+        manager
+    }
+
+    async fn install_test_sessions(manager: &K8sClientManager, contexts: &[&str]) {
+        let loaded = manager.loaded().await;
+        let config = loaded.checked().unwrap();
+        let mut anonymous = config.clone();
+        anonymous.auth_infos.clear();
+        let client = K8sClientManager::prepared_client(contexts[0], anonymous)
+            .await
+            .unwrap();
+        for &context in contexts {
+            let source = crate::client::watch::entry(config, context).unwrap();
+            let identity = crate::client::watch::oidc(config, context);
+            let bound = loaded.bind_oidc(context, identity);
+            manager.install_from(context, client.clone(), None, Some(source), bound);
+        }
+    }
+
+    async fn rotating_login(path: &std::path::Path) -> AppState {
+        let fresh = token_expiring_in(3600);
+        let issuer = provider_answering(
+            "200 OK",
+            format!(r#"{{"access_token":"a","token_type":"Bearer","id_token":"{fresh}","refresh_token":"next"}}"#),
+        ).await;
+        let mut state = AppState::new().unwrap();
+        state.client_manager = Arc::new(shared_login(path, Some(&issuer)).await);
+        state
+    }
+
+    /// The first exchange can finish after the second timer took its snapshot.
+    #[tokio::test]
+    async fn a_refresh_that_missed_the_exchange_can_retry_without_asking_for_a_person() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = rotating_login(&dir.path().join("config")).await;
+        let manager = &state.client_manager;
+        let (old, mode) = manager.renewal_config("two").await.unwrap();
+        let fresh = crate::auth::prepare_kubeconfig_for_context(&state, old.clone(), "one", mode)
+            .await
+            .unwrap();
+        let retry = crate::auth::prepare_kubeconfig_for_context(&state, old, "two", mode).await;
+        assert!(matches!(retry, Err(Error::NotConnected(_))));
+        let (new, mode) = manager.renewal_config("two").await.unwrap();
+        let next = crate::auth::prepare_kubeconfig_for_context(&state, new, "two", mode)
+            .await
+            .unwrap();
+        assert!(next.oidc.is_some() && next.oidc == fresh.oidc);
+    }
+
+    /// A newly selected copy must not spend the original session's one-use token.
+    #[tokio::test]
+    async fn a_refresh_rechecks_the_user_file_before_contacting_the_provider() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("first");
+        let other = dir.path().join("other");
+        let state = rotating_login(&path).await;
+        let manager = &state.client_manager;
+        let (old, mode) = manager.renewal_config("two").await.unwrap();
+        let original = std::fs::read(&path).unwrap();
+        std::fs::write(&other, &original).unwrap();
+        manager
+            .load_kubeconfig_from_path(other.clone())
+            .await
+            .unwrap();
+        let result = crate::auth::prepare_kubeconfig_for_context(&state, old, "two", mode).await;
+        assert!(
+            std::fs::read(&other).unwrap() == original,
+            "the second file changed"
+        );
+        assert!(matches!(result, Err(Error::NotConnected(_))));
+    }
+
+    /// A successful /version is no reason to adopt another file's matching pair.
+    #[tokio::test]
+    async fn a_refresh_and_an_initial_login_cannot_land_on_a_copy_of_the_user_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("first");
+        let other = dir.path().join("other");
+        let manager = shared_sessions(&path).await;
+        let (file, entry) = manager.selection().await.for_attempt("one", 7).unwrap();
+        let issued = crate::client::watch::oidc(&file, "one");
+        let deadline = crate::client::CredentialDeadline {
+            at: chrono::Utc::now(),
+            entry,
+        };
+        std::fs::copy(&path, &other).unwrap();
+        manager.load_kubeconfig_from_path(other).await.unwrap();
+        let moved = manager.loaded().await;
+        assert!(manager
+            .renewal_source(&moved, "one", deadline)
+            .unwrap()
+            .is_none());
+        assert!(!moved.may_land("one", 7, entry, issued).unwrap());
+        manager.load_kubeconfig_from_path(path).await.unwrap();
+        let original = manager.loaded().await;
+        assert_eq!(
+            manager.renewal_source(&original, "one", deadline).unwrap(),
+            Some(entry)
+        );
+        assert!(original.may_land("one", 7, entry, issued).unwrap());
+    }
+
+    /// The second timer can wake after the first has spent the shared credential.
+    #[tokio::test]
+    async fn a_refresh_keeps_both_sessions_usable_after_the_exchange_has_finished() {
+        for rotate in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let manager = shared_sessions(&dir.path().join("config")).await;
+            let mut fresh = next_pair("alice");
+            fresh.token = token_expiring_in(3600);
+            if !rotate {
+                fresh.refresh_token = None;
+            }
+            let expected = crate::client::watch::OidcStamp::new(
+                Some(&fresh.token),
+                Some(if rotate { "alice-next" } else { "alice-once" }),
+            );
+            refresh_in_file(
+                &manager,
+                "alice",
+                &provider_for("alice"),
+                |_| Ok(()),
+                async { Ok(fresh) },
+            )
+            .await
+            .unwrap()
+            .expect("a confirmed rotation");
+            let (current, _) = manager.renewal_config("two").await.unwrap();
+            assert_eq!(crate::client::watch::oidc(&current, "two"), Some(expected));
+            for context in ["two", "one"] {
+                manager.connected_cli_target(context).await.unwrap();
+                manager.connected_process_target(context).await.unwrap();
+                manager.renewal_config(context).await.unwrap();
+            }
+            manager.renewal_config("separate").await.unwrap();
+            manager.connected_cli_target("separate").await.unwrap();
+        }
+    }
+
+    /// Equal tokens in another file or behind a replacement cluster are not proof.
+    #[tokio::test]
+    async fn a_refresh_cannot_confirm_a_different_file_or_a_rebound_context() {
+        for moved in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("config");
+            let manager = shared_sessions(&path).await;
+            let original = std::fs::read_to_string(&path).unwrap();
+            let selected = if moved {
+                let other = dir.path().join("other");
+                std::fs::write(&other, &original).unwrap();
+                manager
+                    .load_kubeconfig_from_path(other.clone())
+                    .await
+                    .unwrap();
+                other
+            } else {
+                std::fs::write(&path, original.replace("test.invalid", "new.invalid")).unwrap();
+                path.clone()
+            };
+            refresh_in_file(
+                &manager,
+                "alice",
+                &provider_for("alice"),
+                |_| Ok(()),
+                async { Ok(next_pair("alice")) },
+            )
+            .await
+            .unwrap()
+            .expect("the new selection can rotate its own login");
+            let updated = std::fs::read_to_string(selected).unwrap();
+            std::fs::write(&path, updated.replace("new.invalid", "test.invalid")).unwrap();
+            manager.load_kubeconfig_from_path(path).await.unwrap();
+            assert!(matches!(
+                manager.connected_cli_target("two").await,
+                Err(Error::NotConnected(_))
+            ));
+            assert!(matches!(
+                manager.renewal_config("two").await,
+                Err(Error::NotConnected(_))
+            ));
+        }
+    }
+
+    /// Two contexts may name the same user. A rotating provider can revoke
+    /// the first reply as soon as somebody spends the original token again.
+    #[tokio::test]
+    async fn a_refresh_spends_one_shared_pair_only_once_for_overlapping_contexts() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config");
+        let original = format!("users:\n{}", account("alice"));
+        std::fs::write(&path, &original).unwrap();
+        let manager = K8sClientManager::new();
+        manager
+            .load_kubeconfig_from_path(path.clone())
+            .await
+            .unwrap();
+        let requests = std::cell::Cell::new(0);
+        let provider = provider_for("alice");
+        let renew = || {
+            refresh_in_file(&manager, "alice", &provider, |_| Ok(()), async {
+                requests.set(requests.get() + 1);
+                tokio::task::yield_now().await;
+                Ok(next_pair("alice"))
+            })
+        };
+        let (one, two) = tokio::join!(renew(), renew());
+        assert_eq!(requests.get(), 1);
+        let first = one.unwrap().unwrap();
+        let other = two.unwrap().unwrap();
+        assert!(first.token == other.token && first.refresh_token == other.refresh_token);
+        let expected = original.replace("-old", "-new").replace("-once", "-next");
+        assert!(
+            std::fs::read_to_string(path).unwrap() == expected,
+            "the only reply must be durable"
+        );
+        assert!(renew().await.unwrap().is_none());
+        assert_eq!(requests.get(), 1, "the old pair cannot be spent later");
+    }
+
+    /// A cancelled exchange must release waiters. Another provider under
+    /// the same name must not receive the original exchange's reply.
+    #[tokio::test]
+    async fn a_refresh_shares_neither_an_unconfirmed_reply_nor_a_different_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config");
+        let original = format!("users:\n{}", account("alice"));
+        std::fs::write(&path, &original).unwrap();
+        let manager = K8sClientManager::new();
+        manager
+            .load_kubeconfig_from_path(path.clone())
+            .await
+            .unwrap();
+        let provider = provider_for("alice");
+        let mut owner = Box::pin(refresh_in_file(
+            &manager,
+            "alice",
+            &provider,
+            |_| Ok(()),
+            std::future::pending(),
+        ));
+        assert!(futures::poll!(&mut owner).is_pending());
+        let mut waiter = Box::pin(refresh_in_file(
+            &manager,
+            "alice",
+            &provider,
+            |_| Ok(()),
+            async {
+                panic!("a second exchange started");
+            },
+        ));
+        assert!(futures::poll!(&mut waiter).is_pending());
+
+        let later = original.replace("alice-once", "other-login");
+        std::fs::write(&path, &later).unwrap();
+        let mut changed = provider_for("alice");
+        changed
+            .config
+            .insert("refresh-token".into(), "other-login".into());
+        let mut other = Box::pin(refresh_in_file(
+            &manager,
+            "alice",
+            &changed,
+            |_| Ok(()),
+            async {
+                panic!("a conflicting rotation started");
+            },
+        ));
+        assert!(matches!(
+            futures::poll!(&mut other),
+            std::task::Poll::Ready(Err(Error::Auth(AuthError::Kubeconfig(_))))
+        ));
+        drop(owner);
+        let released = tokio::time::timeout(Duration::from_secs(1), waiter)
+            .await
+            .unwrap();
+        assert!(matches!(
+            released,
+            Err(Error::Auth(AuthError::Kubeconfig(_)))
+        ));
+        assert!(
+            std::fs::read_to_string(path).unwrap() == later,
+            "the newer login must remain untouched"
+        );
+    }
+
+    /// A later login, or a new claimant in a different file, cannot be
+    /// overwritten or reported as a successful refresh.
+    #[tokio::test]
+    async fn a_refresh_reports_a_change_during_exchange_before_publishing_the_pair() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("first");
+        let second = dir.path().join("second");
+        let original = format!("users:\n{}", account("alice"));
+        for duplicate in [false, true] {
+            std::fs::write(&first, "users: []\n").unwrap();
+            std::fs::write(&second, &original).unwrap();
+            let manager = K8sClientManager::new();
+            manager
+                .load_kubeconfig_resolved(vec![first.clone(), second.clone()])
+                .await
+                .unwrap();
+            let later = original.replace("-old", "-signed-in");
+            let result = refresh_in_file(
+                &manager,
+                "alice",
+                &provider_for("alice"),
+                |_| Ok(()),
+                async {
+                    std::fs::write(if duplicate { &first } else { &second }, &later).unwrap();
+                    Ok(next_pair("alice"))
+                },
+            )
+            .await;
+            assert!(matches!(result, Err(Error::Auth(AuthError::Kubeconfig(_)))));
+            let kept = std::fs::read_to_string(&second).unwrap();
+            let expected = if duplicate { &original } else { &later };
+            assert!(&kept == expected, "a different login must survive");
+            if duplicate {
+                assert!(
+                    std::fs::read_to_string(&first).unwrap() == later,
+                    "a second claimant must survive"
+                );
+            }
+        }
     }
 
     /// The whole loop against a real provider, because the part that matters
@@ -716,8 +1276,20 @@ mod tests {
             ("refresh-token".to_string(), spent_refresh.clone()),
         ]);
 
-        let fresh = refreshed(&config, "alice", std::slice::from_ref(&path))
+        let manager = K8sClientManager::new();
+        manager
+            .load_kubeconfig_from_path(path.clone())
             .await
+            .unwrap();
+        let mut provider = AuthProviderConfig {
+            name: "oidc".into(),
+            config,
+            other: std::collections::BTreeMap::new(),
+        };
+        provider.config.insert("id-token".into(), "expired".into());
+        let fresh = refreshed(&manager, "alice", &provider, |_| Ok(()))
+            .await
+            .unwrap()
             .expect("a live refresh token buys a new one");
 
         assert!(still_usable(&fresh.token), "the new id-token must be live");
@@ -741,10 +1313,11 @@ mod tests {
             .as_str()
             .expect("refresh-token")
             .to_string();
-        let mut next = config.clone();
-        next.insert("refresh-token".to_string(), stored);
-        refreshed(&next, "alice", std::slice::from_ref(&path))
+        provider.config.insert("id-token".into(), fresh.token);
+        provider.config.insert("refresh-token".into(), stored);
+        refreshed(&manager, "alice", &provider, |_| Ok(()))
             .await
+            .unwrap()
             .expect("the refresh token written back must work in its turn");
     }
 

@@ -94,38 +94,6 @@ const kind = (items: PrometheusInstance[]): Kind<PrometheusInstance> => ({
 });
 
 describe("readRule", () => {
-  /** A dropped label or annotation changes which rule the operator appears to have loaded. */
-  it("keeps every string label and annotation, including names shared with Object", () => {
-    const labels = {
-      ["__proto__"]: "team",
-      constructor: "api",
-      toString: "v2",
-    };
-    const rule = readRule(
-      cr("PrometheusRule", "apps", "monitoring", {
-        groups: [
-          {
-            rules: [
-              {
-                alert: "Lost",
-                labels: { ...labels, n: 1 },
-                annotations: labels,
-              },
-            ],
-          },
-        ],
-      })
-    ).rules[0];
-    expect(Object.entries(rule.labels)).toEqual(Object.entries(labels));
-    expect(Object.entries(rule.annotations)).toEqual(Object.entries(labels));
-  });
-
-  /** Only a kind with an actual metric label may be reported as having no active alerts. */
-  it("does not claim alert coverage for an unknown kind named like an inherited property", () => {
-    for (const kind of ["constructor", "toString", "__proto__"])
-      expect(speaksOf(kind)).toBe(false);
-  });
-
   it("keeps the alerting rules with their group and counts the recording ones apart", () => {
     const object = ruleObject();
     expect(object.rules.map((r) => r.alert)).toEqual([

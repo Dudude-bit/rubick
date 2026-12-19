@@ -9,48 +9,132 @@
 //! answer.
 
 use crate::error::{AuthError, Error, Result};
+use std::fmt::Write as _;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
-/// The single file that defines `user`, or `None` when that is not a single
-/// answer.
-///
-/// Two files claiming one name is a real kubeconfig: the merge keeps the first
-/// and Rubick has no business guessing which one somebody meant to edit.
-#[must_use]
-pub fn file_defining_user(files: &[PathBuf], user: &str) -> Option<PathBuf> {
-    let mut found: Option<PathBuf> = None;
-    let mut seen: Vec<PathBuf> = Vec::new();
-    for path in files {
-        // One file named twice is one file. Counting it twice would read as
-        // two claimants, which is the single shape that cancels the refresh.
-        let real =
-            crate::client::canonicalize_kubeconfig_path(path).unwrap_or_else(|_| path.clone());
-        if seen.contains(&real) {
-            continue;
+pub(super) struct TokenFile {
+    path: PathBuf,
+    user: String,
+    original: String,
+    sessions: crate::client::OidcSessions,
+}
+
+impl TokenFile {
+    pub(super) fn prepare(
+        manager: &crate::client::K8sClientManager,
+        loaded: &mut crate::client::LoadedKubeconfig,
+        user: &str,
+        provider: &kube::config::AuthProviderConfig,
+    ) -> Option<Self> {
+        let path = loaded.user_file(user)?.to_owned();
+        loaded.recheck().ok()?;
+        if loaded.user_file(user)? != path || !can_replace(&path) {
+            return None;
         }
-        seen.push(real);
-        let Ok(text) = std::fs::read_to_string(path) else {
-            continue;
-        };
-        let Ok(doc) = serde_yaml::from_str::<serde_yaml::Value>(&text) else {
-            continue;
-        };
-        if user_entry(&doc, user).is_some() {
-            if found.is_some() {
-                return None;
-            }
-            found = Some(path.clone());
+        let original = editable_text(&path, user)?;
+        if !matches_provider(&original, user, provider) {
+            return None;
         }
+        Some(Self {
+            path,
+            user: user.to_owned(),
+            original,
+            sessions: manager.oidc_sessions(loaded, user),
+        })
     }
-    found
+
+    pub(super) fn shares_rotation(&self, other: &Self) -> Result<bool> {
+        if self.path != other.path || self.user != other.user {
+            return Ok(false);
+        }
+        same_account(&self.original, &other.original, &self.user)?;
+        Ok(true)
+    }
+
+    pub(super) async fn save(
+        &self,
+        manager: &crate::client::K8sClientManager,
+        fresh: &super::AuthResult,
+    ) -> Result<()> {
+        // Serialize the read, merge and rename, never the network exchange.
+        let mut loaded = manager.selection().await;
+        loaded.recheck().map_err(|_| changed())?;
+        if loaded.user_file(&self.user) != Some(self.path.as_path()) {
+            return Err(changed());
+        }
+        let provider = loaded
+            .checked()?
+            .auth_infos
+            .iter()
+            .find(|user| user.name == self.user)
+            .and_then(|entry| entry.auth_info.as_ref()?.auth_provider.as_ref())
+            .filter(|provider| matches_provider(&self.original, &self.user, provider))
+            .ok_or_else(changed)?;
+        let issued = crate::client::watch::OidcStamp::issued(provider, fresh);
+        write_tokens(
+            &self.path,
+            &self.user,
+            &fresh.token,
+            fresh.refresh_token.as_deref(),
+            &self.original,
+        )?;
+        manager.accept_oidc_rotation(&loaded, &self.user, &self.sessions, issued);
+        loaded.recheck().map(|_| ()).map_err(|_| changed())
+    }
+}
+
+fn provider_in(text: &str, user: &str) -> Option<kube::config::AuthProviderConfig> {
+    let file = kube::config::Kubeconfig::from_yaml(text).ok()?;
+    let mut users = file
+        .auth_infos
+        .into_iter()
+        .filter(|entry| entry.name == user);
+    let provider = users.next()?.auth_info?.auth_provider?;
+    (users.next().is_none() && provider.name == "oidc").then_some(provider)
+}
+
+fn matches_provider(text: &str, user: &str, expected: &kube::config::AuthProviderConfig) -> bool {
+    provider_in(text, user).is_some_and(|provider| {
+        provider.name == expected.name
+            && provider.config == expected.config
+            && provider.other == expected.other
+    })
+}
+
+fn same_account(original: &str, latest: &str, user: &str) -> Result<()> {
+    if latest == original {
+        return Ok(());
+    }
+    let before: serde_yaml::Value = serde_yaml::from_str(original).map_err(|_| changed())?;
+    let current: serde_yaml::Value = serde_yaml::from_str(latest).map_err(|_| changed())?;
+    let prior = user_entry(&before, user).ok_or_else(changed)?;
+    let provider = provider_in(original, user).ok_or_else(changed)?;
+    if user_entry(&current, user) != Some(prior) || !matches_provider(latest, user, &provider) {
+        return Err(changed());
+    }
+    Ok(())
+}
+
+fn changed() -> Error {
+    Error::Auth(AuthError::Kubeconfig(
+        "The kubeconfig changed while the session was being renewed.".into(),
+    ))
+}
+
+fn user_index(doc: &serde_yaml::Value, user: &str) -> Option<usize> {
+    let mut matches = doc
+        .get("users")?
+        .as_sequence()?
+        .iter()
+        .enumerate()
+        .filter(|(_, entry)| entry.get("name").and_then(serde_yaml::Value::as_str) == Some(user));
+    let (index, _) = matches.next()?;
+    matches.next().is_none().then_some(index)
 }
 
 fn user_entry<'a>(doc: &'a serde_yaml::Value, user: &str) -> Option<&'a serde_yaml::Value> {
-    doc.get("users")?
-        .as_sequence()?
-        .iter()
-        .find(|entry| entry.get("name").and_then(serde_yaml::Value::as_str) == Some(user))
+    doc.get("users")?.get(user_index(doc, user)?)
 }
 
 /// Whether this file could be replaced right now.
@@ -87,8 +171,6 @@ struct TokenLines {
     /// Column the keys of the `config` mapping start at, for a line that has
     /// to be added rather than replaced.
     indent: usize,
-    /// Where such a line goes.
-    insert_at: usize,
 }
 
 fn indent_of(line: &str) -> usize {
@@ -200,89 +282,118 @@ fn token_lines(lines: &[&str], user: &str) -> Option<TokenLines> {
         id_token: find("id-token"),
         refresh_token: find("refresh-token"),
         indent,
-        insert_at: start + body_end,
     })
 }
 
-/// Whether this file's text can be edited in place for `user`.
-///
-/// Asked before the refresh, next to `can_replace`, for the same reason: a
-/// refresh token is single-use, so every way the write could fail has to be
-/// ruled out before it is spent.
-#[must_use]
-pub fn can_write_tokens(path: &Path, user: &str) -> bool {
-    let Ok(text) = std::fs::read_to_string(path) else {
-        return false;
-    };
-    let lines: Vec<&str> = text.lines().collect();
-    token_lines(&lines, user).is_some_and(|site| site.id_token.is_some())
+fn editable_text(path: &Path, user: &str) -> Option<String> {
+    let original = std::fs::read_to_string(path).ok()?;
+    rendered(&original, user, "check-id", Some("check-refresh"))?;
+    Some(original)
 }
 
-/// Replace this user's `id-token` and `refresh-token` and change nothing else.
-///
-/// # Errors
-///
-/// If the file cannot be read or written, or those lines cannot be found.
-pub fn write_tokens(
+fn scalar(value: &str) -> String {
+    // kubectl also reads the YAML 1.1 spellings of booleans.
+    if value.starts_with(|c: char| c.is_ascii_alphabetic())
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        && !matches!(
+            value.to_ascii_lowercase().as_str(),
+            "y" | "yes" | "n" | "no" | "true" | "false" | "on" | "off" | "null"
+        )
+    {
+        return value.to_owned();
+    }
+    let quoted = serde_json::to_string(value).expect("a string");
+    let mut text = String::with_capacity(quoted.len());
+    // YAML treats Unicode line separators inside quotes as actual breaks.
+    for ch in quoted.chars() {
+        if matches!(
+            ch,
+            '\u{7f}'..='\u{9f}' | '\u{2028}' | '\u{2029}' | '\u{fffe}' | '\u{ffff}'
+        ) {
+            let _ = write!(text, "\\u{:04x}", u32::from(ch));
+        } else {
+            text.push(ch);
+        }
+    }
+    text
+}
+
+fn rendered(original: &str, user: &str, id: &str, refresh: Option<&str>) -> Option<String> {
+    let mut expected: serde_yaml::Value = serde_yaml::from_str(original).ok()?;
+    let index = user_index(&expected, user)?;
+    let provider = &expected["users"][index]["user"]["auth-provider"];
+    if provider["name"].as_str()? != "oidc" || provider["config"].get("id-token").is_none() {
+        return None;
+    }
+    let config = &mut expected["users"][index]["user"]["auth-provider"]["config"];
+    config["id-token"] = id.into();
+    if let Some(value) = refresh {
+        config["refresh-token"] = value.into();
+    }
+
+    let lines: Vec<_> = original.split_inclusive('\n').collect();
+    let site = token_lines(&lines, user)?;
+    let id_line = site.id_token?;
+    let pad = " ".repeat(site.indent);
+    let mut text = String::with_capacity(original.len());
+    let mut skip_to = 0;
+    for (i, &line) in lines.iter().enumerate() {
+        if i < skip_to {
+            continue;
+        }
+        let (key, value) = if i == id_line {
+            ("id-token", id)
+        } else if let Some(value) = refresh.filter(|_| site.refresh_token == Some(i)) {
+            ("refresh-token", value)
+        } else {
+            text.push_str(line);
+            continue;
+        };
+        let old = line
+            .trim_start()
+            .strip_prefix(key)?
+            .strip_prefix(':')?
+            .trim_start();
+        if old.starts_with(['|', '>']) {
+            skip_to = block_end(&lines, i, site.indent);
+            while skip_to > i + 1 && lines[skip_to - 1].trim().is_empty() {
+                skip_to -= 1;
+            }
+        }
+        let last = lines[skip_to.max(i + 1) - 1];
+        let end = &last[last.trim_end_matches(['\r', '\n']).len()..];
+        write!(text, "{pad}{key}: {}", scalar(value)).ok()?;
+        if i == id_line && site.refresh_token.is_none() {
+            if let Some(next) = refresh {
+                let newline = if line.ends_with("\r\n") { "\r\n" } else { "\n" };
+                write!(text, "{newline}{pad}refresh-token: {}", scalar(next)).ok()?;
+            }
+        }
+        text.push_str(end);
+    }
+    let actual: serde_yaml::Value = serde_yaml::from_str(&text).ok()?;
+    (actual == expected).then_some(text)
+}
+
+fn write_tokens(
     path: &Path,
     user: &str,
     id_token: &str,
     refresh_token: Option<&str>,
+    original: &str,
 ) -> Result<()> {
-    // Resolved here too, not only by the caller: renaming over a symlink
-    // would leave a regular file where the link was and leave the file it
-    // pointed at holding the token that has just been spent.
-    let resolved =
-        crate::client::canonicalize_kubeconfig_path(path).unwrap_or_else(|_| path.to_path_buf());
-    let path = resolved.as_path();
-
-    let text = std::fs::read_to_string(path).map_err(|e| {
-        Error::Auth(AuthError::Kubeconfig(format!(
-            "Cannot read {}: {e}",
-            path.display()
-        )))
-    })?;
-    let mut lines: Vec<String> = text.lines().map(ToString::to_string).collect();
-    let borrowed: Vec<&str> = lines.iter().map(String::as_str).collect();
-    let site = token_lines(&borrowed, user).ok_or_else(|| {
-        Error::Auth(AuthError::Kubeconfig(format!(
-            "No auth-provider config for user {user} in {}",
-            path.display()
-        )))
-    })?;
-    drop(borrowed);
-
-    // Later line first, so replacing one cannot move the other.
-    let mut edits: Vec<(usize, String)> = Vec::new();
-    let pad = " ".repeat(site.indent);
-    if let Some(line) = site.id_token {
-        edits.push((line, format!("{pad}id-token: {id_token}")));
-    } else {
-        return Err(Error::Auth(AuthError::Kubeconfig(format!(
-            "No id-token for user {user} in {}",
-            path.display()
-        ))));
-    }
-    if let Some(token) = refresh_token {
-        match site.refresh_token {
-            Some(line) => edits.push((line, format!("{pad}refresh-token: {token}"))),
-            None => lines.insert(site.insert_at, format!("{pad}refresh-token: {token}")),
-        }
-    }
-    for (line, replacement) in edits {
-        lines[line] = replacement;
-    }
-
-    let mut rendered = lines.join("\n");
-    if text.ends_with('\n') {
-        rendered.push('\n');
-    }
-    replace_file(path, &rendered)
+    let path = crate::client::canonicalize_kubeconfig_path(path).map_err(|_| changed())?;
+    let latest = std::fs::read_to_string(&path)?;
+    same_account(original, &latest, user)?;
+    let text = rendered(&latest, user, id_token, refresh_token).ok_or_else(changed)?;
+    replace_file(&path, &text, &latest)
 }
 
 /// Write through a temporary file in the same directory and rename over the
 /// original, so a crash mid-write cannot leave somebody without a kubeconfig.
-fn replace_file(path: &Path, contents: &str) -> Result<()> {
+fn replace_file(path: &Path, contents: &str, original: &str) -> Result<()> {
     let directory = path.parent().unwrap_or_else(|| Path::new("."));
     let mut temp = tempfile::NamedTempFile::new_in(directory).map_err(|e| {
         Error::Auth(AuthError::Kubeconfig(format!(
@@ -297,10 +408,16 @@ fn replace_file(path: &Path, contents: &str) -> Result<()> {
     // A kubeconfig holds credentials; the replacement must not be the moment
     // it becomes world-readable, and a fresh temp file is 0600 on unix while
     // the original may be something else the owner chose.
-    if let Ok(original) = std::fs::metadata(path) {
-        let _ = std::fs::set_permissions(temp.path(), original.permissions());
+    let permissions = std::fs::metadata(path)?.permissions();
+    if permissions.readonly() {
+        return Err(changed());
     }
+    std::fs::set_permissions(temp.path(), permissions)?;
 
+    // A login or a file edit can finish while the provider exchanges the token.
+    if std::fs::read(path)?.as_slice() != original.as_bytes() {
+        return Err(changed());
+    }
     temp.persist(path).map_err(|e| {
         Error::Auth(AuthError::Kubeconfig(format!(
             "Cannot replace {}: {e}",
@@ -313,6 +430,16 @@ fn replace_file(path: &Path, contents: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn file_defining_user(files: &[PathBuf], user: &str) -> Option<PathBuf> {
+        let mut loaded = crate::client::LoadedKubeconfig::default();
+        loaded.load(files.to_vec()).ok()?;
+        Some(loaded.user_file(user)?.to_owned())
+    }
+
+    fn can_write_tokens(path: &Path, user: &str) -> bool {
+        editable_text(path, user).is_some()
+    }
 
     const CONFIG: &str = r"apiVersion: v1
 kind: Config
@@ -346,12 +473,191 @@ users:
         path
     }
 
+    /// The normal loader has already seen the first user. A second parser
+    /// missing a BOM or another document must not give the second file its tokens.
+    #[test]
+    fn a_refresh_never_skips_an_earlier_claim_the_loader_understands() {
+        let dir = tempfile::tempdir().unwrap();
+        let second = write(dir.path(), "second", CONFIG);
+        let first = dir.path().join("first");
+        let utf16: Vec<u8> = std::iter::once(0xfeff)
+            .chain(CONFIG.encode_utf16())
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        for bytes in [utf16, format!("users: []\n---\n{CONFIG}").into_bytes()] {
+            std::fs::write(&first, bytes).unwrap();
+            let files = vec![first.clone(), second.clone()];
+            let mut loaded = crate::client::LoadedKubeconfig::default();
+            loaded.load(files.clone()).expect("both files are valid");
+            assert!(loaded
+                .checked()
+                .unwrap()
+                .auth_infos
+                .iter()
+                .any(|u| u.name == "alice"));
+            assert!(file_defining_user(&files, "alice").is_none());
+        }
+    }
+
+    /// A block scalar owns its indented lines, not just its header.
+    #[test]
+    fn a_refresh_replaces_the_whole_block_without_reformatting_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let original = CONFIG
+            .replace("old-id", "|-\n          old-id")
+            .replace("old-refresh", ">-\n          old-\n          refresh")
+            .replace('\n', "\r\n");
+        let path = write(dir.path(), "config", &original);
+        assert!(can_write_tokens(&path, "alice"));
+        write_tokens(&path, "alice", "next-id", Some("next-refresh"), &original).unwrap();
+        let expected = CONFIG
+            .replace("old-id", "next-id")
+            .replace("old-refresh", "next-refresh")
+            .replace('\n', "\r\n");
+        assert!(
+            std::fs::read_to_string(path).unwrap() == expected,
+            "block content or unrelated bytes changed"
+        );
+    }
+
+    /// A provider's opaque string may look like a scalar, a comment or a new key.
+    #[test]
+    fn a_refresh_preserves_the_exact_values_returned_by_the_provider() {
+        let dir = tempfile::tempdir().unwrap();
+        for value in [
+            "part # tail",
+            "yes",
+            "null",
+            "*alias",
+            "a: b\nother: value",
+            "a\\b\"c",
+            "a\u{85}b\u{2028}c\u{2029}d",
+        ] {
+            let path = write(dir.path(), "config", CONFIG);
+            write_tokens(&path, "alice", value, Some(value), CONFIG).unwrap();
+            let text = std::fs::read_to_string(&path).unwrap();
+            let after: serde_yaml::Value = serde_yaml::from_str(&text).expect("still YAML");
+            let config = &user_entry(&after, "alice").unwrap()["user"]["auth-provider"]["config"];
+            assert!(
+                config["id-token"].as_str() == Some(value),
+                "id-token changed shape"
+            );
+            assert!(
+                config["refresh-token"].as_str() == Some(value),
+                "refresh-token changed shape"
+            );
+            if value == "yes" {
+                assert!(!text.contains("id-token: yes"), "YAML 1.1 reads a boolean");
+            }
+        }
+    }
+
+    /// An alias pointing at this user's token would also rewrite another user.
+    /// Both preflight and persistence must refuse the edit.
+    #[test]
+    fn a_refresh_declines_a_shape_it_cannot_safely_edit_before_spending() {
+        let dir = tempfile::tempdir().unwrap();
+        for original in [
+            CONFIG
+                .replace("old-id", "&shared old-id")
+                .replace("bob-stays-put", "*shared"),
+            CONFIG.replace("- name: bob", "- name: alice"),
+            CONFIG.replace("    auth-provider:", "    x-auth-provider:\n      config:\n        id-token: elsewhere\n        refresh-token: unrelated\n    auth-provider:"),
+        ] {
+            let path = write(dir.path(), "config", &original);
+            assert!(!can_write_tokens(&path, "alice"));
+            assert!(write_tokens(&path, "alice", "next", Some("after"), &original).is_err());
+            assert!(std::fs::read_to_string(&path).unwrap() == original, "a rejected edit changed the file");
+        }
+    }
+
+    /// Two exchanges can start from the same bytes. The first user's
+    /// successful write must not strand the other user's single-use token.
+    #[test]
+    fn a_refresh_keeps_both_rotations_that_started_from_one_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let original = CONFIG.replace(
+            "    token: bob-stays-put",
+            "    auth-provider:\n      name: oidc\n      config:\n        id-token: bob-id\n        refresh-token: bob-refresh",
+        );
+        let path = write(dir.path(), "config", &original);
+        write_tokens(&path, "alice", "first-id", Some("first-refresh"), &original).unwrap();
+        write_tokens(&path, "bob", "second-id", Some("second-refresh"), &original).unwrap();
+        let expected = original
+            .replace("old-id", "first-id")
+            .replace("old-refresh", "first-refresh")
+            .replace("bob-id", "second-id")
+            .replace("bob-refresh", "second-refresh");
+        assert!(
+            std::fs::read_to_string(path).unwrap() == expected,
+            "one of two users lost a rotation"
+        );
+    }
+
+    /// An owner can make a file read-only while the provider is replying.
+    /// The directory may still permit renaming over it.
+    #[cfg(unix)]
+    #[test]
+    fn a_refresh_respects_permissions_changed_during_the_exchange() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let path = write(dir.path(), "config", CONFIG);
+        assert!(can_replace(&path));
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o400)).unwrap();
+        assert!(write_tokens(&path, "alice", "next", Some("after"), CONFIG).is_err());
+        assert!(
+            std::fs::read_to_string(path).unwrap() == CONFIG,
+            "read-only input was replaced"
+        );
+    }
+
+    /// A generic YAML number can hide two distinct opaque provider strings.
+    #[test]
+    fn a_refresh_does_not_replace_a_lexically_different_provider_value() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = CONFIG.replace("old-refresh", "1.0");
+        let next = CONFIG.replace("old-refresh", "1.00");
+        let read = |text: &str| {
+            let file = kube::config::Kubeconfig::from_yaml(text).unwrap();
+            file.auth_infos[0]
+                .auth_info
+                .as_ref()
+                .unwrap()
+                .auth_provider
+                .as_ref()
+                .unwrap()
+                .config["refresh-token"]
+                .clone()
+        };
+        assert_ne!(read(&old), read(&next));
+        let path = write(dir.path(), "config", &next);
+        assert!(write_tokens(&path, "alice", "next", Some("after"), &old).is_err());
+        assert!(
+            std::fs::read_to_string(path).unwrap() == next,
+            "a different provider value was overwritten"
+        );
+    }
+
+    /// Rewriting the newly signed-in account would also lose its refresh token.
+    #[test]
+    fn a_login_that_finished_during_the_exchange_keeps_its_own_tokens() {
+        let dir = tempfile::tempdir().unwrap();
+        let other = CONFIG.replace("old-id", "signed-in");
+        let path = write(dir.path(), "config", &other);
+        let result = write_tokens(&path, "alice", "renewed", Some("updated"), CONFIG);
+        assert!(matches!(result, Err(Error::Auth(AuthError::Kubeconfig(_)))));
+        assert!(
+            std::fs::read_to_string(path).unwrap() == other,
+            "the later account must stay intact"
+        );
+    }
+
     #[test]
     fn replaces_both_tokens_for_the_named_user() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = write(dir.path(), "config", CONFIG);
 
-        write_tokens(&path, "alice", "new-id", Some("new-refresh")).expect("write");
+        write_tokens(&path, "alice", "new-id", Some("new-refresh"), CONFIG).expect("write");
 
         let after = std::fs::read_to_string(&path).expect("read");
         assert!(after.contains("new-id"), "{after}");
@@ -367,7 +673,7 @@ users:
         let dir = tempfile::tempdir().expect("tempdir");
         let path = write(dir.path(), "config", CONFIG);
 
-        write_tokens(&path, "alice", "new-id", Some("new-refresh")).expect("write");
+        write_tokens(&path, "alice", "new-id", Some("new-refresh"), CONFIG).expect("write");
 
         let after: serde_yaml::Value =
             serde_yaml::from_str(&std::fs::read_to_string(&path).expect("read")).expect("yaml");
@@ -396,7 +702,7 @@ users:
         let dir = tempfile::tempdir().expect("tempdir");
         let path = write(dir.path(), "config", CONFIG);
 
-        write_tokens(&path, "alice", "new-id", None).expect("write");
+        write_tokens(&path, "alice", "new-id", None, CONFIG).expect("write");
 
         let after = std::fs::read_to_string(&path).expect("read");
         assert!(after.contains("old-refresh"), "{after}");
@@ -433,7 +739,7 @@ users:
         let dir = tempfile::tempdir().expect("tempdir");
         let path = write(dir.path(), "config", OWNED);
 
-        write_tokens(&path, "alice", "new-id", Some("new-refresh")).expect("write");
+        write_tokens(&path, "alice", "new-id", Some("new-refresh"), OWNED).expect("write");
 
         let after = std::fs::read_to_string(&path).expect("read");
         let moved: Vec<(&str, &str)> = OWNED
@@ -476,7 +782,14 @@ users:
         let dir = tempfile::tempdir().expect("tempdir");
         let path = write(dir.path(), "config", NEVER_REFRESHED);
 
-        write_tokens(&path, "alice", "new-id", Some("new-refresh")).expect("write");
+        write_tokens(
+            &path,
+            "alice",
+            "new-id",
+            Some("new-refresh"),
+            NEVER_REFRESHED,
+        )
+        .expect("write");
 
         let after = std::fs::read_to_string(&path).expect("read");
         assert!(
@@ -508,7 +821,7 @@ users:
         let dir = tempfile::tempdir().expect("tempdir");
         let path = write(dir.path(), "config", CONFIG);
 
-        let result = write_tokens(&path, "bob", "new-id", None);
+        let result = write_tokens(&path, "bob", "new-id", None, CONFIG);
 
         assert!(result.is_err());
         let after = std::fs::read_to_string(&path).expect("read");
@@ -523,7 +836,7 @@ users:
 
         let found = file_defining_user(&[other, mine.clone()], "alice");
 
-        assert_eq!(found, Some(mine));
+        assert_eq!(found, Some(mine.canonicalize().unwrap()));
     }
 
     /// Two files claiming one name is a real kubeconfig. Guessing which one
@@ -546,18 +859,24 @@ users:
         assert_eq!(file_defining_user(&[only], "carol"), None);
     }
 
-    /// An unreadable or unparseable file must not stop the search: the user
-    /// may well be defined in the next one along.
+    /// If one file is unknown it could own this user. Once repaired, a
+    /// valid earlier file naming someone else leaves the later one eligible.
     #[test]
-    fn steps_over_a_file_it_cannot_read() {
+    fn a_refresh_waits_for_the_loader_to_read_all_pinned_files() {
         let dir = tempfile::tempdir().expect("tempdir");
         let broken = write(dir.path(), "broken", "{{{not yaml");
         let missing = dir.path().join("absent");
         let mine = write(dir.path(), "config", CONFIG);
 
-        let found = file_defining_user(&[broken, missing, mine.clone()], "alice");
-
-        assert_eq!(found, Some(mine));
+        let files = [broken.clone(), missing.clone(), mine.clone()];
+        assert!(file_defining_user(&files, "alice").is_none());
+        std::fs::write(broken, "users: []\n").unwrap();
+        assert!(file_defining_user(&files, "alice").is_none());
+        std::fs::write(missing, "users: []\n").unwrap();
+        assert_eq!(
+            file_defining_user(&files, "alice"),
+            Some(mine.canonicalize().unwrap())
+        );
     }
 
     #[test]
@@ -617,7 +936,7 @@ users:
         let link = dir.path().join("config");
         std::os::unix::fs::symlink(&real, &link).expect("symlink");
 
-        write_tokens(&link, "alice", "new-id", Some("new-refresh")).expect("write");
+        write_tokens(&link, "alice", "new-id", Some("new-refresh"), CONFIG).expect("write");
 
         assert!(
             std::fs::symlink_metadata(&link)
@@ -663,7 +982,7 @@ users:
         let path = write(dir.path(), "config", TWO);
 
         assert!(can_write_tokens(&path, "oidc"));
-        write_tokens(&path, "oidc", "new-id", Some("new-refresh")).expect("write");
+        write_tokens(&path, "oidc", "new-id", Some("new-refresh"), TWO).expect("write");
 
         let after: serde_yaml::Value =
             serde_yaml::from_str(&std::fs::read_to_string(&path).expect("read")).expect("yaml");
@@ -719,7 +1038,7 @@ users:
 
         assert_eq!(
             file_defining_user(&[path.clone(), path.clone()], "alice"),
-            Some(path)
+            Some(path.canonicalize().unwrap())
         );
     }
 }
