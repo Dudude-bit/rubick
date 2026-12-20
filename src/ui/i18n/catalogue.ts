@@ -3781,14 +3781,8 @@ export const en = {
     windowTitle: "Sign in to {context}",
     windowFailed: "Could not open the sign-in window",
     windowFailedBody: "Try again.",
-    failed: "Sign-in failed",
-    couldNotOpen: "Could not open sign-in. Try again.",
-    failedFor: "Could not sign in to {context}.",
-    complete: "Signed in",
-    completeFor: "Signed in to {context}.",
     cancelAlt: "Cancel signing in",
     cancelled: "Sign-in cancelled",
-    cancelledFor: "Cancelled {context}.",
   },
   // What each extension gets the reader, in the words of the thing they get.
   // Here rather than in the vendor module because a vendor module is a plain
@@ -4825,11 +4819,6 @@ export const en = {
     stalledChallengePending:
       "the {kind} challenge on {domain} has not completed",
     stalledOrderNotCompleted: "the ACME order has not completed",
-    authTimedOut: "the wait for the browser ran out",
-    authNoTokenInCredential: "the credential helper answered without a token",
-    authStateMismatch: "the callback did not match the request this app sent",
-    authSuperseded: "a newer attempt on this context took over",
-    authSwitchedAway: "you moved to another cluster while this was waiting",
     verbatimLine: "{said}",
     gcpStatusOnDomain: "{status} on {domain}",
     awsIngressClassParams: {
@@ -5982,6 +5971,8 @@ export const en = {
     failCredentials:
       "The cluster answered and turned these credentials down. Sign in again, or refresh the token.",
     failSignIn: "Signing in failed before the cluster was asked.",
+    failSignInTimeout: "Sign-in timed out. Try again.",
+    failSignInWindow: "Could not open sign-in. Try again.",
     failPlugin: "The {plugin} plugin could not obtain credentials.",
     backToConnected: "Back to {context}, still connected",
     orPickAnother: "or pick another below",

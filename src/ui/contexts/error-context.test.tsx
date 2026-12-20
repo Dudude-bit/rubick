@@ -9,12 +9,18 @@ import { useClusterStore } from "@/stores/clusterStore";
 import { commands } from "@/lib/commands";
 import { ErrorProvider } from "./error-context";
 import { named } from "@/lib/named";
+import { useLocaleStore } from "@/stores/localeStore";
 
 beforeEach(() => {
-  toast.mockClear();
+  toast.mockClear().mockImplementation(() => ({
+    id: "notice",
+    dismiss: vi.fn(),
+    update: vi.fn(),
+  }));
   useClusterStore.setState({
     error: null,
     errorContext: null,
+    loginError: null,
     failures: named({}),
   });
 });
@@ -49,6 +55,133 @@ describe("the toast for a failure nobody caught", () => {
 });
 
 describe("the toast for a cluster that could not be reached", () => {
+  /** A ten-minute notice stays in place and changes language with the recovery screen. */
+  it("translates an open login notice without opening another one", async () => {
+    const locale = useLocaleStore.getState();
+    const previous = useClusterStore.getState();
+    const { unmount } = render(
+      <ErrorProvider>
+        <span />
+      </ErrorProvider>
+    );
+    try {
+      act(() =>
+        useClusterStore.setState({
+          errorContext: "prod",
+          error: "timeout",
+          failures: named({
+            prod: { kind: "signInTimeout", error: "timeout" },
+          }),
+        })
+      );
+      const notice = toast.mock.results[0]!.value;
+      await act(() => locale.setChoice("ru"));
+      expect(toast).toHaveBeenCalledOnce();
+      expect(notice.update).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          id: "notice",
+          title: "Не удалось подключиться к prod",
+          description: "Время на вход истекло. Попробуйте ещё раз.",
+        })
+      );
+      expect(notice.update.mock.lastCall[0]).not.toHaveProperty("open");
+    } finally {
+      unmount();
+      useLocaleStore.setState(locale);
+      useClusterStore.setState(previous);
+    }
+  });
+
+  /** Text and time cannot distinguish a rapid retry from a duplicate notification. */
+  it("retires the previous toast and reports the same failure on the next attempt", () => {
+    const previous = useClusterStore.getState();
+    const { unmount } = render(
+      <ErrorProvider>
+        <span />
+      </ErrorProvider>
+    );
+    try {
+      const fail = (id: number) =>
+        act(() =>
+          useClusterStore.setState({
+            connectionAttemptId: id,
+            errorContext: "prod",
+            error: "plugin failed",
+            failures: named({
+              prod: { kind: "signIn", error: "plugin failed" },
+            }),
+          })
+        );
+      fail(20);
+      const first = toast.mock.results[0]!.value.dismiss;
+      fail(21);
+      expect(toast).toHaveBeenCalledTimes(2);
+      expect(first).toHaveBeenCalledOnce();
+      const second = toast.mock.results[1]!.value.dismiss;
+      expect(second).not.toHaveBeenCalled();
+      act(() =>
+        useClusterStore.setState({
+          errorContext: null,
+          error: null,
+          isConnected: true,
+        })
+      );
+      expect(second).toHaveBeenCalledOnce();
+    } finally {
+      unmount();
+      useClusterStore.setState(previous);
+    }
+  });
+
+  /** Translating the page cannot bring back an error the reader dismissed. */
+  it("does not announce a closed connection error a second time on a language switch", async () => {
+    const locale = useLocaleStore.getState();
+    const { unmount } = render(
+      <ErrorProvider>
+        <span />
+      </ErrorProvider>
+    );
+    try {
+      act(() =>
+        useClusterStore.setState({ errorContext: "prod", error: "timeout" })
+      );
+      toast.mock.results[0]!.value.dismiss();
+      await act(() => locale.setChoice("ru"));
+      expect(toast).toHaveBeenCalledOnce();
+    } finally {
+      unmount();
+      useLocaleStore.setState(locale);
+    }
+  });
+
+  /** Cancelling a prompt is a decision, not a failed credential plugin. */
+  it("reports cancellation once without a ten-minute error", () => {
+    const previous = useClusterStore.getState();
+    const { unmount } = render(
+      <ErrorProvider>
+        <span />
+      </ErrorProvider>
+    );
+    try {
+      act(() =>
+        useClusterStore.setState({
+          errorContext: "prod",
+          loginError: "loginCancelled",
+        })
+      );
+      expect(toast).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({
+          title: "Sign-in cancelled",
+          description: "prod",
+          variant: "default",
+        })
+      );
+    } finally {
+      unmount();
+      useClusterStore.setState(previous);
+    }
+  });
+
   /** Sign-in can fail before the plugin runs, so blaming that plugin sends the reader the wrong way. */
   it("reports the cloud CLI failure even when the context also has an exec plugin", async () => {
     const previous = useClusterStore.getState();

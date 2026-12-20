@@ -68,6 +68,57 @@ beforeEach(() => {
   });
 });
 
+describe("ending an interactive sign-in", () => {
+  /** Escape and a cancelled cloud login both leave a retry, never a broken-cluster badge. */
+  it.each(["plugin", "cloud"] as const)(
+    "keeps a cancelled %s attempt out of the failure list",
+    async (via) => {
+      const previous = state();
+      try {
+        useClusterStore.setState({
+          failures: named({ prod: { kind: "signIn", error: "old failure" } }),
+        });
+        if (via === "plugin") {
+          vi.mocked(commands.connectCluster).mockRejectedValueOnce(
+            new Error("cancelled")
+          );
+          vi.mocked(commands.connectionAttempt).mockResolvedValueOnce({
+            context: "prod",
+            at: "2026-12-19T13:00:00Z",
+            direct: {
+              state: "failed",
+              error: "cancelled",
+              failure: "signInCancelled",
+            },
+            proxy: { state: "notTried" },
+          });
+          await state().connect("prod");
+        } else {
+          vi.mocked(commands.cloudLogin).mockResolvedValueOnce({
+            status: "cancelled",
+          });
+          await state().connect("prod", {
+            login: {
+              provider: "google",
+              configuration: null,
+              identity: null,
+              binding: "dev",
+              project: null,
+            },
+          });
+        }
+        expect(state().loginError).toBe("loginCancelled");
+        expect(state().errorContext).toBe("prod");
+        expect(state().isAuthenticating).toBe(false);
+        expect(state().isConnected).toBe(false);
+        expect(entryOf(state().failures, "prod")).toBeUndefined();
+      } finally {
+        useClusterStore.setState(previous);
+      }
+    }
+  );
+});
+
 describe("a confirmed release of inactive sessions", () => {
   /** An early disconnect or a late release answer must not move a live drain to a past session. */
   it("only notifies owners of the latest successful release and keeps held sessions", async () => {

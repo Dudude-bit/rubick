@@ -60,7 +60,7 @@ export function AuthTerminal({
   const show = useShownPath();
   const handleClose = useCallback(() => {
     // Cancel the auth session when user closes the dialog
-    commands.cancelAuthSession(authSessionId).catch((e) => {
+    commands.cancelAuthSession(authSessionId, false).catch((e) => {
       console.error("Failed to cancel auth session:", e);
     });
     onClose();

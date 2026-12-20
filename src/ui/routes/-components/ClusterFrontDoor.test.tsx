@@ -102,6 +102,7 @@ beforeEach(() => {
     pendingLogin: null,
     error: null,
     errorContext: null,
+    loginError: null,
     failedAttempt: undefined,
   });
   useClusterRecencyStore.setState({ lastUsed: {} });
@@ -520,44 +521,87 @@ describe("a cluster that could not be reached", () => {
     expect(screen.getByRole("textbox")).toBe(filter);
   });
 
-  /** The CLI can exit before the terminal is ever mounted. */
-  it("offers the GKE account after a failed sign-in without printing the plugin output", async () => {
-    const login = {
-      binding: "original",
-      provider: "google",
-      identity: "ops@example.org",
-      configuration: "work",
-      project: "my-project",
-    } as const;
-    vi.mocked(commands.cloudLoginTarget).mockResolvedValue({
-      target: login,
-      chooseAccountCommand: null,
-      remembered: false,
-      awsProfiles: [],
-      command:
-        "gcloud auth login --force ops@example.org --configuration=work --project=my-project",
-    });
+  /** A local launch error must survive cleanup of the browser session. */
+  it("explains a sign-in window that could not open without reporting cancellation", async () => {
     report({
       context: "acme-prod-eu",
       at: "2026-10-04T08:28:40Z",
       direct: {
         state: "failed",
-        error: "long plugin output",
-        failure: "signIn",
+        error: "window unavailable",
+        failure: "signInWindowFailed",
       },
       proxy: { state: "notTried" },
     });
-    fail("long plugin output", { exec_command: "gke-gcloud-auth-plugin" });
+    fail("window unavailable", { exec_command: "gke-gcloud-auth-plugin" });
     await mount();
     expect(
-      await screen.findByRole("button", { name: /Sign in with Google/ })
+      await screen.findByText("Could not open sign-in. Try again.")
     ).toBeVisible();
-    expect(
-      screen.getByText("ops@example.org", { selector: "dd" })
-    ).toBeVisible();
-    expect(screen.getByText(/long plugin output/)).not.toBeVisible();
-    vi.mocked(commands.cloudLoginTarget).mockResolvedValue(null);
+    expect(screen.queryByText("Sign-in cancelled")).toBeNull();
   });
+
+  /** Closing a login prompt leaves its context available for another try. */
+  it("offers a retry after cancellation without a connection failure", async () => {
+    useClusterStore.setState({
+      errorContext: "acme-prod-eu",
+      loginError: "loginCancelled",
+    });
+    await mount();
+    expect(
+      await screen.findByRole("heading", { name: "Sign-in cancelled" })
+    ).toBeVisible();
+    expect(screen.getByRole("button", { name: "Retry" })).toBeEnabled();
+    expect(screen.queryByText(/Could not connect to/)).toBeNull();
+  });
+
+  /** Neither timeout nor exit is a reason to wait for a second plugin invocation. */
+  it.each(["signIn", "signInTimeout"] as const)(
+    "offers the GKE account after %s without printing the plugin output",
+    async (failure) => {
+      const login = {
+        binding: "original",
+        provider: "google",
+        identity: "ops@example.org",
+        configuration: "work",
+        project: "my-project",
+      } as const;
+      vi.mocked(commands.cloudLoginTarget).mockResolvedValue({
+        target: login,
+        chooseAccountCommand: null,
+        remembered: false,
+        awsProfiles: [],
+        command:
+          "gcloud auth login --force ops@example.org --configuration=work --project=my-project",
+      });
+      report({
+        context: "acme-prod-eu",
+        at: "2026-10-04T08:28:40Z",
+        direct: {
+          state: "failed",
+          error: "long plugin output",
+          failure,
+        },
+        proxy: { state: "notTried" },
+      });
+      fail("long plugin output", { exec_command: "gke-gcloud-auth-plugin" });
+      await mount();
+      if (failure === "signInTimeout") {
+        expect(
+          await screen.findByText("Sign-in timed out. Try again.")
+        ).toBeVisible();
+        expect(screen.queryByText(/VPN/)).not.toBeInTheDocument();
+      }
+      expect(
+        await screen.findByRole("button", { name: /Sign in with Google/ })
+      ).toBeVisible();
+      expect(
+        screen.getByText("ops@example.org", { selector: "dd" })
+      ).toBeVisible();
+      expect(screen.getByText(/long plugin output/)).not.toBeVisible();
+      vi.mocked(commands.cloudLoginTarget).mockResolvedValue(null);
+    }
+  );
 
   /** Fails if a plugin's path in the home directory is printed in the line. */
   it("names a failed credential plugin by its program alone", async () => {

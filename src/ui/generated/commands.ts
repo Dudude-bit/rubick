@@ -1151,8 +1151,11 @@ export async function cloudLogin(
   });
 }
 
-export async function cancelAuthSession(sessionId: string): Promise<void> {
-  return invoke<void>("cancel_auth_session", { sessionId });
+export async function cancelAuthSession(
+  sessionId: string,
+  windowFailed: boolean | null
+): Promise<void> {
+  return invoke<void>("cancel_auth_session", { sessionId, windowFailed });
 }
 
 export async function perfSetRecording(recording: boolean): Promise<void> {

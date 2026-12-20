@@ -4,7 +4,7 @@ use crate::auth::cloud_login::{
     plan, selected, still_configured, CloudLoginCheck, CloudLoginOffer, CloudLoginResult,
     CloudLoginTarget,
 };
-use crate::error::Result;
+use crate::error::{AuthError, Result};
 use crate::state::AppState;
 use tauri::State;
 
@@ -170,22 +170,52 @@ pub async fn cloud_login(
 
 /// Cancel an active auth session
 #[tauri::command]
-pub fn cancel_auth_session(session_id: String, state: State<'_, AppState>) -> Result<()> {
-    if let Some(session) = state.remove_auth_session(&session_id) {
-        let _ = session.cancel_tx.send(());
+pub fn cancel_auth_session(
+    session_id: String,
+    window_failed: Option<bool>,
+    state: State<'_, AppState>,
+) -> Result<()> {
+    stop_session(&state, session_id, window_failed.unwrap_or(false));
+    Ok(())
+}
+
+fn stop_session(state: &AppState, session_id: String, window_failed: bool) {
+    let reason = if window_failed {
+        AuthError::WindowFailed
+    } else {
+        AuthError::Cancelled
+    };
+    if let Some(session) = state.stop_auth_session(&session_id, reason) {
         state.emit(crate::state::AppEvent::AuthFlowCancelled {
             session_id,
             context: session.context,
             why: None,
         });
     }
-    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::auth::cloud_login::CloudLoginProvider;
+
+    /// Cleanup of a broken window must not look like the reader clicked Cancel.
+    #[tokio::test]
+    async fn a_window_failure_is_reported_only_to_the_sign_in_that_owned_it() {
+        let state = AppState::new().unwrap();
+        state.set_current_context(Some("prod".into()));
+        let (first, failed) = state.create_auth_session("prod", "oidc", Some(0)).unwrap();
+        let (next, mut cancelled) = state.create_auth_session("prod", "exec", Some(0)).unwrap();
+        stop_session(&state, first.clone(), true);
+        stop_session(&state, first, false);
+        assert!(matches!(failed.await, Ok(AuthError::WindowFailed)));
+        assert!(matches!(
+            cancelled.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ));
+        stop_session(&state, next, false);
+        assert!(matches!(cancelled.await, Ok(AuthError::Cancelled)));
+    }
 
     /// A late file error belongs to the login that has already been abandoned.
     #[tokio::test]

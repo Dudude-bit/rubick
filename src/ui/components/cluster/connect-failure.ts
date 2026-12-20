@@ -13,7 +13,17 @@ import type { ConnectFailure } from "@/generated/types";
 import { useT, type T } from "@/i18n/useT";
 import { useClusterStore, type ConnectFailed } from "@/stores/clusterStore";
 
-/** What the screen leads with for each kind of failure, as a total map. */
+export const AUTH_TOAST_DURATION_MS = 10 * 60 * 1000;
+
+export function isSignInFailure(kind: ConnectFailure | undefined) {
+  return (
+    kind === "signIn" ||
+    kind === "signInTimeout" ||
+    kind === "signInCancelled" ||
+    kind === "signInWindowFailed"
+  );
+}
+
 export const FAILURE: Record<
   ConnectFailure,
   {
@@ -26,6 +36,9 @@ export const FAILURE: Record<
       | "failTls"
       | "failCredentials"
       | "failSignIn"
+      | "failSignInTimeout"
+      | "failSignInWindow"
+      | "loginCancelled"
       | "notReachable";
   }
 > = {
@@ -42,6 +55,21 @@ export const FAILURE: Record<
     icon: SquareTerminal,
     title: "couldNotConnect",
     line: "failSignIn",
+  },
+  signInTimeout: {
+    icon: TimerOff,
+    title: "couldNotConnect",
+    line: "failSignInTimeout",
+  },
+  signInWindowFailed: {
+    icon: SquareTerminal,
+    title: "couldNotConnect",
+    line: "failSignInWindow",
+  },
+  signInCancelled: {
+    icon: Ban,
+    title: "couldNotConnect",
+    line: "loginCancelled",
   },
   unknown: { icon: WifiOff, title: "didNotAnswer", line: "notReachable" },
 };

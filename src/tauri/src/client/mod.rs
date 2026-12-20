@@ -53,8 +53,6 @@ pub enum PathOutcome {
     },
 }
 
-/// Which kind of failure ended a connect: the front door leads with one
-/// human line per kind and keeps the error itself behind a disclosure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum ConnectFailure {
@@ -62,11 +60,11 @@ pub enum ConnectFailure {
     Refused,
     Timeout,
     Tls,
-    /// The cluster answered and turned the credentials down.
     Credentials,
-    /// Getting credentials failed before the cluster was asked: an exec
-    /// plugin, an OIDC login, a cloud SDK.
     SignIn,
+    SignInTimeout,
+    SignInCancelled,
+    SignInWindowFailed,
     Unknown,
 }
 
@@ -79,6 +77,8 @@ impl ConnectFailure {
         match error {
             Error::Timeout(_) | Error::ReadDeadline { .. } => Self::Timeout,
             Error::CredentialsExpired(_) => Self::Credentials,
+            Error::Auth(crate::error::AuthError::Cancelled) => Self::SignInCancelled,
+            Error::Auth(crate::error::AuthError::WindowFailed) => Self::SignInWindowFailed,
             Error::Auth(_) => Self::SignIn,
             _ => Self::from_text(&error.to_string()),
         }

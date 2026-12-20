@@ -14,8 +14,9 @@ import React, { useCallback, useEffect, useRef } from "react";
 import { useToast } from "@/components/ui/use-toast";
 import { useClusterStore } from "@/stores/clusterStore";
 import {
+  AUTH_TOAST_DURATION_MS,
   failureLine,
-  useConnectionError,
+  isSignInFailure,
 } from "@/components/cluster/connect-failure";
 import { shownPath } from "@/lib/hide-paths";
 import { useT } from "@/i18n/useT";
@@ -40,10 +41,11 @@ export function ErrorProvider({ children }: Props) {
   const { toast } = useToast();
   const recentToasts = useRef<Map<string, number>>(new Map());
 
-  const clusterError = useConnectionError();
+  const clusterError = useClusterStore((state) => state.error);
+  const loginError = useClusterStore((state) => state.loginError);
+  const attempt = useClusterStore((state) => state.connectionAttemptId);
   const clusterErrorContext = useClusterStore((state) => state.errorContext);
 
-  // Deduplicated toast emitter
   const emitToast = useCallback(
     (title: string, description?: string) => {
       const key = `${title}:${description}`;
@@ -61,7 +63,6 @@ export function ErrorProvider({ children }: Props) {
         variant: "destructive",
       });
 
-      // Clean up old entries
       if (recentToasts.current.size > 50) {
         const cutoff = now - TOAST_DEDUPE_MS * 2;
         for (const [k, v] of recentToasts.current.entries()) {
@@ -94,25 +95,63 @@ export function ErrorProvider({ children }: Props) {
     [emitToast]
   );
 
-  // Why, in the page's own plain words; the server's stay folded under the
-  // page's Details. A toast that only said "could not connect" was the one
-  // trace a failure left wherever the page did not stay to say more.
+  const last = useRef<{
+    attempt: number;
+    context: string;
+    notice: ReturnType<typeof toast>;
+  } | null>(null);
+
   useEffect(() => {
-    if (!clusterError || !clusterErrorContext) return;
-    reportError(clusterError, clusterErrorContext);
+    const current = last.current;
+    const context = clusterErrorContext;
+    if (!context || (!clusterError && !loginError)) {
+      current?.notice.dismiss();
+      last.current = null;
+      return;
+    }
     const { failures, contexts } = useClusterStore.getState();
-    const info = contexts.find((each) => each.name === clusterErrorContext);
-    emitToast(
-      t("cluster", "couldNotConnect", { context: clusterErrorContext }),
-      failureLine(
-        t,
-        entryOf(failures, clusterErrorContext) ?? "unknown",
-        clusterErrorContext,
-        info?.server,
-        info?.exec_command
-      )
-    );
-  }, [clusterError, clusterErrorContext, emitToast, t]);
+    const failure = entryOf(failures, context);
+    const info = contexts.find((each) => each.name === context);
+    const cancelled = loginError === "loginCancelled";
+    const text = cancelled
+      ? { title: t("auth", "cancelled"), description: context }
+      : {
+          title: t("cluster", "couldNotConnect", { context }),
+          description: failureLine(
+            t,
+            failure ?? "unknown",
+            context,
+            info?.server,
+            info?.exec_command
+          ),
+        };
+    if (current?.attempt === attempt && current.context === context) {
+      current.notice.update({ id: current.notice.id, ...text });
+      return;
+    }
+    current?.notice.dismiss();
+    if (!cancelled)
+      reportError(
+        loginError ? t("cluster", loginError) : clusterError,
+        context
+      );
+    const notice = toast({
+      ...text,
+      variant: cancelled ? "default" : "destructive",
+      duration: isSignInFailure(failure?.kind)
+        ? AUTH_TOAST_DURATION_MS
+        : undefined,
+    });
+    last.current = { attempt, context, notice };
+  }, [attempt, clusterError, loginError, clusterErrorContext, toast, t]);
+
+  useEffect(
+    () => () => {
+      last.current?.notice.dismiss();
+      last.current = null;
+    },
+    []
+  );
 
   // Listen for global window errors
   useEffect(() => {

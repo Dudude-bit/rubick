@@ -97,6 +97,7 @@ export function StatusBar({
   const isLoading = useClusterStore((s) => s.isLoading);
   const isAuthenticating = useClusterStore((s) => s.isAuthenticating);
   const error = useConnectionError();
+  const cancelled = useClusterStore((s) => s.loginError === "loginCancelled");
   const errorContext = useClusterStore((s) => s.errorContext);
   const pendingContext = useClusterStore((s) => s.pendingContext);
   const connect = useClusterStore((s) => s.connect);
@@ -167,10 +168,15 @@ export function StatusBar({
               onClick={() =>
                 connect(errorContext ?? currentContext ?? undefined)
               }
-              className="text-err transition-colors hover:text-fg"
+              className={cn(
+                "transition-colors hover:text-fg",
+                cancelled ? "text-fg-mut" : "text-err"
+              )}
             >
               {t("cluster", "connectFailedRetry", {
-                failed: t("cluster", "connectFailed"),
+                failed: cancelled
+                  ? t("auth", "cancelled")
+                  : t("cluster", "connectFailed"),
               })}
             </button>
           </TooltipTrigger>

@@ -3860,6 +3860,9 @@ export type ConnectFailure =
   | "tls"
   | "credentials"
   | "signIn"
+  | "signInTimeout"
+  | "signInCancelled"
+  | "signInWindowFailed"
   | "unknown";
 
 export type ConnectionPath = "direct" | "kubectl_proxy";

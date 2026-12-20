@@ -332,11 +332,10 @@ impl TerminalAdapter for AuthExecAdapter {
         self.is_alive.load(std::sync::atomic::Ordering::SeqCst)
     }
 
-    /// A console does. `is_alive` goes false the moment `child.wait()`
-    /// returns, and on Windows the bytes the console still held — the
-    /// credential — arrive after that.
     fn may_still_deliver(&self) -> bool {
-        true
+        self.output_rx
+            .as_ref()
+            .is_some_and(|rx| !rx.is_closed() || !rx.is_empty())
     }
 }
 
@@ -383,6 +382,23 @@ impl AuthExecAdapter {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    /// Console output can outlive the process, but a drained channel cannot produce more.
+    #[tokio::test]
+    async fn a_finished_plugin_waits_only_for_output_that_can_still_arrive() {
+        let mut adapter =
+            AuthExecAdapter::new("gke-gcloud-auth-plugin".into(), vec![], HashMap::new());
+        let (writer, reader) = mpsc::unbounded_channel();
+        adapter.output_rx = Some(reader);
+        assert!(!adapter.is_running());
+        assert!(adapter.may_still_deliver());
+
+        writer.send(b"last line".to_vec()).unwrap();
+        drop(writer);
+        assert!(adapter.may_still_deliver());
+        assert_eq!(adapter.read_output().await.unwrap().unwrap(), b"last line");
+        assert!(!adapter.may_still_deliver());
+    }
 
     fn capture(visible: bool) -> PluginOutput {
         AuthExecAdapter::new("example".into(), vec![], HashMap::new())

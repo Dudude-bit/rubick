@@ -21,7 +21,7 @@ pub use sessions::{AuthSessionControl, PortForwardSession, Session};
 
 use crate::client::K8sClientManager;
 use crate::config::AppConfig;
-use crate::error::Result;
+use crate::error::{AuthError, Error, Result};
 use crate::terminal::TerminalManager;
 use dashmap::DashMap;
 use parking_lot::RwLock;
@@ -326,7 +326,10 @@ impl AppState {
         context: &str,
         flow: &str,
         generation: Option<u64>,
-    ) -> Option<(String, tokio::sync::oneshot::Receiver<()>)> {
+    ) -> Option<(
+        String,
+        tokio::sync::oneshot::Receiver<crate::error::AuthError>,
+    )> {
         let seen = generation.is_some();
         // With a disconnect, which cancels what is here and then moves the
         // window: one that began between the two would be missed by both.
@@ -343,7 +346,7 @@ impl AppState {
             context: context.to_string(),
             flow: flow.to_string(),
             seen,
-            cancel_tx,
+            cancel_tx: Some(cancel_tx),
             cloud_wait: None,
         };
         self.auth_sessions.insert(session_id.clone(), session);
@@ -355,6 +358,31 @@ impl AppState {
         self.auth_sessions
             .remove(session_id)
             .map(|(_, session)| session)
+    }
+
+    // A racing completion must see the reason as soon as the session is gone.
+    pub(crate) fn stop_auth_session(
+        &self,
+        id: &str,
+        reason: AuthError,
+    ) -> Option<AuthSessionControl> {
+        self.auth_sessions
+            .remove_if_mut(id, |_, session| {
+                if let Some(tx) = session.cancel_tx.take() {
+                    let _ = tx.send(reason);
+                }
+                true
+            })
+            .map(|(_, session)| session)
+    }
+
+    pub(crate) fn finish_auth_session(
+        &self,
+        id: &str,
+        stop: &mut tokio::sync::oneshot::Receiver<AuthError>,
+    ) -> Result<AuthSessionControl> {
+        self.remove_auth_session(id)
+            .ok_or_else(|| Error::Auth(stop.try_recv().unwrap_or(AuthError::Cancelled)))
     }
 
     /// Cancel every auth session for a context, and name the ones somebody
@@ -374,8 +402,7 @@ impl AppState {
             .collect();
         let mut seen = Vec::new();
         for session_id in &session_ids {
-            if let Some((_, session)) = self.auth_sessions.remove(session_id) {
-                let _ = session.cancel_tx.send(());
+            if let Some(session) = self.stop_auth_session(session_id, AuthError::Cancelled) {
                 if session.seen {
                     seen.push(session_id.clone());
                 }

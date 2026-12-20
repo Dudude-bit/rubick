@@ -126,20 +126,20 @@ fn terminal_label(params: &ExecTerminalParams) -> String {
 async fn wait_native<T>(
     state: &AppState,
     session_id: &str,
-    cancel_rx: &mut tokio::sync::oneshot::Receiver<()>,
+    cancel_rx: &mut tokio::sync::oneshot::Receiver<AuthError>,
     expired: impl std::future::Future<Output = ()>,
     provider: impl std::future::Future<Output = Option<Result<T>>>,
 ) -> Option<Result<T>> {
     let result = tokio::select! {
         biased;
-        _ = cancel_rx => Some(Err(Error::Auth(AuthError::Kubeconfig("Authentication cancelled".into())))),
+        reason = &mut *cancel_rx => return Some(Err(Error::Auth(reason.unwrap_or(AuthError::Cancelled)))),
         () = expired => Some(Err(Error::Timeout("Authentication timed out".into()))),
         result = provider => result,
     };
-    if result.is_some() && state.remove_auth_session(session_id).is_none() {
-        return Some(Err(Error::Auth(AuthError::Kubeconfig(
-            "Authentication cancelled".into(),
-        ))));
+    if result.is_some() {
+        if let Err(error) = state.finish_auth_session(session_id, cancel_rx) {
+            return Some(Err(error));
+        }
     }
     result
 }
@@ -167,9 +167,7 @@ pub(super) async fn run_exec_auth(
     let Some((session_id, mut cancel_rx)) =
         state.create_auth_session(context, "exec", mode.generation())
     else {
-        return Err(Error::Auth(AuthError::Kubeconfig(
-            "Authentication cancelled".to_string(),
-        )));
+        return Err(Error::Auth(AuthError::Cancelled));
     };
 
     let ceiling = if mode.is_seen() {
@@ -215,7 +213,7 @@ pub(super) async fn run_exec_auth(
 
     let setup = tokio::select! {
         biased;
-        _ = &mut cancel_rx => Err(Error::Auth(AuthError::Kubeconfig("Authentication cancelled".into()))),
+        reason = &mut cancel_rx => Err(Error::Auth(reason.unwrap_or(AuthError::Cancelled))),
         () = tokio::time::sleep_until(deadline) => Err(Error::Timeout("Authentication timed out".into())),
         result = build_exec_terminal_params(exec, &browser_script, &url_file, &bin_dir, exec_cluster, terminal_search()) => result,
     };
@@ -230,9 +228,7 @@ pub(super) async fn run_exec_auth(
 
     if !state.auth_sessions.contains_key(&session_id) {
         cleanup_auth_artifacts(&browser_script, &url_file, &bin_dir);
-        return Err(Error::Auth(AuthError::Kubeconfig(
-            "Authentication cancelled".into(),
-        )));
+        return Err(Error::Auth(AuthError::Cancelled));
     }
 
     // A missing kubectl plugin is caught here rather than left to
@@ -302,16 +298,16 @@ pub(super) async fn run_exec_auth(
     loop {
         tokio::select! {
             biased;
-            _ = &mut cancel_rx => {
+            reason = &mut cancel_rx => {
                 let _ = state.terminal_manager.close_session(&terminal_session_id);
                 cleanup_auth_artifacts(&browser_script, &url_file, &bin_dir);
-                return Err(Error::Auth(AuthError::Kubeconfig("Authentication cancelled".to_string())));
+                return Err(Error::Auth(reason.unwrap_or(AuthError::Cancelled)));
             }
             () = tokio::time::sleep_until(deadline) => {
                 let _ = state.terminal_manager.close_session(&terminal_session_id);
                 cleanup_auth_artifacts(&browser_script, &url_file, &bin_dir);
                 return complete_terminal(
-                    state, mode, session_id, context, auth_info,
+                    state, &mut cancel_rx, session_id, context, auth_info,
                     Err(Error::Timeout("Authentication timed out".into())),
                 ).map(|at| (at, None));
             }
@@ -366,7 +362,7 @@ pub(super) async fn run_exec_auth(
     let exit_status = *last_exit_status.lock();
     finish_terminal(
         state,
-        mode,
+        &mut cancel_rx,
         session_id,
         context,
         auth_info,
@@ -378,7 +374,7 @@ pub(super) async fn run_exec_auth(
 
 fn finish_terminal(
     state: &AppState,
-    mode: AuthMode,
+    cancel_rx: &mut tokio::sync::oneshot::Receiver<AuthError>,
     session_id: String,
     context: &str,
     auth_info: &mut AuthInfo,
@@ -387,7 +383,7 @@ fn finish_terminal(
 ) -> Result<Option<chrono::DateTime<chrono::Utc>>> {
     complete_terminal(
         state,
-        mode,
+        cancel_rx,
         session_id,
         context,
         auth_info,
@@ -397,17 +393,13 @@ fn finish_terminal(
 
 fn complete_terminal(
     state: &AppState,
-    mode: AuthMode,
+    cancel_rx: &mut tokio::sync::oneshot::Receiver<AuthError>,
     session_id: String,
     context: &str,
     auth_info: &mut AuthInfo,
     result: Result<ExecCredentialStatus>,
 ) -> Result<Option<chrono::DateTime<chrono::Utc>>> {
-    if state.remove_auth_session(&session_id).is_none() {
-        return Err(Error::Auth(AuthError::Kubeconfig(
-            "Authentication cancelled".into(),
-        )));
-    }
+    let session = state.finish_auth_session(&session_id, cancel_rx)?;
     let (result, why) = match result {
         Ok(status)
             if status.token.is_none()
@@ -431,16 +423,14 @@ fn complete_terminal(
         other => (other, None),
     };
     let result = result.and_then(|status| super::apply_exec_credentials(auth_info, status));
-    announce(
-        state,
-        mode,
-        AppEvent::AuthFlowCompleted {
+    if session.seen {
+        state.announce_auth(AppEvent::AuthFlowCompleted {
             session_id,
             context: context.to_string(),
             success: result.is_ok(),
             why,
-        },
-    );
+        });
+    }
     result
 }
 
@@ -1005,10 +995,13 @@ mod terminal_tests {
             std::future::pending(),
         )
         .await;
-        assert!(matches!(
-            result,
-            Some(Err(Error::Auth(AuthError::Kubeconfig(_))))
-        ));
+        let Some(Err(error)) = result else {
+            panic!("a cancelled login produced an answer");
+        };
+        assert_eq!(
+            serde_json::to_value(crate::client::ConnectFailure::of(&error)).unwrap(),
+            "signInCancelled"
+        );
         assert!(state.auth_sessions.is_empty());
     }
 
@@ -1445,11 +1438,11 @@ mod terminal_tests {
         let state = AppState::new().unwrap();
         state.set_current_context(Some("prod".into()));
         let mut events = state.subscribe();
-        let (id, _cancel) = state.create_auth_session("prod", "exec", Some(0)).unwrap();
+        let (id, mut cancel) = state.create_auth_session("prod", "exec", Some(0)).unwrap();
         let mut auth_info = AuthInfo::default();
         let result = finish_terminal(
             &state,
-            AuthMode::InteractiveCli(0),
+            &mut cancel,
             id.clone(),
             "prod",
             &mut auth_info,
@@ -1541,10 +1534,10 @@ mod terminal_tests {
             r#"{"status":{}}"#,
             r#"{"status":{"clientCertificateData":" ", "clientKeyData":" "}}"#,
         ] {
-            let (id, _cancel) = state.create_auth_session("prod", "exec", Some(0)).unwrap();
+            let (id, mut cancel) = state.create_auth_session("prod", "exec", Some(0)).unwrap();
             let result = finish_terminal(
                 &state,
-                AuthMode::InteractiveCli(0),
+                &mut cancel,
                 id.clone(),
                 "prod",
                 &mut AuthInfo::default(),
@@ -1562,6 +1555,31 @@ mod terminal_tests {
         }
     }
 
+    /// Window cleanup can win after `TerminalClosed` but before its pending output is read.
+    #[test]
+    fn a_late_terminal_reply_keeps_the_reason_the_window_was_closed() {
+        let state = AppState::new().unwrap();
+        state.set_current_context(Some("prod".into()));
+        let (id, mut cancel) = state.create_auth_session("prod", "exec", Some(0)).unwrap();
+        state
+            .stop_auth_session(&id, AuthError::WindowFailed)
+            .unwrap();
+        let error = finish_terminal(
+            &state,
+            &mut cancel,
+            id,
+            "prod",
+            &mut AuthInfo::default(),
+            b"",
+            Some(1),
+        )
+        .unwrap_err();
+        assert_eq!(
+            serde_json::to_value(crate::client::ConnectFailure::of(&error)).unwrap(),
+            "signInWindowFailed"
+        );
+    }
+
     /// The caller that cancelled an attempt has already told the window.
     #[tokio::test]
     async fn a_cloud_login_ignores_late_plugin_output_after_cancellation_and_during_renewal() {
@@ -1569,7 +1587,7 @@ mod terminal_tests {
         state.set_current_context(Some("prod".into()));
         let mut events = state.subscribe();
         for mode in [AuthMode::InteractiveCli(0), AuthMode::SilentCli] {
-            let (id, _cancel) = state
+            let (id, mut cancel) = state
                 .create_auth_session("prod", "exec", mode.generation())
                 .unwrap();
             if mode.is_seen() {
@@ -1578,16 +1596,25 @@ mod terminal_tests {
                     std::slice::from_ref(&id)
                 );
             }
-            assert!(finish_terminal(
+            let result = finish_terminal(
                 &state,
-                mode,
+                &mut cancel,
                 id,
                 "prod",
                 &mut AuthInfo::default(),
                 b"unreadable",
-                Some(1)
-            )
-            .is_err());
+                Some(1),
+            );
+            let error = result.unwrap_err();
+            let kind = serde_json::to_value(crate::client::ConnectFailure::of(&error)).unwrap();
+            assert_eq!(
+                kind,
+                if mode.is_seen() {
+                    "signInCancelled"
+                } else {
+                    "signIn"
+                }
+            );
             assert!(events.try_recv().is_err());
             assert!(state.auth_sessions.is_empty());
         }

@@ -75,6 +75,42 @@ function afterFailedConnect(locale: Locale) {
 }
 
 describe("a failed connect", () => {
+  /** Escape must not leave the status bar red beside a neutral sign-in screen. */
+  it.each(["en", "ru"] as const)(
+    "keeps the retry neutral after a cancelled login (%s)",
+    (locale) => {
+      const previous = useClusterStore.getState();
+      useLocaleStore.setState({ choice: locale });
+      useClusterStore.setState({
+        currentContext: PROD,
+        errorContext: PROD,
+        error: null,
+        loginError: "loginCancelled",
+        pendingContext: null,
+        isLoading: false,
+        isAuthenticating: false,
+        isConnected: false,
+      });
+      const { unmount } = renderWithProviders(<StatusBar />);
+      try {
+        const bar = screen.getByRole("contentinfo");
+        const retry = within(bar).getByRole("button", {
+          name: translate(locale, "cluster", "connectFailedRetry", {
+            failed: translate(locale, "auth", "cancelled"),
+          }),
+        });
+        expect(retry).toBeEnabled();
+        expect(retry).not.toHaveClass("text-err");
+        expect(bar).not.toHaveTextContent(
+          translate(locale, "cluster", "connectFailed")
+        );
+      } finally {
+        unmount();
+        useClusterStore.setState(previous);
+      }
+    }
+  );
+
   /** The context settings must not attribute an unfinished browser login to the plugin. */
   it("shows a cloud sign-in failure on its settings row without duplicating it", async () => {
     const previous = useClusterStore.getState();
