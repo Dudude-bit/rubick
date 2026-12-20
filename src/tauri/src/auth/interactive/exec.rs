@@ -6,6 +6,10 @@
 //! `ExecCredential`) and any auth URL it printed via the
 //! `BROWSER` / `K8S_GUI_AUTH_URL_FILE` env hooks.
 
+use crate::cli::{kubectl::KubectlTool, CliToolManager};
+use crate::commands::binaries::{
+    bare_kubectl, launcher_path, prepend_dir, same_name_on, user_path, ExecProgram, PluginSearch,
+};
 use crate::commands::kubectl::kubectl_manager;
 use crate::error::{AuthError, Error, Result};
 use crate::state::{AppEvent, AppState, AuthOutcome};
@@ -45,24 +49,20 @@ const KUBELOGIN_INJECTED_AUTH_TIMEOUT_SECS: u64 = 180;
 /// corporate exec plugins, …) would reject the flag as unknown, so its args
 /// are left alone and it falls back to the 30-min outer cap.
 fn should_inject_kubelogin_timeout(command: &str, args: &[String]) -> bool {
-    let basename = std::path::Path::new(command)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or(command);
+    let program = ExecProgram::from_command(command);
 
-    if basename == "kubelogin"
-        && args.iter().any(|arg| {
-            matches!(
-                arg.split('=').next(),
-                Some("-l" | "--login" | "--server-id")
-            )
-        })
+    // Both Azure and OIDC use this executable name. Do not mix their flags.
+    if program == Some(ExecProgram::Kubelogin)
+        && !super::oidc_args(args)
+        && args.iter().any(|arg| arg.starts_with('-'))
     {
         return false;
     }
-    let is_kubelogin_family = matches!(basename, "kubelogin" | "kubectl-oidc_login")
-        || (basename == "kubectl"
-            && args.first().map(std::string::String::as_str) == Some("oidc-login"));
+    let is_kubelogin_family = matches!(
+        program,
+        Some(ExecProgram::Kubelogin | ExecProgram::OidcLogin)
+    ) || (program == Some(ExecProgram::Kubectl)
+        && args.first().map(std::string::String::as_str) == Some("oidc-login"));
 
     if !is_kubelogin_family {
         return false;
@@ -108,14 +108,54 @@ fn announce(state: &AppState, mode: AuthMode, event: AppEvent) {
     }
 }
 
+fn terminal_label(params: &ExecTerminalParams) -> String {
+    params
+        .command
+        .rsplit(['/', '\\'])
+        .next()
+        .filter(|name| {
+            !name.is_empty()
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        })
+        .unwrap_or("exec")
+        .to_owned()
+}
+
+async fn wait_native<T>(
+    state: &AppState,
+    session_id: &str,
+    cancel_rx: &mut tokio::sync::oneshot::Receiver<()>,
+    expired: impl std::future::Future<Output = ()>,
+    provider: impl std::future::Future<Output = Option<Result<T>>>,
+) -> Option<Result<T>> {
+    let result = tokio::select! {
+        biased;
+        _ = cancel_rx => Some(Err(Error::Auth(AuthError::Kubeconfig("Authentication cancelled".into())))),
+        () = expired => Some(Err(Error::Timeout("Authentication timed out".into()))),
+        result = provider => result,
+    };
+    if result.is_some() && state.remove_auth_session(session_id).is_none() {
+        return Some(Err(Error::Auth(AuthError::Kubeconfig(
+            "Authentication cancelled".into(),
+        ))));
+    }
+    result
+}
+
 pub(super) async fn run_exec_auth(
     state: &AppState,
     context: &str,
     exec: &ExecConfig,
     exec_cluster: Option<ExecAuthCluster>,
     mode: AuthMode,
+    previous: Option<super::NativeSession>,
     auth_info: &mut AuthInfo,
-) -> Result<Option<chrono::DateTime<chrono::Utc>>> {
+) -> Result<(
+    Option<chrono::DateTime<chrono::Utc>>,
+    Option<super::NativeSession>,
+)> {
     // Create the auth session BEFORE attempting native auth so a
     // concurrent `disconnect_cluster` (or any caller of
     // `cancel_auth_sessions_for_context`) can interrupt this attempt.
@@ -132,6 +172,13 @@ pub(super) async fn run_exec_auth(
         )));
     };
 
+    let ceiling = if mode.is_seen() {
+        AUTH_FLOW_TIMEOUT_SECS
+    } else {
+        SILENT_FLOW_TIMEOUT_SECS
+    };
+    let deadline = Instant::now() + Duration::from_secs(ceiling);
+
     // Race native cloud auth against the cancel signal. Dropping the
     // native_auth future at the select branch aborts gcp_auth's HTTP
     // retries at the next .await point — no orphan task left running.
@@ -139,22 +186,22 @@ pub(super) async fn run_exec_auth(
         // A successful ADC or service principal may be a different user.
         None
     } else {
-        tokio::select! {
-            biased;
-            _ = &mut cancel_rx => {
-                return Err(Error::Auth(AuthError::Kubeconfig(
-                    "Authentication cancelled".to_string(),
-                )));
-            }
-            result = try_native_cloud_auth(exec, context) => result,
-        }
+        wait_native(
+            state,
+            &session_id,
+            &mut cancel_rx,
+            tokio::time::sleep_until(deadline),
+            try_native_cloud_auth(exec, context, mode, previous),
+        )
+        .await
     };
 
     if let Some(result) = native_result {
-        // Native auth succeeded — drop the holding session, no terminal
-        // ever spawned, no event sent to the frontend.
-        state.remove_auth_session(&session_id);
-        return super::apply_exec_credentials(auth_info, result?);
+        // A final answer, including a refusal, opens no terminal.
+        let (status, native) = result?;
+        let expires_at = super::apply_exec_credentials(auth_info, status)
+            .map_err(|_| native.invalid_credentials())?;
+        return Ok((expires_at, Some(native)));
     }
 
     // Native skipped/failed → fall through to spawned exec terminal.
@@ -166,16 +213,13 @@ pub(super) async fn run_exec_auth(
         }
     };
 
-    let params = match build_exec_terminal_params(
-        exec,
-        &browser_script,
-        &url_file,
-        &bin_dir,
-        exec_cluster,
-        mode,
-    )
-    .await
-    {
+    let setup = tokio::select! {
+        biased;
+        _ = &mut cancel_rx => Err(Error::Auth(AuthError::Kubeconfig("Authentication cancelled".into()))),
+        () = tokio::time::sleep_until(deadline) => Err(Error::Timeout("Authentication timed out".into())),
+        result = build_exec_terminal_params(exec, &browser_script, &url_file, &bin_dir, exec_cluster, terminal_search()) => result,
+    };
+    let params = match setup {
         Ok(params) => params,
         Err(err) => {
             cleanup_auth_artifacts(&browser_script, &url_file, &bin_dir);
@@ -194,9 +238,7 @@ pub(super) async fn run_exec_auth(
     // A missing kubectl plugin is caught here rather than left to
     // kubectl, whose own message names neither the file it wanted nor
     // where it looked.
-    if let Err(err) =
-        crate::commands::binaries::ensure_kubectl_plugin_present(&params.command, &params.args)
-    {
+    if let Err(err) = check_kubectl_plugin(exec, &params) {
         cleanup_auth_artifacts(&browser_script, &url_file, &bin_dir);
         state.remove_auth_session(&session_id);
         return Err(err);
@@ -206,11 +248,13 @@ pub(super) async fn run_exec_auth(
     let mut event_rx = state.event_tx.subscribe();
 
     // Create terminal session for exec auth
+    let command = terminal_label(&params);
     let adapter = crate::terminal::AuthExecAdapter::new(
         params.command.clone(),
         params.args.clone(),
         params.env,
-    );
+    )
+    .with_prompts(mode.is_seen());
 
     // Extract collected_stdout Arc before moving adapter
     let collected_stdout = adapter.collected_stdout();
@@ -234,7 +278,7 @@ pub(super) async fn run_exec_auth(
             auth_session_id: session_id.clone(),
             terminal_session_id: terminal_session_id.clone(),
             context: context.to_string(),
-            command: format!("{} {}", params.command, params.args.join(" ")),
+            command,
         },
     );
 
@@ -250,15 +294,9 @@ pub(super) async fn run_exec_auth(
         }
     }
 
-    let ceiling = if mode.is_seen() {
-        AUTH_FLOW_TIMEOUT_SECS
-    } else {
-        SILENT_FLOW_TIMEOUT_SECS
-    };
     let mut url_emitted = false;
     let mut last_url = String::new();
     let mut interval = tokio::time::interval(Duration::from_millis(250));
-    let started = Instant::now();
 
     // Wait for terminal session to complete
     loop {
@@ -268,6 +306,14 @@ pub(super) async fn run_exec_auth(
                 let _ = state.terminal_manager.close_session(&terminal_session_id);
                 cleanup_auth_artifacts(&browser_script, &url_file, &bin_dir);
                 return Err(Error::Auth(AuthError::Kubeconfig("Authentication cancelled".to_string())));
+            }
+            () = tokio::time::sleep_until(deadline) => {
+                let _ = state.terminal_manager.close_session(&terminal_session_id);
+                cleanup_auth_artifacts(&browser_script, &url_file, &bin_dir);
+                return complete_terminal(
+                    state, mode, session_id, context, auth_info,
+                    Err(Error::Timeout("Authentication timed out".into())),
+                ).map(|at| (at, None));
             }
             Ok(event) = event_rx.recv() => {
                 if let AppEvent::TerminalClosed { session_id: sid, .. } = event {
@@ -313,18 +359,6 @@ pub(super) async fn run_exec_auth(
                 }
             }
         }
-        if started.elapsed() > Duration::from_secs(ceiling) {
-            let _ = state.terminal_manager.close_session(&terminal_session_id);
-            cleanup_auth_artifacts(&browser_script, &url_file, &bin_dir);
-            return complete_terminal(
-                state,
-                mode,
-                session_id,
-                context,
-                auth_info,
-                Err(Error::Timeout("Authentication timed out".into())),
-            );
-        }
     }
 
     cleanup_auth_artifacts(&browser_script, &url_file, &bin_dir);
@@ -339,6 +373,7 @@ pub(super) async fn run_exec_auth(
         &stdout,
         exit_status,
     )
+    .map(|at| (at, None))
 }
 
 fn finish_terminal(
@@ -463,12 +498,47 @@ fn read_terminal(stdout_data: &[u8], exit_status: Option<i32>) -> Result<ExecCre
             stdout_data.len()
         )))
     })?;
-    if let Some(code) = exit_status.filter(|code| *code != 0) {
+    let code = exit_status.ok_or_else(|| {
+        Error::Auth(AuthError::Kubeconfig(
+            "The authentication plugin did not report its exit status.".into(),
+        ))
+    })?;
+    if code != 0 {
         return Err(Error::Auth(AuthError::Kubeconfig(format!(
             "The authentication plugin exited with code {code}."
         ))));
     }
     Ok(status)
+}
+
+fn azure_environment_name(key: &str, windows: bool) -> bool {
+    key.split_once('_').is_some_and(|(prefix, _)| {
+        same_name_on(prefix, "AZURE", windows) || same_name_on(prefix, "ARM", windows)
+    })
+}
+
+fn plugin_arguments(exec: &ExecConfig, resolved_command: &str) -> Vec<String> {
+    let mut args = exec.args.clone().unwrap_or_default();
+    let azure_env = crate::auth::cloud_login::executable(exec) == Some(ExecProgram::Kubelogin)
+        && !super::oidc_args(&args)
+        && exec.env.iter().flatten().any(|pair| {
+            pair.get("name")
+                .is_some_and(|key| azure_environment_name(key, cfg!(windows)))
+        });
+    if !azure_env && should_inject_kubelogin_timeout(resolved_command, &args) {
+        args.push(format!(
+            "--authentication-timeout-sec={KUBELOGIN_INJECTED_AUTH_TIMEOUT_SECS}"
+        ));
+    }
+    args
+}
+
+fn plugin_env(exec: &ExecConfig, windows: bool) -> HashMap<String, String> {
+    let mut env = HashMap::new();
+    for (name, value) in crate::commands::binaries::exec_vars(exec, windows) {
+        env.insert(name.into_owned(), value.to_owned());
+    }
+    env
 }
 
 async fn build_exec_terminal_params(
@@ -477,7 +547,7 @@ async fn build_exec_terminal_params(
     url_file: &std::path::Path,
     bin_dir: &std::path::Path,
     exec_cluster: Option<ExecAuthCluster>,
-    mode: AuthMode,
+    search: impl std::future::Future<Output = (Result<Option<PathBuf>>, String)>,
 ) -> Result<ExecTerminalParams> {
     let command = exec
         .command
@@ -485,35 +555,13 @@ async fn build_exec_terminal_params(
         .ok_or_else(|| Error::Auth(AuthError::Kubeconfig("Exec command missing".to_string())))?;
 
     // Try to resolve the command path for cloud CLIs
-    let resolved_command = resolve_cloud_cli_path(command)
+    let mut resolved_command = resolve_cloud_cli_path(command)
         .await
         .map_or_else(|| command.clone(), |p| p.to_string_lossy().to_string());
 
-    // Collect args
-    let mut args = exec.args.clone().unwrap_or_default();
+    let args = plugin_arguments(exec, &resolved_command);
 
-    // For kubelogin family: inject a deterministic
-    // --authentication-timeout-sec so the plugin's own "context
-    // deadline exceeded" diagnostic fires on a predictable schedule
-    // (3 min) instead of hanging until our 30-min outer cap. Pure
-    // additive — never overrides a flag the user set in kubeconfig,
-    // never touches non-kubelogin plugins. See
-    // [`should_inject_kubelogin_timeout`] for the exact rules.
-    if should_inject_kubelogin_timeout(&resolved_command, &args) {
-        args.push(format!(
-            "--authentication-timeout-sec={KUBELOGIN_INJECTED_AUTH_TIMEOUT_SECS}"
-        ));
-    }
-
-    // Collect env
-    let mut env = HashMap::new();
-    if let Some(exec_env) = &exec.env {
-        for entry in exec_env {
-            if let (Some(name), Some(value)) = (entry.get("name"), entry.get("value")) {
-                env.insert(name.clone(), value.clone());
-            }
-        }
-    }
+    let mut env = plugin_env(exec, cfg!(windows));
 
     let interactive = exec.interactive_mode != Some(ExecInteractiveMode::Never);
     let exec_info = ExecCredentialRequest {
@@ -541,18 +589,35 @@ async fn build_exec_terminal_params(
         browser_script.to_string_lossy().to_string(),
     );
 
-    // Find kubectl directory to add to PATH (for exec plugins like oidc-login)
-    let kubectl_dir = kubectl_manager()
-        .await
-        .resolve_path()
-        .await
-        .ok()
-        .and_then(|p| p.parent().map(|d| d.to_string_lossy().to_string()));
-
-    // Let the selected SDK win even when another copy lives beside kubectl.
-    let selected_path = mode.selected_cli().then(|| env.remove("PATH")).flatten();
-    let new_path = terminal_path(bin_dir, kubectl_dir, selected_path.as_deref());
-    env.insert("PATH".to_string(), new_path);
+    // Both kubeconfig and the selected SDK can pin the helper a plugin
+    // launches by name. Even an empty PATH must not pick a different SDK.
+    let path = match env.remove("PATH") {
+        Some(path) if std::path::Path::new(&resolved_command).components().count() > 1 => path,
+        explicit => {
+            let (kubectl, user) = search.await;
+            let uses_kubectl = bare_kubectl(&resolved_command);
+            let kubectl = match kubectl {
+                Ok(file) => file,
+                Err(error) if uses_kubectl => return Err(error),
+                Err(_) => None,
+            };
+            let launcher = if !uses_kubectl
+                && ExecProgram::from_command(&resolved_command) == Some(ExecProgram::Kubectl)
+            {
+                Some(std::path::Path::new(&resolved_command))
+            } else {
+                kubectl.as_deref()
+            };
+            let parent = launcher_path(launcher, user);
+            if explicit.is_some() || (uses_kubectl && kubectl.is_some()) {
+                // The PTY looks up its own command using the child's PATH.
+                // Pin the launcher before giving its helpers their environment.
+                resolved_command = pin_launcher(&resolved_command, kubectl.as_deref(), &parent)?;
+            }
+            explicit.unwrap_or(parent)
+        }
+    };
+    env.insert("PATH".to_string(), prepend_dir(bin_dir, &path));
 
     Ok(ExecTerminalParams {
         command: resolved_command,
@@ -561,27 +626,55 @@ async fn build_exec_terminal_params(
     })
 }
 
-fn terminal_path(
-    bin_dir: &std::path::Path,
-    kubectl_dir: Option<String>,
-    selected_path: Option<&str>,
-) -> String {
-    let current_path = selected_path.unwrap_or_else(|| crate::shell::get_user_path());
-    let current_path = if current_path.is_empty() {
-        std::env::var("PATH").unwrap_or_default()
-    } else {
-        current_path.to_string()
-    };
+fn check_kubectl_plugin(exec: &ExecConfig, params: &ExecTerminalParams) -> Result<()> {
+    crate::commands::binaries::ensure_kubectl_plugin_present(
+        exec.command.as_deref().unwrap_or(&params.command),
+        &params.args,
+        PluginSearch::for_exec(exec, Some(&params.command)),
+    )
+}
 
-    // Use OS-agnostic path separator (';' on Windows, ':' on Unix)
-    let sep = crate::cli::PathResolver::separator();
-    match kubectl_dir {
-        Some(kdir) if selected_path.is_some() => {
-            format!("{}{sep}{current_path}{sep}{kdir}", bin_dir.display())
+fn pin_launcher(command: &str, kubectl: Option<&std::path::Path>, parent: &str) -> Result<String> {
+    let name = match kubectl.filter(|_| bare_kubectl(command)) {
+        Some(file) if file.components().count() > 1 => {
+            return Ok(std::path::absolute(file)?.to_string_lossy().into_owned());
         }
-        Some(kdir) => format!("{}{sep}{kdir}{sep}{current_path}", bin_dir.display()),
-        None => format!("{}{sep}{current_path}", bin_dir.display()),
+        Some(file) => file.to_string_lossy(),
+        None => command.into(),
+    };
+    PluginSearch::Explicit(parent)
+        .locate(&name)
+        .filter(|file| std::path::Path::new(file).is_absolute())
+        .ok_or_else(|| {
+            Error::Plugin(crate::error::PluginError::NotFound(
+                "exec.command on the application's PATH".into(),
+            ))
+        })
+}
+
+fn exec_kubectl(
+    manager: &CliToolManager<KubectlTool>,
+    resolved: Result<PathBuf>,
+) -> Result<Option<PathBuf>> {
+    match resolved {
+        Err(Error::Plugin(crate::error::PluginError::NotFound(_)))
+            if manager.configured_path().is_none() =>
+        {
+            Ok(None)
+        }
+        result => result.map(Some),
     }
+}
+
+async fn terminal_search() -> (Result<Option<PathBuf>>, String) {
+    let manager = kubectl_manager().await;
+    let kubectl = exec_kubectl(&manager, manager.resolve_path().await);
+    (kubectl, user_path())
+}
+
+pub(crate) async fn kubectl_command() -> Result<String> {
+    let (selected, path) = terminal_search().await;
+    pin_launcher("kubectl", selected?.as_deref(), &path)
 }
 
 async fn read_auth_url(path: &PathBuf) -> Result<String> {
@@ -603,9 +696,10 @@ async fn read_auth_url(path: &PathBuf) -> Result<String> {
 fn preview_bytes(data: &[u8], max_bytes: usize) -> String {
     let truncated = data.len() > max_bytes;
     let slice = &data[..data.len().min(max_bytes)];
-    let mut out = String::with_capacity(slice.len() + 4);
+    let prompts = super::cred::PromptText::default().new_prompts(slice);
+    let mut out = String::with_capacity(prompts.len() + 4);
     out.push('"');
-    for &b in slice {
+    for &b in &prompts {
         match b {
             b'\\' => out.push_str("\\\\"),
             b'"' => out.push_str("\\\""),
@@ -619,6 +713,15 @@ fn preview_bytes(data: &[u8], max_bytes: usize) -> String {
         }
     }
     out.push('"');
+    if prompts.len() != slice.len() {
+        out.push_str(" <ExecCredential withheld>");
+        if let Some(token) = serde_json::from_slice::<ExecCredential>(slice)
+            .ok()
+            .and_then(|cred| cred.status?.token)
+        {
+            let _ = write!(out, " <{} characters>", token.chars().count());
+        }
+    }
     if truncated {
         let _ = write!(out, " (+{} more bytes)", data.len() - max_bytes);
     }
@@ -739,6 +842,176 @@ fn cleanup_auth_artifacts(script_path: &PathBuf, url_file: &PathBuf, bin_dir: &P
 mod terminal_tests {
     use super::*;
 
+    /// Direct OIDC plugins need the same 180-second ceiling as kubectl
+    /// subcommands, including a binary selected by absolute path.
+    #[test]
+    fn a_direct_plugin_gets_the_oidc_timeout_for_the_recognised_program() {
+        let args = ["get-token", "--oidc-issuer-url=https://example.org"];
+        for (command, recognised) in [
+            ("/tools/kubelogin.exe", true),
+            ("kubectl-oidc_login.exe", true),
+            ("kubelogin.cmd", true),
+            ("/tools/KuBeLoGiN.EXE", cfg!(windows)),
+            (r"C:\tools\Kubelogin.ExE", cfg!(windows)),
+            ("kubectl-oidc_login.EXE", cfg!(windows)),
+            ("kubelogin.backup", false),
+            ("not-kubelogin.exe", false),
+        ] {
+            let exec = ExecConfig {
+                command: Some(command.into()),
+                args: Some(args.map(String::from).into()),
+                ..Default::default()
+            };
+            let mut expected = exec.args.clone().unwrap();
+            if recognised {
+                expected.push("--authentication-timeout-sec=180".into());
+            }
+            assert_eq!(plugin_arguments(&exec, command), expected, "{command}");
+        }
+    }
+
+    /// With only an environment hint, a case variant must still protect
+    /// the Azure program from the OIDC-only timeout on Windows.
+    #[test]
+    fn a_direct_plugin_recognises_azure_environment_names_on_windows() {
+        for name in ["Azure_Tenant_Id", "arm_client_id"] {
+            assert!(azure_environment_name(name, true), "{name}");
+            assert!(!azure_environment_name(name, false), "{name}");
+        }
+        assert!(!azure_environment_name("my_azure_id", true));
+    }
+
+    /// AKS hints and explicit timeout arguments belong to the original plugin.
+    #[test]
+    fn a_direct_plugin_preserves_azure_and_explicit_timeout_arguments() {
+        for (command, args, variable) in [
+            ("kubelogin.exe", &["get-token", "-l", "azurecli"][..], None),
+            (
+                "kubelogin.cmd",
+                &["get-token", "--server-id=chosen"][..],
+                None,
+            ),
+            ("kubelogin.exe", &["get-token"][..], Some("AZURE_TENANT_ID")),
+            ("kubelogin.exe", &["get-token"][..], Some("ARM_CLIENT_ID")),
+            (
+                "kubelogin.exe",
+                &[
+                    "get-token",
+                    "--oidc-issuer-url=test",
+                    "--authentication-timeout-sec=42",
+                ][..],
+                None,
+            ),
+            (
+                "kubectl-oidc_login.exe",
+                &["get-token", "--authentication-timeout-sec", "42"][..],
+                None,
+            ),
+        ] {
+            let mut exec = plugin_with(
+                &variable
+                    .into_iter()
+                    .map(|name| (name, "chosen"))
+                    .collect::<Vec<_>>(),
+            );
+            exec.command = Some(command.into());
+            let expected = args.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+            exec.args = Some(expected.clone());
+            assert_eq!(plugin_arguments(&exec, command), expected, "{command}");
+        }
+    }
+
+    /// kubelogin can identify AKS by tenant or environment alone. The
+    /// unrelated OIDC timeout flag would make the original plugin reject it.
+    #[test]
+    fn a_native_login_keeps_azure_arguments_unchanged() {
+        for (extra, env) in [
+            (Some("--tenant-id=chosen"), None),
+            (Some("--subscription=chosen"), None),
+            (None, Some("AZURE_TENANT_ID")),
+            (None, Some("ARM_CLIENT_ID")),
+        ] {
+            let mut args = vec![String::from("get-token")];
+            args.extend(extra.map(str::to_owned));
+            let exec = ExecConfig {
+                command: Some("kubelogin".into()),
+                args: Some(args.clone()),
+                env: env.map(|name| {
+                    vec![[
+                        ("name".into(), name.into()),
+                        ("value".into(), "example".into()),
+                    ]
+                    .into()]
+                }),
+                ..Default::default()
+            };
+            assert_eq!(plugin_arguments(&exec, "/tools/kubelogin"), args);
+        }
+        let oidc = ExecConfig {
+            command: Some("kubelogin".into()),
+            args: Some(vec![
+                "get-token".into(),
+                "--oidc-issuer-url=https://example.org".into(),
+            ]),
+            ..Default::default()
+        };
+        assert!(plugin_arguments(&oidc, "/tools/kubelogin")
+            .iter()
+            .any(|arg| arg.starts_with("--authentication-timeout-sec=")));
+    }
+
+    /// Sensitive plugin options belong to the child process only, including
+    /// switches that take their value from the following argument.
+    #[test]
+    fn a_native_login_display_never_contains_plugin_arguments_or_the_directory() {
+        for args in [
+            vec!["--client-secret", "marker"],
+            vec!["--client-secret=marker"],
+        ] {
+            let mut params = ExecTerminalParams {
+                command: "/marker/tools/kubelogin".into(),
+                args: args.iter().map(|arg| (*arg).into()).collect(),
+                env: HashMap::new(),
+            };
+            assert_eq!(terminal_label(&params), "kubelogin");
+            assert_eq!(params.args, args);
+            params.command = r"C:\marker\kubelogin.exe".into();
+            assert_eq!(terminal_label(&params), "kubelogin.exe");
+            params.command = "kubelogin --client-secret=marker".into();
+            assert_eq!(terminal_label(&params), "exec");
+        }
+    }
+
+    /// A stalled SDK request must relinquish the cancellation handle at
+    /// the same deadline as a silent plugin, without ever opening a terminal.
+    #[tokio::test]
+    async fn a_native_login_times_out_a_pending_provider_and_releases_the_session() {
+        let state = AppState::new().unwrap();
+        let (id, mut cancel) = state.create_auth_session("prod", "exec", None).unwrap();
+        let result = tokio::select! {
+            biased;
+            result = wait_native::<()>(&state, &id, &mut cancel, std::future::ready(()), std::future::pending()) => result,
+            () = tokio::task::yield_now() => panic!("a pending provider ignored its deadline"),
+        };
+        assert!(matches!(result, Some(Err(Error::Timeout(_)))));
+        assert!(state.auth_sessions.is_empty());
+        let (id, mut cancel) = state.create_auth_session("prod", "exec", None).unwrap();
+        state.cancel_auth_sessions_for_context("prod");
+        let result = wait_native::<()>(
+            &state,
+            &id,
+            &mut cancel,
+            std::future::ready(()),
+            std::future::pending(),
+        )
+        .await;
+        assert!(matches!(
+            result,
+            Some(Err(Error::Auth(AuthError::Kubeconfig(_))))
+        ));
+        assert!(state.auth_sessions.is_empty());
+    }
+
     /// An async path lookup or browser URL read can finish after Superseded.
     #[tokio::test]
     async fn a_cloud_login_cannot_reopen_the_previous_terminal_or_url() {
@@ -784,23 +1057,391 @@ mod terminal_tests {
         assert!(events.try_recv().is_err(), "the previous flow came back");
     }
 
-    /// A second SDK alongside kubectl cannot take over a configured cloud login.
+    fn plugin_with(entries: &[(&str, &str)]) -> ExecConfig {
+        ExecConfig {
+            command: Some(
+                if cfg!(windows) {
+                    r"C:\test\gke-gcloud-auth-plugin.exe"
+                } else {
+                    "/test/gke-gcloud-auth-plugin"
+                }
+                .into(),
+            ),
+            env: Some(
+                entries
+                    .iter()
+                    .map(|&(name, value)| {
+                        [("name".into(), name.into()), ("value".into(), value.into())].into()
+                    })
+                    .collect(),
+            ),
+            ..Default::default()
+        }
+    }
+
+    async fn params(entries: &[(&str, &str)]) -> ExecTerminalParams {
+        use std::path::Path;
+        build_exec_terminal_params(
+            &plugin_with(entries),
+            Path::new("/shim/open"),
+            Path::new("/shim/url"),
+            Path::new("/shim/bin"),
+            None,
+            std::future::ready((Ok(Some("/kubectl/kubectl".into())), "/inherited".into())),
+        )
+        .await
+        .unwrap()
+    }
+
+    /// The absolute plugin launches gcloud by name on both the first
+    /// connection and renewal. The selected wrapper must stay in force.
+    #[tokio::test]
+    async fn an_exec_path_keeps_the_plugins_own_sdk_and_the_browser_hook() {
+        let sep = crate::cli::PathResolver::separator();
+        let path = format!("/chosen sdk{sep}/tools");
+        let built = params(&[
+            ("PATH", &path),
+            ("BROWSER", "other"),
+            ("K8S_GUI_AUTH_URL_FILE", "other"),
+        ])
+        .await;
+        assert_eq!(built.env["PATH"], format!("/shim/bin{sep}{path}"));
+        assert_eq!(built.env["BROWSER"], "/shim/open");
+        assert_eq!(built.env["K8S_GUI_AUTH_URL_FILE"], "/shim/url");
+    }
+
+    /// An empty PATH is deliberate. Neither an inherited SDK nor an empty
+    /// path component that searches the current directory belongs there.
+    #[tokio::test]
+    async fn an_exec_path_distinguishes_empty_from_absent() {
+        assert_eq!(params(&[("PATH", "")]).await.env["PATH"], "/shim/bin");
+        let sep = crate::cli::PathResolver::separator();
+        assert_eq!(
+            params(&[]).await.env["PATH"],
+            format!("/shim/bin{sep}/kubectl{sep}/inherited")
+        );
+        assert_eq!(
+            prepend_dir(std::path::Path::new("/shim/bin"), ""),
+            "/shim/bin"
+        );
+    }
+
+    /// Looking up kubectl may itself run a tool. An explicit search path
+    /// must not depend on any installed tool answering a probe.
+    #[tokio::test]
+    async fn an_exec_path_does_not_probe_an_unrelated_installation() {
+        use std::path::Path;
+        let exec = plugin_with(&[("PATH", "/first"), ("PATH", "/chosen")]);
+        let built = build_exec_terminal_params(
+            &exec,
+            Path::new("/shim/open"),
+            Path::new("/shim/url"),
+            Path::new("/shim/bin"),
+            None,
+            async { panic!("looked for kubectl despite an explicit PATH") },
+        )
+        .await
+        .unwrap();
+        assert_eq!(crate::commands::binaries::exec_path(&exec), Some("/chosen"));
+        assert_eq!(
+            built.env["PATH"],
+            format!("/shim/bin{}/chosen", crate::cli::PathResolver::separator())
+        );
+    }
+
+    /// Windows applies one environment key regardless of case, so
+    /// duplicates must be resolved in file order before a map loses it.
     #[test]
-    fn a_plugin_reply_uses_the_selected_sdk_before_the_one_beside_kubectl() {
+    fn an_exec_path_obeys_windows_case_and_preserves_distinct_unix_names() {
+        let plugin = plugin_with(&[
+            ("PATH", "/first"),
+            ("Path", "/second"),
+            ("Browser", "earlier"),
+        ]);
+        let windows = plugin_env(&plugin, true);
+        assert_eq!(windows["PATH"], "/second");
+        assert!(!windows.contains_key("Path"));
+        assert!(!windows.contains_key("Browser"));
+        let unix = plugin_env(&plugin, false);
+        assert_eq!(unix["PATH"], "/first");
+        assert_eq!(unix["Path"], "/second");
+        assert_eq!(unix["Browser"], "earlier");
+    }
+
+    /// Once the unordered PTY map is built, two spellings for one Windows
+    /// variable would leave the tenant up to iteration order.
+    #[test]
+    fn an_exec_environment_keeps_only_the_last_windows_value_for_each_name() {
+        let exec = plugin_with(&[
+            ("AZURE_TENANT_ID", "first.example.org"),
+            ("Azure_Tenant_Id", "last.example.org"),
+            ("Example_Key", "first"),
+            ("eXAMPLE_KEY", "last"),
+        ]);
+        let vars = plugin_env(&exec, true);
+        assert_eq!(vars.len(), 2);
+        assert_eq!(vars["AZURE_TENANT_ID"], "last.example.org");
+        assert_eq!(vars["EXAMPLE_KEY"], "last");
+    }
+
+    /// Unix plugins can use both names independently. Repeated exact
+    /// names still select the last entry in the file.
+    #[test]
+    fn an_exec_environment_preserves_distinct_unix_spellings() {
+        let exec = plugin_with(&[
+            ("AZURE_TENANT_ID", "old.example.org"),
+            ("AZURE_TENANT_ID", "first.example.org"),
+            ("Azure_Tenant_Id", "last.example.org"),
+        ]);
+        let vars = plugin_env(&exec, false);
+        assert_eq!(vars.len(), 2);
+        assert_eq!(vars["AZURE_TENANT_ID"], "first.example.org");
+        assert_eq!(vars["Azure_Tenant_Id"], "last.example.org");
+    }
+
+    /// The PTY looks up its own command using the child's PATH. A
+    /// directory meant only for kubectl's subcommands cannot supply kubectl.
+    #[tokio::test]
+    async fn an_exec_path_does_not_replace_the_program_that_hosts_the_plugin() {
+        use std::path::Path;
+        let host = tempfile::tempdir().unwrap();
+        let child = tempfile::tempdir().unwrap();
+        let name = if cfg!(windows) {
+            "kubectl.exe"
+        } else {
+            "kubectl"
+        };
+        for dir in [host.path(), child.path()] {
+            let file = dir.join(name);
+            std::fs::write(&file, b"fixture").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o700)).unwrap();
+            }
+        }
+        let path = child.path().to_str().unwrap();
+        let mut exec = plugin_with(&[("PATH", path)]);
+        exec.command = Some(name.into());
+        exec.args = Some(vec!["oidc-login".into(), "get-token".into()]);
+        let built = build_exec_terminal_params(
+            &exec,
+            Path::new("/shim/open"),
+            Path::new("/shim/url"),
+            Path::new("/shim/bin"),
+            None,
+            std::future::ready((Ok(Some(host.path().join(name))), String::new())),
+        )
+        .await
+        .unwrap();
+        assert_eq!(Path::new(&built.command), host.path().join(name));
+        assert_eq!(
+            built.env["PATH"],
+            format!("/shim/bin{}{path}", crate::cli::PathResolver::separator())
+        );
+        let host_path = host.path().to_str().unwrap();
+        assert_eq!(
+            Path::new(&pin_launcher(name, None, host_path).unwrap()),
+            host.path().join(name)
+        );
+        let custom = host.path().join("custom-kubectl");
+        assert_eq!(
+            Path::new(&pin_launcher(name, Some(&custom), host_path).unwrap()),
+            custom
+        );
+    }
+
+    /// A failed program lookup must not leave the PTY a bare command
+    /// it could resolve against a different environment.
+    #[tokio::test]
+    async fn an_exec_path_never_delegates_a_missing_launcher_to_the_child() {
+        use std::path::Path;
+        let mut exec = plugin_with(&[("PATH", "/child")]);
+        exec.command = Some("rubick-missing-launcher".into());
+        let result = build_exec_terminal_params(
+            &exec,
+            Path::new("/shim/open"),
+            Path::new("/shim/url"),
+            Path::new("/shim/bin"),
+            None,
+            std::future::ready((Ok(None), String::new())),
+        )
+        .await;
+        assert!(matches!(
+            result,
+            Err(Error::Plugin(crate::error::PluginError::NotFound(_)))
+        ));
+    }
+
+    async fn with_kubectl(
+        exec: &ExecConfig,
+        configured: Option<&str>,
+        resolved: Result<PathBuf>,
+        user_path: &str,
+    ) -> Result<ExecTerminalParams> {
+        use std::path::Path;
+        let mut settings = crate::config::AppConfig::default();
+        settings.cli_paths.kubectl_path = configured.map(str::to_owned);
+        let manager = CliToolManager::new(KubectlTool::new(settings.into()));
+        build_exec_terminal_params(
+            exec,
+            Path::new("/shim/open"),
+            Path::new("/shim/url"),
+            Path::new("/shim/bin"),
+            None,
+            std::future::ready((exec_kubectl(&manager, resolved), user_path.into())),
+        )
+        .await
+    }
+
+    fn refused() -> Error {
+        Error::Plugin(crate::error::PluginError::NotFound(
+            "configured kubectl".into(),
+        ))
+    }
+
+    /// kubectl searches beside the selected installation first, but a
+    /// plugin-specific PATH (even empty) excludes that directory.
+    #[tokio::test]
+    async fn an_exec_path_checks_the_same_plugin_location_as_the_terminal() {
+        let dir = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let selected = dir.path().join("custom-kubectl");
+        let plugin = dir.path().join("kubectl-rubick_adjacent_fixture");
+        std::fs::write(&plugin, b"fixture").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&plugin, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let user = other.path().to_str().unwrap();
+        for path in [None, Some(""), Some(user)] {
+            let mut exec = plugin_with(&path.map(|p| ("PATH", p)).into_iter().collect::<Vec<_>>());
+            exec.command = Some("kubectl".into());
+            exec.args = Some(vec!["rubick-adjacent-fixture".into(), "get-token".into()]);
+            let built = with_kubectl(&exec, selected.to_str(), Ok(selected.clone()), user)
+                .await
+                .unwrap();
+            let lookup = std::env::split_paths(&built.env["PATH"])
+                .skip(1)
+                .collect::<Vec<_>>();
+            assert_eq!(lookup.contains(&dir.path().to_path_buf()), path.is_none());
+            let checked = check_kubectl_plugin(&exec, &built);
+            if path.is_none() {
+                checked.expect("the first directory in the actual search path contains the plugin");
+            } else {
+                assert!(matches!(
+                    checked,
+                    Err(Error::Plugin(crate::error::PluginError::NotFound(_)))
+                ));
+            }
+        }
+    }
+
+    /// A literal kubectl path wins over the installation in Settings
+    /// when choosing the directory for its subcommands too.
+    #[tokio::test]
+    async fn an_exec_path_starts_beside_the_literal_kubectl() {
+        let dir = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let mut exec = plugin_with(&[]);
+        exec.command = Some(dir.path().join("kubectl").to_string_lossy().into_owned());
+        let configured = other.path().join("custom-kubectl");
+        let built = with_kubectl(&exec, configured.to_str(), Ok(configured.clone()), "/tools")
+            .await
+            .unwrap();
+        let lookup = std::env::split_paths(&built.env["PATH"])
+            .skip(1)
+            .collect::<Vec<_>>();
+        assert_eq!(lookup, [dir.path(), std::path::Path::new("/tools")]);
+    }
+
+    /// A working second copy cannot take over when the selected one fails.
+    #[tokio::test]
+    async fn a_kubectl_choice_keeps_the_managers_refusal_even_with_a_second_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let name = if cfg!(windows) {
+            "kubectl.exe"
+        } else {
+            "kubectl"
+        };
+        let backup = dir.path().join(name);
+        std::fs::write(&backup, b"fixture").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&backup, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let parent = dir.path().to_str().unwrap();
+        let mut exec = plugin_with(&[("PATH", "/plugins")]);
+        exec.command = Some(name.into());
+        let automatic = with_kubectl(&exec, None, Err(refused()), parent)
+            .await
+            .unwrap();
+        assert_eq!(std::path::Path::new(&automatic.command), backup);
+        for has_path in [true, false] {
+            if !has_path {
+                exec.env = None;
+            }
+            let result = with_kubectl(&exec, Some("/vendor/chosen"), Err(refused()), parent).await;
+            assert!(
+                matches!(result, Err(Error::Plugin(crate::error::PluginError::NotFound(reason))) if reason == "configured kubectl")
+            );
+        }
+    }
+
+    /// The configured file does not have to be called kubectl even when
+    /// the plugin inherits the application's helper search path.
+    #[tokio::test]
+    async fn a_kubectl_choice_uses_the_named_file_without_a_child_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let selected = dir.path().join("custom-kubectl");
+        let mut exec = plugin_with(&[]);
+        exec.command = Some("kubectl".into());
+        let built = with_kubectl(&exec, selected.to_str(), Ok(selected.clone()), "/tools")
+            .await
+            .unwrap();
+        assert_eq!(std::path::Path::new(&built.command), selected);
+    }
+
+    /// An absolute kubeconfig command takes priority over an unrelated
+    /// manager failure, including when it is itself named kubectl.
+    #[tokio::test]
+    async fn a_kubectl_choice_leaves_an_explicit_command_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let selected = dir.path().join("kubectl");
+        let mut exec = plugin_with(&[]);
+        exec.command = Some(selected.to_string_lossy().into_owned());
+        let built = with_kubectl(&exec, Some("/unavailable"), Err(refused()), "/tools")
+            .await
+            .unwrap();
+        assert_eq!(std::path::Path::new(&built.command), selected);
+    }
+
+    /// A second SDK alongside kubectl cannot take over a configured cloud login.
+    #[tokio::test]
+    async fn a_plugin_reply_uses_the_selected_sdk_before_the_one_beside_kubectl() {
         use std::{env, path::Path};
         let selected = env::join_paths(["/chosen", "/system"])
             .unwrap()
             .into_string()
             .unwrap();
-        let shim = Path::new("/browser");
-        let from = |path: String| env::split_paths(&path).take(2).collect::<Vec<_>>();
-        let chosen = terminal_path(shim, Some("/other".into()), Some(&selected));
-        assert_eq!(from(chosen), [shim, Path::new("/chosen")]);
-        let ordinary = terminal_path(shim, Some("/other".into()), None);
-        assert_eq!(from(ordinary), [shim, Path::new("/other")]);
+        let shim = Path::new("/shim/bin");
+        let from =
+            |params: ExecTerminalParams| env::split_paths(&params.env["PATH"]).collect::<Vec<_>>();
+        let chosen = params(&[("PATH", &selected)]).await;
+        assert_eq!(
+            from(chosen),
+            [shim, Path::new("/chosen"), Path::new("/system")]
+        );
+        let ordinary = params(&[]).await;
+        assert_eq!(
+            from(ordinary),
+            [shim, Path::new("/kubectl"), Path::new("/inherited")]
+        );
     }
 
-    fn replied(answer: &serde_json::Value, exit: i32) -> (bool, bool) {
+    fn replied(answer: &serde_json::Value, exit: Option<i32>) -> (bool, bool) {
         let state = AppState::new().unwrap();
         state.set_current_context(Some("prod".into()));
         let mut events = state.subscribe();
@@ -813,7 +1454,7 @@ mod terminal_tests {
             "prod",
             &mut auth_info,
             &serde_json::to_vec(answer).unwrap(),
-            Some(exit),
+            exit,
         );
         let AppEvent::AuthFlowCompleted {
             session_id,
@@ -844,12 +1485,15 @@ mod terminal_tests {
             &format!("{header}.{past}.x"),
         ] {
             assert_eq!(
-                replied(&serde_json::json!({"status":{"token":token}}), 0),
+                replied(&serde_json::json!({"status":{"token":token}}), Some(0)),
                 (false, false)
             );
         }
         assert_eq!(
-            replied(&serde_json::json!({"status":{"token":"console padded"}}), 0),
+            replied(
+                &serde_json::json!({"status":{"token":"console padded"}}),
+                Some(0)
+            ),
             (true, true)
         );
     }
@@ -858,7 +1502,16 @@ mod terminal_tests {
     #[tokio::test]
     async fn a_plugin_reply_from_a_failed_process_never_reports_success() {
         assert_eq!(
-            replied(&serde_json::json!({"status":{"token":"opaque"}}), 1),
+            replied(&serde_json::json!({"status":{"token":"opaque"}}), Some(1)),
+            (false, false)
+        );
+    }
+
+    /// A closed terminal can have buffered a reply without obtaining the process's exit status.
+    #[tokio::test]
+    async fn a_plugin_reply_requires_a_confirmed_successful_exit() {
+        assert_eq!(
+            replied(&serde_json::json!({"status":{"token":"fixture"}}), None),
             (false, false)
         );
     }
@@ -869,7 +1522,7 @@ mod terminal_tests {
         assert_eq!(
             replied(
                 &serde_json::json!({"status":{"token":"opaque", "expirationTimestamp":"2001-01-01T00:00:00Z"}}),
-                0
+                Some(0)
             ),
             (false, false)
         );
@@ -991,6 +1644,23 @@ mod inject_tests {
         ));
     }
 
+    /// kubectl.exe hands the timeout to oidc-login just like kubectl does.
+    #[test]
+    fn a_kubectl_exe_subcommand_gets_the_oidc_timeout_only_for_login() {
+        let login = args(&["oidc-login", "get-token"]);
+        for command in ["kubectl.exe", "/vendor/kubectl.exe"] {
+            assert!(should_inject_kubelogin_timeout(command, &login));
+            assert!(!should_inject_kubelogin_timeout(
+                command,
+                &args(&["get", "pods"])
+            ));
+        }
+        assert_eq!(
+            should_inject_kubelogin_timeout("KuBeCtL.EXE", &login),
+            cfg!(windows)
+        );
+    }
+
     #[test]
     fn detects_by_basename_when_command_is_full_path() {
         assert!(should_inject_kubelogin_timeout(
@@ -1061,6 +1731,24 @@ mod inject_tests {
 #[cfg(test)]
 mod preview_tests {
     use super::{preview_bytes, AUTH_FLOW_TIMEOUT_SECS};
+
+    /// A truncated or ill-typed reply can expose a short value twice,
+    /// once through serde's reason and once through the stdout preview.
+    #[test]
+    fn failed_exec_credentials_never_quote_the_payload() {
+        for reply in [
+            r#"{"status":{"token":"tiny-value"#,
+            r#"{"status":"tiny-value"}"#,
+            r#"{"clientKeyData":"tiny-value"}"#,
+        ] {
+            let Err(error) = super::read_terminal(reply.as_bytes(), Some(1)) else {
+                panic!("malformed credentials were accepted");
+            };
+            let message = error.to_string();
+            assert!(!message.contains("tiny-value"));
+            assert!(message.contains("exit code 1"));
+        }
+    }
 
     #[test]
     // Constant on purpose: the point is to fail the moment somebody lowers

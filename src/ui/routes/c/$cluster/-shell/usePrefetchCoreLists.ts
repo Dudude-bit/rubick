@@ -10,48 +10,17 @@
  */
 
 import { useEffect, useRef } from "react";
-import {
-  dehydrate,
-  hydrate,
-  useQueryClient,
-  type DehydratedState,
-  type QueryKey,
-} from "@tanstack/react-query";
+import { useQueryClient } from "@tanstack/react-query";
 
+import { takeCacheReset } from "@/lib/cluster-cache";
 import { readOverview } from "@/hooks/useClusterOverview";
 import { commands } from "@/lib/commands";
-import { keptByName } from "@/lib/kept-by-name";
 import { listPodRows } from "@/lib/pod-rows";
 import { scopeCacheKey, wireScope } from "@/lib/namespace-scope";
 import { EVERY_NAMESPACE, queryKeys } from "@/lib/query-keys";
-import { REFRESH_INTERVALS, STALE_TIMES } from "@/lib/refresh";
-import { RESOURCE_REGISTRY, ResourceType } from "@/lib/resource-registry";
+import { STALE_TIMES } from "@/lib/refresh";
+import { ResourceType } from "@/lib/resource-registry";
 import { useClusterStore } from "@/stores/clusterStore";
-
-/**
- * The kubeconfig files changed since the cache was last emptied, so the name
- * it was filled under may be another cluster's. Outside the hook: the layout
- * that mounts it is gone at the front door, where the files change too.
- */
-let rebound = false;
-keptByName(() => {
-  rebound = true;
-});
-
-// Only list answers may follow a held connection. Detail, permission and
-// credential queries must be asked under the newly focused connection.
-const listRoots = new Set([
-  ...queryKeys.everyPodRows(),
-  ...RESOURCE_REGISTRY.filter(
-    ({ kind }) => kind !== ResourceType.Secret
-  ).flatMap(({ kind }) => queryKeys.lists(kind)),
-]);
-
-function reusable([root, second, ...rest]: QueryKey, context: string) {
-  if (root === queryKeys.everyOverview()[0]) return second === context;
-  if (root === queryKeys.metrics.all()[0]) return true;
-  return typeof root === "string" && listRoots.has(root) && rest.length === 0;
-}
 
 export function usePrefetchCoreLists(): void {
   const isConnected = useClusterStore((state) => state.isConnected);
@@ -62,75 +31,6 @@ export function usePrefetchCoreLists(): void {
   const context = useClusterStore((state) => state.currentContext);
   const queryClient = useQueryClient();
   const warmed = useRef<string | null>(null);
-  const dropped = useRef<string | null>(null);
-
-  // A resource key does not carry the context: `["pods","default"]` is the
-  // same entry in every cluster. So the cluster left behind is dropped in the
-  // same beat the store lands on another, before the first frame under the
-  // new name can draw it. Invalidating instead left it on screen until the
-  // refetch answered, and forever where the new cluster refuses the read.
-  // A landing under the name it left is another cluster too, once the
-  // kubeconfig files changed in between.
-  useEffect(() => {
-    const held = new Map<string, DehydratedState>();
-    const forget = keptByName(() => held.clear());
-    const unsubscribe = useClusterStore.subscribe((state, prev) => {
-      for (const context of held.keys()) {
-        if (!state.live.includes(context)) held.delete(context);
-      }
-      const leaving = prev.currentContext;
-      const cutoff = Date.now() - REFRESH_INTERVALS.steady;
-      if (
-        !rebound &&
-        prev.isConnected &&
-        leaving &&
-        state.pendingContext &&
-        leaving !== state.pendingContext &&
-        state.live.includes(leaving) &&
-        !queryClient.isMutating()
-      ) {
-        held.set(
-          leaving,
-          dehydrate(queryClient, {
-            shouldDehydrateMutation: () => false,
-            shouldDehydrateQuery: ({ queryKey, state }) =>
-              state.status === "success" &&
-              !state.isInvalidated &&
-              state.dataUpdatedAt > cutoff &&
-              reusable(queryKey, leaving),
-          })
-        );
-      }
-
-      const elsewhere =
-        prev.lastConnected !== null &&
-        state.lastConnected !== prev.lastConnected;
-      const landed = state.isConnected && !prev.isConnected;
-      // Signing in again can change accounts without changing context.
-      const signedIn = landed && prev.isAuthenticating;
-      if (!elsewhere && !signedIn && !(landed && rebound)) return;
-      const target = state.lastConnected;
-      const restore =
-        target && prev.live.includes(target) && !rebound && !signedIn
-          ? held.get(target)
-          : undefined;
-      rebound = false;
-      queryClient.removeQueries();
-      if (target) held.delete(target);
-      if (restore) {
-        // Preserve the original timestamps so a stale list still refreshes in the background.
-        restore.queries = restore.queries.filter(
-          ({ state }) => state.dataUpdatedAt > cutoff
-        );
-        hydrate(queryClient, restore);
-      }
-      dropped.current = target;
-    });
-    return () => {
-      unsubscribe();
-      forget();
-    };
-  }, [queryClient]);
 
   useEffect(() => {
     if (!isConnected || context === null) {
@@ -148,10 +48,8 @@ export function usePrefetchCoreLists(): void {
     const landing = warmed.current === null;
     warmed.current = scope;
 
-    const switched = dropped.current === context;
-    if (switched) {
-      dropped.current = null;
-    } else if (landing) {
+    const switched = takeCacheReset(queryClient, context);
+    if (!switched && landing) {
       // Everything asked before this connection stood was answered by
       // nothing — a restored route fires its list the moment it mounts,
       // caches the error, and sat on "No cluster connected" over a

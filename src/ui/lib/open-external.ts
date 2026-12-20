@@ -1,4 +1,5 @@
 import { openOutside } from "@/lib/host";
+import { writeClipboard } from "@/lib/clipboard";
 
 import { toast } from "@/components/ui/use-toast";
 
@@ -21,19 +22,27 @@ export async function openExternal(
   site: string,
   t: T
 ): Promise<void> {
+  const label =
+    site === url && URL.canParse(url) ? new URL(url).host || site : site;
+  let description: string;
   try {
-    await openOutside(url);
+    const copied = await writeClipboard(async () => {
+      try {
+        await openOutside(url);
+        return null;
+      } catch {
+        return url;
+      }
+    }, "fallback");
+    if (!copied) return;
+    description = t("action", "addressOnClipboard", { site: label, url });
   } catch {
-    const copied = await navigator.clipboard
-      .writeText(url)
-      .then(() => true)
-      .catch(() => false);
-    toast({
-      title: t("action", "couldNotOpenBrowser"),
-      description: copied
-        ? t("action", "addressOnClipboard", { site, url })
-        : t("action", "siteHasItAt", { site, url }),
-      variant: "destructive",
-    });
+    description = t("action", "siteHasItAt", { site: label, url });
   }
+  toast({
+    title: t("action", "couldNotOpenBrowser"),
+    description,
+    webAddress: url,
+    variant: "destructive",
+  });
 }

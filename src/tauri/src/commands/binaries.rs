@@ -10,6 +10,7 @@
 //! binaries because somebody opened a pane.
 
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 
 use crate::cli::PathResolver;
 use crate::error::Result;
@@ -88,6 +89,70 @@ pub(crate) fn search_directories() -> Vec<std::path::PathBuf> {
     }
 }
 
+pub(crate) fn same_name_on(value: &str, name: &str, windows: bool) -> bool {
+    if windows {
+        value.eq_ignore_ascii_case(name)
+    } else {
+        value == name
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ExecProgram {
+    Kubectl,
+    Kubelogin,
+    OidcLogin,
+    AzureKubelogin,
+    Az,
+    Aws,
+    GkePlugin,
+    Gcloud,
+}
+
+impl ExecProgram {
+    // Arguments depend on the filename. Only a bare name allows lookup
+    // of a different installation through a tool manager.
+    pub(crate) fn from_command(command: &str) -> Option<Self> {
+        Self::named(std::path::Path::new(command).file_name()?.to_str()?)
+    }
+
+    pub(crate) fn named(name: &str) -> Option<Self> {
+        Self::named_on(name, cfg!(windows))
+    }
+
+    fn named_on(name: &str, windows: bool) -> Option<Self> {
+        let same = |value: &str, expected: &str| same_name_on(value, expected, windows);
+        let stem = match name.rsplit_once('.') {
+            Some((stem, ext))
+                if same(ext, "exe") || (same(ext, "cmd") && (windows || stem != "kubectl")) =>
+            {
+                stem
+            }
+            _ => name,
+        };
+        [
+            ("kubectl", Self::Kubectl),
+            ("kubelogin", Self::Kubelogin),
+            ("kubectl-oidc_login", Self::OidcLogin),
+            ("azure-kubelogin", Self::AzureKubelogin),
+            ("az", Self::Az),
+            ("aws", Self::Aws),
+            ("gke-gcloud-auth-plugin", Self::GkePlugin),
+            ("gcloud", Self::Gcloud),
+        ]
+        .into_iter()
+        .find_map(|(name, program)| same(stem, name).then_some(program))
+    }
+}
+
+pub(crate) fn bare_kubectl(command: &str) -> bool {
+    bare_kubectl_on(command, cfg!(windows))
+}
+
+fn bare_kubectl_on(command: &str, windows: bool) -> bool {
+    ExecProgram::named_on(command, windows) == Some(ExecProgram::Kubectl)
+}
+
 /// The plugin binary `kubectl <subcommand>` would look for, if the exec
 /// block names one.
 ///
@@ -101,8 +166,7 @@ pub(crate) fn search_directories() -> Vec<std::path::PathBuf> {
 /// subcommand — there is nothing to check in that case, and guessing
 /// would refuse to run binaries that are perfectly present.
 pub(crate) fn kubectl_plugin_binary(command: &str, args: &[String]) -> Option<String> {
-    let file = std::path::Path::new(command).file_name()?.to_str()?;
-    if file != "kubectl" && file != "kubectl.exe" {
+    if ExecProgram::from_command(command) != Some(ExecProgram::Kubectl) {
         return None;
     }
     let sub = args.iter().find(|a| !a.starts_with('-'))?;
@@ -117,6 +181,85 @@ pub(crate) fn locate_on_user_path(name: &str) -> Option<String> {
     locate(name, &search_directories())
 }
 
+pub(crate) fn exec_vars(
+    exec: &kube::config::ExecConfig,
+    windows: bool,
+) -> impl DoubleEndedIterator<Item = (Cow<'_, str>, &str)> {
+    exec.env.iter().flatten().filter_map(move |entry| {
+        let name = entry.get("name")?.as_str();
+        // Fold every Windows alias before insertion, while file order is known.
+        let name = if windows {
+            Cow::Owned(name.to_ascii_uppercase())
+        } else {
+            Cow::Borrowed(name)
+        };
+        Some((name, entry.get("value")?.as_str()))
+    })
+}
+
+pub(crate) fn exec_path(exec: &kube::config::ExecConfig) -> Option<&str> {
+    exec_vars(exec, cfg!(windows))
+        .rev()
+        .find_map(|(name, value)| (name == "PATH").then_some(value))
+}
+
+pub(crate) fn user_path() -> String {
+    let user = crate::shell::get_user_path();
+    if user.is_empty() {
+        std::env::var("PATH").unwrap_or_default()
+    } else {
+        user.to_owned()
+    }
+}
+
+pub(crate) fn prepend_dir(dir: &std::path::Path, base: &str) -> String {
+    let mut path = dir.to_string_lossy().into_owned();
+    if !base.is_empty() {
+        path.push(PathResolver::separator());
+        path.push_str(base);
+    }
+    path
+}
+
+pub(crate) fn launcher_path(launcher: Option<&std::path::Path>, user: String) -> String {
+    match launcher.and_then(std::path::Path::parent) {
+        Some(dir) if !dir.as_os_str().is_empty() => prepend_dir(dir, &user),
+        _ => user,
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum PluginSearch<'a> {
+    Explicit(&'a str),
+    Inherited(Option<&'a str>),
+}
+
+impl<'a> PluginSearch<'a> {
+    pub(crate) fn for_exec(exec: &'a kube::config::ExecConfig, launcher: Option<&'a str>) -> Self {
+        match exec_path(exec) {
+            Some(path) => Self::Explicit(path),
+            None => Self::Inherited(launcher),
+        }
+    }
+
+    pub(crate) fn directories(self) -> Vec<std::path::PathBuf> {
+        let path = match self {
+            Self::Explicit(path) => Cow::Borrowed(path),
+            Self::Inherited(launcher) => Cow::Owned(launcher_path(
+                launcher.map(std::path::Path::new),
+                user_path(),
+            )),
+        };
+        std::env::split_paths(path.as_ref())
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .collect()
+    }
+
+    pub(crate) fn locate(self, name: &str) -> Option<String> {
+        locate(name, &self.directories())
+    }
+}
+
 /// Refuse an exec command whose kubectl plugin is not installed.
 ///
 /// kubectl answers a missing plugin with `unknown command "oidc-login"
@@ -127,12 +270,17 @@ pub(crate) fn locate_on_user_path(name: &str) -> Option<String> {
 ///
 /// Ok for everything else, including plugins that are present and
 /// commands that are not kubectl at all.
-pub(crate) fn ensure_kubectl_plugin_present(command: &str, args: &[String]) -> Result<()> {
+pub(crate) fn ensure_kubectl_plugin_present(
+    command: &str,
+    args: &[String],
+    path: PluginSearch<'_>,
+) -> Result<()> {
     // The context name is not known at this depth — the auth flow already
     // names the cluster in its own surroundings, and what was missing from
     // kubectl's message is the file and the search path, both of which the
     // finding carries.
-    match crate::diagnostics::missing_plugin_finding("this context", command, args) {
+    match crate::diagnostics::findings::missing_plugin_at_path("this context", command, args, path)
+    {
         None => Ok(()),
         Some(finding) => Err(crate::error::Error::Plugin(
             crate::error::PluginError::NotFound(format!("{}: {}", finding.title, finding.detail)),
@@ -163,6 +311,79 @@ mod tests {
 
     fn args(list: &[&str]) -> Vec<String> {
         list.iter().map(std::string::ToString::to_string).collect()
+    }
+
+    /// An executable suffix has to match as a whole; unrelated wrappers
+    /// must not be sent to a different provider or receive its arguments.
+    #[test]
+    fn a_direct_plugin_has_one_platform_specific_identity() {
+        for (name, program) in [
+            ("KuBeLoGiN.ExE", ExecProgram::Kubelogin),
+            ("kubectl-oidc_login.EXE", ExecProgram::OidcLogin),
+            ("KUBELOGIN.CmD", ExecProgram::Kubelogin),
+            ("GKE-GCLOUD-AUTH-PLUGIN.exe", ExecProgram::GkePlugin),
+            ("GCloud.CMD", ExecProgram::Gcloud),
+            ("AZURE-Kubelogin.exe", ExecProgram::AzureKubelogin),
+            ("Az.CmD", ExecProgram::Az),
+            ("AWS.EXE", ExecProgram::Aws),
+        ] {
+            assert_eq!(ExecProgram::named_on(name, true), Some(program), "{name}");
+            assert_eq!(ExecProgram::named_on(name, false), None, "{name}");
+        }
+        for name in [
+            "kubelogin.bak",
+            "kubelogin.exe.cmd",
+            "./kubelogin",
+            r"C:\bin\Kubelogin.EXE",
+        ] {
+            assert_eq!(ExecProgram::named_on(name, true), None, "{name}");
+            assert_eq!(ExecProgram::named_on(name, false), None, "{name}");
+        }
+        assert_eq!(ExecProgram::named_on("kubectl.cmd", false), None);
+        assert_eq!(
+            ExecProgram::named_on("kubectl.CMD", true),
+            Some(ExecProgram::Kubectl)
+        );
+    }
+
+    /// Windows resolves these names to the same launcher. Different case
+    /// must not bypass the selected file or the check for its subcommand.
+    #[test]
+    fn a_kubectl_name_ignores_case_on_windows() {
+        for name in ["Kubectl", "kubectl.EXE", "KuBeCtL.eXe"] {
+            assert!(bare_kubectl_on(name, true), "{name}");
+            assert_eq!(
+                kubectl_plugin_binary(name, &args(&["oidc-login"])),
+                cfg!(windows).then(|| "kubectl-oidc_login".into()),
+            );
+        }
+    }
+
+    /// A differently cased Unix executable can be a different program.
+    #[test]
+    fn a_kubectl_name_keeps_unix_case_distinct() {
+        for name in ["kubectl", "kubectl.exe"] {
+            assert!(bare_kubectl_on(name, false));
+            assert!(bare_kubectl_on(name, true));
+        }
+        for name in ["Kubectl", "kubectl.EXE", "KuBeCtL.eXe"] {
+            assert!(!bare_kubectl_on(name, false), "{name}");
+        }
+    }
+
+    /// An explicit launcher belongs to the kubeconfig on every platform.
+    #[test]
+    fn a_kubectl_name_never_matches_a_path_or_a_different_tool() {
+        for name in [
+            "/bin/kubectl",
+            "./kubectl",
+            r"C:\bin\Kubectl.EXE",
+            "kubectl-oidc_login",
+            "kubectl.exe.bak",
+        ] {
+            assert!(!bare_kubectl_on(name, false), "{name}");
+            assert!(!bare_kubectl_on(name, true), "{name}");
+        }
     }
 
     #[test]
@@ -215,8 +436,18 @@ mod tests {
         // Nothing here may refuse a command that would have run. kubelogin
         // is a whole binary, and an absent one is the spawn's problem to
         // report, not this check's to guess at.
-        assert!(ensure_kubectl_plugin_present("kubelogin", &args(&["get-token"])).is_ok());
-        assert!(ensure_kubectl_plugin_present("kubectl", &args(&["--help"])).is_ok());
+        assert!(ensure_kubectl_plugin_present(
+            "kubelogin",
+            &args(&["get-token"]),
+            PluginSearch::Inherited(None)
+        )
+        .is_ok());
+        assert!(ensure_kubectl_plugin_present(
+            "kubectl",
+            &args(&["--help"]),
+            PluginSearch::Inherited(None)
+        )
+        .is_ok());
     }
 
     #[test]
@@ -224,6 +455,7 @@ mod tests {
         let err = ensure_kubectl_plugin_present(
             "kubectl",
             &args(&["surely-no-such-credential-plugin", "get-token"]),
+            PluginSearch::Inherited(None),
         )
         .expect_err("a plugin nobody has installed should be refused");
 
@@ -258,6 +490,30 @@ mod tests {
         assert!(locate("kubelogin", &dirs).is_some());
         assert_eq!(locate("notes", &dirs), None, "a plain file is not a tool");
         assert_eq!(locate("absent", &dirs), None);
+    }
+
+    /// kubectl looks up the subcommand in its own environment. A plugin
+    /// installed only in the selected directory must pass the same check.
+    #[test]
+    fn an_exec_path_can_be_the_only_place_a_kubectl_plugin_is_installed() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("kubectl-rubick_path_fixture");
+        std::fs::write(&file, b"fixture").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let check = |path| {
+            ensure_kubectl_plugin_present(
+                "kubectl",
+                &args(&["rubick-path-fixture"]),
+                PluginSearch::Explicit(path),
+            )
+        };
+        assert!(check(dir.path().to_str().unwrap()).is_ok());
+        let missing = check("").unwrap_err().to_string();
+        assert!(missing.contains("kubectl-rubick_path_fixture") && missing.contains("PATH"));
     }
 
     /// An exec block may name an absolute path, and PATH has nothing to

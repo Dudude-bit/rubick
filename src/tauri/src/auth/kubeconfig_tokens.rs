@@ -637,6 +637,7 @@ users:
             None,
             Some(watch::entry(file, "demo").unwrap()),
             before.bind_oidc("demo", watch::oidc(file, "demo")),
+            None,
         );
         let provider = provider_in(CONFIG, "alice").unwrap();
         let edit = TokenFile::prepare(&manager, &mut loaded, "alice", &provider).unwrap();

@@ -684,7 +684,8 @@ export const ru: Catalogue = {
     feedOptions: "Настройки ленты",
     showInaccessibleNamespaces: "Показать",
     connectToForward: "Подключитесь к кластеру, чтобы начать проброс портов.",
-    siteHasItAt: "Есть на {site}: {url}",
+    siteHasItAt:
+      "Не удалось скопировать адрес. Страница {site} доступна по адресу {url}.",
     addressOnClipboard: "Адрес {site} скопирован в буфер обмена: {url}",
     couldNotOpenBrowser: "Не удалось открыть браузер",
     kindYaml: "{kind} YAML",
@@ -7056,6 +7057,13 @@ export const ru: Catalogue = {
     timelineCleared: "История изменений очищена",
     timelineNotCleared: "Не удалось очистить историю изменений: {reason}",
     redactNamesAndPaths: "Скрывать имена и пути",
+    hiddenFileNumber: "Файл {n} · Путь скрыт",
+    localPathHidden: "Путь скрыт. Повторите проверку в диагностике.",
+    pathProtectionUnavailable:
+      "Rubick не смог определить домашнюю папку. Локальные пути скрыты.",
+    retryPathProtection: "Повторить проверку путей",
+    pathProtectionUnsaved:
+      "Выбор действует сейчас. Не удалось сохранить его для следующего запуска.",
     redactEverywhere:
       "Действует на все пути с этого компьютера, которые показывает приложение, а не только на этот отчёт: домашняя папка выглядит как ~, имя пользователя как <user>.",
     diagnosticsAllClear:

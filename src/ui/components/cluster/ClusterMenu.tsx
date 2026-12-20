@@ -20,6 +20,7 @@ import {
 } from "@/stores/clusterIdentityStore";
 import { useScopeTabStore } from "@/stores/scopeTabStore";
 import { useT } from "@/i18n/useT";
+import { useCopyToClipboard } from "@/hooks/useCopyToClipboard";
 import type { en } from "@/i18n/catalogue";
 
 /** What a hue is called, for the reader who is not looking at it. */
@@ -63,6 +64,7 @@ export const ClusterMenu = forwardRef<
   // reach the same button underneath.
 >(function ClusterMenu({ context, children, openKeys, ...rest }, ref) {
   const t = useT();
+  const copy = useCopyToClipboard();
   const mark = useClusterMark(context);
   const setAlias = useClusterIdentityStore((s) => s.setAlias);
   const setHue = useClusterIdentityStore((s) => s.setHue);
@@ -103,9 +105,7 @@ export const ClusterMenu = forwardRef<
         </div>
 
         <ContextMenuSeparator />
-        <ContextMenuItem
-          onSelect={() => void navigator.clipboard.writeText(context)}
-        >
+        <ContextMenuItem onSelect={() => void copy(context)}>
           {t("action", "copyContextName")}
         </ContextMenuItem>
         <ContextMenuItem onSelect={() => openTab({ context })}>

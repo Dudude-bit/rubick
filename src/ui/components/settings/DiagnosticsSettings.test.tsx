@@ -1,16 +1,28 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import {
+  act,
+  fireEvent,
+  render,
+  renderHook,
+  screen,
+  waitFor,
+} from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
 import type { Diagnostics } from "@/generated/types";
-import { usePrivacyStore } from "@/stores/privacyStore";
+import { useToast } from "@/components/ui/use-toast";
+import { useCopyToClipboard } from "@/hooks/useCopyToClipboard";
+import { shownPath, useShownPath } from "@/lib/hide-paths";
+import { loadPathIdentity, usePrivacyStore } from "@/stores/privacyStore";
 
 const collectDiagnostics = vi.fn();
+const pathIdentity = vi.fn();
 /** A failed read, outside the spy: a spy reset earlier in the file reports the rejection it returns as the test's own failure. */
 let refusedWith: unknown = null;
 vi.mock("@/lib/commands", () => ({
   commands: {
+    pathIdentity: () => pathIdentity(),
     collectDiagnostics: (redact: boolean) =>
       refusedWith ? Promise.reject(refusedWith) : collectDiagnostics(redact),
   },
@@ -60,11 +72,236 @@ function renderPane() {
   );
 }
 
+function refusePrivacyWrites(blockRemoval = false) {
+  const storage = window.localStorage;
+  const owner: Storage = Object.hasOwn(storage, "setItem")
+    ? storage
+    : Object.getPrototypeOf(storage);
+  const save = storage.setItem.bind(storage);
+  const remove = storage.removeItem.bind(storage);
+  const attempted = vi.fn();
+  const writes = vi.spyOn(owner, "setItem").mockImplementation((key, value) => {
+    if (key !== "privacy") return save(key, value);
+    attempted();
+    throw new DOMException("full", "QuotaExceededError");
+  });
+  const deletes = vi.spyOn(owner, "removeItem").mockImplementation((key) => {
+    if (key !== "privacy" || !blockRemoval) return remove(key);
+    throw new DOMException("blocked", "SecurityError");
+  });
+  return {
+    attempted,
+    restore() {
+      writes.mockRestore();
+      deletes.mockRestore();
+    },
+  };
+}
+
 describe("DiagnosticsSettings", () => {
   beforeEach(() => {
     collectDiagnostics.mockReset().mockResolvedValue(empty);
     writeText.mockReset();
   });
+
+  /** A failed IPC call must never expose the very home the reader asked to hide. */
+  it("withholds local paths until a failed identity check succeeds on retry", async () => {
+    const before = usePrivacyStore.getState();
+    const path = "/home/marco/prod";
+    function Path() {
+      const shown = useShownPath()(path);
+      return <span aria-label={shown}>{shown}</span>;
+    }
+    pathIdentity
+      .mockRejectedValueOnce(new Error("not available"))
+      .mockResolvedValueOnce({
+        roots: [{ root: "/home/marco", standIn: "~" }],
+        user: "marco",
+      });
+    try {
+      await loadPathIdentity();
+      const page = renderPane();
+      const row = render(<Path />);
+      expect(document.body).not.toHaveTextContent(path);
+      expect(screen.queryByLabelText(path)).not.toBeInTheDocument();
+      expect(shownPath(path)).not.toContain("marco");
+      fireEvent.click(
+        screen.getByRole("button", { name: /retry path protection/i })
+      );
+      await screen.findByLabelText("~/prod");
+      expect(shownPath(path)).toBe("~/prod");
+      expect(pathIdentity).toHaveBeenCalledTimes(2);
+      row.unmount();
+      page.unmount();
+    } finally {
+      usePrivacyStore.setState(before);
+    }
+  });
+
+  /** Two outstanding retries could restore an earlier failure after a successful read. */
+  it("keeps a single path check in flight across settings visits and allows another after refusal", async () => {
+    const previous = usePrivacyStore.getState();
+    usePrivacyStore.setState({ identity: "unavailable" });
+    let decline!: (reason: Error) => void;
+    const slow = new Promise<never>((_, reject) => {
+      decline = reject;
+    });
+    pathIdentity
+      .mockReset()
+      .mockReturnValueOnce(slow)
+      .mockResolvedValueOnce({
+        roots: [{ root: "/home/marco", standIn: "~" }],
+        user: "marco",
+      });
+    const retry = () =>
+      screen.getByRole("button", { name: /retry path protection/i });
+    try {
+      const first = renderPane();
+      fireEvent.click(retry());
+      first.unmount();
+      renderPane();
+      expect(retry()).toBeDisabled();
+      expect(retry()).toHaveAttribute("aria-busy", "true");
+      fireEvent.click(retry());
+      expect(pathIdentity).toHaveBeenCalledTimes(1);
+      await act(async () => decline(new Error("still unavailable")));
+      await waitFor(() => expect(retry()).toBeEnabled());
+      expect(shownPath("/home/marco/prod")).not.toContain("marco");
+      await act(async () => {
+        fireEvent.click(retry());
+      });
+      expect(pathIdentity).toHaveBeenCalledTimes(2);
+      expect(shownPath("/home/marco/prod")).toBe("~/prod");
+    } finally {
+      decline(new Error("settled"));
+      await slow.catch(() => {});
+      usePrivacyStore.setState(previous);
+    }
+  });
+
+  /** Writing an unchanged preference on startup used to throw before the host was even asked. */
+  it("keeps paths hidden and allows retry when privacy storage refuses writes", async () => {
+    const previous = usePrivacyStore.getState();
+    usePrivacyStore.setState({
+      identity: null,
+      checkingIdentity: false,
+      hidePaths: true,
+    });
+    const path = "/home/marco/prod";
+    function LocalFile() {
+      const label = useShownPath()(path);
+      return <span aria-label={label}>{label}</span>;
+    }
+    let reject!: (error: Error) => void;
+    const request = new Promise<never>((_, no) => {
+      reject = no;
+    });
+    pathIdentity
+      .mockReset()
+      .mockReturnValueOnce(request)
+      .mockResolvedValueOnce({
+        roots: [{ root: "/home/marco", standIn: "~" }],
+        user: "marco",
+      });
+    const { attempted, restore } = refusePrivacyWrites();
+    const starting = Promise.allSettled([loadPathIdentity()]);
+    try {
+      expect(pathIdentity).toHaveBeenCalledTimes(1);
+      expect(usePrivacyStore.getState().checkingIdentity).toBe(true);
+      expect(shownPath(path)).not.toContain("marco");
+      reject(new Error("host unavailable"));
+      expect((await starting)[0].status).toBe("fulfilled");
+      expect(usePrivacyStore.getState().checkingIdentity).toBe(false);
+      renderPane();
+      render(<LocalFile />);
+      expect(screen.queryByLabelText(path)).toBeNull();
+      expect(document.body).not.toHaveTextContent(path);
+      expect(
+        screen.getByLabelText("Path hidden. Try again in Diagnostics.")
+      ).toBeVisible();
+      const retry = screen.getByRole("button", {
+        name: /retry path protection/i,
+      });
+      expect(retry).toBeEnabled();
+      fireEvent.click(retry);
+      expect(await screen.findByLabelText("~/prod")).toHaveTextContent(
+        "~/prod"
+      );
+      expect(shownPath(path)).toBe("~/prod");
+      expect(pathIdentity).toHaveBeenCalledTimes(2);
+      expect(attempted).not.toHaveBeenCalled();
+      expect(usePrivacyStore.getState().checkingIdentity).toBe(false);
+    } finally {
+      restore();
+      reject(new Error("settled"));
+      await request.catch(() => {});
+      await starting;
+      act(() => usePrivacyStore.setState(previous));
+      pathIdentity.mockReset();
+    }
+  });
+
+  /** After protection is re-enabled a full disk must not leave the old opt-out for the next launch. */
+  it("drops a stale unredacted preference if it cannot be overwritten", () => {
+    const previous = usePrivacyStore.getState();
+    const storage = window.localStorage;
+    const old = storage.getItem("privacy");
+    const set = previous.setHidePaths;
+    set(false);
+    expect(JSON.parse(storage.getItem("privacy")!)).toEqual({
+      version: 1,
+      state: { hidePaths: false },
+    });
+    const { attempted, restore } = refusePrivacyWrites();
+    try {
+      set(true);
+      expect(attempted).toHaveBeenCalledTimes(1);
+      expect(usePrivacyStore.getState().hidePaths).toBe(true);
+      expect(storage.getItem("privacy")).toBeNull();
+    } finally {
+      restore();
+      usePrivacyStore.setState(previous);
+      if (old === null) storage.removeItem("privacy");
+      else storage.setItem("privacy", old);
+    }
+  });
+
+  /** A refused overwrite and a refused fallback leave the previous preference for the next launch. */
+  it.each([true, false])(
+    "says hidePaths=%s is temporary when saving fails and lets the reader retry",
+    (hidePaths) => {
+      const previous = usePrivacyStore.getState();
+      const storage = window.localStorage;
+      const old = storage.getItem("privacy");
+      previous.setHidePaths(!hidePaths);
+      const { restore } = refusePrivacyWrites(true);
+      const page = renderPane();
+      try {
+        act(() => previous.setHidePaths(hidePaths));
+        expect(
+          screen.getByRole("checkbox", { name: /redact/i })
+        ).toHaveAttribute("aria-checked", String(hidePaths));
+        expect(
+          screen.getByText(/could not save it for the next launch/i)
+        ).toBeVisible();
+        restore();
+        fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+        expect(
+          screen.queryByText(/could not save it for the next launch/i)
+        ).toBeNull();
+        expect(JSON.parse(storage.getItem("privacy")!)).toEqual({
+          version: 1,
+          state: { hidePaths },
+        });
+      } finally {
+        page.unmount();
+        restore();
+        usePrivacyStore.setState(previous);
+        if (old === null) storage.removeItem("privacy");
+        else storage.setItem("privacy", old);
+      }
+    }
+  );
 
   it("reads redacted, because the button beside it copies what it read", async () => {
     renderPane();
@@ -147,6 +384,56 @@ describe("DiagnosticsSettings", () => {
     await waitFor(() => expect(writeText).toHaveBeenCalled());
     expect(writeText.mock.calls[0][0]).toContain("4.0.1");
   });
+
+  /** A delayed command must not replace the report that a reader is about to share. */
+  it("keeps a report chosen later and confirms it only after the desktop write", async () => {
+    const { result } = renderHook(() => ({
+      copy: useCopyToClipboard(),
+      toast: useToast().toasts[0],
+    }));
+    let answer!: (text: string) => void;
+    const earlier = result.current.copy(
+      () =>
+        new Promise((resolve) => {
+          answer = resolve;
+        })
+    );
+    let written!: () => void;
+    writeText.mockReturnValueOnce(
+      new Promise<void>((resolve) => {
+        written = resolve;
+      })
+    );
+    renderPane();
+    await waitFor(() => expect(copy()).toBeEnabled());
+    const previous = result.current.toast?.id;
+    fireEvent.click(copy());
+    expect(writeText.mock.calls[0][0]).toContain("4.0.1");
+    expect(result.current.toast?.id).toBe(previous);
+    await act(async () => written());
+    expect(result.current.toast?.title).toBe("Diagnostics copied");
+    await act(async () => {
+      answer("older");
+      await earlier;
+    });
+    expect(writeText).toHaveBeenCalledTimes(1);
+    expect(result.current.toast?.title).toBe("Diagnostics copied");
+  });
+
+  /** An unsuccessful export used to reject outside the UI. */
+  it("reports a refused diagnostics copy", async () => {
+    const { result } = renderHook(() => useToast());
+    writeText.mockRejectedValueOnce(new Error("diagnostics write refused"));
+    renderPane();
+    await waitFor(() => expect(copy()).toBeEnabled());
+    fireEvent.click(copy());
+    await waitFor(() =>
+      expect(result.current.toasts[0]).toMatchObject({
+        title: "Could not copy",
+        description: "diagnostics write refused",
+      })
+    );
+  });
 });
 
 /** Marco's machine, read plain and read with names and paths hidden. */
@@ -189,9 +476,8 @@ describe("DiagnosticsSettings' redact names and paths box", () => {
   });
 
   /**
-   * Ticking the box again, once the first redacted read has been dropped,
-   * shows the plain read until the hidden one lands. Fails if Copy hands
-   * over that plain read while the box says redact.
+   * A report read in plain text must leave the page and the copy button
+   * as soon as the reader asks to redact it.
    */
   it("copies nothing while the read on screen is not the one the box asks for", async () => {
     let answer: (d: Diagnostics) => void = () => {};
@@ -219,6 +505,7 @@ describe("DiagnosticsSettings' redact names and paths box", () => {
 
     fireEvent.click(box());
     await waitFor(() => expect(collectDiagnostics).toHaveBeenCalledTimes(3));
+    expect(document.body).not.toHaveTextContent("/home/marco");
     fireEvent.click(copy());
     expect(writeText).not.toHaveBeenCalled();
 

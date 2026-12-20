@@ -6,8 +6,11 @@
 //! `oidc`). Shared exec-credential types live in `cred`.
 
 mod cloud;
+pub(crate) use cloud::NativeSession;
 mod cred;
+pub(crate) use cred::PromptText;
 mod exec;
+pub(crate) use exec::kubectl_command;
 /// The silent flow's own ceiling, read by the renewal schedule's test: an
 /// attempt that can outlive the credentials it renews is not a renewal, and
 /// that is a relation between two constants nothing else states.
@@ -31,6 +34,10 @@ use kube::config::{AuthInfo, ExecAuthCluster, Kubeconfig};
 use secrecy::SecretString;
 
 use cred::ExecCredentialStatus;
+
+fn oidc_args(args: &[String]) -> bool {
+    args.iter().any(|arg| arg.starts_with("--oidc-"))
+}
 
 /// Whether this sign-in may put anything on the reader's screen.
 ///
@@ -74,6 +81,7 @@ pub struct PreparedContext {
     pub(crate) browser_oidc: bool,
     pub(crate) oidc: Option<crate::client::watch::OidcStamp>,
     pub kubeconfig: Kubeconfig,
+    pub(crate) native: Option<NativeSession>,
     /// `None` where the plugin named no deadline, which many do not.
     pub expires_at: Option<chrono::DateTime<chrono::Utc>>,
 }
@@ -86,9 +94,25 @@ pub struct PreparedContext {
 /// authentication fails, or kubeconfig processing fails.
 pub async fn prepare_kubeconfig_for_context(
     state: &AppState,
+    kubeconfig: Kubeconfig,
+    context_name: &str,
+    mode: AuthMode,
+) -> Result<PreparedContext> {
+    let requested = NativeSession::requested(
+        &kubeconfig,
+        context_name,
+        mode,
+        crate::config::AppConfig::load,
+    )?;
+    prepare_for_login(state, kubeconfig, context_name, mode, requested).await
+}
+
+pub(crate) async fn prepare_for_login(
+    state: &AppState,
     mut kubeconfig: Kubeconfig,
     context_name: &str,
     mode: AuthMode,
+    requested: Option<NativeSession>,
 ) -> Result<PreparedContext> {
     let (user_name, cluster_name) = resolve_context(&kubeconfig, context_name)?;
 
@@ -109,16 +133,24 @@ pub async fn prepare_kubeconfig_for_context(
         None
     };
 
+    let previous = if mode == AuthMode::Silent && exec_config.is_some() {
+        let source = crate::client::watch::entry(&kubeconfig, context_name)?;
+        state.client_manager.native_session(context_name, source)?
+    } else {
+        requested
+    };
+
     // Get auth_info again for modification
     let auth_info = find_auth_info_mut(&mut kubeconfig, &user_name)?;
 
     if let Some(exec_config) = exec_config {
-        let expires_at = exec::run_exec_auth(
+        let (expires_at, native) = exec::run_exec_auth(
             state,
             context_name,
             &exec_config,
             exec_cluster,
             mode,
+            previous,
             auth_info,
         )
         .await?;
@@ -129,6 +161,7 @@ pub async fn prepare_kubeconfig_for_context(
             oidc: None,
             kubeconfig,
             expires_at,
+            native,
         });
     }
 
@@ -143,6 +176,7 @@ pub async fn prepare_kubeconfig_for_context(
                 oidc: Some(oidc),
                 kubeconfig,
                 expires_at,
+                native: None,
             });
         }
     }
@@ -152,6 +186,7 @@ pub async fn prepare_kubeconfig_for_context(
         oidc: None,
         kubeconfig,
         expires_at: None,
+        native: None,
     })
 }
 

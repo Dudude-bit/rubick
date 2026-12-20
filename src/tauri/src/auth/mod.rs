@@ -13,7 +13,10 @@ pub mod cloud_login;
 mod gcp_gke;
 mod interactive;
 
-pub(crate) use interactive::{for_the_log, oidc_expiry, oidc_token_usable};
+pub(crate) use interactive::{
+    for_the_log, kubectl_command, oidc_expiry, oidc_token_usable, prepare_for_login,
+};
+pub(crate) use interactive::{NativeSession, PromptText};
 mod kubeconfig_tokens;
 mod oidc;
 pub mod renew;
@@ -24,6 +27,20 @@ pub use interactive::{prepare_kubeconfig_for_context, AuthMode, PreparedContext}
 pub use oidc::OidcAuth;
 
 use serde::{Deserialize, Serialize};
+
+pub(crate) const MAX_EXEC_OUTPUT: usize = 1024 * 1024;
+
+pub(crate) fn with_sign_in_settings<T>(
+    read: impl FnOnce(&crate::config::AppConfig) -> crate::error::Result<T>,
+) -> crate::error::Result<T> {
+    // A parse error can quote a line containing credentials. Keep errors
+    // from the sign-in itself distinct from the settings read.
+    crate::commands::settings::with_locked_config(|config| Ok(read(config))).map_err(|_| {
+        crate::error::Error::Auth(crate::error::AuthError::NeedsPerson(
+            "Could not read the cloud sign-in settings. Check the settings file and retry.".into(),
+        ))
+    })?
+}
 
 /// Authentication result with token and expiry.
 ///

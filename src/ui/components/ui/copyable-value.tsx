@@ -1,13 +1,13 @@
 import {
   Fragment,
   useEffect,
-  useRef,
   useState,
   type KeyboardEvent,
   type MouseEvent,
   type ReactNode,
 } from "react";
-import { Check, Copy } from "lucide-react";
+import { Check, CircleAlert, Copy } from "lucide-react";
+import { writeClipboard } from "@/lib/clipboard";
 import { cn } from "@/lib/utils";
 import { None } from "@/components/ui/none";
 import { useT } from "@/i18n/useT";
@@ -21,10 +21,8 @@ import {
  * A value whose only useful action is being copied — an IP, an address, an
  * identifier you are about to paste into a shell.
  *
- * No toast. A toast is the right weight for something that happened
- * elsewhere or might have failed; copying an address is neither, and one
- * that pops for every click turns a cheap action into an interruption. The
- * confirmation is the glyph swapping in place, next to the thing you copied.
+ * The mark next to the value says whether the copy succeeded or failed.
+ * A toast for every address would turn a cheap action into an interruption.
  *
  * The value itself keeps its normal colour. Painting every IP in a table the
  * informational blue would say "these are links" about a whole column, so
@@ -34,6 +32,32 @@ import {
 
 /** Long enough to read, short enough that a second copy is not blocked on it. */
 const CONFIRM_MS = 1200;
+
+function useCopyMark(value: string) {
+  const [feedback, setFeedback] = useState<{
+    value: string;
+    status: "copied" | "copyFailed";
+  } | null>(null);
+  useEffect(() => {
+    if (feedback?.status !== "copied") return;
+    const timer = setTimeout(() => setFeedback(null), CONFIRM_MS);
+    return () => clearTimeout(timer);
+  }, [feedback]);
+  const copy = async (event: MouseEvent | KeyboardEvent) => {
+    // The row underneath usually navigates.
+    event.stopPropagation();
+    setFeedback(null);
+    try {
+      if (await writeClipboard(value)) setFeedback({ value, status: "copied" });
+    } catch {
+      setFeedback({ value, status: "copyFailed" });
+    }
+  };
+  const status = feedback?.value === value ? feedback.status : null;
+  const Mark =
+    status === "copied" ? Check : status === "copyFailed" ? CircleAlert : Copy;
+  return { copy, status, Mark };
+}
 
 const IPV4 = /^(?:\d{1,3}\.){3}\d{1,3}$/;
 
@@ -70,34 +94,12 @@ export function CopyableValue({
   className,
 }: CopyableValueProps) {
   const t = useT();
-  const [copied, setCopied] = useState(false);
-  const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
-
-  useEffect(() => () => clearTimeout(timer.current), []);
-
-  const copy = async (event: MouseEvent | KeyboardEvent) => {
-    // The row underneath usually navigates. Copying an address is not that,
-    // and a click that both copies and leaves the page is a click nobody
-    // meant to make.
-    event.stopPropagation();
-    try {
-      await navigator.clipboard.writeText(value);
-      setCopied(true);
-      clearTimeout(timer.current);
-      timer.current = setTimeout(() => setCopied(false), CONFIRM_MS);
-    } catch {
-      // Clipboard access can be refused. Saying nothing would claim a
-      // success that did not happen, so the mark stays in its resting state
-      // and the title says what to do instead.
-      setCopied(false);
-    }
-  };
-
-  const Mark = copied ? Check : Copy;
+  const { copy, status, Mark } = useCopyMark(value);
+  const message = status ? t("action", status) : "";
 
   const shared = {
     onClick: copy,
-    title: copied ? t("action", "copied") : `${t("action", "copy")} ${value}`,
+    title: message || `${t("action", "copy")} ${value}`,
     "aria-label": t("action", "copyValue", { value: label ?? value }),
     className: cn(
       cut
@@ -128,22 +130,26 @@ export function CopyableValue({
       >
         {children ?? value}
       </span>
-      {!(quietMark && !copied) && (
+      {!(quietMark && !status) && (
         <Mark
           className={cn(
             "h-2.5 w-2.5 flex-none transition-opacity",
             // Reserved width either way, so confirming does not shift the text
             // of every neighbouring row.
-            copied
-              ? "text-ok opacity-100"
+            status
+              ? status === "copied"
+                ? "text-ok"
+                : "text-err"
               : "text-fg-fnt opacity-0 group-hover:opacity-100 group-focus-visible:opacity-100"
           )}
           aria-hidden="true"
-          data-testid={copied ? "copyable-confirmed" : "copyable-mark"}
+          data-testid={
+            status === "copied" ? "copyable-confirmed" : "copyable-mark"
+          }
         />
       )}
       <span className="sr-only" role="status">
-        {copied ? t("action", "copied") : ""}
+        {message}
       </span>
     </>
   );
@@ -275,22 +281,8 @@ export function CopyButton({
   className?: string;
 }) {
   const t = useT();
-  const [copied, setCopied] = useState(false);
-  const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
-  useEffect(() => () => clearTimeout(timer.current), []);
-  const copy = async (event: MouseEvent<HTMLButtonElement>) => {
-    event.stopPropagation();
-    event.preventDefault();
-    try {
-      await navigator.clipboard.writeText(value);
-      setCopied(true);
-      clearTimeout(timer.current);
-      timer.current = setTimeout(() => setCopied(false), CONFIRM_MS);
-    } catch {
-      setCopied(false);
-    }
-  };
-  const Mark = copied ? Check : Copy;
+  const { copy, status, Mark } = useCopyMark(value);
+  const message = status ? t("action", status) : "";
   // The app's own tooltip rather than a native `title`: that one is drawn by
   // the webview, no menu can close it, and it sat over the row menu's Open.
   return (
@@ -298,25 +290,35 @@ export function CopyButton({
       <TooltipTrigger asChild>
         <button
           type="button"
-          onClick={copy}
+          onClick={(event) => {
+            event.preventDefault();
+            void copy(event);
+          }}
           onDoubleClick={(event) => event.stopPropagation()}
           aria-label={label}
           className={cn(
             "inline-flex size-4 flex-none items-center justify-center rounded-sm transition-opacity",
             "focus-visible:opacity-100 focus-visible:outline-hidden focus-visible:ring-1 focus-visible:ring-info",
-            copied
-              ? "text-ok opacity-100"
+            status
+              ? "opacity-100"
               : "text-fg-fnt opacity-0 hover:text-fg-mut group-hover/name:opacity-100",
             className
           )}
         >
-          <Mark className="size-2.5" aria-hidden="true" />
+          <Mark
+            className={cn(
+              "size-2.5",
+              status === "copied" && "text-ok",
+              status === "copyFailed" && "text-err"
+            )}
+            aria-hidden="true"
+          />
           <span className="sr-only" role="status">
-            {copied ? t("action", "copied") : ""}
+            {message}
           </span>
         </button>
       </TooltipTrigger>
-      <TooltipContent>{copied ? t("action", "copied") : label}</TooltipContent>
+      <TooltipContent>{message || label}</TooltipContent>
     </Tooltip>
   );
 }

@@ -35,6 +35,15 @@ export function storedEntries(stored: unknown): [string, unknown][] {
     : [];
 }
 
+/** Only string labels or annotations, including a literal `__proto__`. */
+export function stringRecordOf(value: unknown): Record<string, string> {
+  return Object.fromEntries(
+    storedEntries(value).filter(
+      (entry): entry is [string, string] => typeof entry[1] === "string"
+    )
+  );
+}
+
 /**
  * The entry under `name`; never a property every object has. Takes a plain
  * record too, as the cluster's answer arrives keyed by its own names.

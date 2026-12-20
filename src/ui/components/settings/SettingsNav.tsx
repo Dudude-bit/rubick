@@ -44,13 +44,19 @@ export function SettingsNav({
     );
     if (items.length === 0) return;
     event.preventDefault();
+    if (event.key === "Home" || event.key === "End") {
+      items[event.key === "Home" ? 0 : items.length - 1].focus();
+      return;
+    }
     const at = items.indexOf(document.activeElement as HTMLElement);
-    const next =
-      event.key === "Home"
-        ? 0
-        : event.key === "End"
-          ? items.length - 1
-          : Math.min(Math.max(at + (forward ? 1 : -1), 0), items.length - 1);
+    const first = items[0].getBoundingClientRect();
+    const second = items[1]?.getBoundingClientRect();
+    const paired =
+      second && first.top === second.top && first.left !== second.left;
+    const across = event.key === "ArrowRight" || event.key === "ArrowLeft";
+    const step = paired && !across ? 2 : 1;
+    const next = at + (forward ? step : -step);
+    if (paired && across && Math.floor(at / 2) !== Math.floor(next / 2)) return;
     items[next]?.focus();
   };
 
@@ -60,7 +66,7 @@ export function SettingsNav({
       // page's full height. A hairline down an empty gutter is what would
       // make this read as a second rail instead of a list of five links
       // belonging to the page.
-      className="flex w-44 flex-none flex-col gap-1.5 self-start border-r border-hair py-1 pr-2"
+      className="flex w-full flex-none flex-col gap-1.5 self-start border-b border-hair py-1 sm:w-44 sm:border-r sm:border-b-0 sm:pr-2"
     >
       {/* A search field is a text entry, not a panel: the box only appears
           once it has focus or a value. */}
@@ -112,7 +118,7 @@ export function SettingsNav({
         onKeyDown={onKeyDown}
         role="navigation"
         aria-label={t("settings", "settingsSections")}
-        className="flex flex-col"
+        className="grid grid-cols-2 sm:flex sm:flex-col"
       >
         {SETTINGS_SECTIONS.map((section) => {
           const active = section.id === activeId;

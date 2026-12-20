@@ -6,7 +6,7 @@ import { StatusBadge } from "@/components/ui/status-badge";
 import { nodeReadyWord } from "@/lib/node-reporting";
 import type { ColumnDef } from "@/components/ui/table-features";
 import { useNavigate } from "@tanstack/react-router";
-import { useQuery } from "@tanstack/react-query";
+import { useLiveQuery } from "@/hooks/useLiveQuery";
 import { KindAbout } from "@/components/object/KindAbout";
 import { NodeUtilisation } from "./NodeUtilisation";
 import type { UsageRange } from "@/integrations";
@@ -306,7 +306,8 @@ export function NodeList() {
   const setRange = (next: UsageRange) =>
     setSearch({ range: next }, { replace: false });
   // The same key the table reads, so the switch costs no second list.
-  const nodesForTrends = useQuery({
+  const nodesForTrends = useLiveQuery({
+    refresh: false,
     queryKey,
     queryFn: () => commands.listNodes(null).then(whole),
     enabled: isConnected && view === "utilisation",

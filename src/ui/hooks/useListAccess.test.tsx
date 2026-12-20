@@ -127,6 +127,25 @@ describe("a lock while its question is asked again", () => {
 });
 
 describe("matching the authorizer's answers to the questions", () => {
+  /** A cluster-chosen plural must keep its own answer, including a refusal or no answer. */
+  it("keeps each review under its original plural and group", async () => {
+    const queries = ["constructor", "__proto__", "toString"].map(
+      (resource) => ({
+        group: "example.com",
+        resource,
+        namespaced: true,
+      })
+    );
+    checkListAccess.mockResolvedValue([
+      { resource: "constructor", allowed: false },
+      { resource: "__proto__", allowed: true },
+      { resource: "toString", allowed: null },
+    ]);
+    const answers = await askListAccess(queries, []);
+    expect(queries.map((q) => answers.get(q))).toEqual([false, true, null]);
+    expect(answers.get({ ...queries[0], group: "other.io" })).toBeUndefined();
+  });
+
   const TRAEFIK = { group: "traefik.io", resource: "ingressroutes" };
   const CONTAINO = { group: "traefik.containo.us", resource: "ingressroutes" };
   const asked = [TRAEFIK, CONTAINO].map((kind) => ({

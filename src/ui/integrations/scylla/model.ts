@@ -1,6 +1,7 @@
 import type { CustomResourceInfo } from "@/generated/types";
 import type { T } from "@/i18n/useT";
 import { declaredQuantity } from "@/lib/metric-format";
+import { entryOf } from "@/lib/named";
 import { conditionOf, getValueByPath } from "../kit";
 
 /**
@@ -163,7 +164,7 @@ export function readScyllaCluster(
   const racks: Rack[] = declaredRacks.map((raw) => {
     const rack = (raw ?? {}) as Record<string, unknown>;
     const name = text(rack.name) ?? "";
-    const st = rackStatus[name] ?? {};
+    const st = entryOf(rackStatus, name) ?? {};
     const storage = (rack.storage ?? {}) as Record<string, unknown>;
     return {
       name,
