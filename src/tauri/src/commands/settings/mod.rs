@@ -3,7 +3,7 @@
 //! Split into:
 //! - `helpers`: `read_config` / `update_config` / `with_config`, off the main thread
 //! - `cloud`:   GCP + Azure + bindings + CLI paths
-//! - `prefs`:   theme + YAML history + recent +
+//! - `prefs`:   theme + recent +
 //!   updater + cluster preferences + `AppInfo`
 
 mod cloud;

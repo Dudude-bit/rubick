@@ -133,6 +133,33 @@ beforeEach(() => {
   patch.mockReset().mockResolvedValue(undefined);
 });
 
+/** A scale can finish after the user focuses another tab with the same rack name. */
+it("identifies a late scale result and leaves the active tab alone", async () => {
+  let finish!: () => void;
+  patch.mockReturnValueOnce(
+    new Promise<void>((yes) => {
+      finish = yes;
+    })
+  );
+  const client = await open();
+  fireEvent.click(confirm());
+  await waitFor(() => expect(patch).toHaveBeenCalledOnce());
+  act(() => useClusterStore.setState({ currentContext: "dev" }));
+  const own = queryKeys.integrationData("test", CLUSTERS_KEY[0], "nodeconfigs");
+  const other = queryKeys.integrationData(
+    "dev",
+    CLUSTERS_KEY[0],
+    "nodeconfigs"
+  );
+  client.setQueryData(own, []);
+  client.setQueryData(other, []);
+  await act(async () => finish());
+  await waitFor(() => expect(toast).toHaveBeenCalledOnce());
+  expect.soft(toast.mock.calls[0][0].title).toContain("test · ");
+  expect.soft(client.getQueryState(own)?.isInvalidated).toBe(true);
+  expect(client.getQueryState(other)?.isInvalidated).toBe(false);
+});
+
 /** A stale rack may belong to a different ScyllaCluster and carry a different member count. */
 it("keeps a failed list readable but disables new work and cancels an open resize until a retry", async () => {
   const client = await open();

@@ -8,11 +8,10 @@ import { withoutCredentials } from "@/lib/redact";
 import { toast } from "@/components/ui/use-toast";
 import { translate } from "@/i18n";
 import { errorToShow, isUnanswered } from "@/lib/error-utils";
-import { shownPath } from "@/lib/hide-paths";
+import { shownError, shownPath } from "@/lib/hide-paths";
 import { writeToastsHeld } from "@/lib/write-hold";
 import { currentLocale } from "@/stores/localeStore";
-import { useClusterStore, waitForKubeconfig } from "@/stores/clusterStore";
-import { recordWriteFailure } from "@/stores/writeLogStore";
+import { recordWriteFailure, writeConfirmation } from "@/stores/writeLogStore";
 
 export function writeTitle(title: string, origin: Origin | null) {
   const label = shownPath(withoutCredentials(title));
@@ -28,35 +27,43 @@ export function writeTitle(title: string, origin: Origin | null) {
 export function toastWriteResult(
   title: string,
   origin: Origin | null,
-  props: Pick<Parameters<typeof toast>[0], "description" | "variant">
+  props: Pick<
+    Parameters<typeof toast>[0],
+    "description" | "variant" | "refused"
+  >
 ) {
   const label = writeTitle(title, origin);
-  if (
-    !origin?.context ||
-    !useClusterStore.getState().checkingEntries.includes(origin.context)
-  ) {
-    toast({ ...props, title: label });
-    return;
+  const controller = new AbortController();
+  const check = origin && writeConfirmation(origin, controller.signal);
+  if (!origin || !check) {
+    return toast({ ...props, title: label });
   }
   const notice = toast({
     ...props,
+    onDismiss: () => controller.abort(),
     title: translate(currentLocale(), "action", "unconfirmedClusterWrite", {
       title: label,
     }),
   });
-  void waitForKubeconfig(origin.context).then(() => {
+  void check.then((owner) => {
+    if (controller.signal.aborted) return;
+    if (owner === "unknown" && knownOrigin(origin)) return;
     notice.update({
       id: notice.id,
-      title: writeTitle(title, knownOrigin(origin)),
+      title: writeTitle(
+        title,
+        owner === "previous" ? null : knownOrigin(origin)
+      ),
     });
   });
+  return notice;
 }
 
 /** A failure on screen: our title, then the server's words without our framing. */
 export function toastError(title: string, error: unknown) {
   return toast({
     title,
-    description: shownPath(errorToShow(error)),
+    ...shownError(error),
     variant: "destructive",
   });
 }
@@ -95,7 +102,7 @@ export function toastWriteError(
   if (toastedUnanswered(error, action)) return;
   recordWriteFailure(title, error);
   toastWriteResult(title, failureOrigin(error), {
-    description: shownPath(errorToShow(error)),
+    ...shownError(error),
     variant: "destructive",
   });
 }

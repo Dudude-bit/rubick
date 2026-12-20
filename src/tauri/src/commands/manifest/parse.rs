@@ -198,11 +198,11 @@ pub(super) fn pluralize(kind: &str) -> String {
 /// sent the cluster the first object, silently discarded the rest, and
 /// reported success. A lone comment at the top of a single-document manifest
 /// emptied it entirely and answered "No valid YAML documents found".
-fn yaml_documents(manifest: &str) -> Result<Vec<serde_yaml::Value>> {
+pub(super) fn yaml_documents(manifest: &str) -> Result<Vec<serde_yaml::Value>> {
     let mut documents = Vec::new();
     for document in serde_yaml::Deserializer::from_str(manifest) {
         let value = serde_yaml::Value::deserialize(document)
-            .map_err(|e| Error::Serialization(e.to_string()))?;
+            .map_err(|e| Error::InvalidInput(e.to_string()))?;
         // A document of nothing but comments — or the empty tail a trailing
         // `---` leaves — reads as null, and null is not an object to apply.
         if !value.is_null() {
@@ -272,6 +272,17 @@ mod tests {
         assert_eq!(pluralize("Ingress"), "ingresses");
         assert_eq!(pluralize("NetworkPolicy"), "networkpolicies");
         assert_eq!(pluralize("StorageClass"), "storageclasses");
+    }
+
+    /// An internal error leaves Apply available even though sending repeats the same parse.
+    #[test]
+    fn a_yaml_syntax_error_blocks_apply_instead_of_reporting_a_lost_preview() {
+        let valid = "apiVersion: v1\nkind: ConfigMap\nmetadata: { name: first }\n";
+        let broken = "apiVersion: v1\nkind: ConfigMap\nmetadata: { name: last }\ndata: [";
+        for yaml in [broken.to_owned(), format!("{valid}---\n{broken}")] {
+            let error = parse_all_documents(&yaml).err().expect("unclosed sequence");
+            assert_eq!(error.code(), "VALIDATION_ERROR");
+        }
     }
 
     #[test]

@@ -14,6 +14,7 @@ export function Toaster() {
   const t = useT();
   const { toasts } = useToast();
   const show = useShownPath();
+  const showRefusal = useShownPath(true);
 
   return (
     <ToastProvider>
@@ -21,6 +22,7 @@ export function Toaster() {
         id,
         title,
         description,
+        refused,
         webAddress,
         action,
         ...props
@@ -36,7 +38,9 @@ export function Toaster() {
               {description && (
                 <ToastDescription>
                   {typeof description === "string"
-                    ? show(description, webAddress)
+                    ? refused
+                      ? showRefusal(description)
+                      : show(description, webAddress)
                     : description}
                 </ToastDescription>
               )}

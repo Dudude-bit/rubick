@@ -5,7 +5,6 @@ import { Archive, Box, Database, Network } from "lucide-react";
 
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import { SectionHeader } from "@/components/ui/section";
-import { useToast } from "@/components/ui/use-toast";
 import { DetailTabs } from "@/components/object/DetailTabs";
 import {
   countMark,
@@ -14,7 +13,8 @@ import {
 } from "@/components/object/detail-tab";
 import { crdInstancesLink, objectLink } from "@/lib/links";
 import { errorToShow } from "@/lib/error-utils";
-import { toastedUnanswered, writeTitle } from "@/lib/toast-error";
+import { toastedUnanswered, toastWriteResult } from "@/lib/toast-error";
+import { shownError } from "@/lib/hide-paths";
 import { failureOrigin } from "@/lib/command-origin";
 import { recordWriteFailure } from "@/stores/writeLogStore";
 import { ResourceType } from "@/lib/resource-registry";
@@ -423,7 +423,6 @@ function ClusterRow({
   last: boolean;
 }) {
   const t = useT();
-  const { toast } = useToast();
   const [pending, setPending] = useState<PgAction | null>(null);
   const [busy, setBusy] = useState(false);
   const now = useNow();
@@ -436,18 +435,23 @@ function ClusterRow({
   if (
     pending &&
     (!writes.known ||
+      (pending.id === "backup" && !writes.session) ||
       !actions.some((action) => !action.reason && sameAction(pending, action)))
   )
     setPending(null);
 
   const run = async (action: PgAction) => {
-    if (busy || !writes.current()) {
+    if (
+      busy ||
+      !writes.current() ||
+      (action.id === "backup" && !writes.session)
+    ) {
       setPending(null);
       return;
     }
     setBusy(true);
     try {
-      await perform(action, cluster);
+      await perform(action, cluster, writes.session);
       await writes.succeeded(
         t("operators", "actionDone", {
           action: t("operators", action.label),
@@ -466,14 +470,14 @@ function ClusterRow({
         )
       ) {
         recordWriteFailure(title, error);
-        toast({
-          title: writeTitle(
-            operatorFailure(title, error, t),
-            failureOrigin(error)
-          ),
-          description: sentenceFor(error, t),
-          variant: "destructive",
-        });
+        toastWriteResult(
+          operatorFailure(title, error, t),
+          failureOrigin(error),
+          {
+            ...shownError(error, sentenceFor(error, t)),
+            variant: "destructive",
+          }
+        );
       }
     } finally {
       setBusy(false);
@@ -613,7 +617,11 @@ function ClusterRow({
                         t
                       )}
                       explained={explain(action, t)}
-                      busy={busy || !writes.known}
+                      busy={
+                        busy ||
+                        !writes.known ||
+                        (action.id === "backup" && !writes.session)
+                      }
                       running={busy && sameAction(pending, action)}
                       onPick={setPending}
                     />

@@ -48,6 +48,10 @@ export function useOperatorWrites<T>(
   return {
     known,
     scope: JSON.stringify([context, generation, sessionId]),
+    session:
+      context && sessionId
+        ? { via: "session" as const, context, id: sessionId }
+        : null,
     succeeded: async (title: string) => {
       const owner = knownOrigin(origin);
       toastWriteResult(title, owner, {});

@@ -18,8 +18,15 @@
  *   already there, in the same component every other warning is drawn with.
  */
 
-import { useCallback, useMemo, useState, useDeferredValue } from "react";
-import { useQuery } from "@tanstack/react-query";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  useDeferredValue,
+} from "react";
+import { skipToken, useQuery } from "@tanstack/react-query";
 import { commands } from "@/lib/commands";
 import type { Applied, ApplyOutcome, DryRunDocument } from "@/generated/types";
 import {
@@ -58,29 +65,43 @@ import {
   liveReplicaMove,
   withheldKeysIn,
 } from "./manifest-reads";
-import { useClusterStore, waitForKubeconfig } from "@/stores/clusterStore";
+import { useClusterStore } from "@/stores/clusterStore";
 import {
   editorSession,
   hasUnsavedYaml,
+  rejectYamlBinding,
   useYamlEditorStore,
   yamlEditorReady,
   type ResultShown,
 } from "@/stores/yamlEditorStore";
 import { useAsk } from "../-object/useAsk";
-import { askableKind } from "@/lib/tell-me-when";
+import { followApply, rolloutOf, targetOf } from "./apply-receipt";
 import { AlertTriangle, Play, FileCheck } from "lucide-react";
-import { ERROR_CODES, errorToShow, isUnanswered } from "@/lib/error-utils";
+import {
+  ERROR_CODES,
+  errorCode,
+  errorToShow,
+  isUnanswered,
+  structuredErrorCode,
+} from "@/lib/error-utils";
 import { toastWriteError, toastWriteResult } from "@/lib/toast-error";
-import { applyError } from "@/lib/apply-error";
-import { commandOrigin, knownOrigin } from "@/lib/command-origin";
+import { appliedAddress, applyError } from "@/lib/apply-error";
+import {
+  commandOrigin,
+  fromCommand,
+  onOrigin,
+  type OwnerCheck,
+} from "@/lib/command-origin";
 import { recordWriteFailure } from "@/stores/writeLogStore";
+import { queryKeys } from "@/lib/query-keys";
 import { withoutCredentials } from "@/lib/redact";
-import { credentialsExpired } from "@/lib/credentials";
+import { shownError, shownPath, useShownPath } from "@/lib/hide-paths";
+import { credentialsExpired, confirmExpiry } from "@/lib/credentials";
 import { currentConnection } from "@/lib/refusals";
 
 import { YamlEditor } from "./YamlEditor";
 import { YamlEditorToolbar } from "./YamlEditorToolbar";
-import { guardedOf, noteDenied, useEditDenied } from "@/lib/access";
+import { noteDenied, useEditDenied } from "@/lib/access";
 import { ReasonTip } from "@/components/object/detail-blocks";
 import { cn } from "@/lib/utils";
 import { YamlDiffViewer } from "./YamlDiffViewer";
@@ -93,11 +114,13 @@ const APPLY_LINE: Record<
   ApplyOutcome["says"],
   | "applyDocApplied"
   | "applyDocRefused"
+  | "applyDocUnverified"
   | "applyDocUnanswered"
   | "applyDocNotSent"
 > = {
   applied: "applyDocApplied",
   refused: "applyDocRefused",
+  unverified: "applyDocUnverified",
   unanswered: "applyDocUnanswered",
   notSent: "applyDocNotSent",
 };
@@ -107,21 +130,24 @@ const APPLY_LINE: Record<
  * ones that went in apart from the rest. An apply stops at the first document
  * that did not go in, so that document's answer is the verdict.
  */
-function applyShown(applied: Applied, t: T): ResultShown {
+function applyShown(applied: Applied, t: T, show = shownPath): ResultShown {
   const lines = (stored: boolean) =>
     applied.documents
       .filter((doc) => (doc.outcome.says === "applied") === stored)
       .map((doc) =>
         t("action", APPLY_LINE[doc.outcome.says], {
-          id: doc.id,
+          id: appliedAddress(doc.subject) ?? show(doc.id),
           said:
-            "said" in doc.outcome ? withoutCredentials(doc.outcome.said) : "",
+            "said" in doc.outcome
+              ? shownError(doc.outcome, doc.outcome.said, false).description
+              : "",
         })
       )
       .join("\n");
   const some = (says: ApplyOutcome["says"]) =>
     applied.documents.some((doc) => doc.outcome.says === says);
   return {
+    receipt: applied,
     verdict: some("unanswered")
       ? "unanswered"
       : applied.documents.every((doc) => doc.outcome.says === "applied")
@@ -132,14 +158,69 @@ function applyShown(applied: Applied, t: T): ResultShown {
   };
 }
 
+function ApplyDetails({
+  receipt,
+  skipped = false,
+}: {
+  receipt: Applied;
+  skipped?: boolean;
+}) {
+  const t = useT();
+  const show = useShownPath();
+  const shown = applyShown(receipt, t, show);
+  const workloads = receipt.documents.filter(rolloutOf);
+  const skippedNames = workloads
+    .filter((doc) => doc.revision)
+    .map((doc) => appliedAddress(doc.subject) ?? show(doc.id));
+  return [
+    receipt.history === "failed" ? t("action", "historyNotSaved") : "",
+    receipt.history === "temporary" ? t("action", "historySavedTemporary") : "",
+    shown.stdout,
+    shown.stderr,
+    ...workloads
+      .filter((doc) => !doc.revision)
+      .map((doc) =>
+        t("action", "rolloutNotTracked", {
+          id: appliedAddress(doc.subject) ?? show(doc.id),
+        })
+      ),
+    skipped && skippedNames.length
+      ? t("tell", "watchNotStarted", { name: skippedNames.join(", ") })
+      : "",
+  ]
+    .filter(Boolean)
+    .join("\n");
+}
+
 // A pending query outlives a shell remount, even for the same open draft.
 let nextDryRun = 0;
+
+type Preview = {
+  request: number;
+  approval: symbol;
+  draft: string;
+  namespace: string | null;
+};
+
+function matchesPreview(
+  preview: Preview | null,
+  editor: ReturnType<typeof useYamlEditorStore.getState>,
+  currentNamespace: string
+): preview is Preview {
+  return (
+    preview?.approval === editor.approval &&
+    preview.draft === editor.editedContent &&
+    preview.namespace ===
+      (editor.resourceKey?.namespace || currentNamespace || null)
+  );
+}
 
 export function YamlEditorDialog() {
   const asking = useAsk();
   const t = useT();
   const { toast } = useToast();
   const copy = useCopyToClipboard();
+  const showPath = useShownPath();
   const currentNamespace = useClusterStore((state) => state.currentNamespace);
 
   const editor = useYamlEditorStore();
@@ -149,6 +230,9 @@ export function YamlEditorDialog() {
     resourceKey,
     openedOn,
     openedConnection,
+    editorId,
+    bindingCheck,
+    restoring,
     originalContent,
     editedContent,
     isLoading,
@@ -165,23 +249,39 @@ export function YamlEditorDialog() {
     setApplyResult,
     setIsValidating,
     setIsApplying,
-    addHistoryEntry,
+    refreshHistory,
     restoreFromHistory,
     getResourceHistory,
     resetToOriginal,
     formatYaml,
   } = editor;
-
-  const [confirmingSession, setConfirmingSession] = useState<number | null>(
-    null
+  const result = useMemo(
+    () =>
+      applyResult?.receipt
+        ? applyShown(applyResult.receipt, t, showPath)
+        : applyResult,
+    [applyResult, t, showPath]
   );
+
+  const [preview, setPreview] = useState<Preview | null>(null);
   const session = editorSession();
-  const showApplyConfirm = open && confirmingSession === session;
+  const showApplyConfirm =
+    open && matchesPreview(preview, editor, currentNamespace);
   const [discarding, setDiscarding] = useState<number | null>(null);
   const setShowApplyConfirm = useCallback((show: boolean) => {
-    setConfirmingSession(show ? editorSession() : null);
+    if (!show) return setPreview(null);
+    const { approval, editedContent, resourceKey } =
+      useYamlEditorStore.getState();
+    setPreview({
+      request: ++nextDryRun,
+      approval,
+      draft: editedContent,
+      namespace:
+        resourceKey?.namespace ||
+        useClusterStore.getState().currentNamespace ||
+        null,
+    });
   }, []);
-  const [asked, setAsked] = useState(0);
   // Applying an edited manifest replaces the whole object — the most powerful
   // write here — so on a critical cluster it takes the same typed-name gate,
   // and the field is bound to the notice so neither can appear without the other.
@@ -200,10 +300,18 @@ export function YamlEditorDialog() {
       : open && (!connected || openedConnection !== attempt)
         ? t("action", "yamlConnectionChanged")
         : undefined;
+  const failed = bindingCheck?.status === "failed";
   const blocked =
-    elsewhere ?? (checking ? t("action", "yamlCheckingConnection") : undefined);
+    elsewhere ??
+    (failed
+      ? t("action", "yamlVerificationFailed", {
+          error: showPath(bindingCheck.reason),
+        })
+      : checking || bindingCheck
+        ? t("action", "yamlCheckingConnection")
+        : undefined);
   const editDenied = useEditDenied(readOnly || blocked ? null : resourceKey);
-  if (confirmingSession !== null && (!showApplyConfirm || elsewhere))
+  if (preview !== null && (!showApplyConfirm || elsewhere || failed))
     setShowApplyConfirm(false);
   // A private key reads here as a placeholder, and a ConfigMap would store
   // the placeholder as the key: said while editing, not after confirming.
@@ -240,24 +348,27 @@ export function YamlEditorDialog() {
   // What the server would store against what it holds now. Asked only once
   // the confirmation is open, of the buffer as it is at that moment; the
   // editor's own diff stands in while the answer is on its way, and says so.
-  // `asked` is in the key because "now" is: an answer kept from an earlier
-  // opening describes the object as it was then, under the same buffer.
+  // Failed keys are logged. The request number identifies this preview without its content.
   // Asked of an untouched buffer too: it is as old as the moment it was
   // read, and applying it undoes whatever moved on the cluster since.
   const dryRun = useQuery({
-    queryKey: [
-      "dry-run",
-      resourceKey?.kind ?? "",
-      resourceKey?.namespace ?? "",
-      resourceKey?.name ?? "",
-      editedContent,
-      asked,
-    ],
-    queryFn: () =>
-      commands.dryRunManifest(
-        editedContent,
-        resourceKey?.namespace || currentNamespace || null
-      ),
+    queryKey: queryKeys.dryRun(preview?.request ?? 0),
+    queryFn:
+      editorId && preview
+        ? async () => {
+            try {
+              return await commands.dryRunManifest(
+                preview.draft,
+                preview.namespace,
+                editorId
+              );
+            } catch (error) {
+              if (errorCode(error) === ERROR_CODES.NOT_CONNECTED)
+                rejectYamlBinding(session, editorId);
+              throw error;
+            }
+          }
+        : skipToken,
     enabled: showApplyConfirm && !blocked,
     retry: false,
     staleTime: Infinity,
@@ -283,6 +394,11 @@ export function YamlEditorDialog() {
   // A count that moved on the cluster after the manifest was read is in no
   // buffer: only the dry run's current object shows it.
   const documents = dryRun.data?.documents;
+  const incomplete = documents?.some(
+    (doc) => doc.outcome.says === "unanswered"
+  );
+  const singleLive =
+    documents?.length === 1 ? (documents[0]?.live ?? null) : null;
   const unanswered = dryRun.isError;
   const liveMove = useMemo(
     () =>
@@ -305,6 +421,12 @@ export function YamlEditorDialog() {
   const refused =
     dryRun.data?.documents.find((doc) => doc.outcome.says === "refused") ??
     null;
+  const previewError = structuredErrorCode(dryRun.error);
+  const invalid =
+    previewError === ERROR_CODES.VALIDATION ||
+    previewError === ERROR_CODES.WITHHELD_VALUE;
+  const unverified = previewError === ERROR_CODES.AUTH;
+  const previewBlocked = invalid || unverified;
   // The warnings above are built from the dry run's answer, and the
   // autoscaler's from a read that answer can start: confirmed before both,
   // the apply is of a confirmation that had not yet said what it confirms.
@@ -316,27 +438,48 @@ export function YamlEditorDialog() {
     [copy, editedContent, t]
   );
 
+  const targetNamespace = resourceKey?.namespace || currentNamespace || null;
+  const validationNotice = useRef<(() => void) | null>(null);
+  useEffect(
+    () => () => {
+      validationNotice.current?.();
+      validationNotice.current = null;
+    },
+    [session, targetNamespace, editedContent]
+  );
+
   const handleValidate = useCallback(async () => {
-    const current = () =>
-      yamlEditorReady(session) &&
-      useYamlEditorStore.getState().editedContent === editedContent;
-    if (!current()) return;
+    const current = () => {
+      const editor = useYamlEditorStore.getState();
+      const owner = useClusterStore.getState();
+      return (
+        session === editorSession() &&
+        editor.open &&
+        owner.isConnected &&
+        editor.openedOn === owner.currentContext &&
+        editor.openedConnection === currentConnection() &&
+        (editor.resourceKey?.namespace || owner.currentNamespace || null) ===
+          targetNamespace &&
+        editor.editedContent === editedContent
+      );
+    };
+    if (!yamlEditorReady(session) || !current()) return;
     setIsValidating(true);
     setValidationResult(null);
 
     try {
       const result = await commands.validateManifest(
         editedContent,
-        resourceKey?.namespace || currentNamespace || null
+        targetNamespace
       );
       if (!current()) return;
       setValidationResult(result);
 
       if (result.success) {
-        toast({
+        validationNotice.current = toast({
           title: t("action", "validationPassed"),
           description: t("action", "manifestIsValid"),
-        });
+        }).dismiss;
       }
     } catch (error) {
       if (!current()) return;
@@ -352,8 +495,7 @@ export function YamlEditorDialog() {
   }, [
     session,
     editedContent,
-    resourceKey,
-    currentNamespace,
+    targetNamespace,
     setIsValidating,
     setValidationResult,
     toast,
@@ -361,7 +503,18 @@ export function YamlEditorDialog() {
   ]);
 
   const handleApply = useCallback(async () => {
-    if (!yamlEditorReady(session) || confirmingSession !== session) return;
+    if (
+      !editorId ||
+      previewBlocked ||
+      restoring ||
+      !yamlEditorReady(session) ||
+      !matchesPreview(
+        preview,
+        useYamlEditorStore.getState(),
+        useClusterStore.getState().currentNamespace
+      )
+    )
+      return;
     // The answer can outlast the editor: closed, or opened on another object
     // since, it is told in the toast and filed under the object it was
     // applied to, and the editor on screen is left alone.
@@ -371,94 +524,140 @@ export function YamlEditorDialog() {
     setApplyResult(null);
     const connection = currentConnection();
     const sent = commandOrigin();
+    const source = followApply(sent, editorId, session);
 
     try {
-      const applied = await commands.applyManifest(
-        editedContent,
-        resourceKey?.namespace || currentNamespace || null
+      const applied = await onOrigin(sent, () =>
+        commands.applyManifest(preview.draft, preview.namespace, {
+          via: "editor",
+          id: editorId,
+        })
       );
-      const origin = knownOrigin(sent);
-      const shown = applyShown(applied, t);
-      if (mine()) setApplyResult(shown, editedContent);
+      const receipt: Applied = {
+        ...applied,
+        documents: applied.documents.map((doc) =>
+          "said" in doc.outcome
+            ? {
+                ...doc,
+                outcome: {
+                  ...doc.outcome,
+                  said: withoutCredentials(doc.outcome.said),
+                },
+              }
+            : doc
+        ),
+      };
+      const shown = applyShown(receipt, t);
+      const stopped = applied.documents
+        .map((doc) => doc.outcome)
+        .find(
+          (outcome) =>
+            outcome.says === "refused" || outcome.says === "unverified"
+        );
+      const tracked = applied.documents.filter(
+        (doc) => rolloutOf(doc) && doc.revision
+      );
+      const denied = applied.documents.flatMap((doc) => {
+        const { outcome } = doc;
+        if (
+          outcome.says !== "refused" ||
+          outcome.code !== ERROR_CODES.PERMISSION
+        )
+          return [];
+        const target = targetOf(doc);
+        return target ? [{ target, error: applyError(outcome, sent) }] : [];
+      });
+      const origin = source.answered(
+        stopped?.code === ERROR_CODES.NOT_CONNECTED,
+        tracked.length > 0
+      );
+      if (stopped?.code === ERROR_CODES.NOT_CONNECTED)
+        rejectYamlBinding(session, editorId);
+      if (mine()) setApplyResult(shown, preview.draft);
+
+      if (applied.history === "saved" || applied.history === "temporary") {
+        const active = useYamlEditorStore.getState();
+        if (active.openedOn === openedOn && active.editorId)
+          void refreshHistory(active.editorId);
+      }
+
       const title = t(
         "action",
         shown.verdict === "ok"
           ? "applySucceeded"
           : shown.verdict === "unanswered"
             ? "applyUnanswered"
-            : "applyFailed"
+            : applied.documents.some((doc) => doc.outcome.says === "applied")
+              ? "applyPartial"
+              : "applyFailed"
       );
-      toastWriteResult(title, origin, {
-        description: [shown.stdout, shown.stderr].filter(Boolean).join("\n"),
-        variant: shown.verdict === "failed" ? "destructive" : "default",
+      const variant = shown.verdict === "failed" ? "destructive" : "default";
+      const notice = toastWriteResult(title, origin, {
+        description: <ApplyDetails receipt={receipt} />,
+        variant,
       });
 
-      for (const { id, outcome } of applied.documents) {
+      for (const { id, outcome, subject } of applied.documents) {
         if (outcome.says === "refused" || outcome.says === "unanswered")
           recordWriteFailure(
-            `${t("action", "apply")} · ${id}`,
-            applyError(outcome, sent)
+            appliedAddress(subject)
+              ? t("action", "apply")
+              : `${t("action", "apply")} · ${id}`,
+            applyError(outcome, sent),
+            subject
           );
       }
 
-      const refusal = applied.documents.find(
-        (doc) => doc.outcome.says === "refused"
-      )?.outcome;
       if (
         origin &&
         sent.context === commandOrigin().context &&
-        refusal?.says === "refused" &&
-        refusal.code === ERROR_CODES.CREDENTIALS_EXPIRED
+        stopped?.code === ERROR_CODES.CREDENTIALS_EXPIRED
       )
-        credentialsExpired(refusal.said, connection);
+        credentialsExpired(stopped.said, connection, sent);
 
-      const reconcile = () => {
-        if (!knownOrigin(sent)) return;
-        if (shown.verdict === "ok") {
-          addHistoryEntry(editedContent, "Applied", { resourceKey, openedOn });
-          const askable = resourceKey ? askableKind(resourceKey.kind) : null;
-          if (
-            askable &&
-            resourceKey &&
-            askable !== "Pod" &&
-            askable !== "Job"
-          ) {
-            asking.ask(
-              {
-                kind: askable,
-                namespace: resourceKey.namespace ?? currentNamespace ?? null,
-                name: resourceKey.name,
-              },
-              { action: "apply", replicas: null, generationBefore: null }
-            );
+      const follow = (owner: OwnerCheck) => {
+        if (owner !== "current" || !source.active()) {
+          if (tracked.length && notice) {
+            const description = <ApplyDetails receipt={receipt} skipped />;
+            if (notice.update({ id: notice.id, description }) === false)
+              toastWriteResult(title, owner === "previous" ? null : origin, {
+                description,
+                variant,
+              });
           }
           return;
         }
-        if (
-          sent.context !== commandOrigin().context ||
-          connection !== currentConnection()
-        )
-          return;
-        if (refusal?.says !== "refused") return;
-        if (resourceKey && applied.documents.length === 1)
-          noteDenied(
-            "patch",
-            guardedOf(
-              resourceKey.kind,
-              resourceKey.namespace ?? null,
-              resourceKey.name
-            ),
-            { code: refusal.code, message: refusal.said, said: refusal.said }
+        for (const { target, error } of denied)
+          noteDenied("patch", target, error);
+        for (const doc of tracked) {
+          const { revision } = doc;
+          const workload = rolloutOf(doc);
+          if (!workload || !revision) continue;
+          const { uid, generation, requestedAt } = revision;
+          asking.ask(
+            workload,
+            {
+              action: "apply",
+              replicas: null,
+              generationBefore: null,
+              applied: { uid, generation },
+              askedAt: requestedAt,
+            },
+            source.active,
+            source.verify
           );
+        }
       };
-      if (
-        openedOn &&
-        useClusterStore.getState().checkingEntries.includes(openedOn)
-      )
-        void waitForKubeconfig(openedOn).then(reconcile);
-      else reconcile();
+      if (tracked.length || denied.length) {
+        if (sent.confirmation) void source.firstCheck().then(follow);
+        else if (origin) follow("current");
+      }
     } catch (error) {
+      source.answered(errorCode(error) === ERROR_CODES.NOT_CONNECTED);
+      if (error instanceof Error) fromCommand(error, sent);
       // The command itself failed: nothing was sent, or the session is over.
+      if (errorCode(error) === ERROR_CODES.NOT_CONNECTED)
+        rejectYamlBinding(session, editorId);
       const errorMessage = errorToShow(error);
       if (mine())
         setApplyResult(
@@ -467,24 +666,25 @@ export function YamlEditorDialog() {
             stdout: "",
             stderr: errorMessage,
           },
-          editedContent
+          preview.draft
         );
       toastWriteError(t("action", "applyFailed"), error);
     } finally {
+      confirmExpiry(sent);
       if (mine()) setIsApplying(false);
     }
   }, [
     session,
-    confirmingSession,
+    preview,
+    previewBlocked,
+    editorId,
+    restoring,
     asking,
-    editedContent,
-    resourceKey,
     openedOn,
-    currentNamespace,
     setShowApplyConfirm,
     setIsApplying,
     setApplyResult,
-    addHistoryEntry,
+    refreshHistory,
     t,
   ]);
 
@@ -499,8 +699,12 @@ export function YamlEditorDialog() {
   }, [formatYaml, toast, t]);
 
   const handleRestoreHistory = useCallback(
-    (timestamp: number) => {
-      if (session !== editorSession() || !restoreFromHistory(timestamp)) return;
+    async (timestamp: number, temporary: boolean) => {
+      if (
+        session !== editorSession() ||
+        !(await restoreFromHistory(timestamp, temporary))
+      )
+        return;
       toast({
         title: t("action", "restored"),
         description: t("action", "contentRestoredFromHistory"),
@@ -524,12 +728,27 @@ export function YamlEditorDialog() {
               )}
             </DialogTitle>
             <DialogDescription className="flex flex-wrap items-center gap-x-2 gap-y-1">
-              <span>
+              <span
+                role={blocked ? "status" : undefined}
+                className={cn(
+                  "wrap-anywhere",
+                  (failed || elsewhere) && "text-warn"
+                )}
+              >
                 {blocked ??
                   (readOnly
                     ? t("action", "viewYamlManifest")
                     : t("action", "editYamlManifestHint"))}
               </span>
+              {failed && !elsewhere && (
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={() => void editor.verifyBinding()}
+                >
+                  {t("action", "retry")}
+                </Button>
+              )}
               {/* The same quiet mark the page header carries, because the
                   editor is a modal that covers that header: "where does this
                   come from" is asked while editing, and answering it here is
@@ -564,7 +783,11 @@ export function YamlEditorDialog() {
                   size="sm"
                   onClick={handleValidate}
                   disabled={
-                    !!blocked || isLoading || isValidating || isApplying
+                    !!blocked ||
+                    isLoading ||
+                    restoring ||
+                    isValidating ||
+                    isApplying
                   }
                 >
                   {isValidating ? (
@@ -581,11 +804,11 @@ export function YamlEditorDialog() {
                     size="sm"
                     onClick={() => {
                       if (applyDenied || !yamlEditorReady(session)) return;
-                      setAsked(++nextDryRun);
                       setShowApplyConfirm(true);
                     }}
                     disabled={
-                      !applyDenied && (isLoading || isValidating || isApplying)
+                      !applyDenied &&
+                      (isLoading || restoring || isValidating || isApplying)
                     }
                     aria-disabled={applyDenied ? true : undefined}
                     className={cn(applyDenied && "cursor-default opacity-40")}
@@ -602,9 +825,21 @@ export function YamlEditorDialog() {
             )}
           </div>
 
-          {editor.historyUnread && (
+          {!blocked && editor.historyTemporary && (
             <p role="status" className="text-xs text-warn">
-              {t("action", "historyUnread")}
+              {t("action", "historyThisConnection")}
+            </p>
+          )}
+          {restoring && (
+            <p role="status" className="text-xs text-fg-mut">
+              {t("action", "historyRestoring")}
+            </p>
+          )}
+          {editor.historyError !== null && (
+            <p role="status" className="text-xs text-warn wrap-anywhere">
+              {t("action", "historyReadFailed", {
+                error: showPath(editor.historyError),
+              })}
             </p>
           )}
           {carriesWithheld && (
@@ -644,7 +879,7 @@ export function YamlEditorDialog() {
             <div className="mt-2">
               <YamlResultDisplay
                 result={
-                  applyResult ?? {
+                  result ?? {
                     verdict: validationResult!.success ? "ok" : "failed",
                     stdout: validationResult!.stdout,
                     stderr: validationResult!.stderr,
@@ -732,13 +967,35 @@ export function YamlEditorDialog() {
                 {t("action", "dryRunFromServer")}
               </p>
               <div className="flex flex-col gap-3">
-                {dryRun.data.documents.map((doc) => (
+                {dryRun.data.documents.map((doc, index) => (
                   <DryRunSection
-                    key={doc.id}
+                    key={`${preview?.request}-${index}`}
                     doc={doc}
-                    edited={editedContent}
                   />
                 ))}
+                {incomplete && (
+                  <div className="min-w-0">
+                    <p className="text-xs text-fg-mut">
+                      {t(
+                        "action",
+                        singleLive !== null
+                          ? "dryRunAgainstLive"
+                          : hasChanges
+                            ? "dryRunLocalEdits"
+                            : "dryRunNoEdits"
+                      )}
+                    </p>
+                    {(singleLive !== null || hasChanges) && (
+                      <ScrollArea className="mt-2 h-[200px] w-full overflow-hidden rounded-md border">
+                        <YamlDiffViewer
+                          original={singleLive ?? originalContent}
+                          modified={editedContent}
+                          height="200px"
+                        />
+                      </ScrollArea>
+                    )}
+                  </div>
+                )}
               </div>
             </div>
           ) : (
@@ -750,7 +1007,7 @@ export function YamlEditorDialog() {
               {hasChanges && (
                 <>
                   <p className="mb-2 text-xs text-fg-mut">
-                    {t("action", "changesToBeApplied")}
+                    {t("action", "dryRunLocalEdits")}
                   </p>
                   <ScrollArea className="mb-2 h-[200px] w-full overflow-hidden rounded-md border">
                     <YamlDiffViewer
@@ -762,18 +1019,38 @@ export function YamlEditorDialog() {
                 </>
               )}
               <p
-                className="text-caption text-fg-fnt"
+                className={`text-caption wrap-anywhere ${invalid ? "text-err" : dryRun.isError ? "text-warn" : "text-fg-fnt"}`}
                 role="status"
                 data-testid="dry-run-standing"
               >
                 {dryRun.isError
                   ? t(
                       "action",
-                      hasChanges ? "dryRunFailed" : "dryRunFailedNoDiff",
-                      { error: errorToShow(dryRun.error) }
+                      invalid
+                        ? "dryRunInvalid"
+                        : unverified
+                          ? "dryRunAccount"
+                          : hasChanges
+                            ? "dryRunFailed"
+                            : "dryRunFailedNoDiff",
+                      {
+                        error: shownError(dryRun.error, undefined, false)
+                          .description,
+                      }
                     )
                   : t("action", "dryRunAsking")}
               </p>
+              {unverified && (
+                <Button
+                  className="mt-2"
+                  size="sm"
+                  variant="outline"
+                  disabled={!!blocked || dryRun.isFetching}
+                  onClick={() => void dryRun.refetch()}
+                >
+                  {t("action", "askAgain")}
+                </Button>
+              )}
             </div>
           )}
 
@@ -789,7 +1066,11 @@ export function YamlEditorDialog() {
             <Button
               onClick={handleApply}
               disabled={
-                !!blocked || gate.blocked || refused !== null || stillAsking
+                !!blocked ||
+                gate.blocked ||
+                previewBlocked ||
+                refused !== null ||
+                stillAsking
               }
             >
               <Play className="mr-2 h-4 w-4" />
@@ -818,16 +1099,12 @@ export function YamlEditorDialog() {
  * current object, and each gets its own sentence; a refusal shows the
  * server's own words and nothing to diff, because there is nothing to diff.
  */
-function DryRunSection({
-  doc,
-  edited,
-}: {
-  doc: DryRunDocument;
-  /** The buffer, for the one case where the server said nothing. */
-  edited: string;
-}) {
+function DryRunSection({ doc }: { doc: DryRunDocument }) {
   const t = useT();
   const outcome = doc.outcome;
+  const show = useShownPath(
+    "code" in outcome && outcome.code === ERROR_CODES.PERMISSION
+  );
   const tone =
     outcome.says === "refused"
       ? "text-err"
@@ -856,20 +1133,8 @@ function DryRunSection({
       outcome.says === "liveUnread" ||
       outcome.says === "unanswered" ? (
         <p className="mt-1 select-text wrap-break-word font-mono text-caption text-fg-fnt">
-          {outcome.said}
+          {show(withoutCredentials(outcome.said))}
         </p>
-      ) : null}
-      {/* The sentence for an unanswered document promises the editor's own
-          diff, and `would` is null there, so the block below drew nothing
-          at all and the promise was empty. This is that diff. */}
-      {outcome.says === "unanswered" && doc.live !== null ? (
-        <ScrollArea className="mt-2 h-[200px] w-full overflow-hidden rounded-md border">
-          <YamlDiffViewer
-            original={doc.live}
-            modified={edited}
-            height="200px"
-          />
-        </ScrollArea>
       ) : null}
       {/* No diff where there is nothing honest to diff against. `live` is
           null both for an object that is not there and for one the read

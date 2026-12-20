@@ -23,6 +23,11 @@
  * `refusals`, which imports neither, and both sides may have it.
  */
 
+import {
+  commandOrigin,
+  forgetCommandOrigins,
+  type Origin,
+} from "@/lib/command-origin";
 import { currentConnection, forgetRefusals } from "@/lib/refusals";
 
 /**
@@ -55,6 +60,7 @@ export interface ExpiredCredentials {
 }
 
 let expired: ExpiredCredentials | null = null;
+let reportedBy: Origin | undefined;
 const listeners = new Set<(state: ExpiredCredentials | null) => void>();
 
 function publish() {
@@ -70,8 +76,13 @@ function publish() {
  * `connection` the window still has counts: a 401 from the cluster it left,
  * or from the session a reconnect replaced, is not about this one.
  */
-export function credentialsExpired(reason: string, connection: number): void {
+export function credentialsExpired(
+  reason: string,
+  connection: number,
+  origin?: Origin
+): void {
   if (expired || connection !== currentConnection()) return;
+  reportedBy = origin;
   expired = { reason, at: Date.now() };
   publish();
 }
@@ -80,7 +91,22 @@ export function credentialsExpired(reason: string, connection: number): void {
 export function credentialsRestored(): void {
   if (!expired) return;
   expired = null;
+  reportedBy = undefined;
   publish();
+}
+
+export function confirmExpiry(origin: Origin): void {
+  if (!origin.confirmation || reportedBy !== origin) return;
+  const controller = new AbortController();
+  const stop = subscribeToCredentials(() => {
+    if (reportedBy === origin) return;
+    stop();
+    controller.abort();
+  });
+  void origin.confirmation(controller.signal).then((owner) => {
+    stop();
+    if (owner === "previous" && reportedBy === origin) credentialsRestored();
+  });
 }
 
 export function readExpiredCredentials(): ExpiredCredentials | null {
@@ -109,6 +135,8 @@ const renewalListeners = new Set<() => void>();
  * answer to the old credentials, so it is let go before anything asks again.
  */
 export function credentialsRenewed(): void {
+  const { context } = commandOrigin();
+  forgetCommandOrigins((name) => name === context);
   forgetRefusals();
   renewals += 1;
   for (const listener of renewalListeners) listener();

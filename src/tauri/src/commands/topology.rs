@@ -63,7 +63,7 @@ pub async fn open_topology(
         ClusterMap::default()
     });
     tokio::spawn(crate::topology::pump(
-        subscription.updates,
+        subscription.updates.deliveries,
         map.clone(),
         types,
         unresolved,

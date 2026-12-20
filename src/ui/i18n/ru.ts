@@ -866,6 +866,10 @@ export const ru: Catalogue = {
     unsavedChanges: "Несохранённые изменения",
     yamlCheckingConnection:
       "Проверяем, относится ли манифест к текущему подключению…",
+    yamlVerificationFailed:
+      "Не удалось проверить подключение для этого манифеста. {error}",
+    yamlOpeningChanged:
+      "Во время загрузки манифеста подключение изменилось. Откройте манифест заново.",
     discardYamlChanges: "Удалить несохранённые изменения YAML?",
     discardYamlBody:
       "Черновик хранится только в этом окне. Чтобы сохранить правки, скопируйте их перед закрытием.",
@@ -884,13 +888,15 @@ export const ru: Catalogue = {
     applyChangesQuestion: "Применить изменения?",
     applyManifestConfirm:
       "Манифест будет применён к вашему кластеру Kubernetes. Убедитесь, что вы проверили изменения.",
-    dryRunFromServer:
-      "Что кластер сохранит, против того, что хранит сейчас. Спрошено у сервера без применения.",
+    dryRunFromServer: "Предпросмотр на сервере. Изменения не применялись.",
     dryRunAsking: "Спрашиваем кластер, что изменится…",
+    dryRunInvalid: "Перед применением исправьте манифест. {error}",
+    dryRunAccount:
+      "Не удалось подтвердить, от чьего имени будет применён манифест. {error}",
     dryRunFailed:
-      "Кластер не ответил на dry run ({error}); это собственный diff редактора.",
+      "Предпросмотр недоступен ({error}). Здесь видны только ваши правки.",
     dryRunFailedNoDiff:
-      "Кластер не ответил на dry run ({error}), поэтому неизвестно, что изменит применение.",
+      "Предпросмотр недоступен ({error}). Неизвестно, что изменится после применения.",
     replicasMovedUnderEditor:
       "Число реплик в кластере изменилось до {now} с тех пор, как манифест был прочитан. Применение установит {set}.",
     dryRunCreated: "будет создан",
@@ -899,9 +905,11 @@ export const ru: Catalogue = {
     dryRunLiveUnread:
       "принят, но текущий объект прочитать не удалось, поэтому неизвестно, изменится ли что-то",
     dryRunUnanswered:
-      "остался без ответа кластера, поэтому это собственный diff редактора, и apply не заблокирован",
+      "остался без ответа кластера. Неизвестно, что изменится после применения.",
     dryRunRefused: "отклонён, и настоящий apply будет отклонён так же",
-    changesToBeApplied: "Изменения, которые будут применены:",
+    dryRunLocalEdits: "Ваши правки в файле",
+    dryRunAgainstLive: "Черновик в сравнении с текущим объектом",
+    dryRunNoEdits: "В файле нет правок для сравнения.",
     filterApplications: "Фильтровать Application",
     filterByNameProjectRepoObject:
       "Фильтр по имени, проекту, репозиторию или объекту",
@@ -1470,17 +1478,30 @@ export const ru: Catalogue = {
     validationPassed: "Проверка пройдена",
     applySucceeded: "Применение выполнено",
     applyFailed: "Не удалось применить",
+    applyPartial: "Применена только часть документов",
     applyUnanswered: "Кластер не ответил",
-    historyUnread: "Не удалось прочитать историю правок",
+    historyThisConnection:
+      "Сохранённая история недоступна. Новые версии видны только в этом подключении.",
+    historyNotSaved: "Не удалось сохранить правку в истории.",
+    historySavedTemporary: "Правка сохранена только для этого подключения.",
+    historyTemporaryRevision: "Только в этом подключении",
+    historyApplied: "Применено",
+    historyRestoring: "Восстанавливаем версию…",
+    historyRevisionUnread: "Не удалось восстановить эту версию",
+    historyReadFailed: "Не удалось прочитать историю правок. {error}",
     typeNamePlaceholder: "Введите имя для подтверждения",
     applyDocApplied: "{id} применён",
     applyDocRefused: "{id} отклонён: {said}",
+    applyDocUnverified:
+      "{id} не отправлен. Не удалось проверить подключение. {said}",
     applyDocUnanswered:
       "{id} остался без ответа ({said}). Возможно, он применён: посмотрите объект, прежде чем применять снова.",
     applyDocNotSent: "{id} не отправлен",
     writeRefusedLead: "Кластер отказал:",
     writeFailedLead: "Не получилось:",
     writeUnanswered: "Кластер не ответил",
+    rolloutNotTracked:
+      "Наблюдение за {id} не началось. В ответе кластера не хватает UID или номера поколения.",
     previousClusterWrite: "Прежний кластер · {title}",
     unconfirmedClusterWrite: "Кластер не подтверждён · {title}",
     writeUnansweredDetail:
@@ -1923,6 +1944,9 @@ export const ru: Catalogue = {
     writesEmptyHint:
       "Отказанное, неудавшееся или оставшееся без ответа изменение остаётся здесь, когда сообщение о нём уже исчезло.",
     clearWrites: "Очистить",
+    clearPreviousWrites: "Очистить прежние записи",
+    previousConnections: "Прежние подключения",
+    clusterUnconfirmed: "Кластер не подтверждён",
     terminalCount: {
       one: "{n} оболочка",
       few: "{n} оболочки",
@@ -3974,9 +3998,16 @@ export const ru: Catalogue = {
       "Двенадцать на кластер, больше нельзя. Выберите, какое снять, или оставьте все и пропустите это.",
     keepAll: "Оставить все",
     swap: "Снять то, наблюдать это",
+    pendingTarget: "Начать наблюдение за {name}?",
+    watchNotStarted:
+      "Не удалось подтвердить подключение. Наблюдение за {name} не началось.",
     saysRolledOut: "{name} развёрнут",
     saysAlreadyRolledOut: "{name} уже развёрнут: развёртывание не идёт",
     saysRolloutStalled: "{name}: развёртывание застряло",
+    saysRolloutReplaced:
+      "Объект {name} заменён. Подтвердить развёртывание не удалось",
+    saysRolloutSuperseded:
+      "Объект {name} снова изменился. Подтвердить развёртывание не удалось",
     saysRolloutPaused:
       "{name} на паузе: развёртывание продолжится, когда паузу снимут",
     saysReady: "{name} готов",

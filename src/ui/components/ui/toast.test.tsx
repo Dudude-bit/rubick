@@ -1,13 +1,112 @@
 import { act, render, screen } from "@testing-library/react";
-import { describe, expect, it } from "vite-plus/test";
+import { describe, expect, it, vi } from "vite-plus/test";
 
 import { Toast, ToastDescription, ToastProvider, ToastViewport } from "./toast";
 
 import { Toaster } from "./toaster";
 import { toast } from "./use-toast";
 import { usePrivacyStore } from "@/stores/privacyStore";
+import { toastError, toastWriteError } from "@/lib/toast-error";
+import { useWriteLog } from "@/stores/writeLogStore";
+import { WriteFailure } from "./write-failure";
 
 describe("ToastDescription", () => {
+  /** The verb and subresource explain the refusal even if the local path lookup failed. */
+  it.each(["read", "write", "dialog"] as const)(
+    "keeps the denied API operation while masking the rest of the diagnostic, %s",
+    (kind) => {
+      const before = usePrivacyStore.getState();
+      const message =
+        'at /home/log/config User "assumed-role/readonly/session" cannot get resource "pods/log" in API group "" in the namespace "shop"';
+      const error = Object.assign(new Error(message), {
+        code: "PERMISSION_DENIED",
+      });
+      usePrivacyStore.setState({ hidePaths: true, identity: "unavailable" });
+      const page = render(
+        kind === "dialog" ? <WriteFailure error={error} /> : <Toaster />
+      );
+      try {
+        if (kind !== "dialog")
+          act(() => {
+            if (kind === "read") toastError("Events", error);
+            else toastWriteError("Edit", error);
+          });
+        const action =
+          'cannot get resource "pods/log" in API group "" in the namespace "shop"';
+        expect(document.body).toHaveTextContent(action);
+        expect(document.body).toHaveTextContent("Path hidden");
+        expect(document.body).not.toHaveTextContent("/home/log");
+        expect(document.body).not.toHaveTextContent("assumed-role/");
+        if (kind === "write") {
+          const row = useWriteLog.getState().records[0];
+          expect(row.said).toContain(action);
+          expect(row.said).not.toContain("/home/log");
+        }
+        act(() =>
+          usePrivacyStore.setState({
+            identity: {
+              user: "log",
+              roots: [{ root: "/home/log", standIn: "~" }],
+            },
+          })
+        );
+        expect(document.body).toHaveTextContent(action);
+        expect(document.body).not.toHaveTextContent("Try again in Diagnostics");
+        expect(document.body).not.toHaveTextContent("/home/log");
+      } finally {
+        page.unmount();
+        usePrivacyStore.setState(before);
+        useWriteLog.setState({ records: [], pending: [], previous: [] });
+      }
+    }
+  );
+
+  /** Only a typed refusal can preserve an API address when privacy is enabled while the message is open. */
+  it.each(["PERMISSION_DENIED", "CONFIG_ERROR"])(
+    "rechecks the original cause of an already visible notification, %s",
+    (code) => {
+      const before = usePrivacyStore.getState();
+      usePrivacyStore.setState({ hidePaths: false, identity: "unavailable" });
+      const page = render(<Toaster />);
+      try {
+        const error = Object.assign(
+          new Error(
+            'at /home/log/config User "reader" cannot get resource "pods/log" in API group "" at the cluster scope'
+          ),
+          { code }
+        );
+        act(() => {
+          toastError("/home/log/title", error);
+        });
+        expect(document.body).toHaveTextContent("/home/log/config");
+        act(() => usePrivacyStore.setState({ hidePaths: true }));
+        expect(document.body).not.toHaveTextContent("/home/log");
+        if (code === "PERMISSION_DENIED")
+          expect(document.body).toHaveTextContent(
+            'cannot get resource "pods/log" in API group "" at the cluster scope'
+          );
+        else expect(document.body).not.toHaveTextContent("pods/log");
+      } finally {
+        page.unmount();
+        usePrivacyStore.setState(before);
+      }
+    }
+  );
+
+  /** A file check can remain open for hours, but its notice can already be gone. */
+  it.each(["dismiss", "replace"] as const)(
+    "releases the pending notice on %s even if the file is still unavailable",
+    (end) => {
+      const closed = vi.fn();
+      const notice = toast({ title: "Waiting", onDismiss: closed });
+      expect(closed).not.toHaveBeenCalled();
+      if (end === "replace") toast({ title: "Next" });
+      else notice.dismiss();
+      expect(closed).toHaveBeenCalledOnce();
+      notice.dismiss();
+      expect(closed).toHaveBeenCalledOnce();
+    }
+  );
   /** A registry organisation can spell the local login exactly. Recovery must not rewrite its URL. */
   it("preserves the offered web address while still hiding local paths around it", () => {
     const original = usePrivacyStore.getState();

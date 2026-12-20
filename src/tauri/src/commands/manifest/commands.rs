@@ -8,7 +8,8 @@ use tauri::State;
 
 use super::parse::{api_resource_for, is_cluster_scoped, parse_all_documents};
 use super::{
-    Applied, AppliedDocument, ApplyOutcome, DryRun, DryRunDocument, DryRunOutcome, ManifestResult,
+    Applied, AppliedDocument, ApplyOutcome, ApplySource, DryRun, DryRunDocument, DryRunOutcome,
+    ManifestResult,
 };
 
 /// Validate a Kubernetes manifest (parse and check structure).
@@ -49,49 +50,151 @@ pub async fn validate_manifest(
 pub async fn apply_manifest(
     manifest: String,
     namespace: Option<String>,
+    source: ApplySource,
     state: State<'_, AppState>,
 ) -> Result<Applied> {
-    apply_of(&state, &manifest, namespace.as_deref()).await
+    apply_of(&state, &manifest, namespace.as_deref(), &source).await
 }
 
 /// Every document in turn, stopping at the first that did not go in: the
 /// ones before it are stored, and the answer has to say so.
-async fn apply_of(state: &AppState, manifest: &str, namespace: Option<&str>) -> Result<Applied> {
+async fn apply_of(
+    state: &AppState,
+    manifest: &str,
+    namespace: Option<&str>,
+    source: &ApplySource,
+) -> Result<Applied> {
+    let (here, released) = {
+        let _lifecycle = state.cluster_lifecycle.lock();
+        let here = state.here()?;
+        let released = match source {
+            ApplySource::Editor { .. } => None,
+            ApplySource::Session { context, id } => {
+                let session = state
+                    .sessions
+                    .get(context)
+                    .filter(|held| context == &here.context && &held.id == id)
+                    .ok_or_else(|| Error::NotConnected(context.clone()))?;
+                Some(session.released.clone())
+            }
+        };
+        (here, released)
+    };
+    let mut edits = None;
+    let mut stored = Vec::new();
     let parsed_docs = parse_all_documents(manifest)?;
     let patch_params = PatchParams::apply("k8s-gui").force();
     let mut documents = Vec::new();
     let mut stopped = false;
     // Once, for every document: read again after the first one's wait, the
     // rest of a manifest went to whichever cluster the window was on by then.
-    let client = state.current_client()?;
+    let client = &here.client;
 
     for parsed in parsed_docs {
         let ns = parsed.effective_namespace(namespace);
+        let mut verified = None;
+        let mut revision = None;
         let outcome = if stopped {
             ApplyOutcome::NotSent
         } else {
-            let sent = async {
-                let ctx = ResourceContext::held(&client, Some(ns.clone()), true)?;
-                let api = ctx.dynamic_api_for_resource(
-                    &parsed.api_resource,
-                    is_cluster_scoped(&parsed.api_resource.kind),
-                );
-                let patch = Patch::Apply(&parsed.object);
-                applied_of(api.patch(&parsed.name(), &patch_params, &patch).await)
-            };
+            let sent =
+                async {
+                    if let ApplySource::Editor { id } = source {
+                        match super::history::editor(state, &here, id).await {
+                            Ok(editor) => verified = Some(editor),
+                            Err(
+                                error @ (Error::CredentialsExpired(_) | Error::NotConnected(_)),
+                            ) if documents.is_empty() => return Err(error),
+                            Err(error) => {
+                                return Ok(ApplyOutcome::Unverified {
+                                    code: error.code().to_string(),
+                                    said: shown(&error),
+                                })
+                            }
+                        }
+                    }
+                    let ctx = ResourceContext::held(client, Some(ns.clone()), true)?;
+                    let api = ctx.dynamic_api_for_resource(
+                        &parsed.api_resource,
+                        is_cluster_scoped(&parsed.api_resource.kind),
+                    );
+                    let patch = Patch::Apply(&parsed.object);
+                    let requested_at = chrono::Utc::now().timestamp_millis();
+                    let name = parsed.name();
+                    let send = api.patch(&name, &patch_params, &patch);
+                    let answer = if let Some(released) = &released {
+                        if released.is_cancelled() {
+                            let error = Error::NotConnected(here.context.clone());
+                            if documents.is_empty() {
+                                return Err(error);
+                            }
+                            return Ok(ApplyOutcome::Unverified {
+                                code: error.code().to_string(),
+                                said: shown(&error),
+                            });
+                        }
+                        tokio::select! {
+                            biased;
+                            () = released.cancelled() => return Ok(ApplyOutcome::Unanswered {
+                                said: shown(&Error::NotConnected(here.context.clone())),
+                            }),
+                            result = send => result,
+                        }
+                    } else {
+                        send.await
+                    };
+                    if let Ok(object) = &answer {
+                        let meta = &object.metadata;
+                        revision = meta
+                            .uid
+                            .as_ref()
+                            .filter(|uid| !uid.trim().is_empty())
+                            .zip(meta.generation.filter(|&generation| generation > 0))
+                            .map(|(uid, generation)| super::AppliedRevision {
+                                uid: uid.clone(),
+                                generation,
+                                requested_at,
+                            });
+                    }
+                    applied_of(answer)
+                };
             match sent.await {
                 Ok(outcome) => outcome,
                 Err(error) => cut_short(error, documents.len())?,
             }
         };
         stopped = outcome != ApplyOutcome::Applied;
+        let subject = super::history::YamlSubject::applied(&parsed, ns.clone());
+        if let Some(editor) = verified.filter(|_| !stopped) {
+            edits = Some(editor.with_prefix(edits));
+            stored.push((subject.clone(), super::history::accepted_at()));
+        }
         documents.push(AppliedDocument {
             id: parsed.format_id(&ns, "").trim_end().to_string(),
+            subject,
+            revision,
             outcome,
         });
     }
 
-    Ok(Applied { documents })
+    // A history write failure cannot turn an accepted Kubernetes write into a retry.
+    let history = if let Some(edits) = edits {
+        Some(
+            super::history::record(
+                state,
+                &here,
+                edits,
+                manifest.to_owned(),
+                documents.len(),
+                stored,
+            )
+            .await
+            .unwrap_or(super::HistoryWrite::Failed),
+        )
+    } else {
+        None
+    };
+    Ok(Applied { documents, history })
 }
 
 /// The answer for a document the command itself failed on: the session
@@ -140,13 +243,13 @@ enum Live {
     /// Could not be read. Not the same as absent: a 403 here drawn as
     /// "would be created" tells a person they are about to make something
     /// that already exists.
-    Unread(String),
+    Unread(Error),
 }
 
 /// How the dry run itself ended when it did not end in an object.
 enum NoAnswer {
     /// The server read the manifest and said no: a 4xx with a `Status`.
-    Refused(String),
+    Refused(Error),
     /// The server was never really asked, or never answered.
     Unanswered(String),
 }
@@ -161,7 +264,7 @@ enum NoAnswer {
 fn live_failure(err: kube::Error) -> Live {
     match err {
         kube::Error::Api(status) if status.code == 404 => Live::Absent,
-        other => Live::Unread(shown(&Error::from(other))),
+        other => Live::Unread(Error::from(other)),
     }
 }
 
@@ -230,7 +333,7 @@ fn would_of(
 fn no_answer(err: kube::Error) -> NoAnswer {
     let (refused, error) = answered_no(err);
     if refused {
-        NoAnswer::Refused(shown(&error))
+        NoAnswer::Refused(error)
     } else {
         NoAnswer::Unanswered(shown(&error))
     }
@@ -281,9 +384,15 @@ fn classify(
     same: bool,
 ) -> DryRunOutcome {
     match (live, would) {
-        (_, Err(NoAnswer::Refused(said))) => DryRunOutcome::Refused { said: said.clone() },
+        (_, Err(NoAnswer::Refused(error))) => DryRunOutcome::Refused {
+            code: error.code().to_string(),
+            said: shown(error),
+        },
         (_, Err(NoAnswer::Unanswered(said))) => DryRunOutcome::Unanswered { said: said.clone() },
-        (Live::Unread(said), Ok(_)) => DryRunOutcome::LiveUnread { said: said.clone() },
+        (Live::Unread(error), Ok(_)) => DryRunOutcome::LiveUnread {
+            code: error.code().to_string(),
+            said: shown(error),
+        },
         (Live::Absent, Ok(_)) => DryRunOutcome::Created,
         (Live::Present(_), Ok(_)) if same => DryRunOutcome::Unchanged,
         (Live::Present(_), Ok(_)) => DryRunOutcome::Configured,
@@ -300,19 +409,24 @@ fn classify(
 pub async fn dry_run_manifest(
     manifest: String,
     namespace: Option<String>,
+    editor_id: String,
     state: State<'_, AppState>,
 ) -> Result<DryRun> {
-    let client = state.current_client()?;
-    // One client for the whole manifest, unlike `apply_manifest` which
-    // re-reads it per document. The loop here is bounded by the documents
-    // in one buffer and two requests each, and a token that expires inside
-    // it does not go unnoticed: `session_over` turns the 401 into a failed
-    // command, which is what puts the sign-in screen up.
-    dry_run_of((*client).clone(), &manifest, namespace.as_deref()).await
+    dry_run_for_editor(&state, &manifest, namespace.as_deref(), &editor_id).await
 }
 
-/// The same answer, for callers that already hold a client — the live
-/// harness in `tests/live_dry_run.rs` runs against this.
+pub(super) async fn dry_run_for_editor(
+    state: &AppState,
+    manifest: &str,
+    namespace: Option<&str>,
+    editor_id: &str,
+) -> Result<DryRun> {
+    let parsed = parse_all_documents(manifest)?;
+    let here = state.here()?;
+    super::history::editor(state, &here, editor_id).await?;
+    preview_documents((*here.client).clone(), parsed, namespace).await
+}
+
 /// The parameters that make this a preview and not an apply.
 ///
 /// Its own function so a test can hold `dry_run` on it: written inline, the
@@ -327,7 +441,14 @@ pub async fn dry_run_of(
     manifest: &str,
     namespace: Option<&str>,
 ) -> Result<DryRun> {
-    let parsed_docs = parse_all_documents(manifest)?;
+    preview_documents(client, parse_all_documents(manifest)?, namespace).await
+}
+
+async fn preview_documents(
+    client: kube::Client,
+    parsed_docs: Vec<super::parse::ParsedManifest>,
+    namespace: Option<&str>,
+) -> Result<DryRun> {
     let patch_params = preview_params();
     let mut documents = Vec::new();
 
@@ -378,13 +499,21 @@ pub async fn get_manifest(
     api_version: String,
     name: String,
     namespace: Option<String>,
+    editor_id: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<String> {
     crate::validation::validate_path_segment(&name)?;
     crate::client::clock::timed(
         &state.perf,
         "getManifest",
-        manifest_of(&state, &kind, &api_version, &name, namespace),
+        manifest_of(
+            &state,
+            &kind,
+            &api_version,
+            &name,
+            namespace,
+            editor_id.as_deref(),
+        ),
     )
     .await
 }
@@ -407,6 +536,7 @@ impl Served {
         kind: &str,
         api_version: &str,
         namespace: Option<String>,
+        here: &crate::state::Here<'_>,
     ) -> Result<Self> {
         let gateway = api_version.starts_with("gateway.networking.k8s.io/");
         let api_resource = if gateway {
@@ -415,7 +545,8 @@ impl Served {
             api_resource_for(kind, api_version)
         };
         let ns = namespace.unwrap_or_else(|| "default".to_string());
-        let ctx = ResourceContext::for_command(state, Some(ns))?;
+        here.check_client()?;
+        let ctx = ResourceContext::held(&here.client, Some(ns), true)?;
         let api =
             ctx.dynamic_api_for_resource(&api_resource, is_cluster_scoped(&api_resource.kind));
         Ok(Self { api, gateway })
@@ -436,9 +567,15 @@ async fn manifest_of(
     api_version: &str,
     name: &str,
     namespace: Option<String>,
+    editor_id: Option<&str>,
 ) -> Result<String> {
-    let served = Served::at(state, kind, api_version, namespace).await?;
+    let here = state.here()?;
+    if let Some(id) = editor_id {
+        super::history::editor(state, &here, id).await?;
+    }
+    let served = Served::at(state, kind, api_version, namespace, &here).await?;
     let resource = served.answered(state, served.api.get(name).await)?;
+    here.check_client()?;
 
     // Every detail page's YAML tab comes through here, Secrets included, and
     // base64 is not a control: `tls.key` in a manifest is one `base64 -d`
@@ -468,7 +605,8 @@ pub async fn get_object_metadata(
 ) -> Result<ObjectMetadata> {
     crate::validation::validate_dns_subdomain(&name)?;
     crate::client::clock::timed(&state.perf, "getObjectMetadata", async {
-        let served = Served::at(&state, &kind, &api_version, namespace).await?;
+        let here = state.here()?;
+        let served = Served::at(&state, &kind, &api_version, namespace, &here).await?;
         let meta = served
             .answered(&state, served.api.get_metadata(&name).await)?
             .metadata;
@@ -556,10 +694,18 @@ mod dry_run_tests {
         // beside the reader's own language.
         let elapsed: tower::BoxError = Box::new(tower::timeout::error::Elapsed::new());
         match live_failure(kube::Error::Service(elapsed)) {
-            Live::Unread(said) => assert!(
-                !said.starts_with("READ_DEADLINE:"),
-                "a wire marker is not a sentence: {said}"
-            ),
+            unread @ Live::Unread(_) => {
+                let DryRunOutcome::LiveUnread { said, code } =
+                    classify(&unread, &Ok(String::new()), false)
+                else {
+                    panic!("a timed-out read is unread");
+                };
+                assert_eq!(code, "READ_DEADLINE");
+                assert!(
+                    !said.starts_with("READ_DEADLINE:"),
+                    "a wire marker is not a sentence: {said}"
+                );
+            }
             _ => panic!("a timed-out read is unread"),
         }
     }
@@ -706,6 +852,31 @@ mod dry_run_tests {
     }
     use super::*;
 
+    fn preview_failure(code: u16, message: &str) -> kube::Error {
+        kube::Error::Api(Box::new(kube::core::Status {
+            code,
+            message: message.into(),
+            ..Default::default()
+        }))
+    }
+
+    /// The preview must distinguish an RBAC denial from a rejected document or an unread backend.
+    #[test]
+    fn preview_reports_the_code_of_the_failed_read_or_patch() {
+        for (code, expected) in [(403, "PERMISSION_DENIED"), (422, "KUBE_API_ERROR")] {
+            let read = live_failure(preview_failure(code, "same diagnostic"));
+            let refused = no_answer(preview_failure(code, "same diagnostic"));
+            for outcome in [
+                classify(&read, &Ok("object".into()), false),
+                classify(&Live::Absent, &Err(refused), false),
+            ] {
+                let wire = serde_json::to_value(outcome).unwrap();
+                assert_eq!(wire["code"], expected, "{wire}");
+                assert!(wire["said"].as_str().unwrap().contains("same diagnostic"));
+            }
+        }
+    }
+
     /// The two answers with no current object mean opposite things, and a
     /// dry run that drew a refused read as "would be created" would tell a
     /// person they are about to make something that already exists.
@@ -718,11 +889,12 @@ mod dry_run_tests {
         );
         assert_eq!(
             classify(
-                &Live::Unread("deployments is forbidden".into()),
+                &live_failure(preview_failure(403, "deployments is forbidden")),
                 &accepted,
                 false
             ),
             DryRunOutcome::LiveUnread {
+                code: "PERMISSION_DENIED".into(),
                 said: "deployments is forbidden".into()
             }
         );
@@ -779,15 +951,19 @@ mod dry_run_tests {
     /// apply would be refused the same way, and nothing is worth diffing.
     #[test]
     fn a_refusal_wins_over_whatever_is_there() {
-        let refused = Err(NoAnswer::Refused("admission webhook denied it".to_string()));
+        let refused = Err(no_answer(preview_failure(
+            422,
+            "admission webhook denied it",
+        )));
         for live in [
             Live::Present("x".into()),
             Live::Absent,
-            Live::Unread("forbidden".into()),
+            live_failure(preview_failure(403, "forbidden")),
         ] {
             assert_eq!(
                 classify(&live, &refused, false),
                 DryRunOutcome::Refused {
+                    code: "KUBE_API_ERROR".into(),
                     said: "admission webhook denied it".into()
                 }
             );
@@ -799,7 +975,7 @@ mod dry_run_tests {
 mod tests {
     use std::time::Duration;
 
-    use super::super::ApplyOutcome;
+    use super::super::{ApplyOutcome, ApplySource};
     use crate::client::served::test_server::{connected, failure, groups, resources};
     use crate::client::served::ServedIndex;
     use crate::error::Error;
@@ -905,6 +1081,402 @@ mod tests {
         }
     }
 
+    /// A failed identity check before a PATCH cannot be a lost reply from that PATCH.
+    #[tokio::test]
+    async fn a_check_before_the_first_patch_never_reports_an_unanswered_write() {
+        a_check_before_patch(0).await;
+    }
+
+    /// A later check can stop the stream without losing the first object's successful result.
+    #[tokio::test]
+    async fn a_check_before_the_second_patch_reports_the_stored_prefix_and_what_was_not_sent() {
+        a_check_before_patch(1).await;
+    }
+
+    async fn a_check_before_patch(prefix: usize) {
+        let (state, hits) = connected(ServedIndex::default(), move |path, nth| {
+            if path.ends_with("/selfsubjectreviews") {
+                if nth > prefix + 1 {
+                    return failure(503, "ServiceUnavailable");
+                }
+                return (
+                    201,
+                    r#"{"status":{"userInfo":{"username":"editor"}}}"#.into(),
+                );
+            }
+            if path.ends_with("/configmaps/a") {
+                return (
+                    200,
+                    r#"{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"a"}}"#.into(),
+                );
+            }
+            failure(403, "Forbidden")
+        })
+        .await;
+        let here = state.here().unwrap();
+        state
+            .client_manager
+            .install(&here.context, here.client.clone(), None);
+        let here = state.here().unwrap();
+        let id = super::super::history::current_editor(&state, &here)
+            .await
+            .unwrap()
+            .id;
+        let result = super::apply_of(&state, TWO_CONFIGMAPS, Some("shop"), &editing(&id)).await;
+        let calls = hits.lock().unwrap();
+        assert_eq!(
+            calls
+                .get("/api/v1/namespaces/shop/configmaps/a")
+                .copied()
+                .unwrap_or_default(),
+            prefix
+        );
+        assert!(!calls.contains_key("/api/v1/namespaces/shop/configmaps/b"));
+        let reply = serde_json::to_value(result.unwrap()).unwrap();
+        let stopped = &reply["documents"][prefix]["outcome"];
+        assert_eq!(stopped["says"], "unverified");
+        assert_eq!(stopped["code"], "NO_ANSWER");
+        assert!(stopped["said"].as_str().is_some_and(|s| !s.is_empty()));
+        if prefix == 0 {
+            assert_eq!(reply["documents"][1]["outcome"]["says"], "notSent");
+            assert!(reply.get("history").is_none());
+        } else {
+            assert_eq!(reply["documents"][0]["outcome"]["says"], "applied");
+            assert_eq!(reply["history"], "temporary");
+        }
+    }
+
+    /// The client may leave while its first write is waiting for a reply.
+    #[tokio::test]
+    async fn an_accepted_write_does_not_claim_a_temporary_revision_on_a_retired_connection() {
+        use kube::client::Body;
+        use std::sync::Arc;
+        let state = Arc::new(crate::state::AppState::new().unwrap());
+        let owner = Arc::downgrade(&state);
+        let service = tower::service_fn(move |request: http::Request<Body>| {
+            let state = owner.upgrade().unwrap();
+            async move {
+                let (code, body) = match request.uri().path() {
+                    "/api/v1/namespaces/kube-system" => failure(403, "Forbidden"),
+                    p if p.ends_with("/selfsubjectreviews") => (
+                        201,
+                        r#"{"status":{"userInfo":{"username":"editor"}}}"#.into(),
+                    ),
+                    "/api/v1/namespaces/shop/configmaps/a" => {
+                        assert_eq!(request.method(), http::Method::PATCH);
+                        state
+                            .client_manager
+                            .install("default", state.here().unwrap().client, None);
+                        (
+                            200,
+                            r#"{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"a"}}"#
+                                .into(),
+                        )
+                    }
+                    path => panic!("unexpected request {path}"),
+                };
+                Ok::<_, std::convert::Infallible>(
+                    http::Response::builder()
+                        .status(code)
+                        .body(Body::from(body.into_bytes()))
+                        .unwrap(),
+                )
+            }
+        });
+        state.client_manager.install(
+            "default",
+            Arc::new(kube::Client::new(service, "shop")),
+            None,
+        );
+        state.set_current_context(Some("default".into()));
+        let here = state.here().unwrap();
+        let id = super::super::history::current_editor(&state, &here)
+            .await
+            .unwrap()
+            .id;
+        let applied = super::apply_of(&state, TWO_CONFIGMAPS, Some("shop"), &editing(&id))
+            .await
+            .unwrap();
+        assert_eq!(applied.documents[0].outcome, ApplyOutcome::Applied);
+        assert!(
+            matches!(&applied.documents[1].outcome, ApplyOutcome::Unverified { code, .. } if code == "NOT_CONNECTED")
+        );
+        assert!(matches!(
+            applied.history,
+            Some(super::super::HistoryWrite::Failed)
+        ));
+    }
+
+    /// Applying two renamed documents archives only what went in, on the client that sent it.
+    #[tokio::test]
+    async fn an_editor_records_the_accepted_prefix_and_cannot_apply_on_a_new_client() {
+        let (state, hits) = connected(ServedIndex::default(), |path, _| {
+            if path.ends_with("/selfsubjectreviews") {
+                (
+                    201,
+                    r#"{"status":{"userInfo":{"username":"editor"}}}"#.to_owned(),
+                )
+            } else if path.ends_with("/configmaps/a") {
+                (
+                    200,
+                    r#"{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"a"}}"#.to_owned(),
+                )
+            } else {
+                failure(403, "Forbidden")
+            }
+        })
+        .await;
+        let here = state.here().unwrap();
+        let held = state
+            .client_manager
+            .editing(&here.context, &here.client)
+            .unwrap();
+        let id = super::super::history::current_editor(&state, &here)
+            .await
+            .unwrap()
+            .id;
+        let applied = super::apply_of(&state, TWO_CONFIGMAPS, Some("shop"), &editing(&id))
+            .await
+            .unwrap();
+        assert_eq!(applied.documents[0].outcome, ApplyOutcome::Applied);
+        assert!(matches!(
+            applied.documents[1].outcome,
+            ApplyOutcome::Refused { .. }
+        ));
+        assert_eq!(
+            serde_json::to_value(&applied).unwrap()["history"],
+            "temporary"
+        );
+        let saved = held.temporary.lock().await;
+        assert_eq!(saved.len(), 1);
+        let only = &saved.values().next().unwrap()[0].content;
+        assert!(only.contains("name: a"));
+        assert!(!only.contains("name: b"));
+        drop(saved);
+        state
+            .client_manager
+            .install(&here.context, here.client.clone(), None);
+        let retried = super::apply_of(&state, TWO_CONFIGMAPS, Some("shop"), &editing(&id)).await;
+        assert!(matches!(retried, Err(crate::error::Error::NotConnected(_))));
+        let stale_read = super::manifest_of(
+            &state,
+            "ConfigMap",
+            "v1",
+            "a",
+            Some("shop".into()),
+            Some(&id),
+        )
+        .await;
+        assert!(matches!(
+            stale_read,
+            Err(crate::error::Error::NotConnected(_))
+        ));
+        assert_eq!(
+            hits.lock()
+                .unwrap()
+                .get("/api/v1/namespaces/shop/configmaps/a"),
+            Some(&1)
+        );
+    }
+
+    fn open_session(state: &crate::state::AppState) -> String {
+        state
+            .create_session(&crate::client::ClusterInfo {
+                context: "fake".into(),
+                session_id: None,
+                server_version: "1.31".into(),
+                platform: "linux/amd64".into(),
+                git_version: "v1.31.0".into(),
+                credentials_expire_at: None,
+                connected_through: crate::client::ConnectionPath::Direct,
+            })
+            .id
+    }
+
+    fn operator_session(id: String) -> ApplySource {
+        ApplySource::Session {
+            context: "fake".into(),
+            id,
+        }
+    }
+
+    fn editing(id: &str) -> ApplySource {
+        ApplySource::Editor { id: id.into() }
+    }
+
+    /// An operator request can arrive after a new session took over the same context.
+    #[tokio::test]
+    async fn a_delayed_backup_never_patches_a_namesake_session() {
+        let (state, hits) = connected(ServedIndex::default(), |_, _| {
+            (200, r#"{"apiVersion":"postgresql.cnpg.io/v1","kind":"Backup","metadata":{"name":"pg"}}"#.to_owned())
+        }).await;
+        let old = open_session(&state);
+        let next = open_session(&state);
+        assert_ne!(old, next);
+        let yaml = "apiVersion: postgresql.cnpg.io/v1\nkind: Backup\nmetadata: {namespace: shop, name: pg}\nspec: {cluster: {name: orders}}\n";
+        let result = super::apply_of(&state, yaml, Some("shop"), &operator_session(old)).await;
+        assert!(matches!(result, Err(Error::NotConnected(_))), "{result:?}");
+        assert!(hits.lock().unwrap().is_empty());
+        let accepted = super::apply_of(&state, yaml, Some("shop"), &operator_session(next))
+            .await
+            .unwrap();
+        assert_eq!(accepted.documents[0].outcome, ApplyOutcome::Applied);
+        assert_eq!(hits.lock().unwrap().values().sum::<usize>(), 1);
+    }
+
+    /// A valid parked session is not permission to send its manifest through the active tab.
+    #[tokio::test]
+    async fn a_delayed_backup_never_takes_the_active_tabs_client() {
+        let (state, hits) =
+            connected(ServedIndex::default(), |_, _| failure(403, "Forbidden")).await;
+        let source = operator_session(open_session(&state));
+        state
+            .client_manager
+            .install("other", state.client_of("fake").unwrap(), None);
+        state.set_current_context(Some("other".into()));
+        let answer = super::apply_of(&state, TWO_CONFIGMAPS, Some("shop"), &source).await;
+        assert!(matches!(answer, Err(Error::NotConnected(_))), "{answer:?}");
+        assert!(hits.lock().unwrap().is_empty());
+    }
+
+    /// A session already released before the first send has no uncertain write to report.
+    #[tokio::test]
+    async fn a_delayed_backup_cancelled_before_patch_never_reports_an_unanswered_write() {
+        let (state, hits) =
+            connected(ServedIndex::default(), |_, _| failure(403, "Forbidden")).await;
+        let source = operator_session(open_session(&state));
+        state.sessions.get("fake").unwrap().released.cancel();
+        let answer = super::apply_of(&state, TWO_CONFIGMAPS, Some("shop"), &source).await;
+        assert!(matches!(answer, Err(Error::NotConnected(_))), "{answer:?}");
+        assert!(hits.lock().unwrap().is_empty());
+    }
+
+    /// Once the first patch has left, a replacement cannot prove it was refused or send the rest.
+    #[tokio::test]
+    async fn a_delayed_backup_losing_its_session_in_flight_has_an_unknown_result() {
+        use http::{Request, Response};
+        use kube::client::Body;
+        use std::sync::Arc;
+        let state = crate::state::AppState::new().unwrap();
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let ready = entered.clone();
+        let client = kube::Client::new(
+            tower::service_fn(move |request: Request<Body>| {
+                assert_eq!(request.uri().path(), "/api/v1/namespaces/shop/configmaps/a");
+                let started = ready.clone();
+                async move {
+                    started.notify_one();
+                    std::future::pending::<
+                        std::result::Result<Response<Body>, std::convert::Infallible>,
+                    >()
+                    .await
+                }
+            }),
+            "shop",
+        );
+        state.client_manager.install("fake", Arc::new(client), None);
+        state.set_current_context(Some("fake".into()));
+        let old = open_session(&state);
+        let source = operator_session(old.clone());
+        let write = super::apply_of(&state, TWO_CONFIGMAPS, Some("shop"), &source);
+        let change = async {
+            entered.notified().await;
+            assert_ne!(open_session(&state), old);
+        };
+        let (answer, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(write, change)
+        })
+        .await
+        .expect("a new session must release the old request");
+        let answer = answer.unwrap();
+        assert!(matches!(
+            answer.documents[0].outcome,
+            ApplyOutcome::Unanswered { .. }
+        ));
+        assert_eq!(answer.documents[1].outcome, ApplyOutcome::NotSent);
+    }
+
+    /// A renamed object and a refused sibling belong to their actual API groups, not the editor's opening key.
+    #[tokio::test]
+    async fn an_apply_names_the_exact_target_and_revision_of_each_write() {
+        let (state, hits) = connected(ServedIndex::default(), |path, _| {
+            if path == "/apis/apps/v1/namespaces/new/deployments/worker" {
+                (200, r#"{"apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":"worker","uid":"actual","generation":19}}"#.to_owned())
+            } else {
+                failure(403, "Forbidden")
+            }
+        }).await;
+        let yaml = "apiVersion: apps/v1\nkind: Deployment\nmetadata: {namespace: new, name: worker, uid: old, generation: 1}\n---\napiVersion: other.test/v1\nkind: Deployment\nmetadata: {name: worker}\n---\napiVersion: v1\nkind: Node\nmetadata: {name: later}\n";
+        let before = chrono::Utc::now().timestamp_millis();
+        let reply = super::apply_of(
+            &state,
+            yaml,
+            Some("shop"),
+            &operator_session(open_session(&state)),
+        )
+        .await
+        .unwrap();
+        let after = chrono::Utc::now().timestamp_millis();
+        let json = serde_json::to_value(&reply).unwrap();
+        let rows = json["documents"].as_array().unwrap();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0]["outcome"]["says"], "applied");
+        assert_eq!(
+            rows[0]["subject"],
+            serde_json::json!({"group":"apps", "kind":"Deployment", "namespace":"new", "name":"worker"})
+        );
+        assert_eq!(rows[0]["revision"]["uid"], "actual");
+        assert_eq!(rows[0]["revision"]["generation"], 19);
+        let at = rows[0]["revision"]["requestedAt"].as_i64().unwrap();
+        assert!((before..=after).contains(&at));
+        assert_eq!(rows[1]["outcome"]["says"], "refused");
+        assert_eq!(
+            rows[1]["subject"],
+            serde_json::json!({"group":"other.test","kind":"Deployment","namespace":"shop","name":"worker"})
+        );
+        assert!(rows[1]["revision"].is_null());
+        assert_eq!(rows[2]["outcome"]["says"], "notSent");
+        assert_eq!(
+            rows[2]["subject"],
+            serde_json::json!({"group":"","kind":"Node","namespace":null,"name":"later"})
+        );
+        assert!(rows[2]["revision"].is_null());
+        assert_eq!(hits.lock().unwrap().len(), 2);
+    }
+
+    /// The editor's own metadata is never evidence of a stored revision.
+    #[tokio::test]
+    async fn an_apply_cannot_invent_a_missing_generation_or_uid() {
+        let (state, _) = connected(ServedIndex::default(), |path, _| {
+            let metadata = if path.ends_with("/missing") {
+                serde_json::json!({"name":"missing","uid":"actual"})
+            } else {
+                serde_json::json!({"name":"empty","uid":"","generation":8})
+            };
+            (
+                200,
+                serde_json::json!({"apiVersion":"apps/v1","kind":"Deployment","metadata":metadata})
+                    .to_string(),
+            )
+        })
+        .await;
+        let yaml = ["missing","empty"].map(|name| format!("apiVersion: apps/v1\nkind: Deployment\nmetadata: {{name: {name}, uid: user, generation: 5}}\n---\n")).concat();
+        let reply = super::apply_of(
+            &state,
+            &yaml,
+            Some("shop"),
+            &operator_session(open_session(&state)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(reply.documents.len(), 2);
+        for d in &reply.documents {
+            assert_eq!(d.outcome, ApplyOutcome::Applied);
+            let row = serde_json::to_value(d).unwrap();
+            assert!(row.get("revision").is_some_and(serde_json::Value::is_null));
+        }
+    }
+
     /// Three documents, the second refused: the early return dropped the
     /// first one's result, so nothing said it was already stored, and the
     /// third's fate went unstated. Fails if the first is not reported as
@@ -926,9 +1498,14 @@ mod tests {
         .await;
 
         let manifest = ["a", "b", "c"].map(config).concat();
-        let applied = super::apply_of(&state, &manifest, Some("shop"))
-            .await
-            .expect("the run is answered, document by document");
+        let applied = super::apply_of(
+            &state,
+            &manifest,
+            Some("shop"),
+            &operator_session(open_session(&state)),
+        )
+        .await
+        .expect("the run is answered, document by document");
 
         let ids: Vec<&str> = applied.documents.iter().map(|d| d.id.as_str()).collect();
         assert_eq!(
@@ -972,9 +1549,14 @@ mod tests {
                 format!("apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: {name}\n---\n")
             })
             .concat();
-        let applied = super::apply_of(&state, &manifest, Some("shop"))
-            .await
-            .expect("both are answered by the cluster the apply began on");
+        let applied = super::apply_of(
+            &state,
+            &manifest,
+            Some("shop"),
+            &operator_session(open_session(&state)),
+        )
+        .await
+        .expect("both are answered by the cluster the apply began on");
 
         assert_eq!(applied.documents[1].outcome, ApplyOutcome::Applied);
         assert_eq!(
@@ -1012,9 +1594,16 @@ mod tests {
         })
         .await;
 
-        let yaml = super::manifest_of(&state, "ConfigMap", "v1", "nginx", Some("team-a".into()))
-            .await
-            .expect("read");
+        let yaml = super::manifest_of(
+            &state,
+            "ConfigMap",
+            "v1",
+            "nginx",
+            Some("team-a".into()),
+            None,
+        )
+        .await
+        .expect("read");
         assert!(yaml.contains("nginx.conf: worker_processes 2;"), "{yaml}");
         assert!(yaml.contains("last-applied-configuration"), "{yaml}");
         assert!(!yaml.contains("PRIVATE KEY"), "{yaml}");
@@ -1039,9 +1628,14 @@ mod tests {
         })
         .await;
 
-        let applied = super::apply_of(&state, TWO_CONFIGMAPS, Some("shop"))
-            .await
-            .expect("an answer per document");
+        let applied = super::apply_of(
+            &state,
+            TWO_CONFIGMAPS,
+            Some("shop"),
+            &operator_session(open_session(&state)),
+        )
+        .await
+        .expect("an answer per document");
 
         let said: Vec<(&str, &ApplyOutcome)> = applied
             .documents
@@ -1075,7 +1669,13 @@ mod tests {
         let (state, _) =
             connected(ServedIndex::default(), |_, _| failure(401, "Unauthorized")).await;
 
-        let failed = super::apply_of(&state, TWO_CONFIGMAPS, Some("shop")).await;
+        let failed = super::apply_of(
+            &state,
+            TWO_CONFIGMAPS,
+            Some("shop"),
+            &operator_session(open_session(&state)),
+        )
+        .await;
 
         assert!(
             matches!(failed, Err(Error::CredentialsExpired(_))),
@@ -1110,6 +1710,7 @@ mod tests {
                 "gateway.networking.k8s.io/v1",
                 "gone",
                 Some("default".to_string()),
+                None,
             )
         };
 
@@ -1138,6 +1739,7 @@ mod tests {
             "gateway.networking.k8s.io/v1",
             "db",
             Some("default".to_string()),
+            None,
         )
         .await;
 

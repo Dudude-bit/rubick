@@ -136,11 +136,79 @@ async function open() {
 }
 
 beforeEach(() => {
-  useClusterStore.setState({ currentContext: "test", isConnected: true });
+  useClusterStore.setState({
+    currentContext: "test",
+    isConnected: true,
+    sessionId: "original",
+    checkingEntries: [],
+  });
+  backup.mockReset();
   toast.mockClear();
   list.mockReset().mockResolvedValue([cluster()]);
   patch.mockReset().mockResolvedValue(undefined);
 });
+
+/** A completed Backup belongs to its sending context, even when both Clusters have the same object name. */
+it.each(["away", "replaced"] as const)(
+  "identifies a late Backup result and refreshes only the original session, %s",
+  async (where) => {
+    let finish!: () => void;
+    list.mockResolvedValue([
+      {
+        ...cluster(),
+        spec: { instances: 3, backup: { barmanObjectStore: {} } },
+      },
+    ]);
+    backup.mockReturnValueOnce(
+      new Promise((resolve) => {
+        finish = () =>
+          resolve({ documents: [{ outcome: { says: "applied" } }] });
+      })
+    );
+    const { client } = await renderWithRouter(<CloudNativePgPage />, {
+      at: "/c/test/integrations/cloudnativepg",
+      route: "/c/$cluster/integrations/$vendor",
+    });
+    fireEvent.click(await screen.findByRole("button", { name: "Backup now" }));
+    fireEvent.click(
+      within(screen.getByRole("alertdialog")).getByRole("button", {
+        name: "Backup now",
+      })
+    );
+    await waitFor(() => expect(backup).toHaveBeenCalledOnce());
+    act(() => {
+      if (where === "replaced")
+        namesRebound({ names: ["test"], checking: false });
+      useClusterStore.setState({
+        currentContext: where === "away" ? "dev" : "test",
+        sessionId: "next",
+      });
+    });
+    const own = queryKeys.integrationData(
+      "test",
+      CLUSTERS_KEY[0],
+      "companions"
+    );
+    const other = queryKeys.integrationData(
+      "dev",
+      CLUSTERS_KEY[0],
+      "companions"
+    );
+    client.setQueryData(own, []);
+    client.setQueryData(other, []);
+    await act(async () => finish());
+    await waitFor(() => expect(toast).toHaveBeenCalledOnce());
+    const title = toast.mock.calls[0][0].title;
+    expect
+      .soft(title)
+      .toContain(where === "away" ? "test · " : "Previous cluster · ");
+    expect(title).toContain("orders");
+    expect
+      .soft(client.getQueryState(own)?.isInvalidated)
+      .toBe(where === "away");
+    expect(client.getQueryState(other)?.isInvalidated).toBe(false);
+  }
+);
 
 /** A refused refresh must not let a fence undo another operator's change. */
 it("keeps the last list for reading, discards confirmation and retries before writing the fresh set", async () => {
@@ -219,6 +287,46 @@ it("does not submit a confirmation from the previous context", async () => {
   expect(patch).not.toHaveBeenCalled();
   await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
 });
+
+/** A Backup is created by name. A confirmation from the old session must never reach its namesake. */
+it.each(["same", "changed", "checking", "missing"] as const)(
+  "binds a Backup to the session that showed the confirmation, %s",
+  async (state) => {
+    list.mockResolvedValue([
+      {
+        ...cluster(),
+        spec: { instances: 3, backup: { barmanObjectStore: {} } },
+      },
+    ]);
+    backup.mockResolvedValue({ documents: [{ outcome: { says: "applied" } }] });
+    await renderWithRouter(<CloudNativePgPage />, {
+      at: "/c/test/integrations/cloudnativepg",
+      route: "/c/$cluster/integrations/$vendor",
+    });
+    fireEvent.click(await screen.findByRole("button", { name: "Backup now" }));
+    const held = within(screen.getByRole("alertdialog")).getByRole("button", {
+      name: "Backup now",
+    });
+    await act(async () => {
+      if (state === "changed")
+        useClusterStore.setState({ sessionId: "replacement" });
+      if (state === "missing") useClusterStore.setState({ sessionId: null });
+      if (state === "checking")
+        useClusterStore.setState({ checkingEntries: ["test"] });
+      fireEvent.click(held);
+    });
+    if (state === "same")
+      expect(backup).toHaveBeenCalledExactlyOnceWith(
+        expect.stringContaining("kind: Backup"),
+        "shop",
+        { via: "session", context: "test", id: "original" }
+      );
+    else {
+      expect(backup).not.toHaveBeenCalled();
+      expect(screen.queryByRole("alertdialog")).toBeNull();
+    }
+  }
+);
 
 /** The first failed attempt is in the cache before React can close a Backup dialog. */
 it("blocks Backup from the first timeout, including the instant before a retry renders", async () => {

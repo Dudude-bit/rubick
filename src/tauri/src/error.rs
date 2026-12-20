@@ -174,6 +174,9 @@ pub enum Error {
 /// Authentication-specific errors
 #[derive(Error, Debug, Clone, Serialize, Deserialize)]
 pub enum AuthError {
+    #[error("SelfSubjectReview.status.userInfo.username")]
+    UnverifiedAccount,
+
     #[error("Authentication cancelled")]
     Cancelled,
 

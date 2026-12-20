@@ -1,4 +1,5 @@
-import { CircleX, Hourglass, History, Lock } from "lucide-react";
+import { useState } from "react";
+import { ChevronRight, CircleX, Hourglass, History, Lock } from "lucide-react";
 
 import { useNow } from "@/hooks/useNow";
 import { useShownPath } from "@/lib/hide-paths";
@@ -7,6 +8,7 @@ import { cn, formatSince } from "@/lib/utils";
 import { useClusterStore } from "@/stores/clusterStore";
 import {
   useWriteLog,
+  writesFor,
   type WriteOutcome,
   type WriteRecord,
 } from "@/stores/writeLogStore";
@@ -23,11 +25,15 @@ export function WritesTab() {
   const t = useT();
   const context = useClusterStore((s) => s.currentContext);
   const records = useWriteLog((s) => s.records);
+  const pending = useWriteLog((s) => s.pending);
+  const previous = useWriteLog((s) => s.previous);
+  const clearPrevious = useWriteLog((s) => s.clearPrevious);
+  const [expanded, setExpanded] = useState(false);
   const clear = useWriteLog((s) => s.clear);
   const now = useNow();
-  const rows = records.filter((record) => record.context === context);
+  const rows = writesFor(context, records, pending);
 
-  if (rows.length === 0) {
+  if (rows.length === 0 && previous.length === 0) {
     return (
       <ActivityEmpty
         icon={History}
@@ -39,22 +45,76 @@ export function WritesTab() {
 
   return (
     <div>
-      <div className="flex justify-end border-b border-hair px-2 py-1">
-        <ActivityAction onClick={() => clear(context)}>
-          {t("activity", "clearWrites")}
-        </ActivityAction>
-      </div>
+      {rows.length > 0 && (
+        <div className="flex justify-end border-b border-hair px-2 py-1">
+          <ActivityAction onClick={() => clear(context)}>
+            {t("activity", "clearWrites")}
+          </ActivityAction>
+        </div>
+      )}
       {rows.map((record) => (
-        <Row key={record.id} record={record} now={now} />
+        <Row
+          key={record.id}
+          record={record}
+          now={now}
+          ownership={pending.includes(record) ? "unconfirmed" : "current"}
+        />
       ))}
+      {previous.length > 0 && (
+        <section>
+          <div className="flex flex-wrap items-center justify-between gap-1 border-b border-hair px-2 py-1">
+            <ActivityAction
+              aria-expanded={expanded}
+              onClick={() => setExpanded(!expanded)}
+            >
+              <ChevronRight
+                className={cn(
+                  "size-3 motion-safe:transition-transform",
+                  expanded && "rotate-90"
+                )}
+                aria-hidden
+              />
+              {t("activity", "previousConnections")}
+              <span className="font-mono tabular-nums">{previous.length}</span>
+            </ActivityAction>
+            {expanded && (
+              <ActivityAction
+                onClick={() => {
+                  clearPrevious();
+                  setExpanded(false);
+                }}
+              >
+                {t("activity", "clearPreviousWrites")}
+              </ActivityAction>
+            )}
+          </div>
+          {expanded &&
+            previous.map((record) => (
+              <Row
+                key={record.id}
+                record={record}
+                now={now}
+                ownership="previous"
+              />
+            ))}
+        </section>
+      )}
     </div>
   );
 }
 
-function Row({ record, now }: { record: WriteRecord; now: number }) {
+function Row({
+  record,
+  now,
+  ownership,
+}: {
+  record: WriteRecord;
+  now: number;
+  ownership: "current" | "previous" | "unconfirmed";
+}) {
   const t = useT();
   const show = useShownPath();
-  const said = show(record.said);
+  const said = useShownPath(record.outcome === "refused")(record.said);
   const { icon: Icon, tone } = OUTCOME[record.outcome];
   const words =
     record.outcome === "unanswered"
@@ -70,7 +130,19 @@ function Row({ record, now }: { record: WriteRecord; now: number }) {
         className={cn("mt-0.5 h-3.5 w-3.5 flex-none", tone)}
       />
       <span className="min-w-0 flex-1">
-        <span className="block break-words">{show(record.title)}</span>
+        {ownership !== "current" && (
+          <span className="block break-words text-caption text-warn">
+            {ownership === "unconfirmed"
+              ? t("activity", "clusterUnconfirmed")
+              : t("action", "previousClusterWrite", {
+                  title: show(record.context ?? record.title),
+                })}
+          </span>
+        )}
+        <span className="block break-words">
+          {show(record.title)}
+          {record.document && ` · ${record.document}`}
+        </span>
         <span className="block select-text break-words font-mono text-caption text-fg-mut">
           {words}
         </span>

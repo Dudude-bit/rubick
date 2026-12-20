@@ -48,6 +48,17 @@ pub(super) struct Pending {
     pub drop: Vec<(u64, u64)>,
 }
 
+impl Pending {
+    pub fn retry_before(&mut self, mut earlier: Self, keep: bool) {
+        self.wipe |= earlier.wipe;
+        self.drop.extend(earlier.drop);
+        if keep {
+            earlier.rows.retain(|row| !dropped(&self.drop, row.seq));
+            self.rows.splice(..0, earlier.rows);
+        }
+    }
+}
+
 fn dropped(drop: &[(u64, u64)], seq: u64) -> bool {
     drop.iter()
         .any(|(first, last)| (*first..=*last).contains(&seq))
@@ -56,26 +67,41 @@ fn dropped(drop: &[(u64, u64)], seq: u64) -> bool {
 /// The rows numbered inside `drop` taken out of every segment: what was
 /// kept and is not another cluster's stays, and nothing held only in
 /// memory is written by it.
-fn drop_rows(dir: &Path, drop: &[(u64, u64)]) -> std::io::Result<()> {
+fn drop_rows(dir: &Path, drop: &[(u64, u64)], event_times: &mut EventTimes) -> std::io::Result<()> {
     #[derive(Deserialize)]
     struct Numbered {
         seq: u64,
+        at: Option<i64>,
     }
-    for (_, path) in segments(dir).into_values().flatten() {
-        let text = match std::fs::read_to_string(&path) {
-            Ok(text) => text,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(error),
-        };
-        let mut kept = String::with_capacity(text.len());
-        for line in text.lines().filter(|line| {
-            serde_json::from_str::<Numbered>(line).map_or(true, |row| !dropped(drop, row.seq))
-        }) {
-            kept.push_str(line);
-            kept.push('\n');
-        }
-        if kept != text {
-            private_file::write(&path, kept.as_bytes())?;
+    for (class, list) in segments(dir)? {
+        for (_, path) in list {
+            let text = match std::fs::read_to_string(&path) {
+                Ok(text) => text,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
+            };
+            let mut kept = String::with_capacity(text.len());
+            let mut latest = None;
+            for line in text.lines() {
+                if let Ok(row) = serde_json::from_str::<Numbered>(line) {
+                    if dropped(drop, row.seq) {
+                        continue;
+                    }
+                    latest = latest.max(row.at);
+                }
+                kept.push_str(line);
+                kept.push('\n');
+            }
+            if kept != text {
+                private_file::write(&path, kept.as_bytes())?;
+                if class != stem(Class::Changes) {
+                    if let Some(at) = latest {
+                        event_times.insert(path, at);
+                    } else {
+                        event_times.remove(&path);
+                    }
+                }
+            }
         }
     }
     Ok(())
@@ -107,6 +133,16 @@ pub(super) struct Lineage {
     pub last: u64,
     pub from: i64,
     pub to: i64,
+    // Event time comes from the cluster. It can outlive the observation
+    // interval but must never extend the stretch we claim to have watched.
+    #[serde(skip)]
+    pub last_row_at: Option<i64>,
+}
+
+impl Lineage {
+    pub fn recorded(&mut self, at: i64) {
+        self.last_row_at = Some(self.last_row_at.map_or(at, |last| last.max(at)));
+    }
 }
 
 fn lenient<'de, D: serde::Deserializer<'de>>(read: D) -> Result<Vec<Lineage>, D::Error> {
@@ -114,15 +150,28 @@ fn lenient<'de, D: serde::Deserializer<'de>>(read: D) -> Result<Vec<Lineage>, D:
     Ok(serde_json::from_value(value).unwrap_or_default())
 }
 
+/// Event time comes from the cluster and can be later than file mtime.
+/// Rebuilt on load, then updated on append, never by rereading each tick.
+pub(super) type EventTimes = BTreeMap<PathBuf, i64>;
+
 /// What was read back from one cluster's folder.
 #[derive(Default)]
 pub(super) struct Loaded {
+    pub blocked: Option<String>,
+    pub event_times: EventTimes,
     pub rows: Vec<TimelineRow>,
     pub spans: SpanSets,
     pub let_go: LetGoes,
     pub identity: Option<String>,
     pub lineages: Vec<Lineage>,
     pub unreadable: usize,
+}
+
+impl Loaded {
+    fn failed(&mut self, error: &std::io::Error) {
+        self.unreadable += 1;
+        self.blocked.get_or_insert_with(|| error.to_string());
+    }
 }
 
 /// One cluster's folder. Named by a digest of the context name, which may
@@ -137,14 +186,18 @@ pub(super) fn dir_of(root: &Path, context: &str) -> PathBuf {
     root.join(name)
 }
 
+type Segments = BTreeMap<&'static str, Vec<(u64, PathBuf)>>;
+
 /// Each class's segments, oldest first.
-fn segments(dir: &Path) -> BTreeMap<&'static str, Vec<(u64, PathBuf)>> {
-    let mut out: BTreeMap<&'static str, Vec<(u64, PathBuf)>> = BTreeMap::new();
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return out;
+fn segments(dir: &Path) -> std::io::Result<Segments> {
+    let mut out = Segments::new();
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(out),
+        Err(error) => return Err(error),
     };
-    for entry in entries.flatten() {
-        let path = entry.path();
+    for entry in entries {
+        let path = entry?.path();
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
@@ -165,7 +218,7 @@ fn segments(dir: &Path) -> BTreeMap<&'static str, Vec<(u64, PathBuf)>> {
     for list in out.values_mut() {
         list.sort();
     }
-    out
+    Ok(out)
 }
 
 fn modified_ms(path: &Path) -> Option<i64> {
@@ -176,8 +229,8 @@ fn modified_ms(path: &Path) -> Option<i64> {
 
 pub(super) fn load(dir: &Path, now: i64) -> Loaded {
     let mut loaded = Loaded::default();
-    if let Ok(text) = std::fs::read(dir.join(STATE)) {
-        match serde_json::from_slice::<State>(&text) {
+    match std::fs::read(dir.join(STATE)) {
+        Ok(text) => match serde_json::from_slice::<State>(&text) {
             Ok(state) => {
                 loaded.spans = state.spans;
                 loaded.let_go = state.let_go;
@@ -185,26 +238,62 @@ pub(super) fn load(dir: &Path, now: i64) -> Loaded {
                 loaded.lineages = state.lineages;
             }
             Err(_) => loaded.unreadable += 1,
-        }
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => loaded.failed(&error),
     }
-    for list in segments(dir).into_values() {
+    let segments = match segments(dir) {
+        Ok(segments) => segments,
+        Err(error) => {
+            loaded.failed(&error);
+            return loaded;
+        }
+    };
+    for (class, list) in segments {
         for (_, path) in list {
-            if modified_ms(&path).is_some_and(|at| now - at > KEEP_FOR_MS) {
+            let events = class != stem(Class::Changes);
+            let expired = modified_ms(&path).is_some_and(|at| at < now - KEEP_FOR_MS);
+            if expired && !events {
                 continue;
             }
-            let Ok(file) = std::fs::File::open(&path) else {
-                loaded.unreadable += 1;
-                continue;
+            let file = match std::fs::File::open(&path) {
+                Ok(file) => file,
+                Err(error) => {
+                    loaded.failed(&error);
+                    continue;
+                }
             };
+            let mut latest = i64::MIN;
             for line in BufReader::new(file).lines() {
                 match line.map(|line| serde_json::from_str::<TimelineRow>(&line)) {
-                    Ok(Ok(row)) => loaded.rows.push(row),
-                    _ => loaded.unreadable += 1,
+                    Ok(Ok(row)) => {
+                        latest = latest.max(row.at);
+                        if !expired || row.at >= now - KEEP_FOR_MS {
+                            loaded.rows.push(row);
+                        }
+                    }
+                    Ok(Err(_)) => loaded.unreadable += 1,
+                    Err(error) => {
+                        loaded.failed(&error);
+                        break;
+                    }
                 }
+            }
+            if events {
+                loaded.event_times.insert(path, latest);
             }
         }
     }
     loaded.rows.sort_by_key(|row| row.seq);
+    let mut lineages = loaded.lineages.iter_mut().peekable();
+    for row in &loaded.rows {
+        while lineages.peek().is_some_and(|range| range.last < row.seq) {
+            lineages.next();
+        }
+        if let Some(range) = lineages.peek_mut().filter(|range| range.first <= row.seq) {
+            range.recorded(row.at);
+        }
+    }
     loaded
 }
 
@@ -215,30 +304,34 @@ pub(super) fn write(
     pending: &Pending,
     state: Option<&State>,
     now: i64,
+    event_times: &mut EventTimes,
 ) -> std::io::Result<LetGoes> {
     if pending.wipe {
+        event_times.clear();
         match std::fs::remove_dir_all(dir) {
             Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error),
             _ => {}
         }
     }
     if !pending.drop.is_empty() {
-        drop_rows(dir, &pending.drop)?;
+        drop_rows(dir, &pending.drop, event_times)?;
     }
     let Some(state) = state else {
         return Ok(LetGoes::default());
     };
     private_file::dir(dir)?;
     // Before choosing where to append: a segment past its age is not one.
-    let aged = prune(&segments(dir), now);
-    let mut held = segments(dir);
+    let aged = prune(&segments(dir)?, now, event_times);
+    let mut held = segments(dir)?;
     for class in CLASSES {
         let mut lines = Vec::new();
+        let mut latest = i64::MIN;
         for row in pending
             .rows
             .iter()
             .filter(|row| Class::of(&row.what) == class && !dropped(&pending.drop, row.seq))
         {
+            latest = latest.max(row.at);
             serde_json::to_writer(&mut lines, row).map_err(std::io::Error::other)?;
             lines.push(b'\n');
         }
@@ -257,8 +350,12 @@ pub(super) fn write(
             path
         });
         private_file::append(&path, &lines)?;
+        if class != Class::Changes {
+            let at = event_times.entry(path).or_insert(latest);
+            *at = (*at).max(latest);
+        }
     }
-    let let_go = merged(aged, prune(&held, now));
+    let let_go = merged(aged, prune(&held, now, event_times));
     let state = State {
         let_go: merged(state.let_go, let_go),
         ..state.clone()
@@ -270,7 +367,7 @@ pub(super) fn write(
 
 /// Drops segments past their age, which no window reaches, and past their
 /// class's count, which is said: a row that went with one was let go.
-fn prune(held: &BTreeMap<&'static str, Vec<(u64, PathBuf)>>, now: i64) -> LetGoes {
+fn prune(held: &Segments, now: i64, event_times: &mut EventTimes) -> LetGoes {
     let mut let_go = LetGoes::default();
     for class in CLASSES {
         let Some(list) = held.get(stem(class)) else {
@@ -278,12 +375,16 @@ fn prune(held: &BTreeMap<&'static str, Vec<(u64, PathBuf)>>, now: i64) -> LetGoe
         };
         let over = list.len().saturating_sub(segments_of(class));
         for (index, (_, path)) in list.iter().enumerate() {
-            let at = modified_ms(path);
-            let old = at.is_some_and(|at| now - at > KEEP_FOR_MS);
+            let at = modified_ms(path).max(event_times.get(path).copied());
+            let old = at.is_some_and(|at| at < now - KEEP_FOR_MS);
             if index >= over && !old {
                 continue;
             }
-            if std::fs::remove_file(path).is_ok() && !old {
+            if std::fs::remove_file(path).is_err() {
+                continue;
+            }
+            event_times.remove(path);
+            if !old {
                 let said = LetGo {
                     before: at.unwrap_or(now),
                     cleared: false,

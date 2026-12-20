@@ -134,6 +134,63 @@ async function armed(client?: QueryClient) {
 }
 
 describe("a rollout being watched", () => {
+  /** After a delayed Apply, the first event can already be the answer or belong to a newer workload. */
+  it.each([
+    ["original", 7, "payments rolled out"],
+    [
+      "replacement",
+      7,
+      "payments was replaced before its rollout could be confirmed",
+    ],
+    [
+      "original",
+      8,
+      "payments changed again before its rollout could be confirmed",
+    ],
+  ] as const)(
+    "notifies once for applied UID %s at generation %d",
+    async (uid, generation, title) => {
+      const watch: Watch = {
+        ...rollout(),
+        after: {
+          action: "apply",
+          replicas: null,
+          generationBefore: null,
+          askedAt: Date.now() - 70_000,
+          applied: { uid: "original", generation: 7 },
+        },
+      };
+      useTellMeWhenStore.setState({ watches: [watch] });
+      const hook = await armed();
+      try {
+        const resource = {
+          ...deployment(3),
+          uid,
+          generation,
+          observedGeneration: generation,
+        };
+        act(() =>
+          emit("resource-event", {
+            stream_id: "stream-1",
+            changes: [
+              { op: "applied", resource },
+              { op: "applied", resource },
+            ],
+            error: null,
+          })
+        );
+        expect(notifyMock).toHaveBeenCalledExactlyOnceWith(
+          expect.objectContaining({ title })
+        );
+        expect(commands.unsubscribeResourceWatch).toHaveBeenCalledWith(
+          "stream-1"
+        );
+      } finally {
+        hook.unmount();
+      }
+    }
+  );
+
   /** Twenty-two watch events are one rollout; a notification per event is the alerting this feature exists to not be. */
   it("gives exactly one notification for a rollout of twenty-two events", async () => {
     useTellMeWhenStore.setState({ watches: [rollout()] });

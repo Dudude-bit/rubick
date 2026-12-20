@@ -5,7 +5,10 @@ import { renderWithProviders } from "@/test/render";
 import { toastWriteError } from "@/lib/toast-error";
 import { useClusterStore } from "@/stores/clusterStore";
 import { usePrivacyStore } from "@/stores/privacyStore";
-import { useWriteLog } from "@/stores/writeLogStore";
+import userEvent from "@testing-library/user-event";
+import { namesRebound } from "@/lib/kept-by-name";
+import { commandOrigin, fromCommand } from "@/lib/command-origin";
+import { recordWriteFailure, useWriteLog } from "@/stores/writeLogStore";
 import { WritesTab } from "./WritesTab";
 
 vi.mock("@/components/ui/use-toast", () => ({ toast: vi.fn() }));
@@ -13,9 +16,137 @@ vi.mock("@/components/ui/use-toast", () => ({ toast: vi.fn() }));
 const failure = (code: string, message: string) =>
   Object.assign(new Error(message), { code });
 
-afterEach(() => useWriteLog.setState({ records: [] }));
+afterEach(() =>
+  useWriteLog.setState({ records: [], pending: [], previous: [] })
+);
 
 describe("the Writes tab", () => {
+  /** The log is often the last place the reader can still inspect an RBAC denial. */
+  it("preserves the denied subresource in current and previous writes", async () => {
+    const before = usePrivacyStore.getState();
+    useClusterStore.setState({ currentContext: "gke", checkingEntries: [] });
+    usePrivacyStore.setState({ hidePaths: false, identity: "unavailable" });
+    try {
+      const action =
+        'cannot get resource "pods/log" in API group "" in the namespace "shop"';
+      recordWriteFailure(
+        "Edit",
+        Object.assign(
+          new Error('at /home/log/config User "reader" ' + action),
+          { code: "PERMISSION_DENIED" }
+        )
+      );
+      await renderWithProviders(<WritesTab />);
+      act(() => usePrivacyStore.setState({ hidePaths: true }));
+      expect(document.body).toHaveTextContent(action);
+      expect(document.body).not.toHaveTextContent("/home/log");
+      act(() => namesRebound({ names: ["gke"], checking: false }));
+      await userEvent.click(
+        screen.getByRole("button", { name: /Previous connections/ })
+      );
+      expect(document.body).toHaveTextContent(action);
+      expect(document.body).not.toHaveTextContent("/home/log");
+    } finally {
+      act(() => usePrivacyStore.setState(before));
+    }
+  });
+
+  /** A confirmed failure remains readable under the previous connection after a namesake takes over. */
+  it("moves confirmed writes to the previous connection and keeps its clear separate", async () => {
+    useClusterStore.setState({ currentContext: "gke", checkingEntries: [] });
+    recordWriteFailure("Scale before reconnect", new Error("old failure"));
+    namesRebound({ names: ["gke"], checking: false });
+    recordWriteFailure("Scale after reconnect", new Error("fresh failure"));
+    await renderWithProviders(<WritesTab />);
+    expect(screen.queryByText("Scale before reconnect")).toBeNull();
+    expect(screen.getByText("Scale after reconnect")).toBeVisible();
+    await userEvent.click(
+      screen.getByRole("button", { name: /Previous connections/ })
+    );
+    expect(screen.getByText("Scale before reconnect")).toBeVisible();
+    await userEvent.click(
+      screen.getByRole("button", { name: "Clear previous writes" })
+    );
+    expect(screen.queryByText("Scale before reconnect")).toBeNull();
+    expect(screen.getByText("Scale after reconnect")).toBeVisible();
+  });
+
+  /** An unanswered request is exactly the one a reader must still see after the toast disappears. */
+  it.each(["current", "previous", "clear"] as const)(
+    "shows an unanswered write while rechecking and keeps its provenance after %s",
+    async (resolution) => {
+      useClusterStore.setState({
+        currentContext: "gke",
+        checkingEntries: ["gke"],
+      });
+      const failure = Object.assign(new Error("no reply"), {
+        code: "NO_ANSWER",
+      });
+      recordWriteFailure("Scale shop/api", failure);
+      await renderWithProviders(<WritesTab />);
+      try {
+        expect(screen.getByText("Scale shop/api")).toBeVisible();
+        expect(screen.getByText("Cluster unconfirmed")).toBeVisible();
+        expect(screen.getByText(/no reply/)).toBeVisible();
+        expect(screen.queryByText("No write has failed")).toBeNull();
+        if (resolution === "clear")
+          await userEvent.click(screen.getByRole("button", { name: "Clear" }));
+        if (resolution === "previous")
+          act(() => namesRebound({ names: ["gke"], checking: false }));
+      } finally {
+        await act(async () =>
+          useClusterStore.setState({ checkingEntries: [] })
+        );
+      }
+      expect(screen.queryByText("Cluster unconfirmed")).toBeNull();
+      if (resolution === "current") {
+        expect(screen.getByText("Scale shop/api")).toBeVisible();
+        expect(
+          screen.queryByRole("button", { name: /Previous connections/ })
+        ).toBeNull();
+      } else {
+        expect(screen.queryByText("Scale shop/api")).toBeNull();
+        if (resolution === "previous") {
+          await userEvent.click(
+            screen.getByRole("button", { name: /Previous connections/ })
+          );
+          expect(screen.getByText("Scale shop/api")).toBeVisible();
+          expect(screen.getByText(/Previous cluster · gke/)).toBeVisible();
+          expect(screen.getByText(/no reply/)).toBeVisible();
+          await userEvent.click(
+            screen.getByRole("button", { name: "Clear previous writes" })
+          );
+          expect(screen.queryByText("Scale shop/api")).toBeNull();
+        } else
+          expect(
+            screen.queryByRole("button", { name: /Previous connections/ })
+          ).toBeNull();
+      }
+    }
+  );
+
+  /** A late answer may follow the removal of its session from the active name table. */
+  it("keeps a late failure under the previous connection without blaming its namesake", async () => {
+    useClusterStore.setState({ currentContext: "gke" });
+    const error = fromCommand(new Error("earlier reply"), commandOrigin());
+    namesRebound({ names: ["gke"], checking: false });
+    recordWriteFailure("Edit before reconnect", error);
+    recordWriteFailure("Edit after reconnect", new Error("latest reply"));
+    await renderWithProviders(<WritesTab />);
+    expect(screen.getByText("Edit after reconnect")).toBeVisible();
+    expect(screen.queryByText("Edit before reconnect")).toBeNull();
+    await userEvent.click(
+      screen.getByRole("button", { name: /Previous connections/ })
+    );
+    expect(screen.getByText("Edit before reconnect")).toBeVisible();
+    expect(screen.getByText(/Previous cluster · gke/)).toBeVisible();
+    await userEvent.click(
+      screen.getByRole("button", { name: "Clear previous writes" })
+    );
+    expect(screen.getByText("Edit after reconnect")).toBeVisible();
+    expect(screen.queryByText("Edit before reconnect")).toBeNull();
+  });
+
   /** A presentation screen must stop showing paths as soon as redaction is enabled. */
   it("redraws both the action and the server reply when paths are hidden", async () => {
     const before = usePrivacyStore.getState();

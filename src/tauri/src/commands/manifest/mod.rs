@@ -7,6 +7,7 @@
 //! - `commands`: validate / apply / delete / get manifest
 
 mod commands;
+mod history;
 mod parse;
 
 use serde::{Deserialize, Serialize};
@@ -14,6 +15,7 @@ use serde::{Deserialize, Serialize};
 // Glob re-export — see commands/crds/mod.rs for why
 // `pub use commands::*` is needed instead of named.
 pub use commands::*;
+pub use history::*;
 
 /// Result of validating a manifest
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -48,11 +50,29 @@ impl ManifestResult {
     }
 }
 
+/// A generated operator manifest has no editor, but still belongs to the session that approved it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "via", rename_all = "camelCase")]
+pub enum ApplySource {
+    Editor { id: String },
+    Session { context: String, id: String },
+}
+
 /// What applying a manifest did, document by document and in order.
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Applied {
     pub documents: Vec<AppliedDocument>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub history: Option<HistoryWrite>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum HistoryWrite {
+    Saved,
+    Temporary,
+    Failed,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -60,15 +80,28 @@ pub struct Applied {
 pub struct AppliedDocument {
     /// `deployment/shop api`, the way the dry run names it.
     pub id: String,
+    pub subject: YamlSubject,
+    pub revision: Option<AppliedRevision>,
     pub outcome: ApplyOutcome,
 }
 
-/// Four answers, because "the server said no" and "nobody answered" both
-/// arrive as an error and only one of them means nothing was stored.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppliedRevision {
+    pub uid: String,
+    pub generation: i64,
+    pub requested_at: i64,
+}
+
+/// A lost reply to a check before the write is distinct from a lost reply to the write.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[serde(tag = "says", rename_all = "camelCase")]
 pub enum ApplyOutcome {
     Applied,
+    Unverified {
+        code: String,
+        said: String,
+    },
     /// The server answered no, and stored nothing of this document. `code`
     /// is one of `src/contracts/error-codes.json`.
     Refused {
@@ -117,10 +150,12 @@ pub enum DryRunOutcome {
     /// The server accepts the manifest, but the current object could not be
     /// read, so whether anything changes is unknown.
     LiveUnread {
+        code: String,
         said: String,
     },
     /// The server refused it; a real apply would be refused the same way.
     Refused {
+        code: String,
         said: String,
     },
     /// Nobody answered: a 5xx, a transport failure, a proxy in the way. Not

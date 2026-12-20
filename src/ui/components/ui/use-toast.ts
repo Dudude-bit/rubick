@@ -10,6 +10,7 @@ type ToasterToast = ToastProps & {
   id: string;
   title?: React.ReactNode;
   description?: React.ReactNode;
+  refused?: boolean;
   webAddress?: string;
   action?: ToastActionElement;
 };
@@ -124,26 +125,40 @@ export const reducer = (state: State, action: Action): State => {
 const listeners: Array<(state: State) => void> = [];
 
 let memoryState: State = { toasts: [] };
+const dismissals = new Map<string, () => void>();
 
 function dispatch(action: Action) {
   memoryState = reducer(memoryState, action);
+  for (const [id, dismissed] of dismissals) {
+    if (memoryState.toasts.some((notice) => notice.id === id && notice.open))
+      continue;
+    dismissals.delete(id);
+    dismissed();
+  }
   listeners.forEach((listener) => {
     listener(memoryState);
   });
 }
 
-type Toast = Omit<ToasterToast, "id">;
+type Toast = Omit<ToasterToast, "id"> & { onDismiss?: () => void };
 
-function toast({ ...props }: Toast) {
+function toast({ onDismiss, ...props }: Toast) {
   const id = genId();
-  if (props.variant === "destructive" && writeToastsHeld())
-    return { id, dismiss: () => undefined, update: () => undefined };
+  if (props.variant === "destructive" && writeToastsHeld()) {
+    onDismiss?.();
+    return { id, dismiss: () => undefined, update: () => false };
+  }
+  if (onDismiss) dismissals.set(id, onDismiss);
 
-  const update = (props: ToasterToast) =>
+  const update = (props: ToasterToast) => {
+    if (!memoryState.toasts.some((notice) => notice.id === id && notice.open))
+      return false;
     dispatch({
       type: "UPDATE_TOAST",
       toast: { ...props, id },
     });
+    return true;
+  };
   const dismiss = () => dispatch({ type: "DISMISS_TOAST", toastId: id });
 
   dispatch({

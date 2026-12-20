@@ -2,7 +2,9 @@ import { useEffect } from "react";
 import { useQueryClient, type QueryClient } from "@tanstack/react-query";
 
 import { commands } from "@/lib/commands";
-import { namesRebound } from "@/lib/kept-by-name";
+import { nameIsAnotherCluster, namesRebound } from "@/lib/kept-by-name";
+import { entryOf } from "@/lib/named";
+import { resetTimelines } from "@/hooks/useTimeline";
 import { logError } from "@/lib/logger";
 import { listenBridgeLag, listenEvent } from "@/lib/events";
 import { queryKeys } from "@/lib/query-keys";
@@ -108,6 +110,17 @@ export function useWatchForKubeconfig(): void {
       revision = payload.revision;
       check(payload.changed, missed, true);
     });
+    const replaced = listenEvent("cluster-replaced", ({ payload }) => {
+      if (!active) return;
+      const { context, session_id } = payload;
+      if (
+        entryOf(useClusterStore.getState().lastSessions, context) !== session_id
+      )
+        return;
+      check([context], false, true);
+      void resetTimelines(client, context);
+      nameIsAnotherCluster(context);
+    });
     const lag = listenBridgeLag((_missed, wait) => {
       if (!active || lagged !== null) return;
       ++notice;
@@ -125,6 +138,7 @@ export function useWatchForKubeconfig(): void {
       if (lagged !== null) clearTimeout(lagged);
       void lag.then((off) => off());
       void pending.then((off) => off());
+      void replaced.then((off) => off());
     };
   }, [client]);
 }

@@ -15,7 +15,15 @@ export function forgetCommandOrigins(released: Released = () => true) {
   }
 }
 
-export function commandOrigin() {
+export type OwnerCheck = "current" | "previous" | "unknown";
+
+export interface Origin {
+  context: string | null;
+  generation: number;
+  confirmation?: (signal: AbortSignal) => Promise<OwnerCheck>;
+}
+
+export function commandOrigin(): Origin {
   const context = current();
   let generation = generations.get(context);
   if (generation === undefined) {
@@ -25,7 +33,6 @@ export function commandOrigin() {
   return { context, generation };
 }
 
-export type Origin = ReturnType<typeof commandOrigin>;
 const origins = new WeakMap<Error, Origin>();
 let bound: Origin | undefined;
 
@@ -59,12 +66,16 @@ export function knownOrigin(sent: Origin): Origin | null {
   return sent.generation === generations.get(sent.context) ? sent : null;
 }
 
-export function failureOrigin(error: unknown): Origin | null {
+export function failureSource(error: unknown): Origin {
   let cause = error;
   for (let depth = 0; depth < 5 && cause instanceof Error; depth++) {
     const sent = origins.get(cause);
-    if (sent) return knownOrigin(sent);
+    if (sent) return sent;
     cause = cause.cause;
   }
   return commandOrigin();
+}
+
+export function failureOrigin(error: unknown): Origin | null {
+  return knownOrigin(failureSource(error));
 }

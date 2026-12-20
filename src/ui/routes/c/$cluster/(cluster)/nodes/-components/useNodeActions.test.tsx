@@ -21,6 +21,9 @@ vi.mock("@tauri-apps/api/event", () => ({
 }));
 
 const commands = vi.hoisted(() => ({
+  focusCluster: vi.fn(),
+  saveClusterPreferences: vi.fn(),
+  releaseClusters: vi.fn(),
   cordonNode: vi.fn(),
   uncordonNode: vi.fn(),
   startNodeDrain: vi.fn(),
@@ -439,6 +442,164 @@ describe("node views during a kubeconfig recheck", () => {
 });
 
 describe("drain reminders at capacity", () => {
+  /** The start reply can reach the window after the page closed and another retained cluster took focus. */
+  it.each(["space", "full", "reconnected", "returning", "return at capacity"])(
+    "keeps a late drain reminder bound to its own cluster and id, original cluster %s",
+    async (source) => {
+      const returning =
+        source === "returning" || source === "return at capacity";
+      const full = source === "full" || source === "return at capacity";
+      const held = Array.from({ length: MAX_WATCHES_PER_CLUSTER }, (_, i) => ({
+        id: "other-" + i,
+        context: full ? "prod" : "dev",
+        kind: "Node" as const,
+        namespace: null,
+        name: "other-" + i,
+        ask: "drain" as const,
+        sessionId: "other-drain-" + i,
+        status: { state: "watching" as const },
+        baseline: null,
+        startedAt: Date.now(),
+      }));
+      useTellMeWhenStore.setState({ watches: held });
+      const before = useClusterStore.getState();
+      const { named } = await import("@/lib/named");
+      useClusterStore.setState({
+        live: ["prod", "dev"],
+        lastSessions: returning
+          ? named([
+              ["prod", "s1"],
+              ["dev", "s2"],
+            ])
+          : before.lastSessions,
+      });
+      let focus!: () => void;
+      let returningToProd: Promise<void> | undefined;
+      let reply!: (result: { drainId: string }) => void;
+      commands.startNodeDrain.mockReturnValueOnce(
+        new Promise((resolve) => {
+          reply = resolve;
+        })
+      );
+      const { useTellMeWhen } = await import("@/hooks/useTellMeWhen");
+      const notices = await import("@/lib/notify");
+      const notify = vi.spyOn(notices, "notify").mockResolvedValue("delivered");
+      function Watching({ nodes }: { nodes: boolean }) {
+        useTellMeWhen();
+        return <Window page={nodes} />;
+      }
+      const page = await renderWithRouter(<Watching nodes />, {
+        at: "/c/prod/nodes",
+        route: "/c/$cluster/nodes",
+      });
+      try {
+        await userEvent.click(
+          screen.getByRole("button", { name: "drain node-a" })
+        );
+        await userEvent.click(
+          await screen.findByText("Tell me when the drain finishes")
+        );
+        await userEvent.click(screen.getByRole("button", { name: "Drain" }));
+        await waitFor(() =>
+          expect(commands.startNodeDrain).toHaveBeenCalledOnce()
+        );
+        await userEvent.keyboard("{Escape}");
+        await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+        act(() =>
+          useClusterStore.setState({
+            currentContext: source === "reconnected" ? "prod" : "dev",
+            sessionId: "s2",
+          })
+        );
+        if (source === "space") await page.rerender(<Watching nodes={false} />);
+        if (returning) {
+          commands.saveClusterPreferences.mockResolvedValue(undefined);
+          commands.releaseClusters.mockResolvedValue(["prod", "dev"]);
+          commands.focusCluster.mockReturnValueOnce(
+            new Promise((resolve) => {
+              focus = () => resolve({ context: "prod", session_id: "s1" });
+            })
+          );
+          act(() => {
+            returningToProd = useClusterStore.getState().connect("prod");
+          });
+          expect(commands.focusCluster).toHaveBeenCalledExactlyOnceWith("prod");
+          expect(useClusterStore.getState()).toMatchObject({
+            currentContext: "prod",
+            pendingContext: "prod",
+            sessionId: null,
+            isConnected: false,
+          });
+        }
+        active.set("late-prod", "node-a");
+        await act(async () => reply({ drainId: "late-prod" }));
+        expect(screen.queryByRole("alertdialog")).toBeNull();
+        const { watches } = useTellMeWhenStore.getState();
+        if (source === "reconnected") {
+          expect(commands.cancelNodeDrain).toHaveBeenCalledWith("late-prod");
+          expect(commands.nodeDrainSubscribed).not.toHaveBeenCalled();
+          expect(watches).toEqual(held);
+        } else {
+          expect(commands.nodeDrainSubscribed).toHaveBeenCalledExactlyOnceWith(
+            "late-prod"
+          );
+          if (full) {
+            expect(watches).toEqual(held);
+            expect
+              .soft(
+                screen.queryByText(
+                  "prod · Already watching 12 things on this cluster"
+                )
+              )
+              .toBeInTheDocument();
+          } else {
+            expect.soft(watches).toEqual([
+              ...held,
+              expect.objectContaining({
+                context: "prod",
+                kind: "Node",
+                name: "node-a",
+                sessionId: "late-prod",
+              }),
+            ]);
+          }
+        }
+        if (returningToProd) {
+          await act(async () => {
+            focus();
+            await returningToProd;
+          });
+          expect(useClusterStore.getState()).toMatchObject({
+            currentContext: "prod",
+            isConnected: true,
+            sessionId: "s1",
+          });
+          expect(screen.queryByRole("alertdialog")).toBeNull();
+        }
+        vi.useFakeTimers();
+        await finish("late-prod", "node-a", "drained");
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(1500);
+        });
+        if (source === "space" || source === "returning")
+          expect(notify).toHaveBeenCalledExactlyOnceWith({
+            title: "prod · node-a is drained",
+            body: "",
+          });
+        else expect(notify).not.toHaveBeenCalled();
+      } finally {
+        vi.useRealTimers();
+        page.unmount();
+        notify.mockRestore();
+        if (returningToProd) {
+          focus();
+          await returningToProd;
+        }
+        useClusterStore.setState(before);
+      }
+    }
+  );
+
   async function choose() {
     const watches = Array.from({ length: MAX_WATCHES_PER_CLUSTER }, (_, i) => ({
       context: "prod",

@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
+import { load } from "js-yaml";
 
 const applyManifest = vi.fn();
 const patch = vi.fn();
@@ -35,6 +36,7 @@ const PLUGIN: BackupMethod = {
   plugin: "barman-cloud.cloudnative-pg.io",
 };
 const backup = { id: "backup", method: OBJECT_STORE } as PgAction;
+const session = { via: "session", context: "dev", id: "original" } as const;
 const cluster = { name: "pg", namespace: "shop" } as PgCluster;
 const clusterWith = (...backupMethods: BackupMethod[]) =>
   ({
@@ -54,6 +56,14 @@ const answered = (outcome: unknown) => ({
 describe("taking a backup", () => {
   beforeEach(() => applyManifest.mockReset());
 
+  /** There is no safe fallback to whichever cluster has focus when the request arrives. */
+  it("does not submit a Backup without a confirmed session", async () => {
+    await expect(perform(backup, cluster, null)).rejects.toThrow(
+      BACKUP_REFUSED
+    );
+    expect(applyManifest).not.toHaveBeenCalled();
+  });
+
   /**
    * The Backup object is created through the manifest apply, which answers
    * per document and resolves even when the cluster said no. Fails if a
@@ -61,17 +71,17 @@ describe("taking a backup", () => {
    */
   it("is done only when the cluster stored the Backup", async () => {
     applyManifest.mockResolvedValue(answered({ says: "applied" }));
-    await expect(perform(backup, cluster)).resolves.toBeUndefined();
+    await expect(perform(backup, cluster, session)).resolves.toBeUndefined();
 
     applyManifest.mockResolvedValue(
       answered({ says: "refused", code: "PERMISSION_DENIED", said: "no" })
     );
-    await expect(perform(backup, cluster)).rejects.toThrow("no");
+    await expect(perform(backup, cluster, session)).rejects.toThrow("no");
 
     applyManifest.mockResolvedValue(
       answered({ says: "unanswered", said: "did not answer within 60 s" })
     );
-    await expect(perform(backup, cluster)).rejects.toThrow(
+    await expect(perform(backup, cluster, session)).rejects.toThrow(
       "did not answer within 60 s"
     );
   });
@@ -84,7 +94,7 @@ describe("taking a backup", () => {
   it("tells a Backup nobody answered for from one the cluster refused", async () => {
     const thrownFor = (outcome: unknown) => {
       applyManifest.mockResolvedValue(answered(outcome));
-      return perform(backup, cluster).catch((error: unknown) => error);
+      return perform(backup, cluster, session).catch((error: unknown) => error);
     };
     expect(
       isUnanswered(await thrownFor({ says: "unanswered", said: "502" }))
@@ -110,7 +120,9 @@ describe("taking a backup", () => {
             said: "admission response",
           })
         );
-        const sent = perform(backup, cluster).catch((error: unknown) => error);
+        const sent = perform(backup, cluster, session).catch(
+          (error: unknown) => error
+        );
         current = "prod";
         const result = await sent;
         expect(failureOrigin(result)?.context).toBe("dev");
@@ -127,7 +139,9 @@ describe("taking a backup", () => {
   /** With no words from the cluster the caller says it in the reader's language. */
   it("leaves the sentence to the caller when the cluster gave none", async () => {
     applyManifest.mockResolvedValue({ documents: [] });
-    await expect(perform(backup, cluster)).rejects.toThrow(BACKUP_REFUSED);
+    await expect(perform(backup, cluster, session)).rejects.toThrow(
+      BACKUP_REFUSED
+    );
   });
 });
 
@@ -137,18 +151,30 @@ describe("the method a Backup is created with", () => {
   );
   const sent = () => applyManifest.mock.calls[0][0] as string;
 
+  /** A legal DNS label can also be a YAML boolean, null or number. */
+  it.each(["true", "null", "123"])(
+    "writes string names even for a cluster and namespace named %s",
+    async (name) => {
+      await perform(backup, { ...cluster, name, namespace: name }, session);
+      expect(load(sent())).toMatchObject({
+        metadata: { namespace: name },
+        spec: { cluster: { name } },
+      });
+    }
+  );
+
   /**
    * A Backup with no `spec.method` runs as barmanObjectStore, and fails on a
    * cluster that backs up through a plugin or volume snapshots only. Fails
    * if the manifest leaves the method out or sends another than was picked.
    */
   it("is written into the manifest, with the plugin's name where it is one", async () => {
-    await perform({ ...backup, method: SNAPSHOT }, cluster);
+    await perform({ ...backup, method: SNAPSHOT }, cluster, session);
     expect(sent()).toContain("\n  method: volumeSnapshot");
     expect(sent()).not.toContain("pluginConfiguration");
 
     applyManifest.mockClear();
-    await perform({ ...backup, method: PLUGIN }, cluster);
+    await perform({ ...backup, method: PLUGIN }, cluster, session);
     expect(sent()).toContain(
       '\n  method: plugin\n  pluginConfiguration:\n    name: "barman-cloud.cloudnative-pg.io"'
     );

@@ -17,7 +17,7 @@ import { useT } from "@/i18n/useT";
 interface YamlEditorActionProps {
   title: string;
   resourceKey: ResourceKey;
-  fetchYaml: () => Promise<string>;
+  fetchYaml: (editorId: string | null) => Promise<string>;
   menuLabel?: string;
   readOnly?: boolean;
   className?: string;

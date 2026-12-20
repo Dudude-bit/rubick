@@ -27,7 +27,11 @@ vi.mock("@/generated/commands", () => ({
 }));
 
 import { commands, CONFIG_WRITES } from "./commands";
-import { credentialsRestored, readExpiredCredentials } from "./credentials";
+import {
+  credentialsRenewed,
+  credentialsRestored,
+  readExpiredCredentials,
+} from "./credentials";
 import { followConnections } from "./refusals";
 
 const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
@@ -91,6 +95,20 @@ describe("config writes", () => {
 });
 
 describe("a 401 the window is no longer owed", () => {
+  /** A renewal can replace the token before a pending request answers, without switching tabs. */
+  it("does not expire renewed credentials on a late rejection from the old token", async () => {
+    credentialsRestored();
+    backend.release.length = 0;
+    const asked = commands.listPods(null);
+    await settle();
+    credentialsRenewed();
+    backend.release[0]!();
+    await expect(asked).rejects.toThrow(/CREDENTIALS_EXPIRED/);
+    const expired = readExpiredCredentials();
+    credentialsRestored();
+    expect(expired).toBeNull();
+  });
+
   /** A read sent on connection 7 that answers 401 once the window is on `now`. */
   async function expiresOn(now: number) {
     let connection = 7;

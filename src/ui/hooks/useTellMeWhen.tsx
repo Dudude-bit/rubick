@@ -44,6 +44,8 @@ export const SAYS_KEY: Record<Says, keyof typeof en.tell> = {
   alreadyRolledOut: "saysAlreadyRolledOut",
   rolloutFailed: "saysRolloutStalled",
   rolloutPaused: "saysRolloutPaused",
+  rolloutReplaced: "saysRolloutReplaced",
+  rolloutSuperseded: "saysRolloutSuperseded",
   ready: "saysReady",
   crashedAgain: "saysCrashedAgain",
   succeeded: "saysSucceeded",

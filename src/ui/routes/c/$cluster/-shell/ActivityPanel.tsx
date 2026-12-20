@@ -22,7 +22,7 @@ import { PortForwardsTab } from "./activity/PortForwardsTab";
 import { TerminalsTab } from "./activity/TerminalsTab";
 import { WatchingTab } from "./activity/WatchingTab";
 import { WritesTab } from "./activity/WritesTab";
-import { useWriteLog } from "@/stores/writeLogStore";
+import { useWriteLog, writesFor } from "@/stores/writeLogStore";
 import { isOpen } from "@/lib/tell-me-when";
 import { useClusterStore } from "@/stores/clusterStore";
 import { useWatchesFor } from "@/stores/tellMeWhenStore";
@@ -53,7 +53,7 @@ export function ActivityPanel() {
   const setTab = useActivityPanelStore((state) => state.openOn);
   const currentContext = useClusterStore((state) => state.currentContext);
   const unseen = useActivityPanelStore((state) =>
-    state.unseenContext === currentContext ? state.unseen : null
+    state.unseen.get(currentContext)
   );
 
   // IMPORTANT: every Zustand selector here returns a *raw* slice
@@ -68,6 +68,7 @@ export function ActivityPanel() {
   const terminalSessions = useTerminalSessionStore(heardSessions);
   const watches = useWatchesFor(currentContext);
   const writeRecords = useWriteLog((state) => state.records);
+  const pendingWrites = useWriteLog((state) => state.pending);
 
   const counts: Record<TabId, number> = {
     ports: portForwardSessions.length,
@@ -75,8 +76,7 @@ export function ActivityPanel() {
     // is a process in somebody's container.
     terminals: terminalSessions.length,
     watching: watches.filter(isOpen).length,
-    writes: writeRecords.filter((record) => record.context === currentContext)
-      .length,
+    writes: writesFor(currentContext, writeRecords, pendingWrites).length,
   };
 
   const totalActive = counts.ports + counts.terminals + counts.watching;

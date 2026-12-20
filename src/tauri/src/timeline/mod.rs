@@ -18,7 +18,7 @@ mod spans;
 mod store;
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -27,6 +27,7 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 
+use crate::feeds::Connection;
 use crate::resources::EventInfo;
 use crate::state::AppEvent;
 
@@ -141,11 +142,14 @@ pub enum Keeping {
 }
 
 /// What keeping amounts to for a timeline kept in `dir`.
-fn keeping_of(keep: bool, dir: Option<&PathBuf>) -> Keeping {
-    match (keep, dir) {
-        (false, _) => Keeping::Off,
-        (true, None) => Keeping::Nowhere,
-        (true, Some(_)) => Keeping::Kept,
+fn keeping_of(keep: bool, dir: Option<&PathBuf>, blocked: Option<&String>) -> Keeping {
+    match (keep, dir, blocked) {
+        (false, _, _) => Keeping::Off,
+        (true, None, _) => Keeping::Nowhere,
+        (true, Some(_), Some(message)) => Keeping::Failed {
+            message: message.clone(),
+        },
+        (true, Some(_), None) => Keeping::Kept,
     }
 }
 
@@ -250,15 +254,30 @@ pub struct Kept {
 pub struct ClusterTimeline {
     context: String,
     dir: Option<PathBuf>,
+    publishing: Mutex<disk::EventTimes>,
     inner: Mutex<Inner>,
 }
 
+struct Previous {
+    connection: Connection,
+    uid: String,
+    first: u64,
+}
+
 struct Inner {
+    follower: u64,
+    connection: Connection,
     store: Store,
+    /// Two connections can meet in the very same millisecond. Keep the
+    /// current spans apart until the previous cluster has been identified.
+    earlier: SpanSets,
     spans: SpanSets,
     down: std::collections::BTreeMap<recorder::Slot, WatchInterruption>,
     pending: disk::Pending,
     keeping: Keeping,
+    off_since: Option<i64>,
+    /// An incomplete load cannot safely number new rows after those on disk.
+    blocked: Option<String>,
     unreadable: usize,
     /// The cluster this name was last seen to be, by its `kube-system` uid.
     identity: Option<String>,
@@ -268,14 +287,15 @@ struct Inner {
     past: Vec<disk::Lineage>,
     /// The connection recording now; its `last` and `to` are set as it ends.
     current: disk::Lineage,
-    /// The client was replaced and the watches are not all handed over yet:
-    /// what is recorded may still come through the old one.
+    /// No message through the new connection has reached this recorder yet.
     interim: bool,
+    /// The preceding client and the first row since its replacement.
+    previous: Option<Previous>,
     /// See [`TimelinePage::attribution`].
     attribution: u64,
     epoch: u64,
-    /// Moves with each clear: a write taken before one is not done after it.
-    cleared: u64,
+    /// An older snapshot can retry after a turn, never after a clear.
+    last_clear: u64,
     /// What the files' own bounds let go, kept apart from what memory did.
     disk_let_go: LetGoes,
     /// When rows were last taken to be written.
@@ -289,6 +309,81 @@ struct Inner {
 }
 
 impl Inner {
+    /// A change to an object, numbered and kept.
+    fn change(&mut self, row: TimelineRow) {
+        self.current.recorded(row.at);
+        let now = ClusterTimeline::now();
+        let row = self.store.record(row, now);
+        if let Some(since) = self.off_since {
+            self.unkept_from(since, now + 1);
+        } else {
+            self.pending.rows.push(row);
+        }
+        self.told.rows = true;
+    }
+
+    /// One of the cluster's events: a repeat replaces its series' row, and
+    /// one handed over again as it is held, by a list or a renewal, is not
+    /// recorded again.
+    fn event(&mut self, event: EventInfo, seen: i64) {
+        let at = [event.last_timestamp, event.first_timestamp]
+            .into_iter()
+            .flatten()
+            .map(|moment| moment.timestamp_millis())
+            .next()
+            .unwrap_or(seen);
+        let row = TimelineRow {
+            id: event.uid.clone(),
+            seq: 0,
+            at,
+            kind: event.involved_object.kind.clone(),
+            group: store::group_of(event.involved_object.api_version.as_deref()),
+            namespace: event.involved_object.namespace.clone(),
+            name: event.involved_object.name.clone(),
+            what: RowSays::Event {
+                event: Box::new(event),
+            },
+            at_relist: false,
+        };
+        if self.store.holds(&row) {
+            return;
+        }
+        self.change(row);
+    }
+
+    /// The spans this cluster's sources were watched over, changed in place.
+    fn spans<T>(&mut self, change: impl FnOnce(&mut SpanSets, i64) -> T) -> T {
+        let said = change(&mut self.spans, ClusterTimeline::now());
+        self.told.spans = true;
+        said
+    }
+
+    /// Only a confirmed return to the same cluster can reuse its baseline.
+    fn handed_over(&mut self) -> Option<Connection> {
+        if !std::mem::take(&mut self.interim) {
+            return None;
+        }
+        let read = (self.checked == Identity::Known)
+            .then(|| self.identity.clone())
+            .flatten();
+        let same = read
+            .as_ref()
+            .and_then(|uid| self.previous.take().filter(|previous| previous.uid == *uid));
+        self.current.uid = same.as_ref().map(|previous| previous.uid.clone());
+        self.reconnected(ClusterTimeline::now());
+        self.current.uid = read;
+        self.told.spans = true;
+        same.map(|previous| previous.connection)
+    }
+
+    fn stop_recording(&mut self) {
+        self.down.clear();
+        self.spans(|spans, now| {
+            spans.end(Source::Followed, now);
+            spans.end(Source::Meta, now);
+        });
+    }
+
     /// The connection recording ends here; the next numbers its rows after.
     fn reconnected(&mut self, now: i64) {
         self.attribution += 1;
@@ -296,6 +391,7 @@ impl Inner {
             uid: None,
             first: self.store.newest() + 1,
             last: 0,
+            last_row_at: None,
             from: now,
             to: now,
         };
@@ -303,11 +399,13 @@ impl Inner {
         ended.last = self.store.newest();
         ended.to = now;
         self.past.push(ended);
+        self.earlier.extend(std::mem::take(&mut self.spans));
+        self.earlier.prune(now);
     }
 
     /// Whether `lineage` was read to be the cluster this name is held to be.
     fn vouches(&self, lineage: &disk::Lineage) -> bool {
-        lineage.uid.is_some() && lineage.uid == self.identity
+        self.checked == Identity::Known && lineage.uid.is_some() && lineage.uid == self.identity
     }
 
     /// A stretch whose rows were not written, joined to the one before where
@@ -329,7 +427,7 @@ struct Taken {
     state: Option<disk::State>,
     since: i64,
     now: i64,
-    cleared: u64,
+    epoch: u64,
 }
 
 #[derive(Default)]
@@ -343,54 +441,32 @@ impl ClusterTimeline {
         chrono::Utc::now().timestamp_millis()
     }
 
-    /// A change to an object, numbered and kept.
     pub fn change(&self, row: TimelineRow) {
-        let mut inner = self.inner.lock();
-        let row = inner.store.record(row, Self::now());
-        inner.pending.rows.push(row);
-        inner.told.rows = true;
+        self.inner.lock().change(row);
     }
 
-    /// One of the cluster's events: a repeat replaces its series' row, and
-    /// one handed over again as it is held, by a list or a renewal, is not
-    /// recorded again.
     pub fn event(&self, event: EventInfo, seen: i64) {
-        let at = [event.last_timestamp, event.first_timestamp]
-            .into_iter()
-            .flatten()
-            .map(|moment| moment.timestamp_millis())
-            .next()
-            .unwrap_or(seen);
-        let row = TimelineRow {
-            id: event.uid.clone(),
-            seq: 0,
-            at,
-            kind: event.involved_object.kind.clone(),
-            group: store::group_of(event.involved_object.api_version.as_deref()),
-            namespace: event.involved_object.namespace.clone(),
-            name: event.involved_object.name.clone(),
-            what: RowSays::Event {
-                event: Box::new(event),
-            },
-            at_relist: false,
-        };
-        if self.inner.lock().store.holds(&row) {
-            return;
-        }
-        self.change(row);
+        self.inner.lock().event(event, seen);
     }
 
-    /// The spans this cluster's sources were watched over, changed in place.
     pub fn spans<T>(&self, change: impl FnOnce(&mut SpanSets, i64) -> T) -> T {
-        let mut inner = self.inner.lock();
-        let said = change(&mut inner.spans, Self::now());
-        inner.told.spans = true;
-        said
+        self.inner.lock().spans(change)
+    }
+
+    pub(crate) fn connection(&self) -> Connection {
+        self.inner.lock().connection
+    }
+
+    pub(crate) fn contradicts_checked_uid(&self, uid: &str) -> bool {
+        let inner = self.inner.lock();
+        inner.checked == Identity::Known
+            && inner.identity.as_deref().is_some_and(|known| known != uid)
     }
 
     /// Told which cluster this name turned out to be. Another one drops what
     /// was kept under the name, and says so.
     pub fn seen_cluster(&self, identity: String) -> bool {
+        let _publishing = self.publishing.lock();
         let mut inner = self.inner.lock();
         let another = inner
             .identity
@@ -408,9 +484,11 @@ impl ClusterTimeline {
             .collect();
         // Read through this very connection to be another: what it recorded
         // so far goes, and it records from here on as the one read now.
-        if theirs(&inner.current) {
+        let replaced_current = theirs(&inner.current);
+        if replaced_current {
             gone.push((inner.current.first, inner.store.newest()));
             inner.current.first = inner.store.newest() + 1;
+            inner.current.last_row_at = None;
         }
         if another || !gone.is_empty() {
             inner.past.retain(|lineage| !theirs(lineage));
@@ -420,8 +498,11 @@ impl ClusterTimeline {
                     .any(|(first, last)| (*first..=*last).contains(&row.seq))
             });
             inner.store.forget_let_go();
-            inner.spans = SpanSets::default();
-            inner.down.clear();
+            inner.earlier = SpanSets::default();
+            if replaced_current || inner.interim {
+                inner.stop_recording();
+                inner.spans = SpanSets::default();
+            }
             inner.disk_let_go = LetGoes::default();
             inner.pending.rows.retain(|row| {
                 !gone
@@ -433,6 +514,15 @@ impl ClusterTimeline {
             inner.told.rows = true;
         }
         if !inner.interim {
+            if let Some(previous) = inner
+                .previous
+                .take()
+                .filter(|previous| previous.uid == identity)
+            {
+                if let Some(range) = inner.past.last_mut().filter(|r| r.first == previous.first) {
+                    range.uid = Some(previous.uid);
+                }
+            }
             inner.current.uid = Some(identity.clone());
         }
         if inner.identity.as_deref() != Some(&identity) || inner.checked != Identity::Known {
@@ -459,34 +549,26 @@ impl ClusterTimeline {
     /// cluster's: whether what is held is this cluster's is checked again,
     /// and so is what is recorded next, held or not. Nothing is dropped; the
     /// next check decides.
-    fn unchecked(&self) {
+    fn unchecked(&self, connection: Connection) {
         let mut inner = self.inner.lock();
+        inner.previous = inner.current.uid.clone().map(|uid| Previous {
+            connection: inner.connection,
+            uid,
+            first: inner.store.newest() + 1,
+        });
+        inner.connection = connection;
+        inner.stop_recording();
         inner.reconnected(Self::now());
         inner.interim = true;
-        inner.down.clear();
         if inner.checked == Identity::Known {
             inner.checked = Identity::NotChecked;
         }
         inner.told.spans = true;
     }
 
-    /// Every watch is the new client's: what is recorded from here on came
-    /// through it. What was recorded since the reconnect may have come
-    /// through the old one, and is vouched for only where the cluster read
-    /// since is the one read before.
-    pub(crate) fn handed_over(&self) {
-        let mut inner = self.inner.lock();
-        if !std::mem::take(&mut inner.interim) {
-            return;
-        }
-        let read = (inner.checked == Identity::Known)
-            .then(|| inner.identity.clone())
-            .flatten();
-        let before = inner.past.last().and_then(|lineage| lineage.uid.clone());
-        inner.current.uid = read.clone().filter(|uid| Some(uid) == before.as_ref());
-        inner.reconnected(Self::now());
-        inner.current.uid = read;
-        inner.told.spans = true;
+    #[cfg(test)]
+    fn handed_over(&self) {
+        let _ = self.inner.lock().handed_over();
     }
 
     /// Which cluster this name is could not be settled: the client kept
@@ -530,21 +612,23 @@ impl ClusterTimeline {
             .filter(|lineage| inner.vouches(lineage))
             .map(|lineage| (lineage.from, lineage.to))
             .collect();
-        // Nothing held from before this connection: there is nothing whose
-        // cluster is in doubt.
         let before = inner.store.oldest().is_some_and(|seq| seq < current.first)
-            || inner
-                .spans
-                .followed
-                .iter()
-                .chain(&inner.spans.meta)
-                .any(|span| span.from <= current.from);
+            || !inner.earlier.followed.is_empty()
+            || !inner.earlier.meta.is_empty();
+        let mut spans = if sure.is_empty() {
+            SpanSets::default()
+        } else {
+            inner.earlier.without(&unvouched(sure, current.from))
+        };
+        if !inner.interim {
+            spans.extend(inner.spans.clone());
+        }
         TimelinePage {
             rows,
             down: inner.down.values().min_by_key(|issue| issue.at).cloned(),
             more,
             newest: inner.store.newest(),
-            spans: inner.spans.without(&unvouched(sure, current.from)),
+            spans,
             let_go: inner.store.let_go(),
             keeping: inner.keeping.clone(),
             unreadable: inner.unreadable,
@@ -565,7 +649,10 @@ impl ClusterTimeline {
         let mut inner = self.inner.lock();
         inner.store.clear(Self::now());
         inner.epoch += 1;
-        inner.cleared += 1;
+        inner.last_clear = inner.epoch;
+        inner.blocked = None;
+        inner.unreadable = 0;
+        inner.current.last_row_at = None;
         inner.disk_let_go = LetGoes::default();
         inner.pending = disk::Pending {
             wipe: true,
@@ -578,6 +665,12 @@ impl ClusterTimeline {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+pub(crate) struct FollowRequest {
+    scope: u64,
+    identity: u64,
+}
+
 /// Every cluster's timeline, and the task that writes them.
 pub struct Timelines {
     root: Option<PathBuf>,
@@ -587,7 +680,7 @@ pub struct Timelines {
     writer: OnceLock<()>,
     /// The one context being recorded: the cluster on screen.
     following: Mutex<Option<follow::Follower>>,
-    next_follow: AtomicU64,
+    next_follow: Mutex<Option<FollowRequest>>,
     /// One keeping switch at a time, saved and then applied.
     keeping_turn: tokio::sync::Mutex<()>,
     /// One writer of the files at a time: a flush, or a clear.
@@ -605,19 +698,35 @@ impl Timelines {
             events,
             writer: OnceLock::new(),
             following: Mutex::new(None),
-            next_follow: AtomicU64::new(0),
+            next_follow: Mutex::new(Some(FollowRequest::default())),
             keeping_turn: tokio::sync::Mutex::new(()),
             io: Mutex::new(()),
         }
     }
 
     // Both ends of a follow request run under the client's lifecycle lock.
-    pub(crate) fn begin_follow(&self) -> u64 {
-        self.next_follow.fetch_add(1, Ordering::Relaxed) + 1
+    pub(crate) fn begin_follow(&self, context: &str, retry: bool) -> Option<(FollowRequest, bool)> {
+        let woken = retry && self.tell(context, follow::Control::Retry);
+        let mut next = self.next_follow.lock();
+        let request = next.as_mut()?;
+        // Retry supersedes an earlier UID read but leaves a pending rescope in place.
+        if !woken {
+            request.scope += 1;
+        }
+        request.identity += 1;
+        Some((*request, woken))
     }
 
-    pub(crate) fn latest_follow(&self, request: u64) -> bool {
-        self.next_follow.load(Ordering::Relaxed) == request
+    pub(crate) fn latest_scope(&self, request: FollowRequest) -> bool {
+        self.next_follow
+            .lock()
+            .is_some_and(|latest| latest.scope == request.scope)
+    }
+
+    pub(crate) fn latest_identity(&self, request: FollowRequest) -> bool {
+        self.next_follow
+            .lock()
+            .is_some_and(|latest| latest.identity == request.identity)
     }
 
     pub(crate) fn follows(&self, context: &str) -> bool {
@@ -631,9 +740,19 @@ impl Timelines {
     /// whatever was recorded before.
     pub(crate) fn follow(&self, context: String, subscription: crate::feeds::Subscription) {
         let cluster = self.cluster(&context);
-        // Subscribed now, through the client held now.
-        cluster.handed_over();
-        *self.following.lock() = Some(follow::spawn(context, cluster, subscription));
+        let mut following = self.following.lock();
+        following.take();
+        *following = Some(follow::spawn(context, cluster, subscription));
+    }
+
+    pub(crate) fn disconnect(&self, context: &str) {
+        let mut following = self.following.lock();
+        if following
+            .as_ref()
+            .is_some_and(|follower| follower.context == context)
+        {
+            following.take();
+        }
     }
 
     /// Tells the follower of `context`, where it is the one recording.
@@ -643,7 +762,7 @@ impl Timelines {
         following
             .as_ref()
             .filter(|follower| follower.context == context)
-            .is_some_and(|follower| follower.control.send(control).is_ok())
+            .is_some_and(|follower| follower.tell(control))
     }
 
     /// Where this machine keeps timelines, beside nothing else.
@@ -666,17 +785,26 @@ impl Timelines {
         self.keep.store(keep, Ordering::Relaxed);
         for cluster in &self.clusters {
             let mut inner = cluster.inner.lock();
-            inner.keeping = keeping_of(keep, cluster.dir.as_ref());
+            inner.keeping = keeping_of(keep, cluster.dir.as_ref(), inner.blocked.as_ref());
+            if keep {
+                inner.off_since = None;
+            } else {
+                inner.off_since.get_or_insert_with(ClusterTimeline::now);
+            }
             inner.told.spans = true;
         }
     }
 
     /// A context's client was replaced by a connect or a disconnect, not a
     /// renewal: the cluster behind the name may be another one now.
-    pub fn client_replaced(&self, context: &str) {
-        if let Some(cluster) = self.clusters.get(context) {
-            cluster.unchecked();
+    pub(crate) fn client_replaced(&self, context: &str) -> Connection {
+        let connection = Connection::default();
+        if self.next_follow.lock().is_some() {
+            if let Some(cluster) = self.clusters.get(context) {
+                cluster.unchecked(connection);
+            }
         }
+        connection
     }
 
     /// Keeping saved by `save` and then set here, as one step: two switches
@@ -703,6 +831,10 @@ impl Timelines {
         if let Some(held) = self.clusters.get(context) {
             return held.clone();
         }
+        let _io = self.io.lock();
+        if let Some(held) = self.clusters.get(context) {
+            return held.clone();
+        }
         let dir = self.root.as_ref().map(|root| disk::dir_of(root, context));
         let now = ClusterTimeline::now();
         let loaded = dir
@@ -723,42 +855,48 @@ impl Timelines {
             uid: None,
             first: store.newest() + 1,
             last: 0,
+            last_row_at: None,
             from: now,
             to: now,
         };
         let disk_let_go = loaded.let_go;
-        let mut spans = loaded.spans;
-        spans.closed();
-        spans.prune(now);
-        let keeping = keeping_of(self.keeps(), dir.as_ref());
+        let mut earlier = loaded.spans;
+        earlier.closed();
+        earlier.prune(now);
+        let keeping = keeping_of(self.keeps(), dir.as_ref(), loaded.blocked.as_ref());
         let cluster = Arc::new(ClusterTimeline {
             context: context.to_string(),
             dir,
+            publishing: Mutex::new(loaded.event_times),
             inner: Mutex::new(Inner {
+                follower: 0,
+                connection: Connection::default(),
                 store,
-                spans,
+                earlier,
+                spans: SpanSets::default(),
                 down: std::collections::BTreeMap::new(),
                 pending: disk::Pending::default(),
                 keeping,
+                off_since: (!self.keeps()).then_some(now),
+                blocked: loaded.blocked,
                 unreadable: loaded.unreadable,
                 identity: loaded.identity,
                 checked: Identity::NotChecked,
                 past: loaded.lineages,
                 current,
                 interim: false,
+                previous: None,
                 attribution: 0,
                 epoch: 0,
-                cleared: 0,
+                last_clear: 0,
                 disk_let_go,
                 flushed_at: now,
                 unkept: Vec::new(),
                 told: Told::default(),
             }),
         });
-        self.clusters
-            .entry(context.to_string())
-            .or_insert(cluster)
-            .clone()
+        self.clusters.insert(context.to_string(), cluster.clone());
+        cluster
     }
 
     /// The writer, started from the first caller inside the runtime.
@@ -780,9 +918,22 @@ impl Timelines {
                 let Some(timelines) = timelines.upgrade() else {
                     break;
                 };
+                if timelines.next_follow.lock().is_none() {
+                    break;
+                }
                 let _ = tokio::task::spawn_blocking(move || timelines.flush()).await;
             }
         });
+    }
+
+    pub(crate) fn finish(&self, lifecycle: &Mutex<()>) {
+        {
+            // No pending or new follow can change the UID during the final write.
+            let _lifecycle = lifecycle.lock();
+            self.next_follow.lock().take();
+            self.following.lock().take();
+        }
+        self.flush();
     }
 
     /// Writes what each cluster recorded since the last flush and tells the
@@ -809,7 +960,10 @@ impl Timelines {
             inner.unkept_from(since, now);
         }
         inner.unkept.retain(|(_, to)| now - to < KEEP_FOR_MS);
-        inner.past.retain(|lineage| now - lineage.to < KEEP_FOR_MS);
+        let oldest = now - KEEP_FOR_MS;
+        inner.past.retain(|lineage| {
+            lineage.to >= oldest || lineage.last_row_at.is_some_and(|at| at >= oldest)
+        });
         let state = keep.then(|| {
             let mut lineages = inner.past.clone();
             lineages.push(disk::Lineage {
@@ -817,10 +971,12 @@ impl Timelines {
                 to: now,
                 ..inner.current.clone()
             });
+            let mut spans = inner.earlier.without(&inner.unkept);
+            spans.extend(inner.spans.without(&inner.unkept));
             disk::State {
                 context: cluster.context.clone(),
                 identity: inner.identity.clone(),
-                spans: inner.spans.without(&inner.unkept),
+                spans,
                 let_go: disk::merged(inner.store.let_go(), inner.disk_let_go),
                 lineages,
             }
@@ -831,12 +987,12 @@ impl Timelines {
             state,
             since,
             now,
-            cleared: inner.cleared,
+            epoch: inner.epoch,
         }
     }
 
-    /// Writes what was taken, unless a clear came between the two: done
-    /// after it, it put back on disk what was just let go of.
+    /// A snapshot for a previous cluster must not replace the new one's
+    /// state. Keep its unplaced rows ahead of any recorded since.
     fn write(&self, cluster: &ClusterTimeline, keep: bool, taken: Taken) {
         let Taken {
             pending,
@@ -844,21 +1000,32 @@ impl Timelines {
             state,
             since,
             now,
-            cleared,
+            epoch,
         } = taken;
+        let mut publishing = cluster.publishing.lock();
+        let writable = {
+            let mut inner = cluster.inner.lock();
+            if inner.epoch != epoch {
+                if inner.last_clear <= epoch {
+                    inner.pending.retry_before(pending, keep);
+                    inner.told.rows = true;
+                }
+                return;
+            }
+            inner.blocked.is_none()
+        };
         // A cluster with nothing new since is not written again: an idle
         // one was a full fsync a second, and a context merely read was a
         // folder in Settings.
         let changed = told.rows || told.spans;
-        let current = cluster.inner.lock().cleared == cleared;
         let deletes = pending.wipe || !pending.drop.is_empty();
-        if let (Some(dir), true) = (&cluster.dir, current && ((keep && changed) || deletes)) {
-            let written = disk::write(dir, &pending, state.as_ref(), now);
+        if let (Some(dir), true) = (&cluster.dir, writable && ((keep && changed) || deletes)) {
+            let written = disk::write(dir, &pending, state.as_ref(), now, &mut publishing);
             let mut inner = cluster.inner.lock();
             let next = match written {
                 Ok(let_go) => {
                     inner.disk_let_go = disk::merged(inner.disk_let_go, let_go);
-                    keeping_of(keep, Some(dir))
+                    keeping_of(keep, Some(dir), None)
                 }
                 Err(error) => {
                     // A wipe not done is done next time: written over, the old

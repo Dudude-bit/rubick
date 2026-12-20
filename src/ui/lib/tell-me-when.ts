@@ -69,6 +69,8 @@ export type Says =
   // Said as "stalled"; answered watches are persisted under this name.
   | "rolloutFailed"
   | "rolloutPaused"
+  | "rolloutReplaced"
+  | "rolloutSuperseded"
   | "ready"
   | "crashedAgain"
   | "succeeded"
@@ -113,6 +115,8 @@ export const SAYS_TONE: Record<Says, string> = {
   rolloutFailed: "bg-err",
   // Nothing broke: the rollout waits for somebody to resume it.
   rolloutPaused: "bg-warn",
+  rolloutReplaced: "bg-fg-fnt",
+  rolloutSuperseded: "bg-fg-fnt",
   ready: "bg-ok",
   crashedAgain: "bg-err",
   succeeded: "bg-ok",
@@ -192,6 +196,8 @@ export interface After {
   replicas: number | null;
   /** `metadata.generation` as the page saw it before the action; `null` when it did not know. */
   generationBefore: number | null;
+  /** The identity returned by PATCH, which can finish rolling out before the watch even opens. */
+  applied?: { uid: string; generation: number };
   /**
    * When the reader asked, so a condition older than the question can be
    * told from one the question caused. Optional only because the callers
@@ -441,6 +447,32 @@ function judgeOutcome(
   was: Baseline,
   after: After
 ): Judgement {
+  if (after.action === "apply") {
+    const accepted = after.applied;
+    const row = resource as DeploymentInfo | DaemonSetInfo | StatefulSetInfo;
+    if (
+      !accepted?.uid ||
+      !Number.isSafeInteger(accepted.generation) ||
+      accepted.generation < 1 ||
+      !row?.uid
+    )
+      return { verdict: null, baseline: was };
+    if (row.uid !== accepted.uid)
+      return {
+        verdict: { says: "rolloutReplaced", detail: null },
+        baseline: was,
+      };
+    if (row.generation !== null && row.generation > accepted.generation)
+      return {
+        verdict: { says: "rolloutSuperseded", detail: null },
+        baseline: was,
+      };
+    if (
+      row.generation !== accepted.generation ||
+      row.observedGeneration !== accepted.generation
+    )
+      return { verdict: null, baseline: was };
+  }
   const now = lookOf(kind, resource);
   const baseline: Baseline = {
     ...was,
@@ -449,7 +481,8 @@ function judgeOutcome(
     unsettledSeen: (was.unsettledSeen ?? false) || !now.settled,
     seen: seenWords(now),
   };
-  if (!acknowledged(now, baseline, after)) return { verdict: null, baseline };
+  if (after.action !== "apply" && !acknowledged(now, baseline, after))
+    return { verdict: null, baseline };
   if (now.failed !== null) {
     // The same suspicion the success arm applies, and for the same reason.
     // The apiserver bumps `generation` the moment the action lands, while

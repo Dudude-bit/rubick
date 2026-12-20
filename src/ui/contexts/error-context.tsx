@@ -18,13 +18,9 @@ import {
   failureLine,
   isSignInFailure,
 } from "@/components/cluster/connect-failure";
-import { shownPath } from "@/lib/hide-paths";
+import { shownError } from "@/lib/hide-paths";
 import { useT } from "@/i18n/useT";
-import {
-  errorToShow,
-  reportError,
-  type NormalizedError,
-} from "@/lib/error-utils";
+import { reportError, type NormalizedError } from "@/lib/error-utils";
 import { entryOf } from "@/lib/named";
 
 const TOAST_DEDUPE_MS = 3000;
@@ -47,7 +43,7 @@ export function ErrorProvider({ children }: Props) {
   const clusterErrorContext = useClusterStore((state) => state.errorContext);
 
   const emitToast = useCallback(
-    (title: string, description?: string) => {
+    (title: string, description?: string, refused?: boolean) => {
       const key = `${title}:${description}`;
       const now = Date.now();
       const lastShown = recentToasts.current.get(key);
@@ -60,6 +56,7 @@ export function ErrorProvider({ children }: Props) {
       toast({
         title,
         description,
+        ...(refused ? { refused } : {}),
         variant: "destructive",
       });
 
@@ -88,7 +85,8 @@ export function ErrorProvider({ children }: Props) {
       }
 
       // The log keeps the command's name; the reader gets the server's words.
-      emitToast(title, shownPath(errorToShow(error)));
+      const { description, refused } = shownError(error);
+      emitToast(title, description, refused);
 
       return normalized;
     },

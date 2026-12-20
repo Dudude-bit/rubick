@@ -8,6 +8,7 @@ use std::time::Duration;
 use crate::client::K8sClientManager;
 use crate::state::AppState;
 use crate::terminal::TerminalManager;
+use crate::timeline::Timelines;
 
 /// How long quitting waits for the shells to hang up.
 const SHELLS_WITHIN: Duration = Duration::from_secs(6);
@@ -17,6 +18,9 @@ const SHELLS_WITHIN: Duration = Duration::from_secs(6);
 pub struct WayOut {
     clients: Arc<K8sClientManager>,
     terminals: Arc<TerminalManager>,
+    timeline: Arc<Timelines>,
+    lifecycle: Arc<parking_lot::Mutex<()>>,
+    once: Arc<tokio::sync::OnceCell<()>>,
 }
 
 impl WayOut {
@@ -25,14 +29,31 @@ impl WayOut {
         Self {
             clients: state.client_manager.clone(),
             terminals: state.terminal_manager.clone(),
+            timeline: state.timeline.clone(),
+            lifecycle: state.cluster_lifecycle.clone(),
+            once: state.way_out.clone(),
         }
     }
 
     pub async fn take(&self) {
-        tokio::join!(
+        // A signal calls exit after waiting here. RunEvent::Exit then comes through again.
+        self.once.get_or_init(|| self.finish()).await;
+    }
+
+    async fn finish(&self) {
+        let timeline = self.timeline.clone();
+        let lifecycle = self.lifecycle.clone();
+        let saving = tokio::task::spawn_blocking(move || timeline.finish(&lifecycle));
+        let ((), (), saved) = tokio::join!(
             self.clients.shutdown_proxies(),
-            self.terminals.close_all(SHELLS_WITHIN)
+            self.terminals.close_all(SHELLS_WITHIN),
+            tokio::time::timeout(SHELLS_WITHIN, saving)
         );
+        match saved {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => tracing::warn!(%error, "timeline writer stopped during exit"),
+            Err(_) => tracing::warn!("timeline writer exceeded the exit deadline"),
+        }
     }
 }
 
@@ -171,6 +192,9 @@ mod tests {
             let way_out = WayOut {
                 clients: Arc::new(K8sClientManager::new()),
                 terminals: terminals.clone(),
+                timeline: Arc::new(Timelines::new(None, false, broadcast::channel(4).0)),
+                lifecycle: Arc::default(),
+                once: Arc::default(),
             };
 
             let termination = Termination::listen().expect("listening");

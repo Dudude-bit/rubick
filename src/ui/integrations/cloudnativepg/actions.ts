@@ -1,4 +1,5 @@
 import { commands } from "@/lib/commands";
+import type { ApplySource } from "@/generated/types";
 import { applyError } from "@/lib/apply-error";
 import { commandOrigin, fromCommand } from "@/lib/command-origin";
 import type { en } from "@/i18n/catalogue";
@@ -207,6 +208,7 @@ const WOULD_NARROW =
 export async function perform(
   action: PgAction,
   cluster: PgCluster,
+  session: Extract<ApplySource, { via: "session" }> | null = null,
   now: Date = new Date()
 ): Promise<void> {
   const stamp = now.toISOString();
@@ -238,6 +240,7 @@ export async function perform(
     case "backup": {
       // Left out, CNPG fills in `barmanObjectStore` whatever the cluster has.
       if (!action.method) throw new Error(NO_METHOD);
+      if (!session) throw new Error(BACKUP_REFUSED);
       const { method, plugin } = action.method;
       const name = `${cluster.name}-${stamp.replace(/[-:]/g, "").slice(0, 15).toLowerCase()}`;
       const manifest = [
@@ -245,10 +248,10 @@ export async function perform(
         "kind: Backup",
         "metadata:",
         `  name: ${name}`,
-        `  namespace: ${cluster.namespace}`,
+        `  namespace: ${JSON.stringify(cluster.namespace)}`,
         "spec:",
         "  cluster:",
-        `    name: ${cluster.name}`,
+        `    name: ${JSON.stringify(cluster.name)}`,
         `  method: ${method}`,
         // Quoted: the name is whatever the cluster's spec holds.
         ...(plugin
@@ -256,7 +259,11 @@ export async function perform(
           : []),
       ].join("\n");
       const sent = commandOrigin();
-      const applied = await commands.applyManifest(manifest, cluster.namespace);
+      const applied = await commands.applyManifest(
+        manifest,
+        cluster.namespace,
+        session
+      );
       const outcome = applied.documents[0]?.outcome;
       if (!outcome || outcome.says === "notSent")
         throw fromCommand(new Error(BACKUP_REFUSED), sent);
