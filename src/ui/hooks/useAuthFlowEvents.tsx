@@ -12,10 +12,9 @@ import type { AuthOutcome } from "@/generated/types";
 function outcomeWords(why: AuthOutcome, t: T): string | null {
   switch (why.says) {
     case "said":
-      // Plugin output belongs in the connection details, never in a toast.
       return null;
     case "timedOut":
-      return t("readings", "authTimedOut");
+      return t("cluster", "failSignInTimeout");
     case "noTokenInCredential":
       return t("readings", "authNoTokenInCredential");
     case "stateMismatch":

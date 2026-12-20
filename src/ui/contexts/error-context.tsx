@@ -16,6 +16,7 @@ import { useClusterStore } from "@/stores/clusterStore";
 import {
   AUTH_TOAST_DURATION_MS,
   failureLine,
+  isSignInFailure,
   useConnectionError,
 } from "@/components/cluster/connect-failure";
 import { shownPath } from "@/lib/hide-paths";
@@ -109,7 +110,7 @@ export function ErrorProvider({ children }: Props) {
         info?.server,
         info?.exec_command
       ),
-      failure?.kind === "signIn" ? AUTH_TOAST_DURATION_MS : undefined
+      isSignInFailure(failure?.kind) ? AUTH_TOAST_DURATION_MS : undefined
     );
   }, [clusterError, clusterErrorContext, emitToast, t]);
 

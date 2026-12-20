@@ -127,10 +127,15 @@ struct Reached {
     profile: Option<CloudSession>,
 }
 
-fn failed_path(error: &Error) -> PathOutcome {
+fn failed_path(error: &Error, dialled: bool) -> PathOutcome {
+    let failure = match error {
+        Error::Timeout(_) if !dialled => ConnectFailure::SignInTimeout,
+        Error::Config(_) => ConnectFailure::Unknown,
+        _ => ConnectFailure::of(error),
+    };
     PathOutcome::Failed {
         error: error.to_string(),
-        failure: ConnectFailure::of(error),
+        failure,
     }
 }
 
@@ -155,7 +160,7 @@ async fn attempt(
         .await
         .inspect_err(|error| {
             if state.is_latest_connect_generation(generation) {
-                file(failed_path(error), ProxyOutcome::NotTried);
+                file(failed_path(error, false), ProxyOutcome::NotTried);
             }
         })?;
     let mut account = account_for(&config, context);
@@ -181,10 +186,10 @@ async fn attempt(
                 dialled,
                 oidc,
             } = *failure;
-            let failed = failed_path(&direct);
+            let failed = failed_path(&direct, dialled);
             if !state.is_latest_connect_generation(generation)
                 || (needs_oidc && oidc.is_none())
-                || !proxy_could_help(&direct, dialled)
+                || !proxy_could_help(&failed, dialled)
             {
                 file(failed, ProxyOutcome::NotTried);
                 return Err(direct);
@@ -640,16 +645,19 @@ async fn probe(
 
 fn prepared_failure(error: Error) -> Error {
     match error {
-        Error::Timeout(_) | Error::Auth(_) => error,
+        Error::Timeout(_) | Error::Auth(_) | Error::Config(_) => error,
         other => Error::Auth(crate::error::AuthError::Kubeconfig(other.to_string())),
     }
 }
 
-fn proxy_could_help(direct: &Error, dialled: bool) -> bool {
-    match ConnectFailure::of(direct) {
-        ConnectFailure::SignIn | ConnectFailure::Timeout => false,
+fn proxy_could_help(direct: &PathOutcome, dialled: bool) -> bool {
+    let PathOutcome::Failed { error, failure } = direct else {
+        return false;
+    };
+    match failure {
+        ConnectFailure::SignIn | ConnectFailure::SignInTimeout | ConnectFailure::Timeout => false,
         ConnectFailure::Refused | ConnectFailure::Dns if dialled => false,
-        ConnectFailure::Tls if dialled => direct.to_string().contains("CaUsedAsEndEntity"),
+        ConnectFailure::Tls if dialled => error.contains("CaUsedAsEndEntity"),
         ConnectFailure::Refused
         | ConnectFailure::Dns
         | ConnectFailure::Tls
@@ -903,15 +911,26 @@ fn source_of(overrides: Vec<std::path::PathBuf>) -> Result<KubeconfigSource> {
 
 #[cfg(test)]
 mod proxy_tests {
-    use super::{prepared_failure, proxy_could_help};
-    use crate::client::ConnectFailure;
+    use super::{failed_path, prepared_failure};
+    use crate::client::{ConnectFailure, PathOutcome};
     use crate::error::{AuthError, Error, PluginError};
 
+    fn proxy_could_help(error: &Error, dialled: bool) -> bool {
+        super::proxy_could_help(&failed_path(error, dialled), dialled)
+    }
+
     #[test]
-    fn a_timed_out_login_keeps_its_variant_and_is_not_retried() {
+    fn only_a_timeout_before_the_probe_is_a_sign_in_timeout() {
         let filed = prepared_failure(Error::Timeout("Authentication timed out".into()));
         assert!(matches!(filed, Error::Timeout(_)));
-        assert!(!proxy_could_help(&filed, false));
+        for (dialled, expected) in [
+            (false, ConnectFailure::SignInTimeout),
+            (true, ConnectFailure::Timeout),
+        ] {
+            let path = failed_path(&filed, dialled);
+            assert!(matches!(path, PathOutcome::Failed { failure, .. } if failure == expected));
+            assert!(!super::proxy_could_help(&path, dialled));
+        }
     }
 
     #[test]
@@ -1066,6 +1085,34 @@ mod lifecycle_tests {
             .await
             .unwrap();
         file
+    }
+
+    #[tokio::test]
+    async fn an_anonymous_context_can_still_use_kubectl() {
+        let state = AppState::new().unwrap();
+        let mut config = kubeconfig("prod");
+        config.contexts[0].context.as_mut().unwrap().user = None;
+        config.auth_infos.clear();
+        let _file = load_config(&state, &config).await;
+        let entry = crate::client::watch::entry(&config, "prod").unwrap();
+        let Err(failure) = super::connect_direct(
+            &state,
+            "prod",
+            config,
+            None,
+            crate::auth::AuthMode::Silent,
+            entry,
+        )
+        .await
+        else {
+            panic!("anonymous context unexpectedly connected to the closed port");
+        };
+        assert!(matches!(failure.error, Error::Config(_)));
+        let path = super::failed_path(&failure.error, failure.dialled);
+        assert!(super::proxy_could_help(&path, failure.dialled));
+        super::proxy_target(&state, "prod", None, entry, failure.oidc)
+            .await
+            .unwrap();
     }
 
     #[cfg(unix)]

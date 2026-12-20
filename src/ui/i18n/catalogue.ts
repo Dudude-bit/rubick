@@ -4825,7 +4825,6 @@ export const en = {
     stalledChallengePending:
       "the {kind} challenge on {domain} has not completed",
     stalledOrderNotCompleted: "the ACME order has not completed",
-    authTimedOut: "the wait for the browser ran out",
     authNoTokenInCredential: "the credential helper answered without a token",
     authStateMismatch: "the callback did not match the request this app sent",
     authSuperseded: "a newer attempt on this context took over",
@@ -5982,6 +5981,7 @@ export const en = {
     failCredentials:
       "The cluster answered and turned these credentials down. Sign in again, or refresh the token.",
     failSignIn: "Signing in failed before the cluster was asked.",
+    failSignInTimeout: "Sign-in timed out. Try again.",
     failPlugin: "The {plugin} plugin could not obtain credentials.",
     backToConnected: "Back to {context}, still connected",
     orPickAnother: "or pick another below",

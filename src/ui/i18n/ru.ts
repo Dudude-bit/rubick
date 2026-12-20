@@ -5279,7 +5279,6 @@ export const ru: Catalogue = {
     stalledRequestNotIssued: "по запросу сертификат так и не выпущен",
     stalledChallengePending: "проверка {kind} для {domain} не завершилась",
     stalledOrderNotCompleted: "заказ ACME не завершился",
-    authTimedOut: "ожидание браузера вышло",
     authNoTokenInCredential: "помощник вернул ответ без токена",
     authStateMismatch:
       "ответ не совпал с запросом, который отправило приложение",
@@ -6654,6 +6653,7 @@ export const ru: Catalogue = {
     failCredentials:
       "Кластер ответил и отклонил эти учётные данные. Войдите заново или обновите токен.",
     failSignIn: "Вход не удался ещё до обращения к кластеру.",
+    failSignInTimeout: "Время на вход истекло. Попробуйте ещё раз.",
     failPlugin: "Плагин {plugin} не смог получить учётные данные.",
     backToConnected: "Вернуться к {context}, он всё ещё подключён",
     orPickAnother: "или выберите другой ниже",

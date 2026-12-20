@@ -169,9 +169,14 @@ describe("the sign-in pane nobody should have to see", () => {
     expect(result.current.authTerminalSession).toBeNull();
   });
 
-  it.each(["before", "after"])(
-    "shows one sign-in error when the plugin finishes %s the connection reports it",
-    async (order) => {
+  it.each([
+    ["before", "signIn"],
+    ["after", "signIn"],
+    ["before", "signInTimeout"],
+    ["after", "signInTimeout"],
+  ] as const)(
+    "reports one error when the plugin finishes %s the connection reports %s",
+    async (order, kind) => {
       const previous = useClusterStore.getState();
       useClusterStore.setState({ pendingContext: "prod" });
       const { unmount } = renderHook(() => useAuthFlowEvents(), {
@@ -182,6 +187,7 @@ describe("the sign-in pane nobody should have to see", () => {
           session_id: "auth-1",
           context: "prod",
           success: false,
+          why: kind === "signInTimeout" ? { says: "timedOut" } : null,
         });
         await act(() => vi.advanceTimersByTimeAsync(100));
       };
@@ -196,7 +202,7 @@ describe("the sign-in pane nobody should have to see", () => {
             errorContext: "prod",
             error: "Credential plugin failed",
             failures: named({
-              prod: { kind: "signIn", error: "Credential plugin failed" },
+              prod: { kind, error: "Credential plugin failed" },
             }),
           });
         });
@@ -204,6 +210,10 @@ describe("the sign-in pane nobody should have to see", () => {
         expect(showToast).toHaveBeenCalledExactlyOnceWith(
           expect.objectContaining({
             title: "Could not connect to prod",
+            description:
+              kind === "signInTimeout"
+                ? "Sign-in timed out. Try again."
+                : "Signing in failed before the cluster was asked.",
             duration: 10 * 60 * 1000,
           })
         );

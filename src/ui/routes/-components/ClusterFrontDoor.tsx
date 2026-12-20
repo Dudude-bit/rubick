@@ -35,6 +35,7 @@ import type {
 import {
   FAILURE,
   failureLine,
+  isSignInFailure,
   useConnectionError,
 } from "@/components/cluster/connect-failure";
 import { useT, type T } from "@/i18n/useT";
@@ -598,7 +599,7 @@ function Failed({
     isLoading,
     retry,
   } = useCloudLogin(
-    failure === "credentials" || failure === "signIn" ? context : null
+    failure === "credentials" || isSignInFailure(failure) ? context : null
   );
   const { icon: Icon, title } = FAILURE[failure];
 
