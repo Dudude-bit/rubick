@@ -14,7 +14,12 @@ import type {
 } from "@/generated/types";
 import { toast } from "@/components/ui/use-toast";
 import { translate } from "@/i18n";
-import { errorCode, errorToShow } from "@/lib/error-utils";
+import {
+  ERROR_CODES,
+  errorCode,
+  errorToShow,
+  structuredErrorCode,
+} from "@/lib/error-utils";
 import { currentLocale } from "@/stores/localeStore";
 
 export type HistoryEntry = YamlRevision;
@@ -46,7 +51,7 @@ interface YamlEditorState {
   openedConnection: number | null;
   approval: symbol;
   readOnly: boolean;
-  localDraft: boolean;
+  localDraft: "proxy" | { reason: string } | null;
 
   // Content
   originalContent: string;
@@ -182,7 +187,7 @@ export const useYamlEditorStore = create<YamlEditorState>((set, get) => ({
   openedConnection: null,
   approval: Symbol(),
   readOnly: false,
-  localDraft: false,
+  localDraft: null,
   originalContent: "",
   editedContent: "",
   appliedContent: null,
@@ -203,7 +208,8 @@ export const useYamlEditorStore = create<YamlEditorState>((set, get) => ({
       checkingEntries,
       connectedThrough,
     } = useClusterStore.getState();
-    const localDraft = !readOnly && connectedThrough === "kubectl_proxy";
+    const localDraft =
+      !readOnly && connectedThrough === "kubectl_proxy" ? "proxy" : null;
     ++listing;
     const mine = ++opening;
     const stillOpen = () => {
@@ -247,10 +253,26 @@ export const useYamlEditorStore = create<YamlEditorState>((set, get) => ({
     try {
       let editorId: string | null = null;
       if (openedOn && !readOnly && !localDraft) {
-        editorId = await commands.beginYamlEdit(openedOn);
+        try {
+          editorId = await commands.beginYamlEdit(openedOn);
+        } catch (error) {
+          if (!stillOpen()) return;
+          const code = structuredErrorCode(error);
+          if (
+            (code !== ERROR_CODES.PERMISSION &&
+              code !== ERROR_CODES.NOT_FOUND &&
+              code !== ERROR_CODES.AUTH) ||
+            get().bindingCheck ||
+            !onCurrentConnection(get())
+          )
+            throw error;
+          set({ localDraft: { reason: errorToShow(error) } });
+        }
         if (!stillOpen()) return;
-        set({ editorId });
-        void get().refreshHistory(editorId);
+        if (editorId !== null) {
+          set({ editorId });
+          void get().refreshHistory(editorId);
+        }
       }
       const content = await fetchYaml(editorId);
       if (!stillOpen()) return;
@@ -276,7 +298,7 @@ export const useYamlEditorStore = create<YamlEditorState>((set, get) => ({
       openedOn: null,
       openedConnection: null,
       readOnly: false,
-      localDraft: false,
+      localDraft: null,
       ...emptyHistory,
       originalContent: "",
       editedContent: "",

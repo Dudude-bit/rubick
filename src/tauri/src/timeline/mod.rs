@@ -220,7 +220,7 @@ pub struct TimelinePage {
     pub spans: SpanSets,
     pub let_go: LetGoes,
     pub keeping: Keeping,
-    /// Lines of the kept files that could not be read and were skipped.
+    /// Read errors in kept files or directories. One error can hide multiple rows.
     pub unreadable: usize,
     /// Moves each time the rows start over, for another cluster under the
     /// name or a clear: a reader holding another's rows reads the first page
@@ -254,7 +254,7 @@ pub struct Kept {
 pub struct ClusterTimeline {
     context: String,
     dir: Option<PathBuf>,
-    publishing: Mutex<disk::EventTimes>,
+    publishing: Mutex<disk::Journal>,
     inner: Mutex<Inner>,
 }
 
@@ -311,8 +311,8 @@ struct Inner {
 impl Inner {
     /// A change to an object, numbered and kept.
     fn change(&mut self, row: TimelineRow) {
-        self.current.recorded(row.at);
         let now = ClusterTimeline::now();
+        self.current.recorded(disk::retained_at(row.at, now));
         let row = self.store.record(row, now);
         if let Some(since) = self.off_since {
             self.unkept_from(since, now + 1);
@@ -389,6 +389,7 @@ impl Inner {
         self.attribution += 1;
         let next = disk::Lineage {
             uid: None,
+            recording: Some(uuid::Uuid::new_v4()),
             first: self.store.newest() + 1,
             last: 0,
             last_row_at: None,
@@ -466,7 +467,7 @@ impl ClusterTimeline {
     /// Told which cluster this name turned out to be. Another one drops what
     /// was kept under the name, and says so.
     pub fn seen_cluster(&self, identity: String) -> bool {
-        let _publishing = self.publishing.lock();
+        let mut publishing = self.publishing.lock();
         let mut inner = self.inner.lock();
         let another = inner
             .identity
@@ -476,27 +477,30 @@ impl ClusterTimeline {
         // no connection could place stays, as perhaps anyone's.
         let theirs =
             |lineage: &disk::Lineage| lineage.uid.as_ref().is_some_and(|uid| *uid != identity);
-        let mut gone: Vec<(u64, u64)> = inner
+        let mut gone: Vec<_> = inner
             .past
             .iter()
             .filter(|lineage| theirs(lineage))
-            .map(|lineage| (lineage.first, lineage.last))
+            .map(|lineage| disk::Revocation::through(lineage, lineage.last))
             .collect();
         // Read through this very connection to be another: what it recorded
         // so far goes, and it records from here on as the one read now.
         let replaced_current = theirs(&inner.current);
         if replaced_current {
-            gone.push((inner.current.first, inner.store.newest()));
+            gone.push(disk::Revocation::through(
+                &inner.current,
+                inner.store.newest(),
+            ));
             inner.current.first = inner.store.newest() + 1;
+            inner.current.recording = Some(uuid::Uuid::new_v4());
             inner.current.last_row_at = None;
         }
         if another || !gone.is_empty() {
+            publishing.replaced();
             inner.past.retain(|lineage| !theirs(lineage));
-            inner.store.retain(|row| {
-                !gone
-                    .iter()
-                    .any(|(first, last)| (*first..=*last).contains(&row.seq))
-            });
+            inner
+                .store
+                .retain(|row| !gone.iter().any(|revoked| revoked.contains(row.seq)));
             inner.store.forget_let_go();
             inner.earlier = SpanSets::default();
             if replaced_current || inner.interim {
@@ -504,11 +508,10 @@ impl ClusterTimeline {
                 inner.spans = SpanSets::default();
             }
             inner.disk_let_go = LetGoes::default();
-            inner.pending.rows.retain(|row| {
-                !gone
-                    .iter()
-                    .any(|(first, last)| (*first..=*last).contains(&row.seq))
-            });
+            inner
+                .pending
+                .rows
+                .retain(|row| !gone.iter().any(|revoked| revoked.contains(row.seq)));
             inner.pending.drop.extend(gone);
             inner.epoch += 1;
             inner.told.rows = true;
@@ -839,20 +842,14 @@ impl Timelines {
         let now = ClusterTimeline::now();
         let loaded = dir
             .as_deref()
-            .map(|dir| disk::load(dir, now))
+            .map(|dir| disk::load_for(dir, now, self.keeps()))
             .unwrap_or_default();
         let mut store = Store::default();
         store.restore(loaded.rows, loaded.let_go, now);
-        store.number_past(
-            loaded
-                .lineages
-                .iter()
-                .map(|lineage| lineage.last)
-                .max()
-                .unwrap_or(0),
-        );
+        store.number_past(loaded.journal.high);
         let current = disk::Lineage {
             uid: None,
+            recording: Some(uuid::Uuid::new_v4()),
             first: store.newest() + 1,
             last: 0,
             last_row_at: None,
@@ -867,7 +864,7 @@ impl Timelines {
         let cluster = Arc::new(ClusterTimeline {
             context: context.to_string(),
             dir,
-            publishing: Mutex::new(loaded.event_times),
+            publishing: Mutex::new(loaded.journal),
             inner: Mutex::new(Inner {
                 follower: 0,
                 connection: Connection::default(),
@@ -979,6 +976,7 @@ impl Timelines {
                 spans,
                 let_go: disk::merged(inner.store.let_go(), inner.disk_let_go),
                 lineages,
+                recovery: None,
             }
         });
         Taken {
@@ -1012,7 +1010,7 @@ impl Timelines {
                 }
                 return;
             }
-            inner.blocked.is_none()
+            inner.blocked.is_none() || publishing.writable
         };
         // A cluster with nothing new since is not written again: an idle
         // one was a full fsync a second, and a context merely read was a
@@ -1022,8 +1020,10 @@ impl Timelines {
         if let (Some(dir), true) = (&cluster.dir, writable && ((keep && changed) || deletes)) {
             let written = disk::write(dir, &pending, state.as_ref(), now, &mut publishing);
             let mut inner = cluster.inner.lock();
+            inner.unreadable += std::mem::take(&mut publishing.missed);
             let next = match written {
                 Ok(let_go) => {
+                    inner.blocked = None;
                     inner.disk_let_go = disk::merged(inner.disk_let_go, let_go);
                     keeping_of(keep, Some(dir), None)
                 }

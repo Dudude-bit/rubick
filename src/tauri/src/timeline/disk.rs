@@ -4,7 +4,7 @@
 //! without taking a warning or a change with it. Every file is the owner's
 //! alone, written as `config.toml` is.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::sync::Once;
@@ -21,6 +21,8 @@ use crate::config::private_file;
 pub(super) const SEGMENT_BYTES: u64 = 4 * 1024 * 1024;
 
 const STATE: &str = "state.json";
+const OWNER: &str = ".rubick-recovery-v1";
+const FIRST_LOOKS: &str = "recovered-times-v1";
 
 /// Segments each class keeps; past them the oldest goes.
 const fn segments_of(class: Class) -> usize {
@@ -47,7 +49,25 @@ pub(super) struct Pending {
     pub wipe: bool,
     /// Rows by `seq` to take out of what is kept, another cluster's: done
     /// again after a failure, and nothing in them is appended.
-    pub drop: Vec<(u64, u64)>,
+    pub drop: Vec<Revocation>,
+}
+
+pub(super) struct Revocation {
+    pub range: (u64, u64),
+    pub recording: Option<uuid::Uuid>,
+}
+
+impl Revocation {
+    pub fn through(lineage: &Lineage, last: u64) -> Self {
+        Self {
+            range: (lineage.first, last),
+            recording: lineage.recording,
+        }
+    }
+
+    pub fn contains(&self, seq: u64) -> bool {
+        (self.range.0..=self.range.1).contains(&seq)
+    }
 }
 
 impl Pending {
@@ -55,7 +75,9 @@ impl Pending {
         self.wipe |= earlier.wipe;
         self.drop.extend(earlier.drop);
         if keep {
-            earlier.rows.retain(|row| !dropped(&self.drop, row.seq));
+            earlier
+                .rows
+                .retain(|row| !self.drop.iter().any(|r| r.contains(row.seq)));
             self.rows.splice(..0, earlier.rows);
         }
     }
@@ -69,41 +91,81 @@ fn dropped(drop: &[(u64, u64)], seq: u64) -> bool {
 /// The rows numbered inside `drop` taken out of every segment: what was
 /// kept and is not another cluster's stays, and nothing held only in
 /// memory is written by it.
-fn drop_rows(dir: &Path, drop: &[(u64, u64)], event_times: &mut EventTimes) -> std::io::Result<()> {
+fn drop_rows(
+    root: &Path,
+    held: &Segments,
+    drop: &[(u64, u64)],
+    times: &mut EventTimes,
+    now: i64,
+) -> io::Result<()> {
     #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
     struct Numbered {
         seq: u64,
         at: Option<i64>,
+        recorded_at: Option<i64>,
     }
-    for (class, list) in segments(dir)? {
+    for (&class, list) in held {
         for (_, path) in list {
-            let text = match std::fs::read_to_string(&path) {
-                Ok(text) => text,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(error) => return Err(error),
-            };
-            let mut kept = String::with_capacity(text.len());
-            let mut latest = None;
+            let text = std::fs::read_to_string(path)?;
+            let mut changed = false;
+            let mut remaining = Vec::new();
             for line in text.lines() {
-                if let Ok(row) = serde_json::from_str::<Numbered>(line) {
-                    if dropped(drop, row.seq) {
-                        continue;
+                let row = serde_json::from_str::<Numbered>(line).ok();
+                if row.as_ref().is_some_and(|row| dropped(drop, row.seq)) {
+                    changed = true;
+                } else {
+                    remaining.push((line, row));
+                }
+            }
+            if !changed {
+                continue;
+            }
+            if regular(path)?.permissions().readonly() {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+            let events = class != stem(Class::Changes);
+            let mut legacy = LegacyClock::new(path, modified_ms(path), now);
+            let mut repair = None;
+            if events {
+                let dates = remaining
+                    .iter()
+                    .filter_map(|(_, row)| row.as_ref())
+                    .map(|r| r.recorded_at);
+                repair = Repair::open(root, path, legacy, dates, || {
+                    Sha256::digest(text.as_bytes()).into()
+                })?;
+                if let Some(record) = &repair {
+                    legacy = record.clock;
+                }
+            }
+            let mut kept = String::with_capacity(text.len());
+            let mut clock = EventTime::default();
+            for (line, row) in remaining {
+                if let Some(row) = row.filter(|_| events) {
+                    if let Some(at) = row.at.filter(|at| valid_event_time(*at)) {
+                        let recorded = legacy.recorded(at);
+                        clock.include(at, row.recorded_at.or(recorded), None)?;
+                        if row.recorded_at.is_none() {
+                            let mut value: serde_json::Value =
+                                serde_json::from_str(line).map_err(io::Error::other)?;
+                            value["recordedAt"] = recorded.into();
+                            kept.push_str(&value.to_string());
+                            kept.push('\n');
+                            continue;
+                        }
                     }
-                    latest = latest.max(row.at.filter(|at| valid_event_time(*at)));
                 }
                 kept.push_str(line);
                 kept.push('\n');
             }
-            if kept != text {
-                private_file::write(&path, kept.as_bytes())?;
+            private_file::write(path, kept.as_bytes())?;
+            if let Some(stored) = repair {
+                stored.forget();
             }
-            if class != stem(Class::Changes) {
-                if let Some(at) = latest {
-                    protect_event_time(&path, modified_ms(&path), at);
-                    event_times.insert(path, at);
-                } else {
-                    event_times.remove(&path);
-                }
+            if events {
+                clock.protect(path, modified_ms(path));
+                times.insert(path.clone(), clock);
             }
         }
     }
@@ -120,6 +182,53 @@ pub(super) struct State {
     /// Read leniently: a list that does not parse vouches for nothing.
     #[serde(default, deserialize_with = "lenient")]
     pub lineages: Vec<Lineage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery: Option<Recovery>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(super) struct Recovery {
+    from: i64,
+    retired: bool,
+    // A revoked confirmation must not become an unknown row just because its file was unreadable.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    owners: BTreeMap<uuid::Uuid, Option<Confirmation>>,
+    // Local to the original set, even if an unreadable earlier file changes its global offset.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    removed: BTreeMap<usize, BTreeSet<(u64, u64)>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Confirmation {
+    uid: String,
+    through: i64,
+}
+
+impl Recovery {
+    fn revoke(&mut self) {
+        self.retired = true;
+        for owner in self.owners.values_mut() {
+            *owner = None;
+        }
+    }
+
+    fn includes(&self, range: &mut Lineage, current: Option<&str>) -> bool {
+        match range.recording.and_then(|id| self.owners.get(&id)) {
+            Some(Some(proof))
+                if current == Some(proof.uid.as_str())
+                    && range
+                        .uid
+                        .as_deref()
+                        .is_none_or(|old| old == proof.uid.as_str()) =>
+            {
+                range.uid = Some(proof.uid.clone());
+                range.to = range.to.max(proof.through);
+                true
+            }
+            Some(_) => false,
+            None => !self.retired || range.uid.is_none(),
+        }
+    }
 }
 
 /// One stretch of recording through one connection, from a start or a
@@ -131,6 +240,9 @@ pub(super) struct Lineage {
     /// The `kube-system` uid read through this connection.
     #[serde(default)]
     pub uid: Option<String>,
+    // A flush can split one connection across sets, including before its UID is known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recording: Option<uuid::Uuid>,
     /// Its first and last row, by `seq`.
     pub first: u64,
     pub last: u64,
@@ -153,15 +265,121 @@ fn lenient<'de, D: serde::Deserializer<'de>>(read: D) -> Result<Vec<Lineage>, D:
     Ok(serde_json::from_value(value).unwrap_or_default())
 }
 
-/// Event time comes from the cluster and can be later than file mtime.
-/// Rebuilt on load, then updated on append, never by rereading each tick.
-pub(super) type EventTimes = BTreeMap<PathBuf, i64>;
+/// The rollback reader needs to tolerate clusters up to ten minutes ahead.
+const CLOCK_LEAD_MS: i64 = 10 * 60 * 1000;
+
+pub(super) fn retained_at(at: i64, recorded: i64) -> i64 {
+    at.min(recorded.saturating_add(CLOCK_LEAD_MS))
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Stored<T> {
+    #[serde(default)]
+    recorded_at: Option<i64>,
+    #[serde(flatten)]
+    row: T,
+}
+
+#[derive(Default)]
+struct EventTime {
+    latest: Option<i64>,
+    retained: Option<i64>,
+    limit: Option<i64>,
+    compatible: Option<i64>,
+    legacy_ahead: bool,
+}
+
+impl EventTime {
+    fn include(&mut self, at: i64, written: Option<i64>, legacy: Option<i64>) -> io::Result<i64> {
+        let local = written.or(legacy).ok_or(io::ErrorKind::InvalidData)?;
+        let kept = retained_at(at, local);
+        self.latest = self.latest.max(Some(at));
+        self.retained = self.retained.max(Some(kept));
+        self.limit = self.limit.max(Some(local.saturating_add(CLOCK_LEAD_MS)));
+        if kept == at {
+            self.compatible = self.compatible.max(Some(at));
+        } else if written.is_none() {
+            self.legacy_ahead = true;
+        }
+        Ok(kept)
+    }
+
+    fn age(&self, modified: Option<i64>) -> Option<i64> {
+        self.retained
+            .max(modified.map(|m| m.min(self.limit.unwrap_or(m))))
+    }
+
+    fn protect(&self, path: &Path, modified: Option<i64>) {
+        // Old rows without a local clock use mtime itself as their anchor.
+        if !self.legacy_ahead {
+            if let Some(at) = self.compatible {
+                protect_event_time(path, modified, at);
+            }
+        }
+    }
+}
+
+type EventTimes = BTreeMap<PathBuf, EventTime>;
+
+#[cfg(test)]
+pub(super) fn last_event(journal: &Journal, path: &Path) -> Option<i64> {
+    journal.times.get(path)?.latest
+}
+
+#[derive(Default)]
+struct Archive {
+    index: usize,
+    offset: u64,
+    blocked: bool,
+    retired: Vec<(u64, u64)>,
+}
+
+#[derive(Default)]
+pub(super) struct Journal {
+    times: EventTimes,
+    sealed: Vec<Archive>,
+    index: usize,
+    offset: u64,
+    pub high: u64,
+    recovery: Option<Recovery>,
+    changed_identity: bool,
+    opened: Option<i64>,
+    isolate: bool,
+    pub writable: bool,
+    pub missed: usize,
+}
+
+impl Journal {
+    fn archive(&mut self, blocked: bool, now: i64, next: usize) {
+        self.sealed.push(Archive {
+            index: self.index,
+            offset: self.offset,
+            blocked,
+            ..Archive::default()
+        });
+        self.index = next;
+        self.offset = self.high;
+        self.recovery = Some(Recovery {
+            from: self.opened.unwrap_or(now),
+            retired: false,
+            owners: BTreeMap::new(),
+            removed: BTreeMap::new(),
+        });
+        self.isolate = false;
+    }
+
+    pub fn replaced(&mut self) {
+        self.changed_identity = true;
+    }
+}
 
 /// What was read back from one cluster's folder.
 #[derive(Default)]
 pub(super) struct Loaded {
+    recovered: BTreeSet<usize>,
     pub blocked: Option<String>,
-    pub event_times: EventTimes,
+    pub journal: Journal,
     pub rows: Vec<TimelineRow>,
     pub spans: SpanSets,
     pub let_go: LetGoes,
@@ -191,20 +409,97 @@ pub(super) fn dir_of(root: &Path, context: &str) -> PathBuf {
 
 type Segments = BTreeMap<&'static str, Vec<(u64, PathBuf)>>;
 
-/// Each class's segments, oldest first.
-fn segments(dir: &Path) -> std::io::Result<Segments> {
+fn directory(path: &Path) -> io::Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() => Ok(true),
+        Ok(_) => Err(io::ErrorKind::InvalidData.into()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+fn regular(path: &Path) -> io::Result<std::fs::Metadata> {
+    let meta = std::fs::symlink_metadata(path)?;
+    if !meta.is_file() {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.nlink() != 1 {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+    }
+    Ok(meta)
+}
+
+fn set_dir(dir: &Path, index: usize) -> PathBuf {
+    if index == 0 {
+        dir.to_owned()
+    } else {
+        dir.join(format!("recovered-{index:06}"))
+    }
+}
+
+fn recovery_index(name: &str) -> Option<usize> {
+    let n: usize = name.strip_prefix("recovered-")?.parse().ok()?;
+    (n > 0 && name == format!("recovered-{n:06}")).then_some(n)
+}
+
+fn owned(dir: &Path) -> io::Result<()> {
+    if !directory(dir)? || regular(&dir.join(OWNER))?.len() != 0 {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(())
+}
+
+fn create_owned(target: &Path) -> io::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(target)?;
+    if let Err(error) = private_file::write(&target.join(OWNER), b"") {
+        let _ = std::fs::remove_dir(target);
+        return Err(error);
+    }
+    Ok(())
+}
+
+fn inventory(
+    dir: &Path,
+    mut issue: impl FnMut(io::Error),
+) -> io::Result<(Segments, BTreeSet<usize>)> {
     let mut out = Segments::new();
-    let entries = match std::fs::read_dir(dir) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(out),
-        Err(error) => return Err(error),
-    };
-    for entry in entries {
-        let entry = entry?;
-        let path = entry.path();
+    let mut recovered = BTreeSet::new();
+    if !directory(dir)? {
+        return Ok((out, recovered));
+    }
+    for entry in std::fs::read_dir(dir)? {
+        #[cfg(test)]
+        let entry = entry.and_then(|item| {
+            if FAILED_ENTRY.with(|slot| slot.borrow().as_ref() == Some(&item.path())) {
+                Err(io::ErrorKind::PermissionDenied.into())
+            } else {
+                Ok(item)
+            }
+        });
+        let path = match entry {
+            Ok(entry) => entry.path(),
+            Err(error) => {
+                issue(error);
+                continue;
+            }
+        };
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
+        if let Some(index) = recovery_index(name) {
+            recovered.insert(index);
+            continue;
+        }
         let Some((class, number)) = name
             .strip_suffix(".jsonl")
             .and_then(|rest| rest.rsplit_once('-'))
@@ -217,21 +512,235 @@ fn segments(dir: &Path) -> std::io::Result<Segments> {
         ) else {
             continue;
         };
-        if !entry.file_type()?.is_file() {
-            return Err(io::ErrorKind::InvalidData.into());
+        if let Err(error) = regular(&path) {
+            issue(error);
+            continue;
         }
         out.entry(class).or_default().push((number, path));
     }
     for list in out.values_mut() {
         list.sort();
     }
-    Ok(out)
+    Ok((out, recovered))
+}
+
+fn segments(dir: &Path, index: usize) -> io::Result<Segments> {
+    if index != 0 {
+        owned(dir)?;
+    }
+    let mut fault = None;
+    let (found, _) = inventory(dir, |e| fault = Some(e))?;
+    if let Some(error) = fault {
+        return Err(error);
+    }
+    match regular(&dir.join(STATE)) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+        _ => Ok(found),
+    }
+}
+
+fn millis(time: std::time::SystemTime) -> Option<i64> {
+    i64::try_from(time.duration_since(UNIX_EPOCH).ok()?.as_millis()).ok()
 }
 
 fn modified_ms(path: &Path) -> Option<i64> {
-    let modified = std::fs::metadata(path).ok()?.modified().ok()?;
-    let since = modified.duration_since(UNIX_EPOCH).ok()?;
-    i64::try_from(since.as_millis()).ok()
+    millis(regular(path).ok()?.modified().ok()?)
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+struct LegacyClock {
+    local: Option<i64>,
+    through: Option<i64>,
+}
+
+impl LegacyClock {
+    fn new(path: &Path, modified: Option<i64>, now: i64) -> Self {
+        let through = now.saturating_add(CLOCK_LEAD_MS);
+        if modified.is_some_and(|at| at <= through) {
+            return Self {
+                local: modified,
+                through: None,
+            };
+        }
+        let local = regular(path).ok().and_then(|meta| {
+            let created = meta.created().ok().and_then(millis);
+            #[cfg(unix)]
+            let created = created.or_else(|| {
+                use std::os::unix::fs::MetadataExt;
+                meta.ctime()
+                    .checked_mul(1000)?
+                    .checked_add(meta.ctime_nsec() / 1_000_000)
+            });
+            created
+        });
+        Self {
+            local,
+            through: Some(through),
+        }
+    }
+
+    fn recorded(self, at: i64) -> Option<i64> {
+        // The creation time of a file can predate an append by weeks.
+        if self.through.is_some_and(|upper| at <= upper) {
+            self.local.max(Some(at))
+        } else {
+            self.local
+        }
+    }
+}
+
+fn has_first_looks(root: &Path) -> bool {
+    let dir = root.join(FIRST_LOOKS);
+    match directory(&dir) {
+        Ok(false) => false,
+        Err(_) => true,
+        Ok(true) => std::fs::read_dir(dir).map_or(true, |mut files| {
+            files.any(|file| file.map_or(true, |file| file.file_name() != OWNER))
+        }),
+    }
+}
+
+struct Repair {
+    path: PathBuf,
+    marker: PathBuf,
+    clock: LegacyClock,
+    digest: [u8; 32],
+    first: bool,
+    uncertain: Vec<usize>,
+}
+
+impl Repair {
+    fn open(
+        root: &Path,
+        path: &Path,
+        clock: LegacyClock,
+        mut dates: impl Iterator<Item = Option<i64>>,
+        digest: impl FnOnce() -> [u8; 32],
+    ) -> io::Result<Option<Self>> {
+        if dates.all(|date| date.is_some()) || (clock.through.is_none() && !has_first_looks(root)) {
+            return Ok(None);
+        }
+        let digest = digest();
+        let relative = path.strip_prefix(root).map_err(io::Error::other)?;
+        let mut key = Sha256::new();
+        key.update(relative.as_os_str().as_encoded_bytes());
+        key.update(digest);
+        let dir = root.join(FIRST_LOOKS);
+        let marker = dir.join(format!("{:x}.json", key.finalize()));
+        let mut earlier = None;
+        if directory(&dir)? {
+            owned(&dir)?;
+            match regular(&marker) {
+                Ok(_) => {
+                    let saved: LegacyClock = serde_json::from_slice(&std::fs::read(&marker)?)
+                        .map_err(io::Error::other)?;
+                    if saved.through.is_none() {
+                        return Err(io::ErrorKind::InvalidData.into());
+                    }
+                    earlier = Some(saved);
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
+        let clock = earlier.unwrap_or(clock);
+        Ok(clock.through.map(|_| Self {
+            path: path.to_path_buf(),
+            marker,
+            clock,
+            digest,
+            first: earlier.is_none(),
+            uncertain: Vec::new(),
+        }))
+    }
+
+    fn checked_text(&self) -> io::Result<String> {
+        regular(&self.path)?;
+        let text = std::fs::read_to_string(&self.path)?;
+        let actual: [u8; 32] = Sha256::digest(text.as_bytes()).into();
+        if actual != self.digest {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(text)
+    }
+
+    // Remember the first horizon even when the segment itself must stay untouched.
+    fn postpone(&self) -> io::Result<()> {
+        self.checked_text()?;
+        let dir = self.marker.parent().ok_or(io::ErrorKind::InvalidInput)?;
+        if directory(dir)? {
+            owned(dir)?;
+        } else {
+            let root = dir.parent().ok_or(io::ErrorKind::InvalidInput)?;
+            if std::fs::symlink_metadata(root)?.permissions().readonly() {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+            create_owned(dir)?;
+        }
+        if !matches!(regular(&self.marker), Err(error) if error.kind() == io::ErrorKind::NotFound) {
+            return Err(io::ErrorKind::AlreadyExists.into());
+        }
+        let bytes = serde_json::to_vec(&self.clock).map_err(io::Error::other)?;
+        private_file::write(&self.marker, &bytes)
+    }
+
+    fn forget(&self) {
+        if self.first {
+            return;
+        }
+        if let Err(error) = self.remove_marker() {
+            tracing::warn!(kind = ?error.kind(), "Could not remove a redundant timeline date.");
+        }
+    }
+
+    fn remove_marker(&self) -> io::Result<()> {
+        let dir = self.marker.parent().ok_or(io::ErrorKind::InvalidInput)?;
+        owned(dir)?;
+        regular(&self.marker)?;
+        if std::fs::symlink_metadata(dir)?.permissions().readonly() {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        std::fs::remove_file(&self.marker)
+    }
+
+    fn save(&self) -> io::Result<()> {
+        let metadata = regular(&self.path)?;
+        if metadata.permissions().readonly() {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        let text = self.checked_text()?;
+        let mut stamped = String::with_capacity(text.len());
+        for line in text.split_inclusive('\n') {
+            let value: serde_json::Value = serde_json::from_str(line).map_err(io::Error::other)?;
+            if let Some(recorded) = value.get("recordedAt") {
+                if !recorded.is_i64() {
+                    return Err(io::ErrorKind::InvalidData.into());
+                }
+                stamped.push_str(line);
+                continue;
+            }
+            let at = value
+                .get("at")
+                .and_then(serde_json::Value::as_i64)
+                .ok_or(io::ErrorKind::InvalidData)?;
+            if value
+                .pointer("/what/says")
+                .and_then(serde_json::Value::as_str)
+                != Some("event")
+            {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            let recorded = self.clock.recorded(at).ok_or(io::ErrorKind::InvalidData)?;
+            let start = line.find('{').ok_or(io::ErrorKind::InvalidData)? + 1;
+            // Keep every original byte, including fields a newer writer may have added.
+            stamped.push_str(&line[..start]);
+            stamped.push_str("\"recordedAt\":");
+            stamped.push_str(&recorded.to_string());
+            stamped.push(',');
+            stamped.push_str(&line[start..]);
+        }
+        private_file::write(&self.path, stamped.as_bytes())
+    }
 }
 
 fn valid_event_time(at: i64) -> bool {
@@ -240,6 +749,7 @@ fn valid_event_time(at: i64) -> bool {
 
 #[cfg(test)]
 thread_local! {
+    pub(super) static FAILED_ENTRY: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
     pub(super) static SET_TIME_AS: std::cell::Cell<Option<Result<std::time::SystemTime, io::ErrorKind>>> =
         const { std::cell::Cell::new(None) };
     pub(super) static FAIL_TIME_CHECK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -307,34 +817,47 @@ fn set_event_time(path: &Path, latest: i64) -> io::Result<()> {
     Ok(())
 }
 
-pub(super) fn load(dir: &Path, now: i64) -> Loaded {
+fn load_set(root: &Path, dir: &Path, now: i64, keep: bool) -> Loaded {
     let mut loaded = Loaded::default();
-    match std::fs::read(dir.join(STATE)) {
+    let state_path = dir.join(STATE);
+    match regular(&state_path).and_then(|_| std::fs::read(&state_path)) {
         Ok(text) => match serde_json::from_slice::<State>(&text) {
             Ok(state) => {
                 loaded.spans = state.spans;
                 loaded.let_go = state.let_go;
                 loaded.identity = state.identity;
                 loaded.lineages = state.lineages;
+                loaded.journal.recovery = state.recovery;
             }
-            Err(_) => loaded.unreadable += 1,
+            Err(_) => loaded.failed(&io::ErrorKind::InvalidData.into()),
         },
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => loaded.failed(&error),
     }
-    let segments = match segments(dir) {
-        Ok(segments) => segments,
+    loaded.journal.high = loaded
+        .lineages
+        .iter()
+        .map(|lineage| lineage.last)
+        .max()
+        .unwrap_or(0);
+    let held = match inventory(dir, |e| loaded.failed(&e)) {
+        Ok((held, recovered)) => {
+            loaded.recovered = recovered;
+            held
+        }
         Err(error) => {
             loaded.failed(&error);
             return loaded;
         }
     };
-    for (class, list) in segments {
+    let oldest = now.saturating_sub(KEEP_FOR_MS);
+    let mut repairs = Vec::new();
+    let deferred = has_first_looks(root);
+    for (class, list) in held {
         for (_, path) in list {
             let events = class != stem(Class::Changes);
             let modified = modified_ms(&path);
-            let expired = modified.is_some_and(|at| at < now - KEEP_FOR_MS);
-            if expired && !events {
+            if !events && modified.is_some_and(|at| at < oldest) {
                 continue;
             }
             let file = match std::fs::File::open(&path) {
@@ -344,30 +867,135 @@ pub(super) fn load(dir: &Path, now: i64) -> Loaded {
                     continue;
                 }
             };
-            let start = loaded.rows.len();
-            let mut latest = i64::MIN;
-            for line in BufReader::new(file).lines() {
-                match line.map(|line| serde_json::from_str::<TimelineRow>(&line)) {
-                    Ok(Ok(row)) if events && !valid_event_time(row.at) => loaded.unreadable += 1,
-                    Ok(Ok(row)) => {
-                        latest = latest.max(row.at);
-                        loaded.rows.push(row);
-                    }
-                    Ok(Err(_)) => loaded.unreadable += 1,
+            let mut reader = BufReader::new(file);
+            let mut line = String::new();
+            let mut legacy = LegacyClock::new(&path, modified, now);
+            let mut digest = (events && (legacy.through.is_some() || deferred)).then(Sha256::new);
+            let mut rows = Vec::new();
+            loop {
+                line.clear();
+                match reader.read_line(&mut line) {
+                    Ok(0) => break,
+                    Ok(_) => {}
                     Err(error) => {
                         loaded.failed(&error);
                         break;
                     }
                 }
-            }
-            if events {
-                // A retained segment still owns every seq. Store::restore dates each row.
-                if expired && latest < now - KEEP_FOR_MS {
-                    loaded.rows.truncate(start);
-                } else {
-                    protect_event_time(&path, modified, latest);
+                if let Some(digest) = &mut digest {
+                    digest.update(line.as_bytes());
                 }
-                loaded.event_times.insert(path, latest);
+                let Ok(stored) = serde_json::from_str::<Stored<TimelineRow>>(&line) else {
+                    loaded.unreadable += 1;
+                    continue;
+                };
+                loaded.journal.high = loaded.journal.high.max(stored.row.seq);
+                if events {
+                    rows.push(stored);
+                } else {
+                    loaded.rows.push(stored.row);
+                }
+            }
+            if !events {
+                continue;
+            }
+            let mut repair = None;
+            if let Some(digest) = digest {
+                let dates = rows.iter().map(|r| r.recorded_at);
+                match Repair::open(root, &path, legacy, dates, || digest.finalize().into()) {
+                    Ok(found) => {
+                        if let Some(record) = &found {
+                            legacy = record.clock;
+                        }
+                        repair = found;
+                    }
+                    Err(error) => {
+                        loaded.failed(&error);
+                        rows.retain(|stored| stored.recorded_at.is_some());
+                    }
+                }
+            }
+            let start = loaded.rows.len();
+            let mut clock = EventTime::default();
+            for Stored { row, recorded_at } in rows {
+                if !valid_event_time(row.at) {
+                    loaded.unreadable += 1;
+                    continue;
+                }
+                let kept = match clock.include(row.at, recorded_at, legacy.recorded(row.at)) {
+                    Ok(kept) => kept,
+                    Err(error) => {
+                        loaded.failed(&error);
+                        continue;
+                    }
+                };
+                if kept >= oldest
+                    && recorded_at.is_none()
+                    && legacy.local.is_none_or(|t| retained_at(row.at, t) < oldest)
+                {
+                    if let Some(repair) = repair.as_mut().filter(|repair| repair.first) {
+                        repair.uncertain.push(loaded.rows.len());
+                    }
+                }
+                if kept >= oldest || row.at < oldest {
+                    loaded.rows.push(row);
+                }
+            }
+            if let Some(repair) = repair {
+                repairs.push(repair);
+            }
+            if clock.age(modified).is_some_and(|at| at < oldest) {
+                loaded.rows.truncate(start);
+            }
+            loaded.journal.times.insert(path, clock);
+        }
+    }
+    if !repairs.is_empty() {
+        let complete = loaded.unreadable == 0;
+        let mut missing = BTreeSet::new();
+        for repair in repairs {
+            let saved = if keep && complete {
+                repair.save()
+            } else {
+                Err(io::ErrorKind::InvalidData.into())
+            };
+            if let Err(error) = saved {
+                if keep || !complete {
+                    loaded.blocked.get_or_insert_with(|| error.to_string());
+                }
+                if keep && repair.first {
+                    match repair.postpone() {
+                        Ok(()) => continue,
+                        Err(failure) => {
+                            tracing::warn!(kind = ?failure.kind(), "Could not keep a timeline date.");
+                        }
+                    }
+                }
+                if !repair.uncertain.is_empty() {
+                    loaded.failed(&error);
+                }
+                missing.extend(repair.uncertain);
+            } else {
+                if let Some(clock) = loaded.journal.times.get_mut(&repair.path) {
+                    clock.legacy_ahead = false;
+                }
+                repair.forget();
+            }
+        }
+        if !missing.is_empty() {
+            let mut index = 0;
+            loaded.rows.retain(|_| {
+                let show = !missing.contains(&index);
+                index += 1;
+                show
+            });
+        }
+    }
+    if keep && loaded.blocked.is_none() {
+        for (path, clock) in &loaded.journal.times {
+            let modified = modified_ms(path);
+            if clock.age(modified).is_some_and(|age| age >= oldest) {
+                clock.protect(path, modified);
             }
         }
     }
@@ -378,107 +1006,488 @@ pub(super) fn load(dir: &Path, now: i64) -> Loaded {
             lineages.next();
         }
         if let Some(range) = lineages.peek_mut().filter(|range| range.first <= row.seq) {
-            range.recorded(row.at);
+            range.recorded(retained_at(row.at, range.to));
         }
     }
     loaded
 }
 
-/// Writes what was recorded and the state beside it. `state` is `None` when
-/// keeping is off: then only a wipe is done. Returns what a size bound let go.
+fn renumber(row: &mut TimelineRow, seq: u64) {
+    if !matches!(row.what, super::RowSays::Event { .. }) && row.id == format!("c{}", row.seq) {
+        row.id = format!("c{seq}");
+    }
+    row.seq = seq;
+}
+
+fn shifted_ranges(ranges: &[(u64, u64)], offset: u64, high: u64) -> Vec<(u64, u64)> {
+    ranges
+        .iter()
+        .filter_map(|&(first, last)| {
+            let start = first.max(offset + 1);
+            let end = last.min(high);
+            (start <= end).then(|| (start - offset, end - offset))
+        })
+        .collect()
+}
+
+impl Loaded {
+    fn join(&mut self, mut next: Self, now: i64, index: usize) -> io::Result<()> {
+        let offset = self.journal.high;
+        let shift = |n: u64| {
+            offset
+                .checked_add(n)
+                .filter(|n| *n < u64::MAX)
+                .ok_or(io::ErrorKind::InvalidData)
+        };
+        let high = shift(next.journal.high)?;
+        for row in &mut next.rows {
+            let seq = shift(row.seq)?;
+            renumber(row, seq);
+        }
+        for range in &mut next.lineages {
+            range.first = shift(range.first)?;
+            range.last = shift(range.last)?;
+        }
+        self.journal.archive(self.journal.isolate, now, index);
+        let mut recovery = next.journal.recovery.unwrap_or(Recovery {
+            from: now,
+            retired: false,
+            owners: BTreeMap::new(),
+            removed: BTreeMap::new(),
+        });
+        recovery.retired |=
+            matches!((&self.identity, &next.identity), (Some(a), Some(b)) if a != b);
+        let mut gone = Vec::new();
+        let mut ceiling = offset;
+        for layer in self.journal.sealed.iter().rev() {
+            if let Some(removed) = recovery.removed.get(&layer.index) {
+                let high = ceiling - layer.offset;
+                for &(first, last) in removed {
+                    if first > 0 && first <= last && first <= high {
+                        gone.push((layer.offset + first, layer.offset + last.min(high)));
+                    }
+                }
+            }
+            ceiling = layer.offset;
+        }
+        self.lineages.retain_mut(|range| {
+            let keep = recovery.includes(range, next.identity.as_deref());
+            if !keep {
+                gone.push((range.first, range.last));
+            }
+            keep
+        });
+        if !gone.is_empty() {
+            self.journal.retire(&gone);
+            self.rows.retain(|r| !dropped(&gone, r.seq));
+        }
+        if recovery.retired {
+            self.identity = None;
+            self.spans = SpanSets::default();
+            self.let_go = LetGoes::default();
+        }
+        self.journal.recovery = Some(recovery);
+        self.journal.isolate = next.blocked.is_some();
+        self.journal.high = high;
+        self.journal.times.append(&mut next.journal.times);
+        self.blocked = self.blocked.take().or(next.blocked);
+        self.unreadable += next.unreadable;
+        self.identity = next.identity.or_else(|| self.identity.take());
+        self.let_go = merged(self.let_go, next.let_go);
+        self.rows.extend(next.rows);
+        self.lineages.extend(next.lineages);
+        self.spans.extend(next.spans);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+pub(super) fn load(dir: &Path, now: i64) -> Loaded {
+    load_for(dir, now, true)
+}
+
+pub(super) fn load_for(dir: &Path, now: i64, keep: bool) -> Loaded {
+    if let Err(error) = directory(dir) {
+        let mut loaded = Loaded::default();
+        loaded.failed(&error);
+        return loaded;
+    }
+    let mut loaded = load_set(dir, dir, now, keep);
+    loaded.journal.isolate = loaded.blocked.is_some();
+    loop {
+        // Probe even if the listing missed a name. A removed obstruction can also leave a gap.
+        let Some(next) = loaded.journal.index.checked_add(1) else {
+            loaded.failed(&io::ErrorKind::InvalidData.into());
+            return loaded;
+        };
+        let index = match std::fs::symlink_metadata(set_dir(dir, next)) {
+            Ok(_) => next,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                let Some(&known) = loaded.recovered.range(next..).next() else {
+                    break;
+                };
+                known
+            }
+            Err(error) => {
+                loaded.failed(&error);
+                return loaded;
+            }
+        };
+        let path = set_dir(dir, index);
+        let part = match owned(&path) {
+            Ok(()) => load_set(dir, &path, now, keep),
+            Err(error) => {
+                let mut missing = Loaded::default();
+                missing.failed(&error);
+                missing
+            }
+        };
+        if let Err(error) = loaded.join(part, now, index) {
+            loaded.failed(&error);
+            return loaded;
+        }
+    }
+    loaded.journal.writable = true;
+    loaded.journal.opened = Some(now);
+    loaded
+}
+
+impl Journal {
+    fn retire(&mut self, gone: &[(u64, u64)]) {
+        let mut high = self.offset;
+        for layer in self.sealed.iter_mut().rev() {
+            layer
+                .retired
+                .extend(shifted_ranges(gone, layer.offset, high));
+            high = layer.offset;
+        }
+    }
+
+    fn isolate(&mut self, dir: &Path, now: i64) -> io::Result<PathBuf> {
+        if !self.writable || !directory(dir)? {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let next = self
+            .index
+            .checked_add(1)
+            .ok_or(io::ErrorKind::InvalidData)?;
+        let target = set_dir(dir, next);
+        create_owned(&target)?;
+        self.archive(true, now, next);
+        Ok(target)
+    }
+
+    fn earlier(&mut self, dir: &Path, now: i64) -> Segments {
+        let mut all = Segments::new();
+        for layer in &mut self.sealed {
+            if layer.blocked {
+                continue;
+            }
+            let Ok(held) = segments(&set_dir(dir, layer.index), layer.index) else {
+                self.missed += 1;
+                layer.blocked = true;
+                continue;
+            };
+            if !layer.retired.is_empty() {
+                let removal = drop_rows(dir, &held, &layer.retired, &mut self.times, now)
+                    .and_then(|()| retire_state(&set_dir(dir, layer.index), None, &layer.retired));
+                if let Err(error) = removal {
+                    tracing::warn!(kind = ?error.kind(), "Could not clean an older timeline set.");
+                    layer.blocked = true;
+                    continue;
+                }
+                layer.retired.clear();
+            }
+            for (class, list) in held {
+                all.entry(class).or_default().extend(list);
+            }
+        }
+        all
+    }
+
+    // Only this phase may switch sets. No new row has been appended yet.
+    fn prepare(
+        &mut self,
+        dir: &Path,
+        active: &Path,
+        pending: &Pending,
+        state: Option<&State>,
+        ranges: &[(u64, u64)],
+        now: i64,
+    ) -> io::Result<Segments> {
+        let own = segments(active, self.index).inspect_err(|_| self.missed += 1)?;
+        let gone = shifted_ranges(ranges, self.offset, u64::MAX);
+        if !gone.is_empty() {
+            drop_rows(dir, &own, &gone, &mut self.times, now)?;
+        }
+        self.retire(ranges);
+        let mut held = self.earlier(dir, now);
+        if let Some(recovery) = &mut self.recovery {
+            for layer in &self.sealed {
+                if !layer.blocked {
+                    recovery.removed.remove(&layer.index);
+                } else if !layer.retired.is_empty() {
+                    recovery
+                        .removed
+                        .entry(layer.index)
+                        .or_default()
+                        .extend(layer.retired.iter().copied());
+                }
+            }
+            if self.changed_identity {
+                recovery.revoke();
+            }
+            // Revocation can precede the flush that would first have saved the UID.
+            recovery.owners.extend(
+                pending
+                    .drop
+                    .iter()
+                    .filter_map(|r| r.recording.map(|id| (id, None))),
+            );
+            if let Some(state) = state {
+                for range in &state.lineages {
+                    if range.first > self.offset || range.to < recovery.from {
+                        continue;
+                    }
+                    if let (Some(id), Some(uid)) = (range.recording, &range.uid) {
+                        let proof = recovery.owners.entry(id).or_insert_with(|| {
+                            Some(Confirmation {
+                                uid: uid.clone(),
+                                through: range.to,
+                            })
+                        });
+                        if let Some(proof) = proof {
+                            proof.through = proof.through.max(range.to);
+                        }
+                    }
+                }
+            }
+        }
+        if state.is_none() && self.changed_identity {
+            retire_state(active, self.recovery.as_ref(), &gone)?;
+        }
+        for (class, list) in own {
+            held.entry(class).or_default().extend(list);
+        }
+        Ok(held)
+    }
+
+    fn state(&self, state: &State, let_go: LetGoes) -> State {
+        let mut current = state.clone();
+        current.let_go = merged(current.let_go, let_go);
+        if let Some(recovery) = &self.recovery {
+            let from = recovery.from;
+            current.recovery = Some(recovery.clone());
+            current.spans = current.spans.without(&[(i64::MIN, from)]);
+            current.lineages.retain_mut(|range| {
+                if range.last <= self.offset && range.first <= self.offset {
+                    return false;
+                }
+                // A failed scan can split one connection across two sets.
+                range.from = range.from.max(from);
+                range.first = range.first.saturating_sub(self.offset).max(1);
+                range.last = range.last.saturating_sub(self.offset);
+                true
+            });
+        }
+        current
+    }
+}
+
+// Removing another cluster while keeping is off must not publish the private connection.
+fn retire_state(dir: &Path, recovery: Option<&Recovery>, gone: &[(u64, u64)]) -> io::Result<()> {
+    let path = dir.join(STATE);
+    let mut kept = match regular(&path).and_then(|meta| {
+        if meta.permissions().readonly() {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        std::fs::read(path)
+    }) {
+        Ok(text) => serde_json::from_slice::<State>(&text).map_err(io::Error::other)?,
+        Err(error) if error.kind() == io::ErrorKind::NotFound && recovery.is_none() => {
+            return Ok(())
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => State::default(),
+        Err(error) => return Err(error),
+    };
+    kept.identity = None;
+    kept.spans = SpanSets::default();
+    kept.let_go = LetGoes::default();
+    kept.lineages.retain(|r| {
+        r.uid.is_none()
+            && !gone
+                .iter()
+                .any(|&(first, last)| first <= r.last && r.first <= last)
+    });
+    if let Some(active) = recovery {
+        kept.recovery = Some(active.clone());
+    } else if let Some(earlier) = &mut kept.recovery {
+        earlier.revoke();
+    }
+    save_state(dir, &kept)
+}
+
+fn save_state(dir: &Path, state: &State) -> io::Result<()> {
+    let text = serde_json::to_vec(state).map_err(io::Error::other)?;
+    private_file::write(&dir.join(STATE), &text)
+}
+
+/// A failed scan seals that set. No number from it is ever used to append to it.
 pub(super) fn write(
     dir: &Path,
     pending: &Pending,
     state: Option<&State>,
     now: i64,
-    event_times: &mut EventTimes,
-) -> std::io::Result<LetGoes> {
+    journal: &mut Journal,
+) -> io::Result<LetGoes> {
     if pending.wipe {
-        event_times.clear();
-        match std::fs::remove_dir_all(dir) {
-            Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error),
-            _ => {}
+        if directory(dir)? {
+            std::fs::remove_dir_all(dir)?;
         }
+        *journal = Journal {
+            opened: Some(now),
+            writable: true,
+            ..Journal::default()
+        };
     }
-    if !pending.drop.is_empty() {
-        drop_rows(dir, &pending.drop, event_times)?;
-    }
+    directory(dir)?;
+    let ranges: Vec<_> = pending.drop.iter().map(|r| r.range).collect();
+    let isolated = journal.isolate;
+    let mut active = if isolated {
+        journal.isolate(dir, now)?
+    } else {
+        set_dir(dir, journal.index)
+    };
+    let mut held = match journal.prepare(dir, &active, pending, state, &ranges, now) {
+        Ok(held) => held,
+        Err(error) if isolated || !journal.writable => return Err(error),
+        Err(error) => {
+            tracing::warn!(kind = ?error.kind(), "Could not update the current timeline set.");
+            active = journal.isolate(dir, now)?;
+            journal.prepare(dir, &active, pending, state, &ranges, now)?
+        }
+    };
     let Some(state) = state else {
+        journal.changed_identity = false;
         return Ok(LetGoes::default());
     };
-    private_file::dir(dir)?;
-    // Before choosing where to append: a segment past its age is not one.
-    let aged = prune(&segments(dir)?, now, event_times);
-    let mut held = segments(dir)?;
+    private_file::dir(&active)?;
+    let aged = prune(&mut held, now, &mut journal.times);
     for class in CLASSES {
         let mut lines = Vec::new();
-        let mut latest = i64::MIN;
+        let mut clock = EventTime::default();
         for row in pending
             .rows
             .iter()
-            .filter(|row| Class::of(&row.what) == class && !dropped(&pending.drop, row.seq))
+            .filter(|row| Class::of(&row.what) == class && !dropped(&ranges, row.seq))
         {
-            if class != Class::Changes && !valid_event_time(row.at) {
-                return Err(io::ErrorKind::InvalidData.into());
+            let mut local;
+            let row = if journal.offset == 0 {
+                row
+            } else {
+                let seq = row
+                    .seq
+                    .checked_sub(journal.offset)
+                    .filter(|n| *n > 0)
+                    .ok_or(io::ErrorKind::InvalidData)?;
+                local = row.clone();
+                renumber(&mut local, seq);
+                &local
+            };
+            if class == Class::Changes {
+                serde_json::to_writer(&mut lines, row).map_err(io::Error::other)?;
+            } else {
+                if !valid_event_time(row.at) {
+                    return Err(io::ErrorKind::InvalidData.into());
+                }
+                clock.include(row.at, Some(now), None)?;
+                serde_json::to_writer(
+                    &mut lines,
+                    &Stored {
+                        row,
+                        recorded_at: Some(now),
+                    },
+                )
+                .map_err(io::Error::other)?;
             }
-            latest = latest.max(row.at);
-            serde_json::to_writer(&mut lines, row).map_err(std::io::Error::other)?;
             lines.push(b'\n');
         }
         if lines.is_empty() {
             continue;
         }
-        let list = held.entry(stem(class)).or_default();
-        let open = list
+        let segments = held.entry(stem(class)).or_default();
+        let last = segments
             .last()
-            .filter(|(_, path)| std::fs::metadata(path).map_or(0, |m| m.len()) < SEGMENT_BYTES)
-            .map(|(_, path)| path.clone());
-        let path = open.unwrap_or_else(|| {
-            let next = list.last().map_or(1, |(number, _)| number + 1);
-            let path = dir.join(format!("{}-{next:06}.jsonl", stem(class)));
-            list.push((next, path.clone()));
-            path
-        });
+            .filter(|(_, path)| path.parent() == Some(active.as_path()));
+        let path = match last {
+            Some((_, path))
+                if !journal
+                    .times
+                    .get(path)
+                    .is_some_and(|clock| clock.legacy_ahead)
+                    && {
+                        let file = regular(path)?;
+                        !file.permissions().readonly() && file.len() < SEGMENT_BYTES
+                    } =>
+            {
+                path.clone()
+            }
+            _ => {
+                let next = last
+                    .map_or(Some(1), |(number, _)| number.checked_add(1))
+                    .ok_or(io::ErrorKind::InvalidData)?;
+                let path = active.join(format!("{}-{next:06}.jsonl", stem(class)));
+                if !matches!(std::fs::symlink_metadata(&path), Err(e) if e.kind() == io::ErrorKind::NotFound)
+                {
+                    return Err(io::ErrorKind::AlreadyExists.into());
+                }
+                segments.push((next, path.clone()));
+                path
+            }
+        };
         private_file::append(&path, &lines)?;
         if class != Class::Changes {
-            let at = event_times.entry(path).or_insert(latest);
-            *at = (*at).max(latest);
+            let saved = journal.times.entry(path).or_default();
+            saved.latest = saved.latest.max(clock.latest);
+            saved.compatible = saved.compatible.max(clock.compatible);
+            saved.limit = saved.limit.max(clock.limit);
+            saved.retained = saved.retained.max(clock.retained);
         }
     }
-    let let_go = merged(aged, prune(&held, now, event_times));
-    let state = State {
-        let_go: merged(state.let_go, let_go),
-        ..state.clone()
-    };
-    let text = serde_json::to_vec(&state).map_err(std::io::Error::other)?;
-    private_file::write(&dir.join(STATE), &text)?;
+    let let_go = merged(aged, prune(&mut held, now, &mut journal.times));
+    save_state(&active, &journal.state(state, let_go))?;
+    journal.changed_identity = false;
+    journal.high = journal
+        .high
+        .max(state.lineages.iter().map(|r| r.last).max().unwrap_or(0));
     Ok(let_go)
 }
 
-/// Drops segments past their age, which no window reaches, and past their
-/// class's count, which is said: a row that went with one was let go.
-fn prune(held: &Segments, now: i64, event_times: &mut EventTimes) -> LetGoes {
+/// Count the independent sets as one journal, oldest set first.
+fn prune(held: &mut Segments, now: i64, times: &mut EventTimes) -> LetGoes {
     let mut let_go = LetGoes::default();
     for class in CLASSES {
-        let Some(list) = held.get(stem(class)) else {
+        let Some(list) = held.get_mut(stem(class)) else {
             continue;
         };
-        let over = list.len().saturating_sub(segments_of(class));
-        for (index, (_, path)) in list.iter().enumerate() {
+        let mut over = list.len().saturating_sub(segments_of(class));
+        list.retain(|(_, path)| {
             let modified = modified_ms(path);
-            let latest = event_times.get(path).copied();
-            let at = modified.max(latest);
-            let old = at.is_some_and(|at| at < now - KEEP_FOR_MS);
-            if index >= over && !old {
-                if let Some(latest) = latest {
-                    protect_event_time(path, modified, latest);
+            let clock = times.get(path);
+            let at = clock.map_or(modified, |clock| clock.age(modified));
+            let old = at.is_some_and(|at| at < now.saturating_sub(KEEP_FOR_MS));
+            let excess = over > 0;
+            over = over.saturating_sub(1);
+            if !excess && !old {
+                if let Some(clock) = clock {
+                    clock.protect(path, modified);
                 }
-                continue;
+                return true;
             }
             if std::fs::remove_file(path).is_err() {
-                continue;
+                return true;
             }
-            event_times.remove(path);
+            times.remove(path);
             if !old {
                 let said = LetGo {
                     before: at.unwrap_or(now),
@@ -494,7 +1503,8 @@ fn prune(held: &Segments, now: i64, event_times: &mut EventTimes) -> LetGoes {
                     cleared: false,
                 }));
             }
-        }
+            false
+        });
     }
     let_go
 }
@@ -520,15 +1530,33 @@ pub(super) fn measure(root: &Path) -> (u64, usize) {
     let mut bytes = 0;
     let mut clusters = 0;
     for entry in entries.flatten() {
-        let Ok(files) = std::fs::read_dir(entry.path()) else {
+        let path = entry.path();
+        if !matches!(directory(&path), Ok(true)) {
+            continue;
+        }
+        clusters += 1;
+        let Ok(files) = std::fs::read_dir(&path) else {
             continue;
         };
-        clusters += 1;
-        bytes += files
-            .flatten()
-            .filter_map(|file| file.metadata().ok())
-            .map(|meta| meta.len())
-            .sum::<u64>();
+        for file in files.flatten() {
+            let path = file.path();
+            if path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|name| name == FIRST_LOOKS || recovery_index(name).is_some())
+                && owned(&path).is_ok()
+            {
+                if let Ok(kept) = std::fs::read_dir(&path) {
+                    bytes += kept
+                        .flatten()
+                        .filter_map(|file| regular(&file.path()).ok())
+                        .map(|m| m.len())
+                        .sum::<u64>();
+                }
+            } else if let Ok(meta) = regular(&path) {
+                bytes += meta.len();
+            }
+        }
     }
     (bytes, clusters)
 }

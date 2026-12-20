@@ -303,15 +303,19 @@ export function YamlEditorDialog() {
   const failed = bindingCheck?.status === "failed";
   const blocked =
     elsewhere ??
-    (editor.localDraft
+    (editor.localDraft === "proxy"
       ? t("action", "yamlProxyDraft")
-      : failed
-        ? t("action", "yamlVerificationFailed", {
-            error: showPath(bindingCheck.reason),
+      : editor.localDraft
+        ? t("action", "yamlUnverifiedDraft", {
+            error: showPath(editor.localDraft.reason),
           })
-        : checking || bindingCheck
-          ? t("action", "yamlCheckingConnection")
-          : undefined);
+        : failed
+          ? t("action", "yamlVerificationFailed", {
+              error: showPath(bindingCheck.reason),
+            })
+          : checking || bindingCheck
+            ? t("action", "yamlCheckingConnection")
+            : undefined);
   const editDenied = useEditDenied(readOnly || blocked ? null : resourceKey);
   if (preview !== null && (!showApplyConfirm || elsewhere || failed))
     setShowApplyConfirm(false);

@@ -78,6 +78,28 @@ export function knownOrigin(sent: Origin): Origin | null {
   return generation && sent.generation === generation.id ? sent : null;
 }
 
+/** Replacing the client settles ownership even if the outstanding file or IPC read never returns. */
+export async function checkOrigin(
+  sent: Origin,
+  signal: AbortSignal | undefined,
+  read: (lifetime: AbortSignal) => Promise<OwnerCheck>
+): Promise<OwnerCheck> {
+  if (signal?.aborted) return "unknown";
+  if (!knownOrigin(sent)) return "previous";
+  const lifetime = new AbortController();
+  const abortCheck = () => lifetime.abort();
+  sent.retired.addEventListener("abort", abortCheck, { once: true });
+  signal?.addEventListener("abort", abortCheck, { once: true });
+  try {
+    const answer = await read(lifetime.signal);
+    if (signal?.aborted) return "unknown";
+    return knownOrigin(sent) ? answer : "previous";
+  } finally {
+    sent.retired.removeEventListener("abort", abortCheck);
+    signal?.removeEventListener("abort", abortCheck);
+  }
+}
+
 export function failureSource(error: unknown): Origin {
   let cause = error;
   for (let depth = 0; depth < 5 && cause instanceof Error; depth++) {

@@ -135,9 +135,11 @@ Or grab the build for your platform from [Releases](https://github.com/Dudude-bi
 
 ### Keeping Changes during a downgrade
 
-Rubick 5.3.0 and older decide when to discard a whole journal segment by the file's modification time. If the cluster clock runs ahead of the computer, an older build can silently delete recent events when it next writes to that file.
+Changes keeps the time reported by each Kubernetes Event. For the seven-day window, Rubick allows a cluster clock to run up to ten minutes ahead of the local write time. It records that local time in new event rows. If an older file is dated far in the future, Rubick checks each event and saves its retention date once, after a complete read. If the file cannot be updated yet, Rubick leaves it intact and keeps the first date separately for the same file contents. If neither write is possible, Rubick reports the gap. With saving off, Rubick only reads dates already saved. Reopening the journal does not restart the window.
 
-The current reader checks the event times inside the segment. It also tries to set the file time for older readers. If the disk cannot store that time, Rubick logs a warning and continues saving events. Keep older builds away from that journal.
+If Rubick cannot read one segment, it shows the rows it could read and reports the gap. When the journal folder is writable, new rows go into a separate private set of segments. Rubick reads the sets together when you reopen the cluster. Keep every subfolder with the journal. **Clear** in Settings removes all sets.
+
+Rubick 5.3.0 and older cannot read these separate sets. They discard whole segments by file modification time and can silently delete recent events when the cluster clock runs ahead. The current version tries to preserve a small clock difference in the file time. If the disk cannot store it, Rubick logs a warning and continues saving. A later write by an older build can still reset that time.
 
 If you keep Changes between launches, quit Rubick completely before switching versions. Run the older build in a separate OS user profile with its own local data. To use the same profile temporarily, isolate the journal first.
 

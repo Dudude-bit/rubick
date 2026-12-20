@@ -3,12 +3,18 @@ import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 
 import { renderWithProviders } from "@/test/render";
 import { toastWriteError } from "@/lib/toast-error";
+import { toast } from "@/components/ui/use-toast";
+import { credentialsRenewed } from "@/lib/credentials";
 import { useClusterStore } from "@/stores/clusterStore";
 import { usePrivacyStore } from "@/stores/privacyStore";
 import userEvent from "@testing-library/user-event";
 import { namesRebound } from "@/lib/kept-by-name";
 import { commandOrigin, fromCommand } from "@/lib/command-origin";
-import { recordWriteFailure, useWriteLog } from "@/stores/writeLogStore";
+import {
+  recordWriteFailure,
+  useWriteLog,
+  writeConfirmation,
+} from "@/stores/writeLogStore";
 import { WritesTab } from "./WritesTab";
 
 vi.mock("@/components/ui/use-toast", () => ({ toast: vi.fn() }));
@@ -21,6 +27,66 @@ afterEach(() =>
 );
 
 describe("the Writes tab", () => {
+  /** A client can be retired while the file check that held an ordinary write is still waiting. */
+  it.each(["open", "cleared", "dismissed"])(
+    "settles an ordinary pending write on renewal before the file answers, %s",
+    async (state) => {
+      useClusterStore.setState({
+        currentContext: "dev",
+        checkingEntries: ["dev"],
+      });
+      const update = vi.fn();
+      vi.mocked(toast).mockReturnValueOnce({
+        id: "ordinary",
+        update,
+        dismiss: vi.fn(),
+      });
+      try {
+        const origin = commandOrigin();
+        const answer = vi.fn();
+        void writeConfirmation(origin, new AbortController().signal)?.then(
+          answer
+        );
+        toastWriteError(
+          "Scale",
+          fromCommand(failure("PERMISSION_DENIED", "scale refused"), origin)
+        );
+        expect(useWriteLog.getState().pending).toHaveLength(1);
+        const notice = vi.mocked(toast).mock.calls.at(-1)![0];
+        expect(notice.title).toBe("Cluster unconfirmed · Scale");
+        await act(async () =>
+          namesRebound({ names: ["other"], checking: false })
+        );
+        expect(useWriteLog.getState().pending).toHaveLength(1);
+        if (state === "cleared") useWriteLog.getState().clear("dev");
+        if (state === "dismissed") notice.onDismiss?.();
+        await act(async () => credentialsRenewed());
+        expect(answer).toHaveBeenCalledExactlyOnceWith("previous");
+        expect(useWriteLog.getState().pending).toHaveLength(0);
+        expect(useWriteLog.getState().previous).toHaveLength(
+          state === "cleared" ? 0 : 1
+        );
+        if (state === "dismissed") expect(update).not.toHaveBeenCalled();
+        else
+          expect(update).toHaveBeenCalledExactlyOnceWith(
+            expect.objectContaining({ title: "Previous cluster · Scale" })
+          );
+        await act(async () =>
+          useClusterStore.setState({ checkingEntries: [] })
+        );
+        expect(useWriteLog.getState().records).toHaveLength(0);
+        expect(useWriteLog.getState().previous).toHaveLength(
+          state === "cleared" ? 0 : 1
+        );
+        expect(update).toHaveBeenCalledTimes(state === "dismissed" ? 0 : 1);
+      } finally {
+        await act(async () =>
+          useClusterStore.setState({ checkingEntries: [] })
+        );
+      }
+    }
+  );
+
   /** The log is often the last place the reader can still inspect an RBAC denial. */
   it("preserves the denied subresource in current and previous writes", async () => {
     const before = usePrivacyStore.getState();

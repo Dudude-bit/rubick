@@ -2,6 +2,7 @@ import type { AppliedDocument } from "@/generated/types";
 import { commands } from "@/lib/commands";
 import { errorCode, ERROR_CODES } from "@/lib/error-utils";
 import {
+  checkOrigin,
   knownOrigin,
   onOrigin,
   type Origin,
@@ -179,18 +180,9 @@ export function followApply(sent: Origin, editorId: string, session: number) {
     onConfirmed?: (owner: OwnerCheck) => void,
     first = false
   ): Promise<OwnerCheck> => {
-    if (signal?.aborted) return "unknown";
-    const lifetime = new AbortController();
-    const abortCheck = () => lifetime.abort();
-    sent.retired.addEventListener("abort", abortCheck, { once: true });
-    signal?.addEventListener("abort", abortCheck, { once: true });
-    let answer: OwnerCheck;
-    try {
-      answer = await confirm(lifetime.signal, first);
-    } finally {
-      sent.retired.removeEventListener("abort", abortCheck);
-      signal?.removeEventListener("abort", abortCheck);
-    }
+    const answer = await checkOrigin(sent, signal, (lifetime) =>
+      confirm(lifetime, first)
+    );
     if (signal?.aborted) return "unknown";
     const owner = previous() ? "previous" : answer;
     if (owner !== "unknown") {

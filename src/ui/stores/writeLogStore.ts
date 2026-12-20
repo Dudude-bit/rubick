@@ -6,6 +6,7 @@ import { isRefusal, isUnanswered } from "@/lib/error-utils";
 import { shownError, shownPath } from "@/lib/hide-paths";
 import { withoutCredentials } from "@/lib/redact";
 import {
+  checkOrigin,
   failureSource,
   knownOrigin,
   type Origin,
@@ -188,7 +189,8 @@ export function writeConfirmation(
     !useClusterStore.getState().checkingEntries.includes(origin.context)
   )
     return;
-  return waitForKubeconfig(origin.context, signal).then(() =>
-    knownOrigin(origin) ? "current" : "previous"
-  );
+  return checkOrigin(origin, signal, async (lifetime) => {
+    await waitForKubeconfig(origin.context, lifetime);
+    return "current";
+  });
 }

@@ -282,6 +282,54 @@ beforeEach(() => {
   useClusterStore.setState({ isConnected: true, currentContext: "test" });
 });
 
+/** A missing identity API must not take away the local editor or authorise a write. */
+it.each(["PERMISSION_DENIED", "NOT_FOUND", "AUTH_ERROR"])(
+  "opens a local draft when SelfSubjectReview cannot name the account, %s",
+  async (code) => {
+    beginYamlEdit.mockRejectedValueOnce(
+      Object.assign(new Error("account check unavailable"), { code })
+    );
+    const user = await openWith(PLAIN);
+    const note = await screen.findByText(/SelfSubjectReview/, {
+      selector: "[role=status]",
+    });
+    expect(note).toHaveTextContent("Local draft");
+    expect(note).toHaveTextContent("account check unavailable");
+    expect(note).not.toHaveTextContent("kubectl proxy");
+    expect(getYamlHistory).not.toHaveBeenCalled();
+    expect(screen.queryByRole("button", { name: /History/ })).toBeNull();
+    const apply = screen.getByRole("button", { name: "Apply" });
+    expect(apply).toHaveAttribute("aria-disabled", "true");
+    await user.click(apply);
+    expect(dryRunManifest).not.toHaveBeenCalled();
+    expect(applyManifest).not.toHaveBeenCalled();
+    await user.click(screen.getByRole("button", { name: "Copy to Clipboard" }));
+    expect(await navigator.clipboard.readText()).toBe(
+      PLAIN.replace("replicas: 2", "replicas: 4")
+    );
+  }
+);
+
+/** A lost session is not an invitation to read again against whichever client is now current. */
+it.each(["NOT_CONNECTED", "CREDENTIALS_EXPIRED", "NO_ANSWER"])(
+  "does not fall back to a local draft after a connection error, %s",
+  async (code) => {
+    beginYamlEdit.mockRejectedValueOnce(
+      Object.assign(new Error("connection missing"), { code })
+    );
+    const fetchYaml = vi.fn(async () => PLAIN);
+    await expect(
+      useYamlEditorStore.getState().openEditor({
+        title: "Edit Deployment: api",
+        resourceKey: { kind: "Deployment", name: "api", namespace: "shop" },
+        fetchYaml,
+      })
+    ).rejects.toThrow("connection missing");
+    expect(fetchYaml).not.toHaveBeenCalled();
+    expect(useYamlEditorStore.getState().open).toBe(false);
+  }
+);
+
 /** A proxy can renew the upstream account without telling Rubick. The draft stays local. */
 it("keeps a local copyable draft when kubectl proxy cannot bind an account", async () => {
   useClusterStore.setState({ connectedThrough: "kubectl_proxy" });
