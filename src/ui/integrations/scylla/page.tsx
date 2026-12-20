@@ -2,13 +2,11 @@ import { useMemo, useState } from "react";
 import { Unknown } from "@/components/ui/unknown";
 import { Reading } from "@/components/ui/states";
 import { Link } from "@tanstack/react-router";
-import { useQueryClient } from "@tanstack/react-query";
 import { Box, HardDrive, Layers } from "lucide-react";
 
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import { Input } from "@/components/ui/input";
 import { SectionHeader } from "@/components/ui/section";
-import { useToast } from "@/components/ui/use-toast";
 import { DetailTabs } from "@/components/object/DetailTabs";
 import {
   countMark,
@@ -346,8 +344,6 @@ function ClusterRow({
   last: boolean;
 }) {
   const t = useT();
-  const { toast } = useToast();
-  const queryClient = useQueryClient();
   const [pending, setPending] = useState<ScyllaAction | null>(null);
   const [value, setValue] = useState("");
   const [busy, setBusy] = useState(false);
@@ -398,15 +394,12 @@ function ClusterRow({
     setBusy(true);
     try {
       await perform(action, cluster, value);
-      toast({
-        title: t("operators", "actionDone", {
+      await writes.succeeded(
+        t("operators", "actionDone", {
           action: t("operators", action.label),
           cluster: cluster.name,
-        }),
-      });
-      await queryClient.invalidateQueries({
-        predicate: (query) => query.queryKey.includes("scylla"),
-      });
+        })
+      );
     } catch (error) {
       toastWriteError(
         operatorFailure(

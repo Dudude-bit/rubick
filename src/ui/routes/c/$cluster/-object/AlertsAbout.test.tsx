@@ -11,6 +11,8 @@ vi.mock("@/integrations", () => ({
 }));
 
 import { testQueryClient, renderWithRouter } from "@/test/render";
+import { queryKeys } from "@/lib/query-keys";
+import { useClusterStore } from "@/stores/clusterStore";
 import { vendorLink } from "@/lib/links";
 import { AlertsAbout } from "./AlertsAbout";
 
@@ -23,6 +25,39 @@ const wrap = (ui: ReactElement, client?: QueryClient) =>
 
 describe("what is firing about this object", () => {
   beforeEach(() => speaks.mockReturnValue(true));
+
+  /** A namespace called alerts-about is not the supplier's set of rules, even on a cluster named deployments. */
+  it("never passes a cached Deployment list to the alert evaluator", async () => {
+    const before = useClusterStore.getState().currentContext;
+    useClusterStore.setState({ currentContext: "deployments" });
+    const client = testQueryClient();
+    const key = queryKeys.resources("Deployment", "alerts-about");
+    const workloads = { rows: [{ name: "payments" }], unread: [] };
+    client.setQueryData(key, workloads);
+    const read = vi.fn(async () => ["AlertFromCurrentSource"]);
+    const pick = vi.fn(() => []);
+    capability.mockReturnValue({
+      state: "ready",
+      source: "one",
+      use: { read, pick },
+      page: null,
+    });
+    try {
+      await wrap(
+        <AlertsAbout kind="Deployment" name="payments" namespace="shop" />,
+        client
+      );
+      await waitFor(() => expect(pick).toHaveBeenCalled());
+      expect(read).toHaveBeenCalledOnce();
+      expect(pick).toHaveBeenCalledWith(
+        ["AlertFromCurrentSource"],
+        expect.objectContaining({ name: "payments" })
+      );
+      expect(client.getQueryData(key)).toBe(workloads);
+    } finally {
+      useClusterStore.setState({ currentContext: before });
+    }
+  });
 
   /**
    * A read that failed is not a workload with nothing firing about it, and

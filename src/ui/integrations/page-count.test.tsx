@@ -55,9 +55,13 @@ vi.mock("@/lib/commands", () => ({
 }));
 
 import { commands } from "@/lib/commands";
+import { queryKeys } from "@/lib/query-keys";
+import { usePicture } from "./cilium/data";
 import { credentialsRenewed } from "@/lib/credentials";
 import { useClusterStore } from "@/stores/clusterStore";
-import { useIntegrationPages } from "./index";
+import { useIntegrationPages, useIntegrations } from "./index";
+import { useOperatorWrites } from "./operator-writes";
+import { CLUSTERS_CRD, CLUSTERS_KEY, useClusters } from "./scylla/data";
 
 describe("the number beside a vendor's row", () => {
   let client: QueryClient;
@@ -74,6 +78,21 @@ describe("the number beside a vendor's row", () => {
     useClusterStore.setState({ currentContext: "prod-eu", isConnected: true });
   });
 
+  /** The count and the page share a request, even with a fresh Deployment named cilium/picture. */
+  it("shares the actual picture with the page without reading the matching Deployment", async () => {
+    useClusterStore.setState({ currentContext: "deployment" });
+    const detail = queryKeys.detail("Deployment", "cilium", "picture");
+    const workload = { name: "picture", namespace: "cilium" };
+    client.setQueryData(detail, workload);
+    const policies = vi.mocked(commands.listNetworkPoliciesIn);
+    policies.mockClear();
+    await settled();
+    const page = renderHook(usePicture, { wrapper });
+    expect(page.result.current.data?.endpoints).toHaveLength(1);
+    expect(client.getQueryData(detail)).toBe(workload);
+    expect(policies).toHaveBeenCalledOnce();
+  });
+
   async function settled() {
     const hook = renderHook(() => useIntegrationPages(), { wrapper });
     await waitFor(() =>
@@ -83,6 +102,122 @@ describe("the number beside a vendor's row", () => {
     );
     return hook;
   }
+
+  /** The catalogue may keep its own answer for a minute, even after the operator has just accepted a change. */
+  it("refreshes the saved catalogue facts for the operator that completed a change", async () => {
+    vi.mocked(commands.detectInClusterExtensions).mockResolvedValueOnce([
+      { id: "scylla", installed: true, version: null },
+      { id: "cloudnativepg", installed: true, version: null },
+    ]);
+    const catalogue = () =>
+      renderHook(
+        () =>
+          useIntegrations()
+            .statuses.filter(({ installed }) => installed)
+            .map(({ facts }) => facts.state),
+        { wrapper }
+      );
+    const first = catalogue();
+    await waitFor(() =>
+      expect(first.result.current).toEqual(["ready", "ready"])
+    );
+    first.unmount();
+    const page = renderHook(
+      () => useOperatorWrites(useClusters(), CLUSTERS_KEY),
+      { wrapper }
+    );
+    await waitFor(() => expect(page.result.current.known).toBe(true));
+    const finish = page.result.current.succeeded;
+    page.unmount();
+    await act(() => finish("Upgrade"));
+    const list = vi.mocked(commands.listCustomResources);
+    list.mockClear();
+    const next = catalogue();
+    await waitFor(() =>
+      expect(next.result.current).toEqual(["ready", "ready"])
+    );
+    expect(list.mock.calls.map(([crd]) => crd)).toEqual([CLUSTERS_CRD]);
+  });
+
+  /** A closed catalogue has no active observer to refetch a request that predates the write. */
+  it("discards a late catalogue read that started before the operator write", async () => {
+    vi.mocked(commands.detectInClusterExtensions).mockResolvedValueOnce([
+      { id: "scylla", installed: true, version: null },
+    ]);
+    const list = vi.mocked(commands.listCustomResources);
+    let resolve!: () => void;
+    list.mockImplementationOnce(
+      () =>
+        new Promise((yes) => {
+          resolve = () => yes([]);
+        })
+    );
+    const first = renderHook(() => useIntegrations(), { wrapper });
+    await waitFor(() => expect(resolve).toBeDefined());
+    first.unmount();
+    const page = renderHook(
+      () => useOperatorWrites(useClusters(), CLUSTERS_KEY),
+      { wrapper }
+    );
+    await waitFor(() => expect(page.result.current.known).toBe(true));
+    await act(() => page.result.current.succeeded("Upgrade"));
+    await act(async () => resolve());
+    list.mockClear();
+    const next = renderHook(() => useIntegrations(), { wrapper });
+    await waitFor(() =>
+      expect(
+        next.result.current.statuses.find(
+          ({ vendor }) => vendor.id === "scylla"
+        )?.facts.state
+      ).toBe("ready")
+    );
+    expect(list.mock.calls.map(([crd]) => crd)).toEqual([CLUSTERS_CRD]);
+  });
+
+  /** React Query retains the last successful list when the operator's next read is refused. */
+  it("withdraws a stale count and tone after a refused refresh until a real answer arrives", async () => {
+    vi.mocked(commands.detectInClusterExtensions).mockResolvedValueOnce([
+      { id: "scylla", installed: true, version: null },
+    ]);
+    const queryKey = queryKeys.integrationData("prod-eu", ...CLUSTERS_KEY);
+    client.setQueryDefaults(queryKey, { retry: 1, retryDelay: 0 });
+    const { result } = renderHook(
+      () => useIntegrationPages().pages.find(({ id }) => id === "scylla"),
+      { wrapper }
+    );
+    await waitFor(() =>
+      expect(result.current).toMatchObject({ count: 0, tone: null })
+    );
+    const denied = Object.assign(new Error("Cluster read refused"), {
+      code: "PERMISSION_DENIED",
+    });
+    let refuse!: () => void;
+    vi.mocked(commands.listCustomResources)
+      .mockRejectedValueOnce(denied)
+      .mockImplementationOnce(
+        () =>
+          new Promise((_, reject) => {
+            refuse = () => reject(denied);
+          })
+      );
+    const refreshing = client.refetchQueries({ queryKey });
+    await waitFor(() => expect(refuse).toBeDefined());
+    try {
+      await waitFor(() =>
+        expect(result.current).toMatchObject({ count: null, tone: "unchecked" })
+      );
+    } finally {
+      refuse();
+      await refreshing;
+    }
+    await waitFor(() =>
+      expect(result.current).toMatchObject({ count: null, tone: "unchecked" })
+    );
+    await act(() => client.refetchQueries({ queryKey }));
+    await waitFor(() =>
+      expect(result.current).toMatchObject({ count: 0, tone: null })
+    );
+  });
 
   /**
    * The `select` was an arrow made per render, and React Query runs a new

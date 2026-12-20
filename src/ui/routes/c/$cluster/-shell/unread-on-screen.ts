@@ -343,11 +343,22 @@ export function readWords(key: QueryKey, context: string | null, t: T): string {
  * names for what it asked and stay as written.
  */
 export function readName(key: QueryKey, context: string | null): string {
+  if (
+    typeof key[0] === "string" &&
+    typeof key[1] === "object" &&
+    key[1] !== null &&
+    "suppliedBy" in key[1]
+  )
+    return key[0];
+  const scoped =
+    typeof key[0] === "object" &&
+    key[0] !== null &&
+    "integrationContext" in key[0];
   const words = key.filter(
     (part): part is string =>
       typeof part === "string" &&
       part !== "" &&
-      part !== context &&
+      (scoped || part !== context) &&
       part !== EVERY_NAMESPACE
   );
   const kind = SINGULAR.get(words[0] ?? "");

@@ -64,6 +64,14 @@ export type ListQuestion = { group: string; resource: string };
 export const askedKind = (asked: ListQuestion): string =>
   segmentOf({ group: asked.group, plural: asked.resource });
 
+function supplied(
+  name: string,
+  source: string | null,
+  ...parts: readonly unknown[]
+) {
+  return [name, { suppliedBy: source }, ...parts] as const;
+}
+
 export const queryKeys = {
   delivery: (
     provider: string,
@@ -372,6 +380,12 @@ export const queryKeys = {
   azureProfiles: (): string[] => ["azure-profiles"],
   shareTargets: (): string[] => ["share-targets"],
 
+  // A context called "deployment" must never turn a page count into a detail read.
+  integrationData: (context: string | null, ...parts: readonly unknown[]) =>
+    [{ integrationContext: context }, ...parts] as const,
+
+  supplied,
+
   /**
    * What is saved for a connected integration, and whether it answers.
    * Keyed by the vendor's id so nothing here names a vendor.
@@ -671,52 +685,56 @@ export const queryKeys = {
     nodes: boolean,
     supplier: string,
     rows: string
-  ): string[] => [
-    "cost-reading",
-    (namespaces && scopeCacheKey(namespaces)) || EVERY_NAMESPACE,
-    nodes ? "nodes" : "no-nodes",
-    supplier,
-    rows,
-  ],
+  ) =>
+    supplied(
+      "cost-reading",
+      supplier,
+      (namespaces && scopeCacheKey(namespaces)) || EVERY_NAMESPACE,
+      nodes ? "nodes" : "no-nodes",
+      rows
+    ),
   costTrend: (
     namespaces: readonly string[] | null,
     range: string,
     prices: string,
     supplier: string
-  ): string[] => [
-    "cost-trend",
-    (namespaces && scopeCacheKey(namespaces)) || EVERY_NAMESPACE,
-    range,
-    prices,
-    supplier,
-  ],
+  ) =>
+    supplied(
+      "cost-trend",
+      supplier,
+      (namespaces && scopeCacheKey(namespaces)) || EVERY_NAMESPACE,
+      range,
+      prices
+    ),
   workloadUsage: (
     namespaces: readonly string[] | null,
     supplier: string,
     rows: string
-  ): string[] => [
-    "workload-usage",
-    (namespaces && scopeCacheKey(namespaces)) || EVERY_NAMESPACE,
-    supplier,
-    rows,
-  ],
-  /** Which flow sources a supplier holds series for, asked once per address. */
-  trafficSources: (endpoint: string): string[] => ["traffic-sources", endpoint],
+  ) =>
+    supplied(
+      "workload-usage",
+      supplier,
+      (namespaces && scopeCacheKey(namespaces)) || EVERY_NAMESPACE,
+      rows
+    ),
+  /** Which flow sources a supplier holds series for, asked once per connection. */
+  trafficSources: (source: string) => supplied("traffic-sources", source),
   /** Flows over a scope and a window, or only a subject's, from one supplier's address: `prometheus_flows`. */
   traffic: (
-    endpoint: string,
+    source: string,
     namespaces: readonly string[] | null,
     window: string,
     subject: string | null,
     sources: string
-  ): string[] => [
-    "traffic",
-    endpoint,
-    (namespaces && scopeCacheKey(namespaces)) || EVERY_NAMESPACE,
-    window,
-    subject ?? "",
-    sources,
-  ],
+  ) =>
+    supplied(
+      "traffic",
+      source,
+      (namespaces && scopeCacheKey(namespaces)) || EVERY_NAMESPACE,
+      window,
+      subject ?? "",
+      sources
+    ),
   serviceBacking: (namespaces: readonly string[] | null): string[] => [
     "service-backing",
     (namespaces && scopeCacheKey(namespaces)) || EVERY_NAMESPACE,

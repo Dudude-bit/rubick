@@ -10,6 +10,7 @@ import { useQuery } from "@tanstack/react-query";
 
 import { commands } from "@/lib/commands";
 import { errorToShow } from "@/lib/error-utils";
+import { queryKeys } from "@/lib/query-keys";
 import { useClusterStore } from "@/stores/clusterStore";
 import { ROUTING_STALE } from "../ingress";
 import { coverageOf, type Coverage, type KubernetesPolicies } from "./coverage";
@@ -116,7 +117,7 @@ export function coverageTone(picture: Picture): "unchecked" | null {
 export function usePicture() {
   const context = useClusterStore((state) => state.currentContext);
   return useQuery({
-    queryKey: [context, ...PICTURE_KEY],
+    queryKey: queryKeys.integrationData(context, ...PICTURE_KEY),
     queryFn: fetchPicture,
     staleTime: ROUTING_STALE,
   });

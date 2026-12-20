@@ -918,6 +918,8 @@ export type CapabilityState<K extends CapabilityKey> =
       state: "ready";
       vendor: string;
       endpoint: string;
+      /** Opaque identity for answers, including when a replacement account has the same displayed address. */
+      source: string;
       use: Capabilities[K];
       /**
        * Where this capability is answered at length, or `null` where the
@@ -1124,10 +1126,8 @@ export interface Extension {
  * `staleTime` is the vendor's, because a routing table and a delivery
  * pipeline do not go out of date at the same speed. Nothing here polls.
  *
- * The shell prefixes {@link queryKey} with the cluster context before it runs
- * the query — cluster B must never read cluster A's numbers, the same rule the
- * detection scan states. A page that wants to share the cache entry prefixes
- * its own reads the same way: `[context, ...KEY]`.
+ * The sidebar and the page share a cache entry through
+ * `queryKeys.integrationData(context, ...KEY)`, with the scope last if scoped.
  */
 export interface PageCount {
   queryKey: readonly unknown[];

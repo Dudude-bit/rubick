@@ -60,11 +60,11 @@ function ClampedSaid({ said }: { said: string }) {
     return () => watch.disconnect();
   }, [said, open]);
   return (
-    <>
+    <span className="flex min-w-0 flex-1 basis-40 flex-col items-start">
       <span
         ref={ref}
         className={cn(
-          "min-w-0 flex-1 basis-40 break-words text-fg-mut",
+          "w-full min-w-0 break-words text-fg-mut",
           !open && "line-clamp-2"
         )}
         title={said}
@@ -76,12 +76,12 @@ function ClampedSaid({ said }: { said: string }) {
           type="button"
           aria-expanded={open}
           onClick={() => setOpen((previous) => !previous)}
-          className="flex-none rounded-sm px-1 text-caption text-fg-mut underline underline-offset-2 hover:text-fg focus-visible:outline-hidden focus-visible:ring-1 focus-visible:ring-info"
+          className="max-w-full rounded-sm py-0.5 text-caption text-fg-mut underline underline-offset-2 hover:text-fg focus-visible:outline-hidden focus-visible:ring-1 focus-visible:ring-info"
         >
           {open ? t("empty", "showLess") : t("empty", "showMore")}
         </button>
       )}
-    </>
+    </span>
   );
 }
 

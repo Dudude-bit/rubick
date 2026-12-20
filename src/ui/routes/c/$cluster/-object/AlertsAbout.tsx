@@ -8,7 +8,7 @@ import { useNow } from "@/hooks/useNow";
 import { useT } from "@/i18n/useT";
 import { alertsCanBeAbout, useCapabilityState } from "@/integrations";
 import { cn, formatSince } from "@/lib/utils";
-import { useClusterStore } from "@/stores/clusterStore";
+import { queryKeys } from "@/lib/query-keys";
 
 /**
  * The alerts firing about this object, where something evaluates alerting
@@ -28,7 +28,6 @@ export function AlertsAbout({
 }) {
   const t = useT();
   const now = useNow();
-  const context = useClusterStore((state) => state.currentContext);
   const power = useCapabilityState("alerts.about");
   const ready = power.state === "ready";
   const use = ready
@@ -43,12 +42,12 @@ export function AlertsAbout({
   // A kind no evaluator labels is not a kind with nothing firing: no block,
   // and no "could not be read" either.
   const speaks = alertsCanBeAbout(kind);
-  // Keyed on the cluster and nothing else: the evaluator hands over every
+  // Keyed on the supplier and nothing else: the evaluator hands over every
   // alerting rule it has, and one read answers every object a reader opens
   // rather than one per page, per peek and per poll.
   const alerts = useLiveQuery({
     refresh: "resourceList",
-    queryKey: [context, "alerts-about"],
+    queryKey: queryKeys.supplied("alerts-about", ready ? power.source : null),
     queryFn: () => use!.read(),
     enabled: speaks && use !== null,
     staleTime: 30_000,

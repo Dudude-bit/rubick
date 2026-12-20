@@ -17,6 +17,7 @@ import { useQuery } from "@tanstack/react-query";
 
 import { commands } from "@/lib/commands";
 import { ERROR_CODES, errorCode, errorToShow } from "@/lib/error-utils";
+import { queryKeys } from "@/lib/query-keys";
 import { useClusterStore } from "@/stores/clusterStore";
 import type {
   CustomResourceInfo,
@@ -102,7 +103,7 @@ export const ALB_SOURCES_KEY = ["aws-lbc", "sources"] as const;
 export function useAlbSources() {
   const context = useClusterStore((state) => state.currentContext);
   return useQuery({
-    queryKey: [context, ...ALB_SOURCES_KEY],
+    queryKey: queryKeys.integrationData(context, ...ALB_SOURCES_KEY),
     queryFn: fetchAlbSources,
     staleTime: ROUTING_STALE,
   });

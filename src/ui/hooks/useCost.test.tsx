@@ -86,6 +86,7 @@ const ready = (use: () => Promise<CostReading | null>) => ({
   state: "ready",
   vendor: "Prometheus",
   endpoint: "prom.example.com",
+  source: "first",
   use,
   page: null,
 });
@@ -223,24 +224,32 @@ describe("which source a cost is read from", () => {
    * until the next read. Fails if one supplier's answer stands in for
    * another's, even while the other is read.
    */
-  it("shows no supplier's answer as another's while the other is read", async () => {
-    capability.mockReturnValue(
-      ready(async () => ({
-        ...READING,
-        nodes: [
-          { name: "node-a", perHour: 0.2, instanceType: null, spot: null },
-        ],
-      }))
-    );
-    const hook = render();
-    await waitFor(() => expect(hook.result.current.cost.state).toBe("picture"));
-    capability.mockReturnValue({
-      ...ready(() => new Promise(() => {})),
-      endpoint: "other.example.com",
-    });
-    hook.rerender();
-    await waitFor(() => expect(hook.result.current.cost.state).toBe("loading"));
-  });
+  it.each(["other.example.com", "prom.example.com"])(
+    "shows no supplier's answer as another's while the other is read, %s",
+    async (endpoint) => {
+      capability.mockReturnValue(
+        ready(async () => ({
+          ...READING,
+          nodes: [
+            { name: "node-a", perHour: 0.2, instanceType: null, spot: null },
+          ],
+        }))
+      );
+      const hook = render();
+      await waitFor(() =>
+        expect(hook.result.current.cost.state).toBe("picture")
+      );
+      capability.mockReturnValue({
+        ...ready(() => new Promise(() => {})),
+        endpoint,
+        source: "second",
+      });
+      hook.rerender();
+      await waitFor(() =>
+        expect(hook.result.current.cost.state).toBe("loading")
+      );
+    }
+  );
 
   /**
    * From namespace `a` to `b`: while `b`'s read was out the page kept `a`'s

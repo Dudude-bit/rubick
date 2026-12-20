@@ -84,7 +84,8 @@ export function useTraffic(input: {
       : "";
 
   const client = useQueryClient();
-  const sourcesKey = queryKeys.trafficSources(endpoint);
+  const supplier = ready?.source ?? "";
+  const sourcesKey = queryKeys.trafficSources(supplier);
   const sources = useLiveQuery({
     queryKey: sourcesKey,
     queryFn: () => ready!.use.sources(),
@@ -100,7 +101,7 @@ export function useTraffic(input: {
   );
   const flows = useLiveQuery({
     queryKey: queryKeys.traffic(
-      endpoint,
+      supplier,
       scope,
       window,
       subjectKey(subject),

@@ -10,6 +10,7 @@ import type { T } from "@/i18n/useT";
 import { useQuery } from "@tanstack/react-query";
 
 import { commands } from "@/lib/commands";
+import { queryKeys } from "@/lib/query-keys";
 import { useClusterStore } from "@/stores/clusterStore";
 import type { CustomResourceInfo } from "@/generated/types";
 import {
@@ -67,7 +68,7 @@ export const MESH_KEY = ["istio", "mesh"] as const;
 export function useMesh() {
   const context = useClusterStore((state) => state.currentContext);
   return useQuery({
-    queryKey: [context, ...MESH_KEY],
+    queryKey: queryKeys.integrationData(context, ...MESH_KEY),
     queryFn: fetchMesh,
     staleTime: ROUTING_STALE,
   });

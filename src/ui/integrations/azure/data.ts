@@ -14,6 +14,7 @@ import { useQuery } from "@tanstack/react-query";
 
 import { commands } from "@/lib/commands";
 import { ERROR_CODES, errorCode, errorToShow } from "@/lib/error-utils";
+import { queryKeys } from "@/lib/query-keys";
 import { useClusterStore } from "@/stores/clusterStore";
 import type { CustomResourceInfo } from "@/generated/types";
 import { ROUTING_STALE } from "../ingress";
@@ -109,7 +110,7 @@ export const AKS_PICTURE_KEY = ["aks-addons", "picture"] as const;
 export function useAksPicture() {
   const context = useClusterStore((state) => state.currentContext);
   return useQuery({
-    queryKey: [context, ...AKS_PICTURE_KEY],
+    queryKey: queryKeys.integrationData(context, ...AKS_PICTURE_KEY),
     queryFn: fetchAksPicture,
     staleTime: ROUTING_STALE,
   });

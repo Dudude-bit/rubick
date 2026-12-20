@@ -37,6 +37,7 @@ vi.mock("@/lib/commands", () => ({
 import type { ReactElement } from "react";
 
 import { commands } from "@/lib/commands";
+import { queryKeys } from "@/lib/query-keys";
 import type { ContainerInfo, LokiPage } from "@/generated/types";
 import { useClusterStore } from "@/stores/clusterStore";
 import { renderWithRouter } from "@/test/render";
@@ -95,7 +96,7 @@ function page(lines: number, overrides: Partial<LokiPage> = {}): LokiPage {
 
 /** A stream that is up, then a live line, then the pod going away. */
 async function renderStranded() {
-  await mount(<LogViewer {...props} />);
+  const { client } = await mount(<LogViewer {...props} />);
   // Not just the listener: the batch handler drops anything whose stream id
   // it has not been told about yet, and that mapping is written after
   // `streamPodLogs` resolves.
@@ -131,6 +132,7 @@ async function renderStranded() {
   });
   await screen.findByTestId("log-stream-failure");
   await waitFor(() => expect(held()).toBe(1));
+  return client;
 }
 
 /**
@@ -217,6 +219,53 @@ describe("a pod whose log the API server can no longer serve", () => {
       "a store that is not answering was queried anyway"
     ).not.toHaveBeenCalled();
   });
+
+  /** Replacing a history store cannot relabel its lines, or keep paging them into another store. */
+  it.each(["loaded", "pending"])(
+    "lets go of %s history when the supplier changes and keeps the live line",
+    async (when) => {
+      connected();
+      asMock(commands.probeLoki).mockResolvedValue({
+        ok: true,
+        at: Date.now(),
+        latencyMs: 4,
+        version: "3.1.1",
+        retention: "3d",
+        labels: ["namespace", "pod", "container"],
+      });
+      let finish!: () => void;
+      asMock(commands.lokiQueryRange).mockReturnValueOnce(
+        new Promise((resolve) => {
+          finish = () => resolve(page(2));
+        })
+      );
+      const client = await renderStranded();
+      await userEvent.click(
+        await screen.findByRole("button", { name: /Read what Loki kept/ })
+      );
+      await waitFor(() => expect(finish).toBeDefined());
+      if (when === "loaded") {
+        await act(async () => finish());
+        await waitFor(() => expect(held()).toBe(3));
+      }
+      const key = queryKeys.integrationConnection("loki", "k3d-test");
+      act(() =>
+        client.setQueryData(key, {
+          url: "https://new.example",
+          hasToken: false,
+          authType: "none",
+          insecureTls: false,
+        })
+      );
+      await waitFor(() =>
+        expect(asMock(commands.probeLoki)).toHaveBeenCalledTimes(2)
+      );
+      if (when === "pending") await act(async () => finish());
+      await waitFor(() => expect(held()).toBe(1));
+      expect(await screen.findByTestId("log-history-offer")).toBeVisible();
+      expect(asMock(commands.lokiQueryRange)).toHaveBeenCalledOnce();
+    }
+  );
 
   it("offers the store's lines, and fetches none of them until asked", async () => {
     connected();

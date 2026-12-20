@@ -5,6 +5,7 @@ import { useLiveQuery } from "@/hooks/useLiveQuery";
 import { askAccess, type Asked } from "@/lib/access";
 import { commands } from "@/lib/commands";
 import { errorToShow } from "@/lib/error-utils";
+import { queryKeys } from "@/lib/query-keys";
 import { useClusterStore } from "@/stores/clusterStore";
 import type { CustomResourceInfo, DeploymentInfo } from "@/generated/types";
 
@@ -39,7 +40,7 @@ export function useClusters() {
     // clock. `useQuery` with a stale time refetches only on a remount, so
     // this page sat on its first answer for as long as it was open.
     refresh: "resourceList",
-    queryKey: [context, ...CLUSTERS_KEY],
+    queryKey: queryKeys.integrationData(context, ...CLUSTERS_KEY),
     queryFn: fetchClusters,
     staleTime: SCYLLA_STALE,
   });
@@ -49,7 +50,7 @@ export function useNodeConfigs() {
   const context = useClusterStore((state) => state.currentContext);
   return useLiveQuery({
     refresh: "resourceList",
-    queryKey: [context, "scylla", "nodeconfigs"],
+    queryKey: queryKeys.integrationData(context, "scylla", "nodeconfigs"),
     queryFn: () =>
       read(() =>
         commands.listCustomResources(NODE_CONFIGS_CRD, null, null, null)
@@ -152,7 +153,12 @@ export function useOperator(clusters: readonly Named[] = []) {
   const context = useClusterStore((state) => state.currentContext);
   const keys = [...new Set(clusters.map(keyOf))].sort();
   return useQuery({
-    queryKey: [context, "scylla", "operator", keys.join(",")],
+    queryKey: queryKeys.integrationData(
+      context,
+      "scylla",
+      "operator",
+      keys.join(",")
+    ),
     queryFn: async (): Promise<OperatorInfo> => {
       const patch = {
         group: GROUP,

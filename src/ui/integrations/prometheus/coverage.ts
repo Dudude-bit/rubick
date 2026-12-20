@@ -164,6 +164,9 @@ export async function coverage(): Promise<Coverage> {
     FAMILIES.map((family, index) => [family.metric, counts[index]])
   );
 
+  if (nodes.length === 0)
+    return { ...empty, missing, series, problem: "promNoNodesToCompare" };
+
   // Prometheus and Kubernetes may spell one node differently; `nodeMatcher`
   // is the reading the Nodes utilisation view shares.
   const nodeOf = nodeMatcher(nodes.map((node) => node.name));
@@ -230,7 +233,7 @@ export async function coverage(): Promise<Coverage> {
 
 /** What the comparison amounts to, in one word for the row. */
 export function verdict(found: Coverage, t: T): VendorVerdict {
-  if (found.problem !== null)
+  if (found.problem !== null && found.problem !== "promNoNodesToCompare")
     return { text: t("readings", "promCouldNotTell"), tone: "warn" };
   if (found.clusterNodes === 0)
     return { text: t("readings", "promNoNodesToCompare"), tone: "warn" };

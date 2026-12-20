@@ -21,6 +21,7 @@ import { useQuery } from "@tanstack/react-query";
 
 import { commands } from "@/lib/commands";
 import { errorToShow } from "@/lib/error-utils";
+import { queryKeys } from "@/lib/query-keys";
 import { useClusterStore } from "@/stores/clusterStore";
 import type {
   DeploymentContainerInfo,
@@ -92,7 +93,7 @@ export const ROUTE_SOURCES_KEY = ["ingress-nginx", "route-sources"] as const;
 export function useRouteSources() {
   const context = useClusterStore((state) => state.currentContext);
   return useQuery({
-    queryKey: [context, ...ROUTE_SOURCES_KEY],
+    queryKey: queryKeys.integrationData(context, ...ROUTE_SOURCES_KEY),
     queryFn: fetchRouteSources,
     staleTime: ROUTING_STALE,
   });
@@ -229,7 +230,7 @@ export async function fetchController(): Promise<ControllerInfo> {
 export function useController() {
   const context = useClusterStore((state) => state.currentContext);
   return useQuery({
-    queryKey: [context, "ingress-nginx", "controller"],
+    queryKey: queryKeys.integrationData(context, "ingress-nginx", "controller"),
     queryFn: fetchController,
     staleTime: ROUTING_STALE,
   });

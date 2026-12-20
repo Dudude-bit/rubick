@@ -22,6 +22,7 @@ import { useMemo } from "react";
 
 import { commands } from "@/lib/commands";
 import { ERROR_CODES, errorCode, errorToShow } from "@/lib/error-utils";
+import { queryKeys } from "@/lib/query-keys";
 import { useClusterStore } from "@/stores/clusterStore";
 import type {
   CustomResourceInfo,
@@ -211,7 +212,7 @@ export function countHosts(sources: RouteSources): number {
 export function useRouteSources() {
   const context = useClusterStore((state) => state.currentContext);
   return useQuery({
-    queryKey: [context, ...ROUTE_SOURCES],
+    queryKey: queryKeys.integrationData(context, ...ROUTE_SOURCES),
     queryFn: fetchRouteSources,
     staleTime: ROUTE_STALE,
   });
@@ -294,7 +295,7 @@ export async function fetchController(): Promise<ControllerInfo> {
 export function useController() {
   const context = useClusterStore((state) => state.currentContext);
   return useQuery({
-    queryKey: [context, ...CONTROLLER],
+    queryKey: queryKeys.integrationData(context, ...CONTROLLER),
     queryFn: fetchController,
     staleTime: ROUTE_STALE,
   });
@@ -313,7 +314,7 @@ export function useOtherNamers(
     controller && flagsAreWhole(controller.args) ? controller.args : null;
   const asked = args !== null && readsHttpRoutes(args);
   const httpRoutes = useQuery({
-    queryKey: [context, "traefik", "http-routes"],
+    queryKey: queryKeys.integrationData(context, "traefik", "http-routes"),
     queryFn: () =>
       commands
         .listGatewayRoutes("HTTPRoute", null)

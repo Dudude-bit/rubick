@@ -1,4 +1,11 @@
-import { useState, useCallback, useEffect, useMemo, useRef } from "react";
+import {
+  useState,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+} from "react";
 import type { ContainerInfo, LogLevel } from "@/generated/types";
 import { useToast } from "@/components/ui/use-toast";
 import { useCopyToClipboard } from "@/hooks/useCopyToClipboard";
@@ -463,6 +470,16 @@ export function LogViewer({
   // somewhere. Asked for by facet, so this pane never learns which store
   // answered — it prints the name it is handed and branches on nothing.
   const [historyRange, setHistoryRange] = useState<UsageRange | null>(null);
+  const historySource =
+    historyCapability.state === "ready" ? historyCapability.source : null;
+  const { clear: clearHistory } = history;
+  const owner = useRef(historySource);
+  useLayoutEffect(() => {
+    if (historySource === owner.current) return;
+    owner.current = historySource;
+    setHistoryRange(null);
+    clearHistory();
+  }, [historySource, clearHistory]);
 
   /**
    * What a range is asked about: the workload where there is one, the pod

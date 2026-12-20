@@ -2,6 +2,7 @@ import { useLiveQuery } from "@/hooks/useLiveQuery";
 import { commands } from "@/lib/commands";
 import { errorToShow } from "@/lib/error-utils";
 import { scopeCacheKey } from "@/lib/namespace-scope";
+import { queryKeys } from "@/lib/query-keys";
 import { useClusterStore } from "@/stores/clusterStore";
 import type {
   CustomResourceInfo,
@@ -344,7 +345,11 @@ export function usePicture() {
   const scope = useClusterStore((state) => state.namespaceScope);
   return useLiveQuery({
     refresh: "resourceList",
-    queryKey: [context, ...MONITORS_KEY, scopeCacheKey(scope)],
+    queryKey: queryKeys.integrationData(
+      context,
+      ...MONITORS_KEY,
+      scopeCacheKey(scope)
+    ),
     queryFn: () => readPicture(scope),
     staleTime: MONITORS_STALE,
   });

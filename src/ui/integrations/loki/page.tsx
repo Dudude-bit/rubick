@@ -22,6 +22,7 @@ import { Database } from "lucide-react";
 
 import { Section, SectionHeader } from "@/components/ui/section";
 import { useNamespaceScope } from "@/hooks/useNamespaceScope";
+import { queryKeys } from "@/lib/query-keys";
 import { useClusterStore } from "@/stores/clusterStore";
 import { useClusterSummary } from "@/hooks/useClusterSummary";
 import {
@@ -62,7 +63,12 @@ export default function LokiPage() {
   const skipped = Math.max(0, namespaces.length - asked.length);
 
   const found = useQuery({
-    queryKey: [context, "loki", "coverage", asked.join(",")],
+    queryKey: queryKeys.integrationData(
+      context,
+      "loki",
+      "coverage",
+      asked.join(",")
+    ),
     queryFn: () => coverage(asked),
     enabled: asked.length > 0,
     staleTime: ROUTING_STALE,

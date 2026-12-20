@@ -431,6 +431,9 @@ describe("Unknown", () => {
       expect(said.className).toContain("line-clamp-2");
       await userEvent.tab();
       const toggle = screen.getByRole("button", { name: "Show more" });
+      // Sharing the retry's flex row changes the measured width whenever this toggle appears.
+      expect(said.parentElement).toContainElement(toggle);
+      expect(said.parentElement).toHaveClass("flex-col", "basis-40");
       expect(toggle).toHaveFocus();
       await userEvent.keyboard("{Enter}");
       expect(said.className).not.toContain("line-clamp-2");

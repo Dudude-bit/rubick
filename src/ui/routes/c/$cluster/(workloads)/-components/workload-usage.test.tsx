@@ -69,10 +69,12 @@ function pod(name: string, phase: string): PodInfo {
   };
 }
 
-function view(props: Partial<Parameters<typeof WorkloadUsage>[0]> = {}) {
-  const client = new QueryClient({
+function view(
+  props: Partial<Parameters<typeof WorkloadUsage>[0]> = {},
+  client = new QueryClient({
     defaultOptions: { queries: { retry: false } },
-  });
+  })
+) {
   return render(
     <QueryClientProvider client={client}>
       <WorkloadUsage
@@ -367,11 +369,48 @@ describe("WorkloadUsage with nothing running and a supplier that kept it", () =>
             state: "ready",
             vendor: "Prometheus",
             endpoint: "prometheus.monitoring:9090",
+            source: "first",
             page: null,
             use: vi.fn().mockResolvedValue(window),
           }
         : ({ state: "absent" } as never)
     );
+  });
+
+  /** Two accounts at the same displayed address can have different six-hour histories. */
+  it("rereads the same workload range after the history source changes", async () => {
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false, gcTime: Infinity } },
+    });
+    const read = vi.fn().mockResolvedValue(window);
+    let source = "first";
+    vi.mocked(useCapabilityState).mockImplementation((key) =>
+      key === "usage.history"
+        ? {
+            state: "ready",
+            vendor: "Metrics",
+            endpoint: "metrics.example",
+            source,
+            page: null,
+            use: read,
+          }
+        : ({ state: "absent" } as never)
+    );
+    const job = {
+      kind: "Job" as const,
+      name: "completed",
+      pods: [pod("test-run", "Succeeded")],
+    };
+    const first = view(job, client);
+    await waitFor(() =>
+      expect(screen.getByText(/from metrics.example/i)).toBeVisible()
+    );
+    first.unmount();
+    source = "second";
+    read.mockImplementation(() => new Promise(() => {}));
+    view(job, client);
+    await waitFor(() => expect(read).toHaveBeenCalledTimes(2));
+    expect(screen.queryByText(/from metrics.example/i)).toBeNull();
   });
 
   /**
@@ -449,6 +488,7 @@ describe("WorkloadUsage with nothing running and a supplier that kept it", () =>
             state: "ready",
             vendor: "Prometheus",
             endpoint: "prometheus.monitoring:9090",
+            source: "first",
             page: null,
             use: vi.fn().mockResolvedValue({
               samples: [],

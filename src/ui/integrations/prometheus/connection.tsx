@@ -19,6 +19,7 @@ import { Link } from "@tanstack/react-router";
 
 import { Section, SectionHeader } from "@/components/ui/section";
 import { pageLink } from "@/lib/links";
+import { queryKeys } from "@/lib/query-keys";
 import { useClusterStore } from "@/stores/clusterStore";
 import { addressOf } from "../address";
 import { useShareSection } from "@/components/share/screen-share";
@@ -46,7 +47,7 @@ export default function Connection() {
   // forward on every visit.
 
   const found = useQuery({
-    queryKey: [context, "prometheus", "coverage"],
+    queryKey: queryKeys.integrationData(context, "prometheus", "coverage"),
     queryFn: coverage,
     // A cluster's node set changes with a scale-up, not by the second, and
     // this is a diagnosis rather than a reading.
