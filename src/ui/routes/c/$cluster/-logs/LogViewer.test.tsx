@@ -864,6 +864,9 @@ describe("a pod no node has taken yet", () => {
     expect(screen.queryByTestId("log-not-started")).toBeNull();
     expect(screen.getAllByText(/the event bridge is closed/)).toHaveLength(2);
     expect(screen.getAllByText(/Lost the log stream/)).toHaveLength(2);
+    expect(screen.getAllByRole("button", { name: "Reconnect" })).toHaveLength(
+      2
+    );
   });
 });
 

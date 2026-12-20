@@ -3316,6 +3316,25 @@ describe("typing in the search box", () => {
     await staysAt(LIST);
   });
 
+  it("keeps a search typed while a row's peek opens, and writes it beside the peek", async () => {
+    await wrap(
+      <DataTable<Item> columns={columns} data={DATA} searchParam="q" />
+    );
+    fireEvent.change(search(), { target: { value: "a-1" } });
+    act(() => {
+      void router.navigate({
+        to: ".",
+        search: (prev: Record<string, unknown>) => ({
+          ...prev,
+          peek: "pods/ns/a-1",
+        }),
+      } as never);
+    });
+
+    expect(search()).toHaveValue("a-1");
+    await goesTo("/c/prod/pods?peek=pods%2Fns%2Fa-1&q=a-1");
+  });
+
   it("does not carry a search typed in one tab into the tab opened next", async () => {
     await wrap(
       <DataTable<Item> columns={columns} data={DATA} searchParam="q" />
