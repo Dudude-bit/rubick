@@ -9,6 +9,8 @@ import { beforeEach, expect, it, vi } from "vite-plus/test";
 import type { CustomResourceInfo } from "@/generated/types";
 import { renderWithRouter, testQueryClient } from "@/test/render";
 import { useClusterStore } from "@/stores/clusterStore";
+import { namesRebound } from "@/lib/kept-by-name";
+import { queryKeys } from "@/lib/query-keys";
 import { CLUSTERS_CRD, CLUSTERS_KEY } from "./data";
 import ScyllaPage from "./page";
 
@@ -52,12 +54,66 @@ const cluster = (uid = "uid-1", members = 3): CustomResourceInfo => ({
   generation: 1,
   ownerReferences: [],
 });
-const queryKey = ["test", ...CLUSTERS_KEY];
+const queryKey = queryKeys.integrationData("test", ...CLUSTERS_KEY);
 const scale = () => screen.getByRole("button", { name: /Scale eu-1a/ });
 const confirm = () =>
   within(screen.getByRole("alertdialog")).getByRole("button", {
     name: "Scale",
   });
+/** A fresh Deployment with this name would be treated as the operator's array for thirty seconds. */
+it("reads its own scylla list when the context is named deployment", async () => {
+  const client = testQueryClient();
+  const detail = queryKeys.detail("Deployment", "scylla", "clusters");
+  const workload = { name: "clusters", namespace: "scylla" };
+  client.setQueryData(detail, workload);
+  useClusterStore.setState({ currentContext: "deployment" });
+  await renderWithRouter(<ScyllaPage />, {
+    at: "/c/deployment/integrations/scylla",
+    route: "/c/$cluster/integrations/$vendor",
+    client,
+  });
+  expect(
+    await screen.findByRole("button", { name: "Expand events" })
+  ).toBeVisible();
+  expect(list).toHaveBeenCalledOnce();
+  expect(client.getQueryData(detail)).toBe(workload);
+});
+
+/** A successful resize may finish after another tab starts reading its own Deployments. */
+it.each(["away", "replaced"])(
+  "refreshes only the submitted scylla context after a late resize, %s",
+  async (where) => {
+    let finish!: () => void;
+    patch.mockReturnValueOnce(
+      new Promise<void>((resolve) => {
+        finish = resolve;
+      })
+    );
+    useClusterStore.setState({ currentContext: "deployments" });
+    const client = await open();
+    fireEvent.click(confirm());
+    await waitFor(() => expect(patch).toHaveBeenCalledOnce());
+    act(() => useClusterStore.setState({ currentContext: "dev" }));
+    const own = queryKeys.integrationData("deployments", ...CLUSTERS_KEY);
+    const other = queryKeys.integrationData("dev", ...CLUSTERS_KEY);
+    const deployments = queryKeys.resources("Deployment", "scylla");
+    client.setQueryData(deployments, []);
+    await waitFor(() => expect(client.getQueryData(other)).toBeDefined());
+    if (where === "replaced")
+      act(() => namesRebound({ names: ["deployments"], checking: false }));
+    await act(async () => finish());
+    await waitFor(() => expect(toast).toHaveBeenCalledOnce());
+    expect
+      .soft(toast.mock.calls[0][0].title)
+      .toContain(where === "away" ? "deployments · " : "Previous cluster · ");
+    expect
+      .soft(client.getQueryState(own)?.isInvalidated)
+      .toBe(where === "away");
+    expect.soft(client.getQueryState(deployments)?.isInvalidated).toBe(false);
+    expect(list).toHaveBeenCalledTimes(2);
+  }
+);
+
 async function open() {
   const { client } = await renderWithRouter(<ScyllaPage />, {
     at: "/c/test/integrations/scylla",

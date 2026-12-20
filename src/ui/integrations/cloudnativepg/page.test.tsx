@@ -10,6 +10,8 @@ import { beforeEach, expect, it, vi } from "vite-plus/test";
 import type { CustomResourceInfo } from "@/generated/types";
 import { renderWithRouter, testQueryClient } from "@/test/render";
 import { useClusterStore } from "@/stores/clusterStore";
+import { namesRebound } from "@/lib/kept-by-name";
+import { queryKeys } from "@/lib/query-keys";
 import { CLUSTERS_CRD, CLUSTERS_KEY } from "./data";
 import { FENCED } from "./model";
 import CloudNativePgPage from "./page";
@@ -64,12 +66,64 @@ const cluster = (
   ownerReferences: [],
 });
 
-const queryKey = ["test", ...CLUSTERS_KEY];
+const queryKey = queryKeys.integrationData("test", ...CLUSTERS_KEY);
 const fence = () => screen.getByRole("button", { name: "Fence c" });
 const confirm = () =>
   within(screen.getByRole("alertdialog")).getByRole("button", {
     name: "Fence",
   });
+
+/** A fresh Deployment with this name would be treated as the operator's array for thirty seconds. */
+it("reads its own cloudnativepg list when the context is named deployment", async () => {
+  const client = testQueryClient();
+  const detail = queryKeys.detail("Deployment", "cloudnativepg", "clusters");
+  const workload = { name: "clusters", namespace: "cloudnativepg" };
+  client.setQueryData(detail, workload);
+  useClusterStore.setState({ currentContext: "deployment" });
+  await renderWithRouter(<CloudNativePgPage />, {
+    at: "/c/deployment/integrations/cloudnativepg",
+    route: "/c/$cluster/integrations/$vendor",
+    client,
+  });
+  expect(await screen.findByRole("button", { name: "Fence c" })).toBeVisible();
+  expect(list).toHaveBeenCalledOnce();
+  expect(client.getQueryData(detail)).toBe(workload);
+});
+
+/** A successful fence may finish after another tab starts reading its own Deployments. */
+it.each(["away", "replaced"])(
+  "refreshes only the submitted cloudnativepg context after a late fence, %s",
+  async (where) => {
+    let finish!: () => void;
+    patch.mockReturnValueOnce(
+      new Promise<void>((resolve) => {
+        finish = resolve;
+      })
+    );
+    useClusterStore.setState({ currentContext: "deployments" });
+    const client = await open();
+    fireEvent.click(confirm());
+    await waitFor(() => expect(patch).toHaveBeenCalledOnce());
+    act(() => useClusterStore.setState({ currentContext: "dev" }));
+    const own = queryKeys.integrationData("deployments", ...CLUSTERS_KEY);
+    const other = queryKeys.integrationData("dev", ...CLUSTERS_KEY);
+    const deployments = queryKeys.resources("Deployment", "cloudnativepg");
+    client.setQueryData(deployments, []);
+    await waitFor(() => expect(client.getQueryData(other)).toBeDefined());
+    if (where === "replaced")
+      act(() => namesRebound({ names: ["deployments"], checking: false }));
+    await act(async () => finish());
+    await waitFor(() => expect(toast).toHaveBeenCalledOnce());
+    expect
+      .soft(toast.mock.calls[0][0].title)
+      .toContain(where === "away" ? "deployments · " : "Previous cluster · ");
+    expect
+      .soft(client.getQueryState(own)?.isInvalidated)
+      .toBe(where === "away");
+    expect.soft(client.getQueryState(deployments)?.isInvalidated).toBe(false);
+    expect(list).toHaveBeenCalledTimes(2);
+  }
+);
 
 async function open() {
   const { client } = await renderWithRouter(<CloudNativePgPage />, {

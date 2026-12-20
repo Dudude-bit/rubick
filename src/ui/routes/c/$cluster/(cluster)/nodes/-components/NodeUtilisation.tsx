@@ -15,6 +15,7 @@ import {
 import { useShareSection } from "@/components/share/screen-share";
 import { nodeUtilisationSections } from "./node-utilisation-share";
 import { useCapabilityState, USAGE_RANGES } from "@/integrations";
+import { queryKeys } from "@/lib/query-keys";
 import type { DeclaredPoint, UsageRange } from "@/integrations";
 import { errorToShow } from "@/lib/error-utils";
 import { objectLink, pageLink, type AppLink } from "@/lib/links";
@@ -78,7 +79,11 @@ export function NodeUtilisation({
   const ready = power.state === "ready";
 
   const query = useQuery({
-    queryKey: ["usage-nodes", range],
+    queryKey: queryKeys.supplied(
+      "usage-nodes",
+      ready ? power.source : null,
+      range
+    ),
     queryFn: () =>
       (power as Extract<typeof power, { state: "ready" }>).use({ range }),
     enabled: ready,

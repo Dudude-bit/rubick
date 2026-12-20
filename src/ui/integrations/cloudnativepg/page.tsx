@@ -1,7 +1,6 @@
 import { useMemo, useState } from "react";
 import { Reading } from "@/components/ui/states";
 import { Link } from "@tanstack/react-router";
-import { useQueryClient } from "@tanstack/react-query";
 import { Archive, Box, Database, Network } from "lucide-react";
 
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
@@ -425,7 +424,6 @@ function ClusterRow({
 }) {
   const t = useT();
   const { toast } = useToast();
-  const queryClient = useQueryClient();
   const [pending, setPending] = useState<PgAction | null>(null);
   const [busy, setBusy] = useState(false);
   const now = useNow();
@@ -450,18 +448,12 @@ function ClusterRow({
     setBusy(true);
     try {
       await perform(action, cluster);
-      toast({
-        title: t("operators", "actionDone", {
+      await writes.succeeded(
+        t("operators", "actionDone", {
           action: t("operators", action.label),
           cluster: cluster.name,
-        }),
-      });
-      // One predicate, which matches whatever the context key happens to
-      // be. The `[undefined, "cloudnativepg"]` key above it matched nothing:
-      // every key in this vendor starts with the real context.
-      await queryClient.invalidateQueries({
-        predicate: (query) => query.queryKey.includes("cloudnativepg"),
-      });
+        })
+      );
     } catch (error) {
       const title = t("operators", "actionFailed", {
         action: t("operators", action.label),

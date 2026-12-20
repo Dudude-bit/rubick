@@ -34,6 +34,27 @@ beforeEach(() => {
 });
 
 describe("whether this Prometheus is watching this cluster", () => {
+  /** Zero nodes give the page nothing to compare even if the supplier lists a node of its own. */
+  it.each(["worker-1", null])(
+    "keeps an empty cluster inconclusive with node label %s",
+    async (label) => {
+      vi.mocked(commands.listNodes).mockResolvedValue([]);
+      vi.mocked(commands.prometheusQuery).mockImplementation(async (query) =>
+        query.startsWith("count by")
+          ? series(label ? [label] : [])
+          : [{ labels: {}, points: [{ t: 1, v: 37 }] }]
+      );
+      const found = await coverage();
+      expect(found.problem).toBe("promNoNodesToCompare");
+      expect(found.foreign).toEqual([]);
+      expect(Object.values(found.series)).toContain(37);
+      expect(verdict(found, t)).toEqual({
+        text: "no nodes to compare",
+        tone: "warn",
+      });
+    }
+  );
+
   it("matches the cluster's nodes against what it scrapes", async () => {
     vi.mocked(commands.listNodes).mockResolvedValue([node("n1"), node("n2")]);
     vi.mocked(commands.prometheusQuery).mockImplementation(async (query) =>

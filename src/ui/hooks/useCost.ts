@@ -18,7 +18,7 @@ import {
 } from "@/lib/cost";
 import type { UsageReading } from "@/lib/efficiency";
 import { errorToShow } from "@/lib/error-utils";
-import { queryKeys } from "@/lib/query-keys";
+import { heldWhileAskedAgain, queryKeys } from "@/lib/query-keys";
 import type { CostBasis, WorkloadKey } from "@/generated/types";
 import { useLiveQuery } from "@/hooks/useLiveQuery";
 import { useCostPrices } from "@/stores/costPricesStore";
@@ -65,19 +65,7 @@ export type CostState =
 /** Which supplier answered: another Prometheus is another answer. */
 const supplierOf = (
   power: CapabilityState<"cost.now" | "cost.history" | "usage.workloads">
-) => (power.state === "ready" ? `${power.vendor} ${power.endpoint}` : "");
-
-/**
- * The answer on screen while the next is read, kept only where the next
- * asks the same question of the same parts of the key: another supplier's
- * answer is not this one's, even for a moment.
- */
-const keptWhere =
-  (key: readonly unknown[], same: readonly number[]) =>
-  <T>(previous: T | undefined, query?: { queryKey: readonly unknown[] }) =>
-    query && same.every((at) => query.queryKey[at] === key[at])
-      ? previous
-      : undefined;
+) => (power.state === "ready" ? power.source : "");
 
 /** A short stand-in for a set of rows, so a query re-reads when they change. */
 export function rowsKey(keys: readonly WorkloadKey[]): string {
@@ -144,7 +132,7 @@ export function useCost(
     retry: false,
     // Within the same scope and the same supplier only: another scope's
     // answer drew its workloads under this one's name until the read came.
-    placeholderData: keptWhere(readingKey, [1, 2, 3]),
+    placeholderData: heldWhileAskedAgain(readingKey),
   });
 
   const cost = useMemo((): CostState => {
@@ -275,7 +263,7 @@ export function useWorkloadUsage(
     refresh: "steady",
     staleTime: 5 * 60_000,
     retry: false,
-    placeholderData: keptWhere(usageKey, [1, 2]),
+    placeholderData: heldWhileAskedAgain(usageKey),
   });
   const since = usage.freshness.waitingSince;
   return useMemo(() => {

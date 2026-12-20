@@ -8,6 +8,7 @@ import {
   type QueryKey,
 } from "@tanstack/react-query";
 
+import { queryKeys } from "@/lib/query-keys";
 import { translate } from "@/i18n";
 import type { T } from "@/i18n/useT";
 import { readName, readWords, useUnreadOnScreen } from "./unread-on-screen";
@@ -276,6 +277,60 @@ describe("the reads on screen the problem count cannot vouch for", () => {
 });
 
 describe("what an unread read is called", () => {
+  /** A supplier's cache identity is opaque. It must not be printed, even when the context hides the operation. */
+  it.each([
+    ["alerts-about", queryKeys.supplied("alerts-about", "private-source")],
+    ["usage-nodes", queryKeys.supplied("usage-nodes", "private-source", "6h")],
+    [
+      "usage-history",
+      queryKeys.supplied(
+        "usage-history",
+        "private-source",
+        { name: "api" },
+        "6h"
+      ),
+    ],
+    [
+      "volume-fullness",
+      queryKeys.supplied("volume-fullness", "private-source", "shop", [
+        "orders",
+      ]),
+    ],
+    [
+      "network-traffic",
+      queryKeys.supplied("network-traffic", "private-source", {}, "6h"),
+    ],
+    [
+      "cost-reading",
+      queryKeys.costReading(null, true, "private-source", "row-id"),
+    ],
+    [
+      "workload-usage",
+      queryKeys.workloadUsage(null, "private-source", "row-id"),
+    ],
+    [
+      "cost-trend",
+      queryKeys.costTrend(null, "7d", "price-table", "private-source"),
+    ],
+    [
+      "traffic",
+      queryKeys.traffic("private-source", null, "15m", "shop/api", "one"),
+    ],
+    ["traffic-sources", queryKeys.trafficSources("private-source")],
+  ] as const)(
+    "names the failed %s read without showing the private query key",
+    (what, key) => {
+      expect(readWords(key, what, t)).toBe(what);
+      expect(readWords(key, "prod", t)).toBe(what);
+    }
+  );
+
+  /** A context can have the same name as the integration whose read failed. */
+  it("keeps the integration name when it also names the context", () => {
+    const key = queryKeys.integrationData("reporting", "reporting", "jobs");
+    expect(readWords(key, "reporting", t)).toBe("reporting jobs");
+  });
+
   /** Fails if a read is named by its cache key's raw spelling where the key names a kind. */
   it("names one object by its kind and name, a list by its kind, and anything else by its own words", () => {
     expect(readName(["deployment", "api", "api"], "prod")).toBe(

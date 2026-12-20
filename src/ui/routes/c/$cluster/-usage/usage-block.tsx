@@ -7,7 +7,7 @@
 import { AskAgain } from "../-supplier/AskAgain";
 import * as React from "react";
 import { Link } from "@tanstack/react-router";
-import { keepPreviousData, useQuery } from "@tanstack/react-query";
+import { useQuery } from "@tanstack/react-query";
 
 import { Section, SectionHeader } from "@/components/ui/section";
 import { SegmentedControl } from "@/components/ui/states";
@@ -34,6 +34,7 @@ import type {
   VolumeFullness,
 } from "@/integrations";
 import { errorToShow } from "@/lib/error-utils";
+import { heldWhileAskedAgain, queryKeys } from "@/lib/query-keys";
 import { formatWhen } from "@/lib/utils";
 import { pageLink } from "@/lib/links";
 import { formatQuantity } from "@/lib/metric-format";
@@ -619,19 +620,22 @@ function useRangedHistory(
   // joins it.
   const enabled = ready && scope !== undefined;
 
+  const historyKey = queryKeys.supplied(
+    "usage-history",
+    ready ? power.source : null,
+    scope,
+    range
+  );
   const query = useQuery({
-    queryKey: ["usage-history", scope, range],
+    queryKey: historyKey,
     queryFn: () =>
       (power as Extract<typeof power, { state: "ready" }>).use({
         scope: scope!,
         range: range!,
       }),
     enabled: enabled && range !== null,
-    placeholderData: (previous, previousQuery) =>
-      range !== null &&
-      JSON.stringify(previousQuery?.queryKey[1]) === JSON.stringify(scope)
-        ? keepPreviousData(previous)
-        : undefined,
+    placeholderData:
+      range === null ? undefined : heldWhileAskedAgain(historyKey),
     // A range query is expensive on somebody else's server and the window it
     // describes barely moves; re-asking on every tab switch would be rude.
     staleTime: 30_000,
@@ -639,7 +643,12 @@ function useRangedHistory(
   });
 
   const trafficQuery = useQuery({
-    queryKey: ["network-traffic", scope, range],
+    queryKey: queryKeys.supplied(
+      "network-traffic",
+      trafficPower.state === "ready" ? trafficPower.source : null,
+      scope,
+      range
+    ),
     queryFn: () =>
       (trafficPower as Extract<typeof trafficPower, { state: "ready" }>).use({
         scope: scope!,
@@ -717,7 +726,12 @@ function useFullness(summary: ReturnType<typeof storageSummary>): {
   );
 
   const { data, error, refetch } = useQuery({
-    queryKey: ["volume-fullness", namespace, claims],
+    queryKey: queryKeys.supplied(
+      "volume-fullness",
+      power.state === "ready" ? power.source : null,
+      namespace,
+      claims
+    ),
     queryFn: () =>
       (power as Extract<typeof power, { state: "ready" }>).use({
         namespace: namespace!,

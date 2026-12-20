@@ -17,6 +17,7 @@ import { useLiveQuery } from "@/hooks/useLiveQuery";
 import { STALE_TIMES } from "@/lib/refresh";
 import { commands } from "@/lib/commands";
 import { ERROR_CODES, errorCode } from "@/lib/error-utils";
+import { queryKeys } from "@/lib/query-keys";
 import { useClusterStore } from "@/stores/clusterStore";
 import type { CustomResourceInfo, IngressInfo } from "@/generated/types";
 import { covers } from "@/lib/certificates";
@@ -51,7 +52,7 @@ export function useApplications() {
   const context = useClusterStore((state) => state.currentContext);
   return useLiveQuery({
     refresh: "resourceList",
-    queryKey: [context, ...APPLICATIONS_KEY],
+    queryKey: queryKeys.integrationData(context, ...APPLICATIONS_KEY),
     queryFn: fetchApplications,
     staleTime: ARGO_STALE,
   });
@@ -80,7 +81,7 @@ export function useApplicationSets() {
   const context = useClusterStore((state) => state.currentContext);
   return useLiveQuery({
     refresh: "resourceList",
-    queryKey: [context, "argocd", "applicationsets"],
+    queryKey: queryKeys.integrationData(context, "argocd", "applicationsets"),
     queryFn: fetchApplicationSets,
     staleTime: ARGO_STALE,
   });
@@ -90,7 +91,7 @@ export function useProjects() {
   const context = useClusterStore((state) => state.currentContext);
   return useLiveQuery({
     refresh: "resourceList",
-    queryKey: [context, "argocd", "projects"],
+    queryKey: queryKeys.integrationData(context, "argocd", "projects"),
     queryFn: () => commands.listCustomResources(PROJECTS_CRD, null, null, null),
     staleTime: ARGO_STALE,
   });
@@ -272,7 +273,7 @@ export function useController() {
   const context = useClusterStore((state) => state.currentContext);
   return useLiveQuery({
     refresh: "resourceList",
-    queryKey: [context, "argocd", "controller"],
+    queryKey: queryKeys.integrationData(context, "argocd", "controller"),
     queryFn: async (): Promise<ControllerInfo> => {
       const filters = {
         namespace: null,

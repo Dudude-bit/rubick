@@ -1,7 +1,9 @@
 import { useQueryClient, type UseQueryResult } from "@tanstack/react-query";
-import { commandOrigin } from "@/lib/command-origin";
+import { queryKeys } from "@/lib/query-keys";
+import { commandOrigin, knownOrigin } from "@/lib/command-origin";
 import { errorCode, ERROR_CODES } from "@/lib/error-utils";
-import { useClusterStore } from "@/stores/clusterStore";
+import { useClusterStore, waitForKubeconfig } from "@/stores/clusterStore";
+import { toastWriteResult } from "@/lib/toast-error";
 import { currentLocale } from "@/stores/localeStore";
 import { translate } from "@/i18n";
 import { requiredUid } from "@/hooks/useReadUid";
@@ -24,29 +26,50 @@ export type OperatorWrites = ReturnType<typeof useOperatorWrites>;
 /** The cache can receive a refusal or a replacement before React replaces the button. */
 export function useOperatorWrites<T>(
   read: UseQueryResult<T>,
-  suffix: readonly string[]
+  suffix: readonly [string, ...string[]]
 ) {
   const context = useClusterStore((state) => state.currentContext);
   const connected = useClusterStore((state) => state.isConnected);
+  const sessionId = useClusterStore((state) => state.sessionId);
+  const checking = useClusterStore(
+    (state) => context !== null && state.checkingEntries.includes(context)
+  );
   const client = useQueryClient();
-  const generation = commandOrigin().generation;
+  const origin = commandOrigin();
+  const { generation } = origin;
   const known =
     connected &&
     context !== null &&
+    !checking &&
     read.isSuccess &&
     read.failureCount === 0 &&
     !read.isPlaceholderData;
   const data = read.data;
   return {
     known,
-    scope: JSON.stringify([context, generation]),
+    scope: JSON.stringify([context, generation, sessionId]),
+    succeeded: async (title: string) => {
+      const owner = knownOrigin(origin);
+      toastWriteResult(title, owner, {});
+      if (!context || !owner) return;
+      await waitForKubeconfig(context);
+      if (!knownOrigin(owner)) return;
+      const queryKey = queryKeys.integrationData(context, suffix[0]);
+      // An inactive catalogue read can still finish and clear its own invalidation.
+      await client.cancelQueries({ queryKey });
+      if (knownOrigin(owner)) await client.invalidateQueries({ queryKey });
+    },
     current: () => {
       const live = useClusterStore.getState();
-      const state = client.getQueryState([context, ...suffix]);
+      const state = client.getQueryState(
+        queryKeys.integrationData(context, ...suffix)
+      );
       return (
         known &&
         live.isConnected &&
         live.currentContext === context &&
+        live.sessionId === sessionId &&
+        !live.checkingEntries.includes(context) &&
         commandOrigin().generation === generation &&
         state?.status === "success" &&
         state.fetchFailureCount === 0 &&

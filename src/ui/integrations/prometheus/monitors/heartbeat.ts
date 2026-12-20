@@ -1,6 +1,7 @@
 import { useLiveQuery } from "@/hooks/useLiveQuery";
 import { commands } from "@/lib/commands";
 import { errorToShow } from "@/lib/error-utils";
+import { queryKeys } from "@/lib/query-keys";
 import { useClusterStore } from "@/stores/clusterStore";
 import { lanesOf, upQuery, type Lane, type MonitorRow } from "./model";
 
@@ -27,7 +28,12 @@ export function useHeartbeat(row: MonitorRow): Heartbeat {
     row.scrape.state === "read" ? upQuery(row.scrape.targets) : null;
   const read = useLiveQuery({
     refresh: "resourceList",
-    queryKey: [context, "prometheus", "heartbeat", query],
+    queryKey: queryKeys.integrationData(
+      context,
+      "prometheus",
+      "heartbeat",
+      query
+    ),
     enabled: query !== null,
     queryFn: async () => {
       const to = Date.now();

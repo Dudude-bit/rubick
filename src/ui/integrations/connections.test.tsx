@@ -27,6 +27,8 @@ vi.mock("@/lib/commands", () => ({
       reason: null,
     })),
     getLokiConnection: vi.fn(async () => null),
+    saveLokiConnection: vi.fn(async () => undefined),
+    forgetLokiConnection: vi.fn(async () => undefined),
     probeLoki: vi.fn(),
     savePrometheusConnection: vi.fn(async () => undefined),
     forgetPrometheusConnection: vi.fn(async () => undefined),
@@ -74,6 +76,75 @@ describe("the configured vendors' probe", () => {
   afterEach(() => {
     useClusterStore.setState({ isConnected: false, currentContext: null });
   });
+
+  /** An old coverage verdict can otherwise sit beside a newly saved address, including after a late reply. */
+  it.each([
+    ["prometheus", "save"],
+    ["prometheus", "forget"],
+    ["loki", "save"],
+    ["loki", "forget"],
+  ] as const)(
+    "retires only the old %s answers on %s",
+    async (vendor, change) => {
+      const stored =
+        vendor === "prometheus"
+          ? commands.getPrometheusConnection
+          : commands.getLokiConnection;
+      const address = {
+        url: "https://before.invalid",
+        authType: "none",
+        hasToken: false,
+        insecureTls: false,
+      };
+      vi.mocked(stored).mockResolvedValueOnce(address);
+      const editor = renderHook(() => useConnectionEditor(vendor), { wrapper });
+      await waitFor(() =>
+        expect(editor.result.current.saved?.url).toBe(address.url)
+      );
+      const key = queryKeys.integrationData("prod-eu", vendor, "coverage");
+      const otherCluster = queryKeys.integrationData(
+        "staging",
+        vendor,
+        "coverage"
+      );
+      const otherVendor = queryKeys.integrationData(
+        "prod-eu",
+        vendor === "loki" ? "prometheus" : "loki",
+        "coverage"
+      );
+      for (const q of [key, otherCluster, otherVendor])
+        client.setQueryData(q, "old reply");
+      let finish!: (reply: string) => void;
+      const old = client
+        .fetchQuery({
+          queryKey: key,
+          queryFn: () =>
+            new Promise<string>((resolve) => {
+              finish = resolve;
+            }),
+          staleTime: 0,
+        })
+        .catch(() => undefined);
+      const draft = {
+        ...address,
+        url: "https://after.invalid",
+        authType: "none" as const,
+        token: "",
+      };
+      vi.mocked(stored).mockResolvedValueOnce(change === "save" ? draft : null);
+      await act(() =>
+        change === "save"
+          ? editor.result.current.save(draft)
+          : editor.result.current.forget()
+      );
+      expect.soft(client.getQueryData(key)).toBeUndefined();
+      finish("late reply");
+      await old;
+      expect(client.getQueryData(key)).toBeUndefined();
+      expect(client.getQueryData(otherCluster)).toBe("old reply");
+      expect(client.getQueryData(otherVendor)).toBe("old reply");
+    }
+  );
 
   /** A callback retained while the dialog was open cannot overwrite settings once a refresh failed. */
   it("checks the saved address at write time, including for held callbacks", async () => {
@@ -562,6 +633,27 @@ describe("probes belong to one saved connection", () => {
     );
     return { result, client };
   }
+
+  /** The public address can stay identical while the newly saved account sees different measurements. */
+  it("changes the data source on a token-only save without disclosing connection details", async () => {
+    const bearer = { ...original, authType: "bearer" as const, hasToken: true };
+    read.mockResolvedValue(bearer);
+    const { result } = open();
+    const source = () => {
+      const power = result.current.power;
+      return power.state === "ready" ? power.source : null;
+    };
+    await waitFor(() => expect(result.current.power.state).toBe("ready"));
+    const first = source();
+    await act(() =>
+      result.current.editor.save({ ...bearer, token: "replacement-fixture" })
+    );
+    await waitFor(() => expect(result.current.power.state).toBe("ready"));
+    const next = source();
+    expect(next).not.toEqual(first);
+    expect(JSON.stringify([first, next])).not.toContain(bearer.url);
+    expect(JSON.stringify([first, next])).not.toContain("replacement-fixture");
+  });
 
   /** An outstanding automatic probe of Loki A may finish after B is already in use. */
   it("ignores a late automatic probe of the old Loki server", async () => {

@@ -485,11 +485,8 @@ export const ROUTING_STALE = 60_000;
  * Traefik's page and then at nginx's should not pay for the same two
  * cluster-wide reads twice.
  */
-export const backingListsKey = (context: string | null) => [
-  context,
-  "routing",
-  "backing",
-];
+export const backingListsKey = (context: string | null) =>
+  queryKeys.integrationData(context, "routing", "backing");
 
 async function backingIn(
   scope: string[],

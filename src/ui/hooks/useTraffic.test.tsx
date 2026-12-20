@@ -47,6 +47,7 @@ const ready = {
   state: "ready",
   vendor: "Prometheus",
   endpoint: "prom.example.com",
+  source: "first",
   use: { sources: () => sources(), read: () => read() },
   page: null,
 };
@@ -116,18 +117,21 @@ describe("reading traffic", () => {
    * Each supplier's flows are its own: a new address with the same sources
    * reads again, and never shows the last address's rows under its name.
    */
-  it("reads again for a new supplier address instead of showing the last one's flows", async () => {
-    capability.mockReturnValue(ready);
-    sources.mockResolvedValue([source("present")]);
-    read.mockResolvedValue(READING);
-    const { result, rerender } = run();
-    await waitFor(() => expect(result.current.says).toBe("read"));
-    read.mockReturnValue(new Promise(() => {}));
-    capability.mockReturnValue({ ...ready, endpoint: "prom-b.example.com" });
-    rerender();
-    await waitFor(() => expect(read).toHaveBeenCalledTimes(2));
-    expect(result.current.says).toBe("reading");
-  });
+  it.each(["prom-b.example.com", "prom.example.com"])(
+    "reads again for a new supplier instead of showing the last one's flows, %s",
+    async (endpoint) => {
+      capability.mockReturnValue(ready);
+      sources.mockResolvedValue([source("present")]);
+      read.mockResolvedValue(READING);
+      const { result, rerender } = run();
+      await waitFor(() => expect(result.current.says).toBe("read"));
+      read.mockReturnValue(new Promise(() => {}));
+      capability.mockReturnValue({ ...ready, endpoint, source: "second" });
+      rerender();
+      await waitFor(() => expect(read).toHaveBeenCalledTimes(2));
+      expect(result.current.says).toBe("reading");
+    }
+  );
 
   /** A present source is read, and its answer is the state. */
   it("reads a present source", async () => {

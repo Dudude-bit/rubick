@@ -16,6 +16,7 @@
 import { useQuery } from "@tanstack/react-query";
 
 import { commands } from "@/lib/commands";
+import { queryKeys } from "@/lib/query-keys";
 import { useClusterStore } from "@/stores/clusterStore";
 import type { CustomResourceInfo } from "@/generated/types";
 import type { Saying } from "@/i18n/say";
@@ -98,7 +99,7 @@ export function countReconcilers(picture: FluxPicture): number | null {
 export function usePicture() {
   const context = useClusterStore((state) => state.currentContext);
   return useQuery({
-    queryKey: [context, ...PICTURE_KEY],
+    queryKey: queryKeys.integrationData(context, ...PICTURE_KEY),
     queryFn: fetchPicture,
     staleTime: FLUX_STALE,
   });
@@ -144,7 +145,7 @@ export async function fetchControllers(): Promise<FluxControllers> {
 export function useControllers() {
   const context = useClusterStore((state) => state.currentContext);
   return useQuery({
-    queryKey: [context, "flux", "controllers"],
+    queryKey: queryKeys.integrationData(context, "flux", "controllers"),
     queryFn: fetchControllers,
     staleTime: FLUX_STALE,
   });

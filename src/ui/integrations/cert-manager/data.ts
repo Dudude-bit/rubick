@@ -29,6 +29,7 @@ import { useT } from "@/i18n/useT";
 import { useQuery } from "@tanstack/react-query";
 
 import { commands } from "@/lib/commands";
+import { queryKeys } from "@/lib/query-keys";
 import { useClusterStore } from "@/stores/clusterStore";
 import { ERROR_CODES, errorCode, errorToShow } from "@/lib/error-utils";
 import type { CustomResourceInfo, IngressInfo } from "@/generated/types";
@@ -161,12 +162,12 @@ export function usePicture(): {
   // never reads cluster A's certificates.
   const context = useClusterStore((state) => state.currentContext);
   const certificates = useQuery({
-    queryKey: [context, ...CERTIFICATES_KEY],
+    queryKey: queryKeys.integrationData(context, ...CERTIFICATES_KEY),
     queryFn: fetchCertificates,
     staleTime: CERT_MANAGER_STALE,
   });
   const walk = useQuery({
-    queryKey: [context, ...WALK_SOURCES_KEY],
+    queryKey: queryKeys.integrationData(context, ...WALK_SOURCES_KEY),
     queryFn: fetchWalkSources,
     staleTime: CERT_MANAGER_STALE,
   });

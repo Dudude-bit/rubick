@@ -271,6 +271,22 @@ export type ConnectionState =
 // Structural sharing keeps the same object for unchanged settings. An opaque
 // key keeps URLs with credentials out of query logs.
 const probeIds = new WeakMap<SavedConnection, number>();
+const sourceIds = new WeakMap<SavedConnection, number>();
+let nextSource = 0;
+
+function sourceOf(
+  vendor: string,
+  context: string | null,
+  saved?: SavedConnection
+) {
+  if (!saved) return JSON.stringify([vendor, context]);
+  let id = sourceIds.get(saved);
+  if (id === undefined) {
+    id = ++nextSource;
+    sourceIds.set(saved, id);
+  }
+  return JSON.stringify([vendor, context, id]);
+}
 // Dialogs can close and reopen while Test is running. The saved object is
 // shared across openings, even after a change to the token alone.
 const latestTest = new WeakMap<SavedConnection, symbol>();
@@ -504,6 +520,7 @@ function useCapabilityStateNow<K extends CapabilityKey>(
           state: "ready",
           vendor: vendor.name,
           endpoint: "",
+          source: sourceOf(vendor.id, context),
           use: implementation as Capabilities[K],
           page: answeredAt(vendor, key),
         };
@@ -544,6 +561,7 @@ function useCapabilityStateNow<K extends CapabilityKey>(
       state: "ready",
       vendor: vendor.name,
       endpoint: addressOf(connection.saved.url).shown,
+      source: sourceOf(vendor.id, context, connection.saved),
       use: implementation as Capabilities[K],
       page: answeredAt(vendor, key),
     };
@@ -786,11 +804,7 @@ export function useIntegrations({ facts = true }: { facts?: boolean } = {}): {
 
   const results = useQueries({
     queries: asking.map(({ vendor }) => ({
-      // The context first, like every other integration read: a fact is a
-      // sentence about *this* cluster ("2 renewals overdue"), and one kept
-      // from the last cluster is not stale inventory, it is an accusation
-      // aimed at the wrong place.
-      queryKey: [context, "integration-facts", vendor.id],
+      queryKey: queryKeys.integrationData(context, vendor.id, "facts"),
       queryFn: () => vendor.extension.facts!(),
       enabled: facts,
       staleTime: FACTS_STALE_TIME,
@@ -904,8 +918,16 @@ export function useConnectionEditor(vendorId: string): {
         throw new Error(t("settings", "couldNotReadSavedConnection"));
       if (draft === null) await vendor.connect.forget(on);
       else await vendor.connect.save(on, draft);
-      if (expected) latestTest.delete(expected);
-      await client.invalidateQueries({ queryKey: key });
+      if (expected) {
+        latestTest.delete(expected);
+        sourceIds.delete(expected);
+      }
+      await Promise.all([
+        client.resetQueries({
+          queryKey: queryKeys.integrationData(on, vendorId),
+        }),
+        client.invalidateQueries({ queryKey: key }),
+      ]);
       // A replacement token is the only change that can leave every visible
       // field identical. A changed address or TLS setting gets its own probe.
       if (draft?.token && expected && client.getQueryData(key) === expected)
@@ -1037,8 +1059,7 @@ export interface IntegrationPageEntry {
   counted: boolean;
   /**
    * The dot beside the count — the worst thing on the vendor's page, or
-   * nothing. `null` wherever {@link count} is, and for a vendor whose page
-   * declares no opinion.
+   * nothing. A failed refresh replaces a stale count with the unchecked mark.
    */
   tone: "warn" | "err" | "unchecked" | null;
   /**
@@ -1170,15 +1191,11 @@ export function useIntegrationPages(): {
     queries: withCounts.map((vendor) => {
       const declared = vendor.page.count!;
       return {
-        // The context first, the vendor's key after: cluster B must never
-        // read cluster A's numbers, which is the same rule the detection
-        // scan states. A page sharing this cache entry prefixes the same
-        // way — see PageCount.
-        queryKey: [
+        queryKey: queryKeys.integrationData(
           context,
           ...declared.queryKey,
-          ...(declared.scoped ? [scopeCacheKey(scope)] : []),
-        ],
+          ...(declared.scoped ? [scopeCacheKey(scope)] : [])
+        ),
         queryFn: () => declared.queryFn(scope),
         staleTime: declared.staleTime,
         select: measureOf(declared),
@@ -1253,12 +1270,10 @@ export function useIntegrationPages(): {
     const index = withPages.findIndex(
       (candidate) => candidate.id === vendor.id
     );
-    const measured =
-      index === -1
-        ? undefined
-        : counts[
-            withCounts.findIndex((candidate) => candidate.id === vendor.id)
-          ]?.data;
+    const read =
+      counts[withCounts.findIndex((candidate) => candidate.id === vendor.id)];
+    const unread = read && (read.isError || read.failureCount > 0);
+    const measured = unread ? undefined : read?.data;
     return {
       id: vendor.id,
       name: vendor.name,
@@ -1273,7 +1288,7 @@ export function useIntegrationPages(): {
       count: measured?.count ?? null,
       scoped: vendor.page?.count?.scoped === true,
       counted: vendor.page?.count !== undefined,
-      tone: measured?.tone ?? null,
+      tone: unread ? "unchecked" : (measured?.tone ?? null),
       own: index !== -1,
       operator: vendor.extension.operator === true,
       forbidden: forbidden.has(vendor.id),

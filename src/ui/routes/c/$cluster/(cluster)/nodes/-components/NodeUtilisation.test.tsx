@@ -101,6 +101,22 @@ beforeEach(() => {
 describe("NodeUtilisation", () => {
   afterEach(() => useLocaleStore.setState({ choice: null }));
 
+  /** A change of supplier with the same range must not reuse a fresh sample from the previous one. */
+  it("withdraws node peaks before showing the second supplier", async () => {
+    const first = { ...capability(), source: "first" };
+    capability.mockReturnValue(first);
+    const graph = () => (
+      <NodeUtilisation nodes={[node("hot")]} range="6h" onRange={() => {}} />
+    );
+    const view = await wrap(graph());
+    await screen.findByText("peak 90% · avg 58%");
+    const ask = vi.fn(() => new Promise(() => {}));
+    capability.mockReturnValue({ ...first, source: "next", use: ask });
+    view.rerender(graph());
+    expect(screen.queryByText("peak 90% · avg 58%")).toBeNull();
+    expect(ask).toHaveBeenCalledOnce();
+  });
+
   /** The busiest node first, its peak and average in words a reader can act on. */
   it("orders by headroom and prints peak and average as shares of allocatable", async () => {
     await wrap(

@@ -425,12 +425,20 @@ describe("Unknown", () => {
           compact
           question="Who is behind this Service?"
           error={new Error(REFUSED)}
+          onRetry={() => {}}
         />
       );
       const said = container.querySelector("[title]") as HTMLElement;
       expect(said.className).toContain("line-clamp-2");
       await userEvent.tab();
       const toggle = screen.getByRole("button", { name: "Show more" });
+      // Sharing the retry's flex row changes the measured width whenever this toggle appears.
+      expect(said.parentElement).toContainElement(toggle);
+      expect(said.parentElement).toHaveClass("flex-col", "basis-40");
+      const retry = screen.getByRole("button", { name: /again/i });
+      expect(retry.parentElement).toBe(said.parentElement?.parentElement);
+      expect(retry.parentElement).toHaveClass("items-start", "self-start");
+      expect(retry.parentElement).not.toHaveClass("flex-wrap");
       expect(toggle).toHaveFocus();
       await userEvent.keyboard("{Enter}");
       expect(said.className).not.toContain("line-clamp-2");
@@ -443,6 +451,55 @@ describe("Unknown", () => {
       client.mockRestore();
     }
   });
+
+  /** After a refresh, a useless Show less can swallow the reader's keyboard focus. */
+  it.each([true, false])(
+    "retires the disclosure when the new message fits, focused %s",
+    async (focused) => {
+      const height = vi.spyOn(HTMLElement.prototype, "scrollHeight", "get");
+      const client = vi.spyOn(HTMLElement.prototype, "clientHeight", "get");
+      const notice = (message: string) => (
+        <Unknown
+          compact
+          question="Who?"
+          error={new Error(message)}
+          onRetry={() => {}}
+        />
+      );
+      try {
+        height.mockReturnValue(80);
+        client.mockReturnValue(32);
+        const { rerender } = render(notice("gateway timeout ".repeat(15)));
+        const said = screen.getByText(/gateway timeout/);
+        said.style.lineHeight = "16px";
+        await userEvent.tab();
+        await userEvent.keyboard("{Enter}");
+        expect(screen.getByRole("button", { name: "Show less" })).toHaveFocus();
+        const retry = screen.getByRole("button", { name: /again/i });
+        if (!focused) await userEvent.tab();
+        height.mockReturnValue(16);
+        client.mockReturnValue(16);
+        rerender(notice("offline"));
+        expect(screen.queryByRole("button", { name: /Show/ })).toBeNull();
+        expect(focused ? screen.getByText(/offline/) : retry).toHaveFocus();
+        if (focused)
+          expect(screen.getByText(/offline/)).toHaveClass(
+            "focus:outline-2",
+            "focus:outline-info"
+          );
+        if (focused) await userEvent.tab();
+        expect(retry).toHaveFocus();
+        height.mockReturnValue(80);
+        client.mockReturnValue(32);
+        rerender(notice("timeout ".repeat(25)));
+        expect(screen.getByRole("button", { name: "Show more" })).toBeVisible();
+        expect(retry).toHaveFocus();
+      } finally {
+        height.mockRestore();
+        client.mockRestore();
+      }
+    }
+  );
 
   /** Fails if a sentence that fits on its lines is given a toggle with nothing to reveal. */
   it("offers no toggle where the sentence fits", () => {
