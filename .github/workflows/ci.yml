@@ -186,7 +186,8 @@ jobs:
         shell: pwsh
         run: |
           $filters = @('auth::interactive::cred::tests', 'terminal::adapters::auth_exec', 'commands::cluster::tests', 'client::tests')
-          cargo test -p k8s-gui --lib --bins -- @filters 2>&1 | Tee-Object -Variable lines | Out-Host
+          $lookups = @('an_exec_environment_', 'a_direct_plugin_', 'an_exec_path_', 'a_kubectl_choice_')
+          cargo test -p k8s-gui --lib --bins -- @filters @lookups 2>&1 | Tee-Object -Variable lines | Out-Host
           if ($LASTEXITCODE -ne 0) { throw "console tests failed" }
           foreach ($filter in $filters) {
             $pattern = '^test ' + [regex]::Escape($filter) + '::\S+ \.\.\. ok'

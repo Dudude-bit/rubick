@@ -4,7 +4,8 @@ import { ClipboardCopy, Lock, TriangleAlert } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { useCopyToClipboard } from "@/hooks/useCopyToClipboard";
 import { errorToShow, isRefusal } from "@/lib/error-utils";
-import { parseRefusal, rbacRule, type Refusal } from "@/lib/refusal";
+import { useShownPath } from "@/lib/hide-paths";
+import { parseRefusal, rbacRule, type ReportedRefusal } from "@/lib/refusal";
 import { ReadAgain } from "@/components/ui/read-again";
 import { cn } from "@/lib/utils";
 import { useT } from "@/i18n/useT";
@@ -21,9 +22,10 @@ export interface UnknownProps {
   className?: string;
 }
 
-export function CopyRule({ refusal }: { refusal: Refusal }) {
+export function CopyRule({ refusal }: { refusal: ReportedRefusal }) {
   const t = useT();
   const copy = useCopyToClipboard();
+  if (refusal.namespace === undefined) return null;
   return (
     <Button
       variant="outline"
@@ -99,9 +101,11 @@ export function Unknown({
   className,
 }: UnknownProps) {
   const t = useT();
-  const message = errorToShow(error);
   const refused = isRefusal(error);
-  const refusal = parseRefusal(message);
+  const show = useShownPath(refused);
+  const raw = errorToShow(error);
+  const message = show(raw);
+  const refusal = refused ? parseRefusal(raw) : null;
   const Glyph = refused ? Lock : TriangleAlert;
   const said = refused
     ? t("empty", "unknownRefused", { message })

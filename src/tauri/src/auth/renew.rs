@@ -32,6 +32,8 @@ const MARGIN: Duration = Duration::minutes(2);
 /// or one whose clock disagrees with ours — would otherwise run in a loop.
 const FLOOR: std::time::Duration = std::time::Duration::from_secs(30);
 
+const VERSION_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// A plugin that needs a human fails every time, and the `401` is coming to
 /// say so anyway.
 const GIVE_UP_AFTER: u32 = 2;
@@ -89,50 +91,82 @@ pub enum Renewal {
     Unknown,
 }
 
-/// A scheduled renewal, and the way to ask it to stop — asking rather than
-/// aborting, because a task dropped mid-attempt takes the plugin's PTY child,
-/// its browser shim and its auth session with it: the cleanup lives after the
-/// `await` that never returns. The attempt itself is already cancelled
-/// through its auth session, so this only stops the loop going round.
-pub struct RenewManager {
-    scheduled: Arc<DashMap<String, oneshot::Sender<()>>>,
-    outcomes: Arc<DashMap<String, Renewal>>,
+struct Schedule {
+    generation: u64,
+    outcome: Renewal,
+    stop: Option<oneshot::Sender<()>>,
 }
 
-impl Default for RenewManager {
-    fn default() -> Self {
-        Self::new()
-    }
+#[derive(Default)]
+pub struct RenewManager {
+    schedules: DashMap<String, Schedule>,
 }
 
 impl RenewManager {
     #[must_use]
     pub fn new() -> Self {
-        Self {
-            scheduled: Arc::new(DashMap::new()),
-            outcomes: Arc::new(DashMap::new()),
-        }
+        Self::default()
     }
 
-    /// What to tell a reader about this context renewing itself. A context
-    /// this has not looked at is not a context that renews.
     #[must_use]
     pub fn outcome(&self, context: &str) -> Renewal {
-        self.outcomes
+        self.schedules
             .get(context)
-            .map_or(Renewal::Unknown, |outcome| *outcome)
+            .map_or(Renewal::Unknown, |slot| slot.outcome)
     }
 
-    /// Stop renewing a context — it was disconnected, or is being replaced.
     pub fn forget(&self, context: &str) {
-        if let Some((_, stop)) = self.scheduled.remove(context) {
-            let _ = stop.send(());
-        }
-        self.outcomes.remove(context);
+        // Dropping the sender also wakes a sleeping task. An in-progress
+        // plugin still owns its cleanup and has its own cancellation gate.
+        self.schedules.remove(context);
     }
 
-    fn record(&self, context: &str, outcome: Renewal) {
-        self.outcomes.insert(context.to_string(), outcome);
+    fn begin(
+        &self,
+        context: &str,
+        generation: u64,
+        path: ConnectionPath,
+        deadline: Option<DateTime<Utc>>,
+    ) -> Option<(std::time::Duration, oneshot::Receiver<()>)> {
+        let mut task = None;
+        let mut stop = None;
+        let outcome = match (path, deadline) {
+            (ConnectionPath::KubectlProxy, None) => Renewal::Delegated,
+            (ConnectionPath::Direct, None) => Renewal::NoDeadline,
+            (_, Some(at)) => {
+                if let Some(wait) = wait_for(at, Utc::now()) {
+                    let (tx, rx) = oneshot::channel();
+                    task = Some((wait, rx));
+                    stop = Some(tx);
+                    Renewal::Scheduled
+                } else {
+                    Renewal::Passed
+                }
+            }
+        };
+        self.schedules.insert(
+            context.to_owned(),
+            Schedule {
+                generation,
+                outcome,
+                stop,
+            },
+        );
+        task
+    }
+
+    fn record(&self, context: &str, generation: u64, outcome: Renewal) -> bool {
+        let Some(mut slot) = self.schedules.get_mut(context) else {
+            return false;
+        };
+        if slot.generation != generation || slot.stop.is_none() {
+            return false;
+        }
+        slot.outcome = outcome;
+        if !matches!(outcome, Renewal::Scheduled | Renewal::LastChance) {
+            slot.stop.take();
+        }
+        true
     }
 }
 
@@ -150,44 +184,41 @@ pub fn wait_for(deadline: DateTime<Utc>, now: DateTime<Utc>) -> Option<std::time
     Some(wait.max(FLOOR))
 }
 
-/// Record that kubectl is renewing this context's credentials — the proxy
-/// path, where it holds the token and re-runs the plugin itself. Nothing here
-/// has a deadline to act on, and `NoDeadline` would report that as a gap.
-pub fn delegated(app: &AppHandle, context: &str) {
-    let manager = Arc::clone(&app.state::<AppState>().renew_manager);
-    if let Some((_, previous)) = manager.scheduled.remove(context) {
-        let _ = previous.send(());
-    }
-    manager.record(context, Renewal::Delegated);
+pub(crate) fn schedule(
+    app: &AppHandle,
+    context: &str,
+    client: &Arc<kube::Client>,
+    generation: u64,
+    path: ConnectionPath,
+) {
+    let Some((wait, stop_rx)) = start(&app.state::<AppState>(), context, client, generation, path)
+    else {
+        return;
+    };
+    let owned = context.to_string();
+    let app = app.clone();
+    tokio::spawn(async move {
+        run(app, owned, generation, wait, stop_rx).await;
+    });
 }
 
-/// Arrange for `context` to renew itself before `deadline`, replacing any
-/// renewal already scheduled — its deadline belonged to a replaced token.
-pub fn schedule(app: &AppHandle, context: &str, deadline: Option<DateTime<Utc>>) {
-    let manager = Arc::clone(&app.state::<AppState>().renew_manager);
-    let manager = &*manager;
-    if let Some((_, previous)) = manager.scheduled.remove(context) {
-        let _ = previous.send(());
+fn start(
+    state: &AppState,
+    context: &str,
+    client: &Arc<kube::Client>,
+    generation: u64,
+    path: ConnectionPath,
+) -> Option<(std::time::Duration, oneshot::Receiver<()>)> {
+    let _lifecycle = state.cluster_lifecycle.lock();
+    if !state.client_manager.still_holds(context, client) {
+        return None;
     }
-
-    let Some(deadline) = deadline else {
-        manager.record(context, Renewal::NoDeadline);
-        return;
-    };
-    let Some(wait) = wait_for(deadline, Utc::now()) else {
-        manager.record(context, Renewal::Passed);
-        return;
-    };
-
-    manager.record(context, Renewal::Scheduled);
-    let owned = context.to_string();
-    // The handle, not the state: `State<'_, AppState>` borrows from it.
-    let app = app.clone();
-    let (stop_tx, stop_rx) = oneshot::channel();
-    tokio::spawn(async move {
-        run(app, owned, wait, stop_rx).await;
-    });
-    manager.scheduled.insert(context.to_string(), stop_tx);
+    state.renew_manager.begin(
+        context,
+        generation,
+        path,
+        state.client_manager.credential_deadline(context),
+    )
 }
 
 /// One task per context, until the plugin needs a person, the context goes
@@ -196,6 +227,7 @@ pub fn schedule(app: &AppHandle, context: &str, deadline: Option<DateTime<Utc>>)
 async fn run(
     app: AppHandle,
     context: String,
+    generation: u64,
     first: std::time::Duration,
     stop_rx: oneshot::Receiver<()>,
 ) {
@@ -218,14 +250,20 @@ async fn run(
         // Disconnected or reconnected by hand while this slept: either way
         // this attempt is about a token no longer in use.
         let state = app.state::<AppState>();
-        if state.client_manager.get_client(&context).is_none() {
-            state.renew_manager.forget(&context);
-            return;
-        }
-        let Some(before) = state.client_manager.credential_deadline(&context) else {
-            tracing::info!(%context, "no deadline to renew from; nothing scheduled");
-            stop(&state, &context, Renewal::NoDeadline);
-            return;
+        let before = {
+            let _lifecycle = state.cluster_lifecycle.lock();
+            if stopped(&mut stop_rx) {
+                return;
+            }
+            if state.client_manager.get_client(&context).is_none() {
+                stop(&state, &context, generation, Renewal::Unknown);
+                return;
+            }
+            let Some(before) = state.client_manager.credential_deadline(&context) else {
+                stop(&state, &context, generation, Renewal::NoDeadline);
+                return;
+            };
+            before
         };
         tracing::info!(
             %context,
@@ -264,7 +302,7 @@ async fn run(
                     why = %crate::auth::for_the_log(&error.to_string()),
                     "credential renewal gave up"
                 );
-                stop(&state, &context, outcome);
+                stop(&state, &context, generation, outcome);
                 return;
             }
         };
@@ -278,20 +316,17 @@ async fn run(
                     %context,
                     "credentials renewed, but the new ones name no deadline"
                 );
-                stop(&state, &context, Renewal::NoDeadline);
+                stop(&state, &context, generation, Renewal::NoDeadline);
                 return;
             }
             Renewed::Replaced(Some(at)) => {
                 tracing::info!(%context, deadline = %at, "credentials renewed");
                 at
             }
-            // Somebody moved this context while the plugin ran, and whoever
-            // did owns what happens next.
             Renewed::Superseded => {
-                tracing::info!(
-                    %context,
-                    "the context moved while the plugin ran; leaving it to whoever moved it"
-                );
+                // A displaced task cannot touch its successor. If there is
+                // no successor, do not report a timer that has just stopped.
+                stop(&state, &context, generation, Renewal::Failed);
                 return;
             }
             // Nothing was replaced and nobody was told; the same schedule
@@ -318,7 +353,7 @@ async fn run(
                     ?outcome,
                     "nothing left to renew at; the sign-in screen is next"
                 );
-                stop(&state, &context, outcome);
+                stop(&state, &context, generation, outcome);
                 return;
             }
         };
@@ -333,14 +368,17 @@ async fn run(
         // Past is after the deadline by construction: the credentials are
         // gone by then, and calling that "scheduled" would put a reassuring
         // chip over a window that is about to be refused.
-        state.renew_manager.record(
+        if !state.renew_manager.record(
             &context,
+            generation,
             if timing == Timing::Past {
                 Renewal::LastChance
             } else {
                 Renewal::Scheduled
             },
-        );
+        ) {
+            return;
+        }
     }
 }
 
@@ -443,9 +481,8 @@ fn next_wait(
 }
 
 /// The last word on a context: what became of it, and no next wake-up.
-fn stop(state: &AppState, context: &str, outcome: Renewal) {
-    state.renew_manager.record(context, outcome);
-    state.renew_manager.scheduled.remove(context);
+fn stop(state: &AppState, context: &str, generation: u64, outcome: Renewal) {
+    state.renew_manager.record(context, generation, outcome);
 }
 
 /// What one silent attempt came back with.
@@ -488,6 +525,9 @@ async fn renew_once(
         return Ok(Renewed::Superseded);
     }
     let (kubeconfig, mode) = state.client_manager.renewal_config(context).await?;
+    if stopped(stop_rx) {
+        return Ok(Renewed::Superseded);
+    }
     let prepared =
         crate::auth::prepare_kubeconfig_for_context(&state, kubeconfig, context, mode).await?;
     replace(&state, context, before, prepared, stop_rx).await
@@ -506,6 +546,19 @@ pub(crate) fn require_current(expires: Option<DateTime<Utc>>) -> crate::error::R
         ));
     }
     Ok(())
+}
+
+async fn version_confirmed<T>(
+    stop: &mut oneshot::Receiver<()>,
+    expired: impl std::future::Future<Output = ()>,
+    probe: impl std::future::Future<Output = crate::error::Result<T>>,
+) -> crate::error::Result<bool> {
+    tokio::select! {
+        biased;
+        _ = stop => Ok(false),
+        () = expired => Err(crate::error::Error::ReadDeadline { after_secs: VERSION_WAIT.as_secs() }),
+        result = probe => result.map(|_| true),
+    }
 }
 
 /// Put what the plugin minted in place of the credentials in use, once the
@@ -547,13 +600,20 @@ async fn replace(
         }
     } else {
         let client = K8sClientManager::prepared_client(context, prepared.kubeconfig).await?;
-        K8sClientManager::ask_version(
-            context,
-            &client,
-            prepared.expires_at,
-            ConnectionPath::Direct,
+        if !version_confirmed(
+            stop_rx,
+            tokio::time::sleep(VERSION_WAIT),
+            K8sClientManager::ask_version(
+                context,
+                &client,
+                prepared.expires_at,
+                ConnectionPath::Direct,
+            ),
         )
-        .await?;
+        .await?
+        {
+            return Ok(Renewed::Superseded);
+        }
         (client, None)
     };
     {
@@ -561,39 +621,59 @@ async fn replace(
         // moved while the plugin ran, or while the cluster was asked, keeps
         // what the reader now has.
         let mut loaded = state.client_manager.selection().await;
-        let _lifecycle = state.cluster_lifecycle.lock();
-        let Some(bound) = state.client_manager.credential_source(context) else {
-            return Ok(Renewed::Superseded);
-        };
-        if stopped(stop_rx) || bound.at != before {
+        if stopped(stop_rx) || state.client_manager.credential_deadline(context) != Some(before) {
             return Ok(Renewed::Superseded);
         }
-        if crate::client::watch::oidc(loaded.recheck()?, context) != prepared.oidc {
-            return Err(crate::error::Error::NotConnected(context.to_owned()));
-        }
-        let Some(source) = state
-            .client_manager
-            .renewal_source(&loaded, context, bound)?
-        else {
-            // A temporary move of the file does not cancel the current client's timer.
-            return Err(crate::error::Error::NotConnected(context.to_owned()));
+        let native = prepared.native.is_some();
+        let install = |settings: Option<&crate::config::AppConfig>| -> crate::error::Result<bool> {
+            let _lifecycle = state.cluster_lifecycle.lock();
+            let Some(bound) = state.client_manager.credential_source(context) else {
+                return Ok(false);
+            };
+            if stopped(stop_rx) || bound.at != before {
+                return Ok(false);
+            }
+            if crate::client::watch::oidc(loaded.recheck()?, context) != prepared.oidc {
+                return Err(crate::error::Error::NotConnected(context.to_owned()));
+            }
+            let Some(source) = state.client_manager.renewal_source(
+                &loaded,
+                context,
+                bound,
+                prepared.native.as_ref(),
+                settings,
+            )?
+            else {
+                // The client still owns the timer. Its entry may have
+                // changed only until the next successful kubeconfig read.
+                return Err(crate::error::Error::NotConnected(context.to_owned()));
+            };
+            require_current(prepared.expires_at)?;
+            state.client_manager.install_from(
+                context,
+                client,
+                proxy,
+                Some(source),
+                loaded.bind_oidc(context, prepared.oidc),
+                prepared.native,
+            );
+            state.client_manager.set_credential_deadline(
+                context,
+                prepared
+                    .expires_at
+                    .map(|at| crate::client::CredentialDeadline { at, ..bound }),
+            );
+            state.client_renewed(context);
+            Ok(true)
         };
-        require_current(prepared.expires_at)?;
-        state.client_manager.install_from(
-            context,
-            client,
-            proxy,
-            Some(source),
-            loaded.bind_oidc(context, prepared.oidc),
-        );
-        state.client_manager.set_credential_deadline(
-            context,
-            prepared
-                .expires_at
-                .map(|at| crate::client::CredentialDeadline { at, ..bound }),
-        );
-        // No new connection may take over between install and the feed handover.
-        state.client_renewed(context);
+        let installed = if native {
+            crate::auth::with_sign_in_settings(|settings| install(Some(settings)))?
+        } else {
+            install(None)?
+        };
+        if !installed {
+            return Ok(Renewed::Superseded);
+        }
     }
     // Only now: telling the holders of the old client any earlier would have
     // them rebuild onto it.
@@ -606,6 +686,98 @@ async fn replace(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A headers-only response must let the schedule retry even when
+    /// the body never arrives and the old credential is near expiry.
+    #[tokio::test]
+    async fn a_renewal_bounds_the_body_of_its_version_probe() {
+        let (_tx, mut stop) = oneshot::channel();
+        let result = tokio::select! {
+            biased;
+            result = version_confirmed::<()>(&mut stop, std::future::ready(()), std::future::pending()) => result,
+            () = tokio::task::yield_now() => panic!("the body outlived its deadline"),
+        };
+        assert!(matches!(result, Err(error) if error.is_unanswered() && !needs_person(&error)));
+    }
+
+    /// An old owner cannot finish a probe after the replacement schedule
+    /// has closed the original timer, even on a simultaneous response.
+    #[tokio::test]
+    async fn a_renewal_drops_its_probe_when_the_owner_leaves() {
+        let (tx, mut stop) = oneshot::channel();
+        drop(tx);
+        assert!(!version_confirmed(
+            &mut stop,
+            std::future::pending(),
+            std::future::ready(Ok(()))
+        )
+        .await
+        .unwrap());
+    }
+
+    async fn client() -> Arc<kube::Client> {
+        let file = kube::config::Kubeconfig::from_yaml(
+            "apiVersion: v1\nkind: Config\nclusters: [{name: store, cluster: {server: 'http://127.0.0.1:9'}}]\nusers: [{name: member, user: {}}]\ncontexts: [{name: prod, context: {cluster: store, user: member}}]",
+        ).unwrap();
+        K8sClientManager::prepared_client("prod", file)
+            .await
+            .unwrap()
+    }
+
+    /// A scoped proxy cannot rotate the original file's single-use OIDC credentials.
+    #[test]
+    fn a_proxy_with_a_credential_deadline_renews_through_rubick() {
+        let manager = RenewManager::default();
+        let token = Some(Utc::now() + Duration::hours(1));
+        assert!(manager
+            .begin("prod", 1, ConnectionPath::KubectlProxy, token)
+            .is_some());
+        assert_eq!(manager.outcome("prod"), Renewal::Scheduled);
+    }
+
+    /// A delayed proxy or a finishing task must not clear the new direct
+    /// client's timer, even if both schedules used the same context name.
+    #[tokio::test]
+    async fn a_late_proxy_or_completion_cannot_steal_a_new_direct_schedule() {
+        crate::tls::provider();
+        let state = AppState::new().unwrap();
+        let old = client().await;
+        let current = client().await;
+        state.client_manager.install("prod", current.clone(), None);
+        state.client_manager.set_credential_deadline(
+            "prod",
+            Some(crate::client::CredentialDeadline {
+                entry: 1,
+                at: Utc::now() + Duration::hours(1),
+            }),
+        );
+        let (_, mut rx) = start(&state, "prod", &current, 2, ConnectionPath::Direct).unwrap();
+        assert!(start(&state, "prod", &old, 1, ConnectionPath::KubectlProxy).is_none());
+        assert!(!state.renew_manager.record("prod", 1, Renewal::LastChance));
+        assert!(!stopped(&mut rx));
+        stop(&state, "prod", 1, Renewal::Failed);
+        assert!(!stopped(&mut rx));
+        assert_eq!(state.renew_manager.outcome("prod"), Renewal::Scheduled);
+        stop(&state, "prod", 2, Renewal::NeedsYou);
+        assert!(stopped(&mut rx));
+        assert_eq!(state.renew_manager.outcome("prod"), Renewal::NeedsYou);
+    }
+
+    /// A late direct sign-in must not replace a proxy's status with
+    /// `NoDeadline` by consulting that proxy's absent SDK deadline.
+    #[tokio::test]
+    async fn a_late_direct_schedule_cannot_hide_a_delegated_renewal() {
+        crate::tls::provider();
+        let state = AppState::new().unwrap();
+        let old = client().await;
+        let current = client().await;
+        state.client_manager.install("prod", current.clone(), None);
+        assert!(start(&state, "prod", &current, 2, ConnectionPath::KubectlProxy).is_none());
+        assert!(start(&state, "prod", &old, 1, ConnectionPath::Direct).is_none());
+        assert_eq!(state.renew_manager.outcome("prod"), Renewal::Delegated);
+        stop(&state, "prod", 1, Renewal::Failed);
+        assert_eq!(state.renew_manager.outcome("prod"), Renewal::Delegated);
+    }
 
     /// The whole point is to run while the old token still works, so the
     /// wait has to land before the deadline — and never so soon that a
@@ -669,7 +841,8 @@ mod tests {
     #[test]
     fn the_last_attempt_before_the_deadline_has_room_to_finish() {
         assert!(
-            CREEP.num_seconds() as u64 > crate::auth::interactive::SILENT_FLOW_TIMEOUT_SECS,
+            CREEP.num_seconds() as u64
+                > crate::auth::interactive::SILENT_FLOW_TIMEOUT_SECS + VERSION_WAIT.as_secs(),
             "a renewal that can outlive the token it renews is not a renewal"
         );
         assert!(
@@ -757,11 +930,22 @@ mod tests {
     fn a_context_with_no_deadline_is_reported_rather_than_assumed_safe() {
         let manager = RenewManager::new();
         assert_eq!(manager.outcome("nothing-yet"), Renewal::Unknown);
-        manager.record("no-plugin", Renewal::NoDeadline);
+        assert!(manager
+            .begin("no-plugin", 1, ConnectionPath::Direct, None)
+            .is_none());
         assert_eq!(manager.outcome("no-plugin"), Renewal::NoDeadline);
-        manager.record("no-plugin", Renewal::Scheduled);
+        let (_, mut clock) = manager
+            .begin(
+                "no-plugin",
+                2,
+                ConnectionPath::Direct,
+                Some(Utc::now() + Duration::hours(1)),
+            )
+            .unwrap();
         assert_eq!(manager.outcome("no-plugin"), Renewal::Scheduled);
         manager.forget("no-plugin");
+        assert!(stopped(&mut clock));
+        assert!(!manager.record("no-plugin", 2, Renewal::Scheduled));
         assert_eq!(manager.outcome("no-plugin"), Renewal::Unknown);
     }
 
@@ -830,6 +1014,7 @@ mod tests {
             oidc: None,
             kubeconfig: kubeconfig.clone(),
             expires_at: Some(minted),
+            native: None,
         };
 
         let unconfirmed = replace(&state, "fake", before, prepared(), &mut stop_rx).await;
@@ -900,6 +1085,7 @@ mod tests {
             oidc: None,
             kubeconfig: kubeconfig.clone(),
             expires_at: Some(before + Duration::hours(1)),
+            native: None,
         };
         let file = tempfile::NamedTempFile::new().unwrap();
         std::fs::write(file.path(), "clusters: [").unwrap();
@@ -977,6 +1163,7 @@ mod tests {
             oidc: None,
             kubeconfig,
             expires_at: Some(before + Duration::minutes(15)),
+            native: None,
         };
 
         let overtaken = replace(&state, "fake", before, prepared, &mut stop_rx).await;

@@ -4,6 +4,7 @@
 //! and accept input. Stdout+stderr are merged through the PTY master
 //! into one byte stream, mirroring how a real terminal sees the process.
 
+use crate::auth::MAX_EXEC_OUTPUT;
 use crate::error::Result;
 use crate::terminal::TerminalAdapter;
 use parking_lot::Mutex;
@@ -13,10 +14,6 @@ use std::io::{Read, Write};
 use std::sync::Arc;
 use tokio::sync::mpsc;
 use tokio::task;
-
-/// Maximum stdout size to collect for JSON parsing (1MB).
-/// The terminal stream itself is bounded by xterm scrollback, not this cap.
-const MAX_STDOUT_SIZE: usize = 1024 * 1024;
 
 /// Wider than any credential, because `ConPTY` wraps at the console width and
 /// hands back what it drew: a 3893-character token came back 3919 characters
@@ -33,6 +30,42 @@ const CREDENTIAL_COLS: u16 = 8192;
 const CURSOR_QUERY: &[u8] = b"\x1b[6n";
 const CURSOR_ANSWER: &[u8] = b"\x1b[1;1R";
 const INITIAL_ROWS: u16 = 24;
+
+struct PluginOutput {
+    collected: Arc<Mutex<Vec<u8>>>,
+    prompts: Option<crate::auth::PromptText>,
+    cursor_prefix: usize,
+}
+
+impl PluginOutput {
+    fn cursor_queries(&mut self, data: &[u8]) -> usize {
+        let mut queries = 0;
+        for &byte in data {
+            if byte == CURSOR_QUERY[self.cursor_prefix] {
+                self.cursor_prefix += 1;
+                if self.cursor_prefix == CURSOR_QUERY.len() {
+                    self.cursor_prefix = 0;
+                    queries += 1;
+                }
+            } else {
+                self.cursor_prefix = usize::from(byte == CURSOR_QUERY[0]);
+            }
+        }
+        queries
+    }
+
+    fn record(&mut self, data: &[u8]) -> Vec<u8> {
+        let mut collected = self.collected.lock();
+        let count = data
+            .len()
+            .min(MAX_EXEC_OUTPUT.saturating_sub(collected.len()));
+        collected.extend_from_slice(&data[..count]);
+        drop(collected);
+        self.prompts
+            .as_mut()
+            .map_or_else(Vec::new, |prompts| prompts.new_prompts(data))
+    }
+}
 
 /// Adapter for interactive auth-exec processes.
 pub struct AuthExecAdapter {
@@ -65,6 +98,7 @@ pub struct AuthExecAdapter {
     /// contains both prompts and the final JSON; downstream `serde_json`
     /// extracts the credential payload from the buffer's tail.
     collected_stdout: Arc<Mutex<Vec<u8>>>,
+    show_prompts: bool,
 }
 
 impl AuthExecAdapter {
@@ -82,6 +116,20 @@ impl AuthExecAdapter {
             is_alive: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             last_exit_status: Arc::new(Mutex::new(None)),
             collected_stdout: Arc::new(Mutex::new(Vec::new())),
+            show_prompts: true,
+        }
+    }
+
+    pub(crate) fn with_prompts(mut self, visible: bool) -> Self {
+        self.show_prompts = visible;
+        self
+    }
+
+    fn capture(&self) -> PluginOutput {
+        PluginOutput {
+            collected: self.collected_stdout(),
+            prompts: self.show_prompts.then(crate::auth::PromptText::default),
+            cursor_prefix: 0,
         }
     }
 
@@ -144,7 +192,7 @@ impl TerminalAdapter for AuthExecAdapter {
             .map_err(|e| crate::error::Error::Terminal(format!("take writer failed: {e}")))?;
 
         let (output_tx, output_rx) = mpsc::unbounded_channel::<Vec<u8>>();
-        let collected = self.collected_stdout.clone();
+        let mut output = self.capture();
         let writer = Arc::new(Mutex::new(writer));
         let answering = writer.clone();
 
@@ -158,27 +206,15 @@ impl TerminalAdapter for AuthExecAdapter {
                 match reader.read(&mut buf) {
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
-                        let data = buf[..n].to_vec();
+                        let data = &buf[..n];
                         // First: the child is blocked until this is
                         // answered, so nothing after it ever arrives.
-                        if data
-                            .windows(CURSOR_QUERY.len())
-                            .any(|window| window == CURSOR_QUERY)
-                        {
+                        for _ in 0..output.cursor_queries(data) {
                             let mut w = answering.lock();
                             let _ = w.write_all(CURSOR_ANSWER);
                             let _ = w.flush();
                         }
-                        {
-                            let mut c = collected.lock();
-                            if c.len() + data.len() <= MAX_STDOUT_SIZE {
-                                c.extend_from_slice(&data);
-                            } else if c.len() < MAX_STDOUT_SIZE {
-                                let remaining = MAX_STDOUT_SIZE - c.len();
-                                c.extend_from_slice(&data[..remaining]);
-                            }
-                        }
-                        if output_tx.send(data).is_err() {
+                        if output_tx.send(output.record(data)).is_err() {
                             break;
                         }
                     }
@@ -347,6 +383,7 @@ mod tests {
     use super::*;
     use std::time::Duration;
 
+    /// Console output can outlive the process, but a drained channel cannot produce more.
     #[tokio::test]
     async fn a_finished_plugin_waits_only_for_output_that_can_still_arrive() {
         let mut adapter =
@@ -361,6 +398,107 @@ mod tests {
         assert!(adapter.may_still_deliver());
         assert_eq!(adapter.read_output().await.unwrap().unwrap(), b"last line");
         assert!(!adapter.may_still_deliver());
+    }
+
+    fn capture(visible: bool) -> PluginOutput {
+        AuthExecAdapter::new("example".into(), vec![], HashMap::new())
+            .with_prompts(visible)
+            .capture()
+    }
+
+    /// An entire response can land before exit, or one byte per read.
+    /// The parser must see it all, and the renderer must see none of it.
+    #[test]
+    fn a_login_prompt_keeps_the_reply_private_at_every_chunk_boundary() {
+        let first = "\x1b[2KUser {name}: Код 🔐 ".as_bytes();
+        let second = b"\r\nOne-time code: ";
+        let progress = br#"{  }{"progress":"waiting"}"#;
+        let reply = br#"{"kind":"ExecCredential","status":{"token":"a}\"{b","clientKeyData":"short","clientCertificateData":"cert"}}"#;
+        let raw = [first, progress, second, reply].concat();
+        let shown = [first, second].concat();
+        for split in 0..=raw.len() {
+            let mut output = capture(true);
+            let mut public = output.record(&raw[..split]);
+            public.extend(output.record(&raw[split..]));
+            assert!(
+                public == shown,
+                "unexpected terminal bytes at offset {split}"
+            );
+            assert_eq!(output.collected.lock().as_slice(), raw);
+        }
+        let mut output = capture(true);
+        assert!(
+            output.record(first) == first,
+            "a prompt cannot wait for a line break or exit"
+        );
+        for byte in reply {
+            assert!(output.record(&[*byte]).is_empty());
+        }
+    }
+
+    /// Early close and a full private buffer cannot open the public path
+    /// for the continuation of an incomplete credential.
+    #[test]
+    fn a_login_prompt_withholds_unfinished_and_oversized_objects() {
+        let mut output = capture(true);
+        assert_eq!(output.record(b"Sign in: {").as_slice(), b"Sign in: ");
+        assert!(output
+            .record(b"\r\n \"status\": {\"token\": \"tiny")
+            .is_empty());
+        assert!(output.record(&vec![b'a'; MAX_EXEC_OUTPUT]).is_empty());
+        assert!(output.record(b"more\x1b[0m\r\nsecret").is_empty());
+        assert_eq!(output.collected.lock().len(), MAX_EXEC_OUTPUT);
+    }
+
+    /// The parser's byte limit is not a limit on the live conversation.
+    /// The first private object beyond it still cannot be broadcast.
+    #[test]
+    fn a_login_prompt_keeps_plain_text_live_after_the_private_limit() {
+        let mut output = capture(true);
+        output.record(&vec![b'x'; MAX_EXEC_OUTPUT]);
+        assert_eq!(output.record(b"Enter {one-"), b"Enter ");
+        assert_eq!(output.record(b"time code}: "), b"{one-time code}: ");
+        assert!(output.record(br#"{"status":{"token":"late"}}"#).is_empty());
+    }
+
+    /// A damaged progress message may leave the scanner inside a quote.
+    /// A closing brace in the next token is not safe proof of a boundary.
+    #[test]
+    fn a_login_prompt_never_reopens_inside_a_second_reply_after_a_broken_prefix() {
+        let mut output = capture(true);
+        assert_eq!(
+            output.record(b"Waiting\n{\"unfinished\n").as_slice(),
+            b"Waiting\n"
+        );
+        let reply = br#"{"status":{"token":"}private-tail"}}"#;
+        for &byte in reply {
+            assert!(
+                output.record(&[byte]).is_empty(),
+                "a private reply reached the terminal"
+            );
+        }
+    }
+
+    /// A silent renewal has no terminal to address, even for the part of
+    /// the stream that is safe to show in an interactive session.
+    #[test]
+    fn a_login_prompt_is_not_broadcast_by_a_silent_renewal() {
+        let mut output = capture(false);
+        let raw = b"Visit the login page\n{\"status\":{\"token\":\"tiny\"}}";
+        assert!(output.record(raw).is_empty());
+        assert_eq!(output.collected.lock().as_slice(), raw);
+    }
+
+    /// The reader has to answer a fragmented cursor query even when
+    /// there is no xterm mounted to answer it.
+    #[test]
+    fn a_login_prompt_answers_cursor_queries_split_across_reads() {
+        let mut output = capture(false);
+        let replies: usize = b"abc\x1b[6n\x1b[6n"
+            .iter()
+            .map(|b| output.cursor_queries(&[*b]))
+            .sum();
+        assert_eq!(replies, 2);
     }
 
     #[cfg(unix)]

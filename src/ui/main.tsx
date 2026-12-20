@@ -30,6 +30,7 @@ import { currentLocale, useLocaleStore } from "@/stores/localeStore";
 import { loadPathIdentity } from "@/stores/privacyStore";
 import { applyTheme, cachedTheme } from "@/lib/theme";
 import { shareStructure } from "@/lib/watched-rows";
+import { followClusterCache } from "@/lib/cluster-cache";
 import { askAgainWhenLetGo } from "@/lib/refusals";
 
 // After every eagerly imported module has loaded.
@@ -83,6 +84,7 @@ const queryClient = new QueryClient({
   },
 });
 
+followClusterCache(queryClient);
 askAgainWhenLetGo(queryClient);
 
 const router = makeRouter(queryClient);
@@ -120,7 +122,6 @@ const speak = () => {
 speak();
 useLocaleStore.subscribe(speak);
 
-Promise.all([loadLocale(currentLocale()), loadPathIdentity()]).then(
-  render,
+void Promise.allSettled([loadLocale(currentLocale()), loadPathIdentity()]).then(
   render
 );

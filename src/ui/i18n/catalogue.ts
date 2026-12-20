@@ -713,7 +713,7 @@ export const en = {
     feedOptions: "Feed settings",
     showInaccessibleNamespaces: "Show them",
     connectToForward: "Connect to a cluster to start port-forwarding.",
-    siteHasItAt: "{site} has it at {url}",
+    siteHasItAt: "Could not copy the address. {site} has it at {url}",
     addressOnClipboard:
       "The {site} address is on your clipboard instead: {url}",
     couldNotOpenBrowser: "Could not open your browser",
@@ -6353,6 +6353,13 @@ export const en = {
     timelineCleared: "Timeline cleared",
     timelineNotCleared: "The timeline could not be cleared: {reason}",
     redactNamesAndPaths: "Redact names and paths",
+    hiddenFileNumber: "File {n} · Path hidden",
+    localPathHidden: "Path hidden. Try again in Diagnostics.",
+    pathProtectionUnavailable:
+      "Rubick could not identify your home folder. Local paths are hidden.",
+    retryPathProtection: "Retry path protection",
+    pathProtectionUnsaved:
+      "This choice applies now. Rubick could not save it for the next launch.",
     redactEverywhere:
       "Applies to every path from this computer the app shows, not only this report: your home folder reads ~ and your login name <user>.",
     diagnosticsAllClear:

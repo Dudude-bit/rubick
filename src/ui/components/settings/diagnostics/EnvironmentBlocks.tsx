@@ -153,7 +153,10 @@ export function EnvironmentBlocks({
         ) : (
           <ul className="space-y-1">
             {plugins.map((plugin) => (
-              <li key={plugin.name} className="text-xs text-fg-mut">
+              <li
+                key={JSON.stringify([plugin.name, plugin.path])}
+                className="text-xs text-fg-mut"
+              >
                 <span className="font-mono text-fg">{plugin.name}</span>
                 {plugin.path ? (
                   <span className="ml-2 font-mono">{plugin.path}</span>

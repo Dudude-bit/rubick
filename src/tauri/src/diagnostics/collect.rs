@@ -2,7 +2,9 @@ use kube::config::Kubeconfig;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-use crate::commands::binaries::{kubectl_plugin_binary, locate_on_user_path, search_directories};
+use crate::commands::binaries::{
+    bare_kubectl, kubectl_plugin_binary, locate_on_user_path, search_directories, PluginSearch,
+};
 use crate::shell::ShellEnvReport;
 
 /// One directory a spawned binary is looked for in.
@@ -158,6 +160,11 @@ fn user_for(raw: &Kubeconfig, context: &str) -> Option<String> {
 /// How each context authenticates.
 #[must_use]
 pub fn contexts_from(raw: &Kubeconfig) -> Vec<DiagnosticContext> {
+    contexts_with_tools(raw, &[])
+}
+
+fn contexts_with_tools(raw: &Kubeconfig, tools: &[ToolStatus]) -> Vec<DiagnosticContext> {
+    let kubectl = tools.iter().find(|tool| tool.name == "kubectl");
     raw.contexts
         .iter()
         .map(|named| {
@@ -187,7 +194,10 @@ pub fn contexts_from(raw: &Kubeconfig) -> Vec<DiagnosticContext> {
 
             DiagnosticContext {
                 context: named.name.clone(),
-                command_path: command.as_deref().and_then(locate_on_user_path),
+                command_path: command.as_deref().and_then(|cmd| match kubectl {
+                    Some(tool) if bare_kubectl(cmd) => tool.path.clone(),
+                    _ => locate_on_user_path(cmd),
+                }),
                 method,
                 command,
             }
@@ -202,7 +212,7 @@ pub fn contexts_from(raw: &Kubeconfig) -> Vec<DiagnosticContext> {
 /// did.
 #[must_use]
 pub fn plugins_from(contexts: &[DiagnosticContext], raw: &Kubeconfig) -> Vec<PluginStatus> {
-    let mut by_name: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut by_location: BTreeMap<_, Vec<String>> = BTreeMap::new();
 
     for ctx in contexts {
         let Some(user) = user_for(raw, &ctx.context) else {
@@ -215,15 +225,19 @@ pub fn plugins_from(contexts: &[DiagnosticContext], raw: &Kubeconfig) -> Vec<Plu
             continue;
         };
         if let Some(plugin) = kubectl_plugin_binary(command, args) {
-            by_name.entry(plugin).or_default().push(ctx.context.clone());
+            let path = PluginSearch::for_exec(exec, ctx.command_path.as_deref()).locate(&plugin);
+            by_location
+                .entry((plugin, path))
+                .or_default()
+                .push(ctx.context.clone());
         }
     }
 
-    by_name
+    by_location
         .into_iter()
-        .map(|(name, required_by)| PluginStatus {
-            path: locate_on_user_path(&name),
+        .map(|((name, path), required_by)| PluginStatus {
             name,
+            path,
             required_by,
         })
         .collect()
@@ -263,6 +277,10 @@ fn tool_status(
     }
 }
 
+fn tool_location(binary: &str, configured: Option<&str>) -> Option<String> {
+    locate_on_user_path(configured.unwrap_or(binary))
+}
+
 /// What each known tool resolved to, asked concurrently.
 ///
 /// Fresh managers rather than the app's cached ones: those resolve once and
@@ -279,9 +297,10 @@ async fn tools_status() -> Vec<ToolStatus> {
 
     async fn ask<T: crate::cli::CliTool>(name: &str, tool: T) -> ToolStatus {
         let binary = tool.binary_name();
-        let found = CliToolManager::new(tool).check_availability().await;
+        let manager = CliToolManager::new(tool);
+        let found = manager.check_availability().await;
         let located = (!found.available)
-            .then(|| locate_on_user_path(binary))
+            .then(|| tool_location(binary, manager.configured_path()))
             .flatten();
         tool_status(name, found, located)
     }
@@ -376,21 +395,10 @@ pub async fn collect(client: &crate::client::K8sClientManager) -> Diagnostics {
         |p| p.to_string_lossy().into_owned(),
     );
 
-    let contexts = contexts_from(&raw);
+    let contexts = contexts_with_tools(&raw, &tools);
     let plugins = plugins_from(&contexts, &raw);
 
-    let mut findings: Vec<super::Finding> = contexts
-        .iter()
-        .filter_map(|ctx| {
-            let user = user_for(&raw, &ctx.context)?;
-            let exec = exec_for(&raw, &user)?;
-            super::missing_plugin_finding(
-                &ctx.context,
-                exec.command.as_deref()?,
-                exec.args.as_ref()?,
-            )
-        })
-        .collect();
+    let mut findings = plugin_findings(&contexts, &raw);
     // A reload that failed keeps the earlier parse, and everything below
     // describes that parse: without this the panel reports no problem with
     // a file the app can no longer read.
@@ -425,6 +433,22 @@ pub async fn collect(client: &crate::client::K8sClientManager) -> Diagnostics {
         findings,
         connections: client.attempts(),
     }
+}
+
+fn plugin_findings(contexts: &[DiagnosticContext], raw: &Kubeconfig) -> Vec<super::Finding> {
+    contexts
+        .iter()
+        .filter_map(|ctx| {
+            let user = user_for(raw, &ctx.context)?;
+            let exec = exec_for(raw, &user)?;
+            super::findings::missing_plugin_at_path(
+                &ctx.context,
+                exec.command.as_deref()?,
+                exec.args.as_ref()?,
+                PluginSearch::for_exec(exec, ctx.command_path.as_deref()),
+            )
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -543,6 +567,73 @@ users:
         assert_eq!(contexts[0].command.as_deref(), Some("kubectl"));
     }
 
+    /// The tools row and a context using plain kubectl must agree when
+    /// Settings names a file the user PATH cannot supply.
+    #[test]
+    fn a_kubectl_choice_reaches_the_context_without_replacing_its_subcommand() {
+        let dir = tempfile::tempdir().unwrap();
+        let selected = dir
+            .path()
+            .join("custom-kubectl")
+            .to_string_lossy()
+            .into_owned();
+        let tool = ToolStatus {
+            name: "kubectl".into(),
+            path: Some(selected.clone()),
+            version: Some("v1.31".into()),
+        };
+        let raw = kubeconfig_with_exec();
+        let contexts = contexts_with_tools(&raw, &[tool]);
+        assert_eq!(contexts[0].command.as_deref(), Some("kubectl"));
+        assert_eq!(contexts[0].command_path.as_ref(), Some(&selected));
+        let plugins = plugins_from(&contexts, &raw);
+        assert_eq!(plugins[0].name, "kubectl-oidc_login");
+    }
+
+    /// If probing the configured tool failed, the file on the ordinary
+    /// path cannot stand in for it, even just in the diagnostics pane.
+    #[test]
+    fn a_kubectl_choice_distinguishes_a_missing_file_from_one_that_did_not_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        let backup = dir.path().join("kubectl");
+        let selected = dir.path().join("custom-kubectl");
+        for file in [&backup, &selected] {
+            std::fs::write(file, b"fixture").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o700)).unwrap();
+            }
+        }
+        let binary = backup.to_str().unwrap();
+        let missing = dir.path().join("unavailable");
+        assert_eq!(tool_location(binary, None).as_deref(), Some(binary));
+        assert_eq!(tool_location(binary, missing.to_str()), None);
+        let location = tool_location(binary, selected.to_str());
+        let status = tool_status("kubectl", absent("kubectl"), location);
+        assert_eq!(status.path.as_deref(), selected.to_str());
+        assert!(status.version.is_none());
+        let mut raw = kubeconfig_with_exec();
+        let unavailable = tool_status("kubectl", absent("kubectl"), None);
+        assert!(contexts_with_tools(&raw, &[unavailable])[0]
+            .command_path
+            .is_none());
+        raw.auth_infos[0]
+            .auth_info
+            .as_mut()
+            .unwrap()
+            .exec
+            .as_mut()
+            .unwrap()
+            .command = Some(binary.into());
+        assert_eq!(
+            contexts_with_tools(&raw, &[status])[0]
+                .command_path
+                .as_deref(),
+            Some(binary)
+        );
+    }
+
     #[test]
     fn a_plugin_lists_every_context_that_would_spawn_it() {
         let raw = kubeconfig_with_exec();
@@ -550,6 +641,153 @@ users:
         assert_eq!(plugins.len(), 1);
         assert_eq!(plugins[0].name, "kubectl-oidc_login");
         assert_eq!(plugins[0].required_by, vec!["orders-stage".to_string()]);
+    }
+
+    /// The plugin list, blocking finding and launch have to agree even
+    /// when a renamed kubectl is outside the login shell's PATH.
+    #[test]
+    fn an_exec_path_reports_a_plugin_beside_the_custom_kubectl() {
+        let dir = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let tool = ToolStatus {
+            name: "kubectl".into(),
+            path: Some(
+                dir.path()
+                    .join("custom-kubectl")
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
+            version: Some("v1.31".into()),
+        };
+        let name = "kubectl-rubick_adjacent_fixture";
+        for root in [dir.path(), other.path()] {
+            let file = root.join(name);
+            std::fs::write(&file, b"fixture").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o700)).unwrap();
+            }
+        }
+        let mut raw = kubeconfig_with_exec();
+        for (path, expected) in [
+            (None, Some(dir.path())),
+            (Some(""), None),
+            (other.path().to_str(), Some(other.path())),
+        ] {
+            let exec = raw.auth_infos[0]
+                .auth_info
+                .as_mut()
+                .unwrap()
+                .exec
+                .as_mut()
+                .unwrap();
+            exec.args = Some(vec!["rubick-adjacent-fixture".into(), "get-token".into()]);
+            exec.env = path.map(|value| {
+                vec![[
+                    ("name".into(), "PATH".into()),
+                    ("value".into(), value.into()),
+                ]
+                .into()]
+            });
+            let contexts = contexts_with_tools(&raw, std::slice::from_ref(&tool));
+            let plugins = plugins_from(&contexts, &raw);
+            let findings = plugin_findings(&contexts, &raw);
+            assert_eq!(plugins.len(), 1);
+            assert_eq!(
+                plugins[0].path.as_deref().map(std::path::Path::new),
+                expected.map(|root| root.join(name)).as_deref()
+            );
+            if expected.is_some() {
+                assert!(findings.is_empty());
+            } else {
+                assert_eq!(findings.len(), 1);
+                assert!(findings[0].detail.contains("exec.env[PATH]"));
+            }
+        }
+    }
+
+    /// A failed inherited search must name the actual installation and
+    /// must not claim there was an explicit path in the kubeconfig.
+    #[test]
+    fn an_exec_path_names_the_custom_directory_in_a_missing_plugin_finding() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut raw = kubeconfig_with_exec();
+        raw.auth_infos[0]
+            .auth_info
+            .as_mut()
+            .unwrap()
+            .exec
+            .as_mut()
+            .unwrap()
+            .args = Some(vec!["rubick-no-adjacent-fixture".into()]);
+        let tool = ToolStatus {
+            name: "kubectl".into(),
+            path: Some(
+                dir.path()
+                    .join("custom-kubectl")
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
+            version: Some("v1.31".into()),
+        };
+        let contexts = contexts_with_tools(&raw, &[tool]);
+        let findings = plugin_findings(&contexts, &raw);
+        assert_eq!(findings.len(), 1);
+        assert!(findings[0].detail.contains(dir.path().to_str().unwrap()));
+        assert!(!findings[0].detail.contains("exec.env"));
+    }
+
+    /// Two contexts can use the same subcommand while only one of them
+    /// has it installed. The list and the blocking finding must agree.
+    #[test]
+    fn an_exec_path_splits_a_shared_plugin_by_its_actual_location() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("kubectl-rubick_path_fixture");
+        std::fs::write(&file, b"fixture").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let mut raw = kubeconfig_with_exec();
+        let mut other = raw.contexts[0].clone();
+        other.name = "orders-test".into();
+        other.context.as_mut().unwrap().user = Some("u2".into());
+        raw.contexts.push(other);
+        let mut same = raw.contexts[0].clone();
+        same.name = "orders-mirror".into();
+        raw.contexts.push(same);
+        let mut user = raw.auth_infos[0].clone();
+        user.name = "u2".into();
+        raw.auth_infos.push(user);
+        for (index, path) in [dir.path().to_str().unwrap(), ""].into_iter().enumerate() {
+            let exec = raw.auth_infos[index]
+                .auth_info
+                .as_mut()
+                .unwrap()
+                .exec
+                .as_mut()
+                .unwrap();
+            exec.args = Some(vec!["rubick-path-fixture".into(), "get-token".into()]);
+            exec.env = Some(vec![[
+                ("name".into(), "PATH".into()),
+                ("value".into(), path.into()),
+            ]
+            .into()]);
+        }
+        let contexts = contexts_from(&raw);
+        let plugins = plugins_from(&contexts, &raw);
+        assert_eq!(plugins.len(), 2);
+        let found = plugins.iter().find(|p| p.path.is_some()).unwrap();
+        assert_eq!(found.path.as_deref(), file.to_str());
+        assert_eq!(found.required_by, ["orders-stage", "orders-mirror"]);
+        let missing = plugins.iter().find(|p| p.path.is_none()).unwrap();
+        assert_eq!(missing.required_by, ["orders-test"]);
+        let findings = plugin_findings(&contexts, &raw);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].subject.as_deref(), Some("orders-test"));
+        assert!(findings[0].detail.contains("PATH"));
     }
 
     #[tokio::test]

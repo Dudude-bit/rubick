@@ -20,15 +20,48 @@ export interface Refusal {
 const SENTENCE =
   /User "([^"]+)" cannot (\w+) resource "([^"]+)"(?: in API group "([^"]*)")?(?: in the namespace "([^"]+)"| at the cluster scope)?/;
 
-export function parseRefusal(message: string): Refusal | null {
+/** An incomplete refusal can explain a missing read, but cannot specify a Role. */
+export type ReportedRefusal =
+  | Refusal
+  | { verb: string; resource: string; namespace?: undefined };
+
+function readRefusal(message: string) {
   const m = SENTENCE.exec(message);
   if (!m) return null;
+  const [, user, verb, resource, group, namespace] = m;
+  const parts = resource.split("/");
+  const name = /^[a-z0-9][a-z0-9.-]*$/;
+  if (
+    !/^(?:get|list|watch|create|update|patch|delete|deletecollection|bind|escalate|impersonate|approve|sign|use|proxy)$/.test(
+      verb
+    ) ||
+    parts.length > 2 ||
+    parts.some((part) => !name.test(part)) ||
+    (group && !name.test(group)) ||
+    (namespace && !name.test(namespace))
+  )
+    return null;
+  const refusal: ReportedRefusal =
+    group !== undefined && (namespace || m[0].endsWith(" at the cluster scope"))
+      ? { user, verb, resource, group, namespace: namespace ?? null }
+      : { verb, resource };
+  return { refusal, m };
+}
+
+export function parseRefusal(message: string): ReportedRefusal | null {
+  return readRefusal(message)?.refusal ?? null;
+}
+
+/** Preserve only the verified action. The subject and surrounding diagnostics can contain paths. */
+export function refusalOperation(message: string) {
+  const match = readRefusal(message);
+  if (!match || match.refusal.namespace === undefined) return null;
+  const { refusal, m } = match;
+  const heading = `User "${refusal.user}" `;
   return {
-    user: m[1],
-    verb: m[2],
-    resource: m[3],
-    group: m[4] ?? "",
-    namespace: m[5] ?? null,
+    before: message.slice(0, m.index + heading.length),
+    action: m[0].slice(heading.length),
+    after: message.slice(m.index + m[0].length),
   };
 }
 

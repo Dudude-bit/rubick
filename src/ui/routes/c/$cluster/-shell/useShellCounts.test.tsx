@@ -50,6 +50,24 @@ function comeBack(view: { rerender: () => void }) {
   view.rerender();
 }
 
+/** The sidebar must not forget a held session when a different context is released. */
+it("keeps the previous counts until that particular name changes", () => {
+  const view = renderHook(() => useShellCounts());
+  comeBack(view);
+  expect(view.result.current.heldAt).toBe(1_000);
+  act(() => namesRebound({ names: ["dev"], checking: false }));
+  view.rerender();
+  expect
+    .soft(view.result.current)
+    .toMatchObject({ overview: COUNTS, heldAt: 1_000 });
+  act(() => namesRebound({ names: ["default"], checking: false }));
+  view.rerender();
+  expect(view.result.current).toMatchObject({
+    overview: undefined,
+    heldAt: null,
+  });
+});
+
 /** A new account may not be able to read totals from the previous session. */
 it("drops totals from every scope when the cluster opens a new session", () => {
   useClusterStore.setState({ live: ["default", "other"] });

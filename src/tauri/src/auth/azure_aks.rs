@@ -9,6 +9,14 @@ use async_trait::async_trait;
 use azure_core::credentials::{Secret, TokenCredential};
 use std::sync::Arc;
 
+pub(super) const AKS_SERVER: &str = "6dae42f8-4368-4678-94ff-3960e28e3630";
+
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) enum AzureAccount {
+    Principal { tenant: String, client: String },
+    Cli { tenant: Option<String> },
+}
+
 /// Which sign-in Azure is actually asked for.
 ///
 /// `DefaultAzureCredential` used to decide this invisibly, and `azure_identity`
@@ -16,7 +24,8 @@ use std::sync::Arc;
 /// workload identity — can only ever succeed for code running *inside* Azure,
 /// which a desktop client is not; asking for them here only bought a slower
 /// failure. What is left is the two that can work on somebody's laptop.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(test, derive(Debug))]
+#[derive(Clone, PartialEq, Eq)]
 enum Source {
     /// A service principal named by the environment, the way CI and scripted
     /// setups supply one.
@@ -30,6 +39,22 @@ enum Source {
 }
 
 impl Source {
+    fn account(&self) -> AzureAccount {
+        match self {
+            Self::ServicePrincipal {
+                tenant_id,
+                client_id,
+                ..
+            } => AzureAccount::Principal {
+                tenant: tenant_id.clone(),
+                client: client_id.clone(),
+            },
+            Self::AzureCli { tenant_id } => AzureAccount::Cli {
+                tenant: tenant_id.clone(),
+            },
+        }
+    }
+
     /// A service principal needs all three parts; two of them is a half-filled
     /// environment, not a credential, and trying it would report the wrong
     /// problem to somebody who is simply logged in with `az`.
@@ -80,37 +105,65 @@ impl AzureAksAuth {
             use_cli_fallback,
             tenant_id,
             // Default scope for AKS/AAD
-            scope: "6dae42f8-4368-4678-94ff-3960e28e3630/.default".to_string(),
+            scope: format!("{AKS_SERVER}/.default"),
         }
     }
 
-    /// Get an access token using `azure_identity`
-    async fn get_token(&self) -> Result<(String, Option<chrono::DateTime<chrono::Utc>>)> {
-        let source = self.source();
-        let credential = Self::credential(&source)?;
+    pub(super) async fn authenticate_as(
+        &self,
+        expected: Option<&AzureAccount>,
+    ) -> (AzureAccount, Result<AuthResult>) {
+        self.authenticate_using(
+            expected,
+            |key| std::env::var(key).ok(),
+            |source| async move { self.authenticate_source(&source).await },
+        )
+        .await
+    }
 
-        match self.fetch_token(credential.as_ref()).await {
-            Ok(result) => Ok(result),
-            // Only worth a second attempt when the first one was something
-            // else. If the CLI is what already failed there is nothing left
-            // to fall back to, and retrying it would just repeat the error
-            // under a misleading heading.
-            Err(e)
-                if self.use_cli_fallback && matches!(source, Source::ServicePrincipal { .. }) =>
-            {
-                tracing::warn!("Service principal sign-in failed, trying Azure CLI: {}", e);
-                self.get_token_with_cli().await
+    async fn authenticate_using<F: std::future::Future<Output = Result<AuthResult>> + Send>(
+        &self,
+        expected: Option<&AzureAccount>,
+        env: impl Fn(&str) -> Option<String>,
+        fetch: impl Fn(Source) -> F,
+    ) -> (AzureAccount, Result<AuthResult>) {
+        let source = match expected {
+            Some(AzureAccount::Cli { tenant }) => Source::AzureCli {
+                tenant_id: tenant.clone(),
+            },
+            _ => self.source_from(env),
+        };
+        let account = source.account();
+        if expected.is_some_and(|prior| prior != &account) {
+            return (
+                account,
+                Err(Error::Auth(AuthError::NeedsPerson(
+                    "The Azure sign-in changed. Reconnect to use it.".into(),
+                ))),
+            );
+        }
+        let result = fetch(source).await;
+        if result.is_err() && self.use_cli_fallback && expected.is_none() {
+            if let AzureAccount::Principal { tenant, .. } = account {
+                // A fallback is a different login. Renew only the one that succeeded.
+                let cli = Source::AzureCli {
+                    tenant_id: Some(tenant),
+                };
+                return (cli.account(), fetch(cli).await);
             }
-            Err(e) => Err(e),
         }
+        (account, result)
     }
 
-    /// Which credential this provider will present.
-    ///
-    /// A tenant named by the kubeconfig wins over one named by the
-    /// environment: it is the one that describes *this* cluster.
-    fn source(&self) -> Source {
-        self.source_from(|key| std::env::var(key).ok())
+    async fn authenticate_source(&self, source: &Source) -> Result<AuthResult> {
+        let credential = Self::credential(source)?;
+        let (token, expires_at) = self.fetch_token(credential.as_ref()).await?;
+        Ok(AuthResult {
+            token,
+            expires_at,
+            refresh_token: None,
+            token_type: "Bearer".into(),
+        })
     }
 
     /// The same choice against a named environment, so a test can make one.
@@ -180,25 +233,6 @@ impl AzureAksAuth {
         Ok(Self::read(&token_response))
     }
 
-    /// Fallback to Azure CLI credentials
-    async fn get_token_with_cli(&self) -> Result<(String, Option<chrono::DateTime<chrono::Utc>>)> {
-        let credential = Self::credential(&Source::AzureCli {
-            tenant_id: self.tenant_id.clone(),
-        })?;
-
-        let token_response = credential
-            .get_token(&[&self.scope], None)
-            .await
-            .map_err(|e| {
-                Error::Auth(AuthError::AzureAuth(format!(
-                    "Azure CLI authentication failed: {e}. \
-                     Please run 'az login' to authenticate."
-                )))
-            })?;
-
-        Ok(Self::read(&token_response))
-    }
-
     /// The two things this app wants out of an access token.
     fn read(
         token_response: &azure_core::credentials::AccessToken,
@@ -215,14 +249,7 @@ impl AzureAksAuth {
 #[async_trait]
 impl AuthProvider for AzureAksAuth {
     async fn authenticate(&self) -> Result<AuthResult> {
-        let (token, expires_at) = self.get_token().await?;
-
-        Ok(AuthResult {
-            token,
-            expires_at,
-            refresh_token: None,
-            token_type: "Bearer".to_string(),
-        })
+        self.authenticate_as(None).await.1
     }
 
     async fn refresh(&self, _auth: &AuthResult) -> Result<AuthResult> {
@@ -328,6 +355,51 @@ mod tests {
             .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
             .collect();
         move |key| named.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone())
+    }
+
+    /// CLI fallback is a first-login decision. A renewal must not try
+    /// another principal, or fall back from a working principal to the CLI.
+    #[tokio::test]
+    async fn a_native_login_renews_only_the_azure_account_that_succeeded() {
+        let auth = AzureAksAuth::new(true, None);
+        let env = env_of(&[
+            ("AZURE_TENANT_ID", "one"),
+            ("AZURE_CLIENT_ID", "client"),
+            ("AZURE_CLIENT_SECRET", "fake"),
+        ]);
+        let cli = |source: Source| async move {
+            match source {
+                Source::ServicePrincipal { .. } => Err(Error::Config("unavailable".into())),
+                Source::AzureCli { tenant_id } => {
+                    assert_eq!(tenant_id.as_deref(), Some("one"));
+                    Ok(AuthResult {
+                        token: "fake".into(),
+                        expires_at: None,
+                        refresh_token: None,
+                        token_type: "Bearer".into(),
+                    })
+                }
+            }
+        };
+        let (account, result) = auth.authenticate_using(None, &env, &cli).await;
+        assert!(result.is_ok());
+        assert!(matches!(account, AzureAccount::Cli { .. }));
+        let (_, renewed) = auth
+            .authenticate_using(Some(&account), |_| panic!("selected another source"), &cli)
+            .await;
+        assert!(renewed.is_ok());
+        let principal = auth.source_from(&env).account();
+        let (_, refused) = auth.authenticate_using(Some(&principal), &env, &cli).await;
+        assert!(refused.is_err());
+        let (_, changed) = auth
+            .authenticate_using(Some(&principal), env_of(&[]), |_| async {
+                panic!("sent credentials for another account")
+            })
+            .await;
+        assert!(matches!(
+            changed,
+            Err(Error::Auth(AuthError::NeedsPerson(_)))
+        ));
     }
 
     #[test]

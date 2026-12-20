@@ -123,6 +123,18 @@ const open = () =>
   renderWithRouter(<PrintedList resource="leases.coordination.k8s.io" />);
 
 describe("a printed list moved to another kind", () => {
+  /** Only known headings have translations. The server may choose any other name for its column. */
+  it("prints a heading named constructor verbatim beside the row it describes", async () => {
+    const page = table([lease("leader")]);
+    page.columns[1].name = "constructor";
+    answers.table = async () => page;
+    await open();
+    expect(await screen.findByText("holder-leader")).toBeVisible();
+    expect(
+      screen.getByRole("columnheader", { name: "constructor" })
+    ).toBeVisible();
+  });
+
   it("holds the name and namespace columns while the server is choosing its columns", async () => {
     answers.table = () => new Promise(() => {});
     await open();

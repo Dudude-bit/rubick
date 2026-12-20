@@ -29,11 +29,16 @@ import { named } from "@/lib/named";
 
 vi.mock("@/lib/commands", () => ({
   commands: {
-    getKubeconfigPath: vi.fn(async () => null),
     getKubeconfigPaths: vi.fn(async () => []),
     getKubeconfigSource: vi.fn(async () => ({
       candidates: [
-        { path: "/home/dana/.kube/config", exists: true, origin: "unset" },
+        {
+          path: "/home/dana/.kube/config",
+          exists: true,
+          origin: "unset",
+          error: null,
+          contexts: [],
+        },
       ],
       counts: null,
       error: null,

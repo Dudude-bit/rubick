@@ -1,5 +1,6 @@
 import type { ListenerInfo, ObjectName } from "@/generated/types";
 import type { T } from "@/i18n/useT";
+import { entryOf } from "@/lib/named";
 import { conditionSaid, failingCondition } from "@/lib/condition-health";
 
 /** What a parentRef says about the listeners it means. */
@@ -65,7 +66,7 @@ export function routeUrlsOn(
   return [
     ...new Set(
       listeners.flatMap((listener) => {
-        const scheme = SCHEME[listener.protocol];
+        const scheme = entryOf(SCHEME, listener.protocol);
         if (!scheme) return [];
         const port =
           listener.port === DEFAULT_PORT[scheme] ? "" : `:${listener.port}`;

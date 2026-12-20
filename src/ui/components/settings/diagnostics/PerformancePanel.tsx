@@ -1,10 +1,9 @@
 import * as React from "react";
-import { copyText } from "@/lib/host";
 import { ClipboardCopy } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
 import { None } from "@/components/ui/none";
-import { useToast } from "@/components/ui/use-toast";
+import { useCopyToClipboard } from "@/hooks/useCopyToClipboard";
 import { SettingRow, SettingsGroup } from "@/components/settings/settings-row";
 import { IPC_TARGET_BYTES, perf } from "@/lib/perf";
 import type { BackendCounters, PerfReport, PerfStats } from "@/lib/perf";
@@ -129,7 +128,7 @@ function StatsRows({
  */
 export function PerformancePanel() {
   const t = useT();
-  const { toast } = useToast();
+  const copy = useCopyToClipboard("desktop");
   const report = useReport();
   const session = useSession();
   const busy = session.phase === "starting" || session.phase === "stopping";
@@ -248,9 +247,10 @@ export function PerformancePanel() {
             <Button
               variant="outline"
               size="sm"
-              onClick={async () => {
-                await copyText(JSON.stringify(report, null, 2));
-                toast({ title: t("settings", "perfCopied") });
+              onClick={() => {
+                void copy(JSON.stringify(report, null, 2), {
+                  title: t("settings", "perfCopied"),
+                });
               }}
             >
               <ClipboardCopy className="mr-1.5 h-3.5 w-3.5" />

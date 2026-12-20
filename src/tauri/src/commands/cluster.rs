@@ -6,7 +6,7 @@ use tauri::State;
 use tokio::time::{timeout, Duration};
 
 use crate::auth::cloud_login::{account_for, Account, CloudSession};
-use crate::auth::{prepare_kubeconfig_for_context, AuthMode};
+use crate::auth::{prepare_for_login, AuthMode};
 use crate::client::watch::OidcStamp;
 use crate::client::{
     ClusterInfo, ConnectAttempt, ConnectFailure, ConnectionPath, ContextInfo, K8sClientManager,
@@ -98,19 +98,8 @@ pub(super) async fn connect(
         .await
         .map_err(|e| crate::error::Error::Config(e.to_string()))?;
 
-    let info = attempt(state, context, generation, profile).await?;
-    // After the landing: one arranged for an attempt that did not land runs
-    // the plugin for nobody.
-    match info.connected_through {
-        ConnectionPath::KubectlProxy if info.credentials_expire_at.is_none() => {
-            crate::auth::renew::delegated(app, context);
-        }
-        ConnectionPath::Direct | ConnectionPath::KubectlProxy => crate::auth::renew::schedule(
-            app,
-            context,
-            state.client_manager.credential_deadline(context),
-        ),
-    }
+    let (info, client) = attempt(state, context, generation, profile).await?;
+    crate::auth::renew::schedule(app, context, &client, generation, info.connected_through);
     Ok(info)
 }
 
@@ -122,6 +111,7 @@ struct Reached {
     info: ClusterInfo,
     client: Arc<kube::Client>,
     source: u64,
+    native: Option<crate::auth::NativeSession>,
     deadline: Option<crate::client::CredentialDeadline>,
     proxy: Option<KubectlProxy>,
     profile: Option<CloudSession>,
@@ -144,7 +134,7 @@ async fn attempt(
     context: &str,
     generation: u64,
     profile: Option<CloudSession>,
-) -> Result<ClusterInfo> {
+) -> Result<(ClusterInfo, Arc<kube::Client>)> {
     let file = |direct: PathOutcome, proxy: ProxyOutcome| {
         state.client_manager.record_attempt(
             generation,
@@ -185,6 +175,7 @@ async fn attempt(
                 error: direct,
                 dialled,
                 oidc,
+                native,
             } = *failure;
             let failed = failed_path(&direct, dialled);
             if !state.is_latest_connect_generation(generation)
@@ -194,12 +185,23 @@ async fn attempt(
                 file(failed, ProxyOutcome::NotTried);
                 return Err(direct);
             }
-            let Some(kubectl) = crate::commands::binaries::locate_on_user_path("kubectl") else {
+            let Ok(kubectl) = crate::auth::kubectl_command().await else {
                 file(failed, ProxyOutcome::NoKubectl);
                 return Err(direct);
             };
-            match connect_through_proxy(state, context, &kubectl, profile.as_ref(), source, oidc)
-                .await
+            if !state.is_latest_connect_generation(generation) {
+                return Err(direct);
+            }
+            match connect_through_proxy(
+                state,
+                context,
+                &kubectl,
+                profile.as_ref(),
+                source,
+                oidc,
+                native,
+            )
+            .await
             {
                 Ok(reached) => {
                     let port = reached.proxy.as_ref().map_or(0, |proxy| proxy.port);
@@ -234,9 +236,9 @@ async fn attempt(
         }
     })?;
     if let Some(account) = account {
-        account.remember(state.client_manager.clone(), client);
+        account.remember(state.client_manager.clone(), client.clone());
     }
-    Ok(info)
+    Ok((info, client))
 }
 
 /// The start of a connect: this context's own session is let go for a fresh
@@ -289,10 +291,10 @@ fn begin_locked(state: &AppState, context: &str) -> u64 {
 /// not land is dropped here with its proxy, having replaced nothing.
 async fn land(state: &AppState, generation: u64, reached: Reached) -> Result<Option<ClusterInfo>> {
     let mut loaded = state.client_manager.selection().await;
-    if reached.profile.is_none() {
+    if reached.profile.is_none() && reached.native.is_none() {
         return land_with_settings(state, generation, reached, &mut loaded, None);
     }
-    super::settings::with_locked_config(|config| {
+    crate::auth::with_sign_in_settings(|config| {
         land_with_settings(state, generation, reached, &mut loaded, Some(config))
     })
 }
@@ -318,6 +320,11 @@ fn land_with_settings(
     )? {
         return Ok(None);
     }
+    if let Some(native) = &reached.native {
+        let settings = config.ok_or_else(crate::auth::NativeSession::changed)?;
+        let file = loaded.checked()?;
+        native.check(file, &reached.info.context, settings)?;
+    }
     if let Some(profile) = &reached.profile {
         let Some(config) = config else {
             return Ok(None);
@@ -332,6 +339,7 @@ fn land_with_settings(
         mut info,
         client,
         source,
+        native,
         deadline,
         proxy,
         profile,
@@ -341,10 +349,13 @@ fn land_with_settings(
     } else {
         loaded.bind_oidc(&info.context, oidc)
     };
+    // A settled plugin login renews through the same plugin. Only SDK
+    // credentials require us to hold the provider across refreshes.
+    let native = native.filter(|login| !login.by_plugin());
     crate::auth::renew::require_current(deadline.map(|d| d.at))?;
     state
         .client_manager
-        .install_from(&info.context, client, proxy, Some(source), oidc);
+        .install_from(&info.context, client, proxy, Some(source), oidc, native);
     if let Some(profile) = profile {
         state
             .client_manager
@@ -483,10 +494,10 @@ struct DirectFailure {
     error: Error,
     dialled: bool,
     oidc: Option<OidcStamp>,
+    native: Option<crate::auth::NativeSession>,
 }
 
 /// The app's own way in: prepare credentials, build a client, ask `/version`.
-/// A failure says whether it came from asking, the one step that dials.
 async fn connect_direct(
     state: &AppState,
     context: &str,
@@ -495,22 +506,33 @@ async fn connect_direct(
     mode: AuthMode,
     source: u64,
 ) -> std::result::Result<Reached, Box<DirectFailure>> {
-    let before = |error| {
+    let before = |error, native| {
         Box::new(DirectFailure {
             error,
             dialled: false,
             oidc: None,
+            native,
         })
     };
-    let entry = crate::client::watch::entry(&kubeconfig, context).map_err(before)?;
-    let prepared = prepare_kubeconfig_for_context(state, kubeconfig, context, mode)
+    let requested = crate::auth::NativeSession::requested(
+        &kubeconfig,
+        context,
+        mode,
+        crate::config::AppConfig::load,
+    )
+    .map_err(|error| before(error, None))?;
+    let entry = crate::client::watch::entry(&kubeconfig, context)
+        .map_err(|error| before(error, requested.clone()))?;
+    let prepared = prepare_for_login(state, kubeconfig, context, mode, requested.clone())
         .await
-        .map_err(|e| before(prepared_failure(e)))?;
+        .map_err(|e| before(prepared_failure(e), requested.clone()))?;
+    let native = prepared.native.or(requested);
     let failed = |error, dialled| {
         Box::new(DirectFailure {
             error,
             dialled,
             oidc: prepared.oidc,
+            native: native.clone(),
         })
     };
     if let Some(account) = account {
@@ -529,6 +551,7 @@ async fn connect_direct(
         info,
         client,
         source,
+        native,
         deadline: deadline.map(|at| crate::client::CredentialDeadline { at, entry }),
         proxy: None,
         profile: None,
@@ -538,13 +561,14 @@ async fn connect_direct(
 async fn proxy_target(
     state: &AppState,
     context: &str,
+    kubectl: &str,
     profile: Option<&CloudSession>,
     source: u64,
     oidc: Option<OidcStamp>,
 ) -> Result<crate::client::ProcessTarget> {
     let target = state
         .client_manager
-        .process_target_for_login(context, profile)
+        .process_target_for_login(context, profile, kubectl)
         .await?;
     if target.cli.source != source || target.oidc != oidc {
         return Err(Error::NotConnected(context.to_owned()));
@@ -558,9 +582,8 @@ pub(crate) async fn renew_oidc_proxy(
     entry: u64,
     oidc: OidcStamp,
 ) -> Result<(Arc<kube::Client>, Option<KubectlProxy>)> {
-    let kubectl = crate::commands::binaries::locate_on_user_path("kubectl")
-        .ok_or_else(|| Error::Connection("kubectl is no longer available.".into()))?;
-    let reached = connect_through_proxy(state, context, &kubectl, None, entry, Some(oidc))
+    let kubectl = crate::auth::kubectl_command().await?;
+    let reached = connect_through_proxy(state, context, &kubectl, None, entry, Some(oidc), None)
         .await
         .map_err(|why| Error::Connection(why.error))?;
     Ok((reached.client, reached.proxy))
@@ -574,6 +597,7 @@ async fn connect_through_proxy(
     profile: Option<&CloudSession>,
     source: u64,
     oidc: Option<OidcStamp>,
+    native: Option<crate::auth::NativeSession>,
 ) -> std::result::Result<Reached, crate::client::ProxyFailure> {
     let unstarted = |error: Error| crate::client::ProxyFailure {
         error: error.to_string(),
@@ -587,9 +611,22 @@ async fn connect_through_proxy(
             .await
             .map_err(unstarted)?;
     }
-    let target = proxy_target(state, context, profile, source, oidc)
+    let target = proxy_target(state, context, kubectl, profile, source, oidc)
         .await
         .map_err(unstarted)?;
+    if let Some(native) = &native {
+        let file = state
+            .client_manager
+            .kubeconfig_clone()
+            .await
+            .map_err(unstarted)?;
+        if crate::client::watch::find_entry(&file, context) != Some(source) {
+            return Err(unstarted(Error::NotConnected(context.into())));
+        }
+        native.require_cli().map_err(unstarted)?;
+        crate::auth::with_sign_in_settings(|settings| native.check(&file, context, settings))
+            .map_err(unstarted)?;
+    }
     let deadline = target.oidc_expires_at;
     let proxy = KubectlProxy::start_for_login(kubectl, target).await?;
     let stderr = proxy.stderr();
@@ -609,6 +646,7 @@ async fn connect_through_proxy(
         info,
         client,
         source,
+        native,
         deadline: proxy_deadline(deadline, source).map_err(unstarted)?,
         proxy: Some(proxy),
         profile: None,
@@ -919,6 +957,7 @@ mod proxy_tests {
         super::proxy_could_help(&failed_path(error, dialled), dialled)
     }
 
+    /// A network hint cannot recover a login that expired before the first request.
     #[test]
     fn only_a_timeout_before_the_probe_is_a_sign_in_timeout() {
         let filed = prepared_failure(Error::Timeout("Authentication timed out".into()));
@@ -933,6 +972,46 @@ mod proxy_tests {
         }
     }
 
+    /// An expired browser flow must not start a second sign-in through kubectl.
+    #[test]
+    fn a_cancelled_login_files_as_auth_and_is_still_not_retried() {
+        let filed = prepared_failure(Error::Auth(AuthError::Oidc(
+            "Authentication cancelled".into(),
+        )));
+        assert!(matches!(filed, Error::Auth(_)));
+        assert!(!proxy_could_help(&filed, false));
+    }
+
+    /// Retrying a failed plugin through kubectl repeats the same wait.
+    #[test]
+    fn a_broken_plugin_files_as_auth_without_a_second_attempt() {
+        let filed = prepared_failure(Error::Connection("exec plugin not found".into()));
+        assert!(matches!(filed, Error::Auth(_)));
+        assert!(!proxy_could_help(&filed, false));
+    }
+
+    /// A rejected profile cannot become a proxy signed in as the local user.
+    #[test]
+    fn a_native_login_error_cannot_fall_back_to_another_account() {
+        for error in [
+            AuthError::GcpAuth("unavailable".into()),
+            AuthError::AzureAuth("unavailable".into()),
+            AuthError::NeedsPerson("check the configured credentials".into()),
+        ] {
+            let filed = prepared_failure(Error::Auth(error));
+            assert!(!proxy_could_help(&filed, false));
+        }
+    }
+
+    /// A cancelled login turning into a `kubectl proxy` login is the app
+    /// answering "no" with "are you sure".
+    #[test]
+    fn a_cancelled_login_is_not_retried_through_kubectl() {
+        let cancelled = Error::Auth(AuthError::Kubeconfig("Authentication cancelled".into()));
+        assert!(!proxy_could_help(&cancelled, false));
+    }
+
+    /// Plugin output that mentions 401 is still a local sign-in failure.
     #[test]
     fn a_failed_sign_in_is_final_for_every_provider() {
         for error in [
@@ -1059,7 +1138,9 @@ mod proxy_tests {
 #[cfg(test)]
 mod lifecycle_tests {
     use super::{begin, focus, land, live, release, Reached};
+    use crate::auth::NativeSession;
     use crate::client::{ClusterInfo, ConnectionPath, K8sClientManager};
+    use crate::config::{AppConfig, AzureProfile, ContextBinding, GcpProfile};
     use crate::error::Error;
     use crate::state::AppState;
 
@@ -1087,6 +1168,7 @@ mod lifecycle_tests {
         file
     }
 
+    /// A context without a user can intentionally rely on anonymous access.
     #[tokio::test]
     async fn an_anonymous_context_can_still_use_kubectl() {
         let state = AppState::new().unwrap();
@@ -1110,11 +1192,12 @@ mod lifecycle_tests {
         assert!(matches!(failure.error, Error::Config(_)));
         let path = super::failed_path(&failure.error, failure.dialled);
         assert!(super::proxy_could_help(&path, failure.dialled));
-        super::proxy_target(&state, "prod", None, entry, failure.oidc)
+        super::proxy_target(&state, "prod", "kubectl", None, entry, failure.oidc)
             .await
             .unwrap();
     }
 
+    /// A failed plugin must reopen the recovery screen without a second proxy attempt.
     #[cfg(unix)]
     #[tokio::test]
     async fn a_failed_exec_session_records_sign_in_without_starting_a_proxy() {
@@ -1154,7 +1237,9 @@ mod lifecycle_tests {
         .await
         .expect("the failed sign-in should finish without waiting for kubectl");
         assert!(!success);
-        let error = result.unwrap_err();
+        let Err(error) = result else {
+            panic!("a failed credential plugin unexpectedly connected");
+        };
         let record = state.client_manager.attempt_for("prod").unwrap();
         assert!(matches!(record.direct, PathOutcome::Failed {
             error: said, failure: ConnectFailure::SignIn,
@@ -1170,6 +1255,7 @@ mod lifecycle_tests {
                 browser_oidc: false,
                 oidc: None,
                 source: crate::client::watch::entry(&config, context).unwrap(),
+                native: None,
                 info: ClusterInfo {
                     context: context.to_string(),
                     session_id: None,
@@ -1203,6 +1289,369 @@ mod lifecycle_tests {
         assert!(land(&state, generation, ready).await.is_err());
         assert!(!state.sessions.contains_key("prod"));
         assert!(state.client_manager.get_client("prod").is_none());
+    }
+
+    fn cloud_settings(name: &str, key: &str, tenant: &str) -> AppConfig {
+        let mut settings = AppConfig::default();
+        settings.cloud.context_bindings.insert(
+            "prod".into(),
+            ContextBinding {
+                gcp_profile: Some(name.into()),
+                azure_profile: Some(name.into()),
+            },
+        );
+        settings.cloud.gcp_profiles.insert(
+            name.into(),
+            GcpProfile {
+                service_account_key_path: Some(key.into()),
+                ..Default::default()
+            },
+        );
+        settings.cloud.azure_profiles.insert(
+            name.into(),
+            AzureProfile {
+                tenant_id: Some(tenant.into()),
+                ..Default::default()
+            },
+        );
+        settings
+    }
+
+    async fn native_ready(
+        state: &AppState,
+        native: NativeSession,
+        command: &str,
+        args: &[&str],
+    ) -> (
+        Reached,
+        crate::client::LoadedKubeconfig,
+        tempfile::NamedTempFile,
+    ) {
+        let (mut ready, path) = reached(state, "prod").await;
+        let mut file = kubeconfig("prod");
+        file.auth_infos[0].auth_info.as_mut().unwrap().exec = Some(kube::config::ExecConfig {
+            command: Some(command.into()),
+            args: Some(args.iter().map(|arg| (*arg).into()).collect()),
+            ..Default::default()
+        });
+        std::fs::write(path.path(), serde_json::to_vec(&file).unwrap()).unwrap();
+        state
+            .client_manager
+            .load_kubeconfig_from_path(path.path().into())
+            .await
+            .unwrap();
+        ready.source = crate::client::watch::entry(&file, "prod").unwrap();
+        ready.native = Some(native);
+        (ready, state.client_manager.loaded().await, path)
+    }
+
+    /// The kubeconfig can stay byte-identical while settings switch the
+    /// bound service account or tenant during the version probe.
+    #[tokio::test]
+    async fn a_native_login_cannot_land_after_the_profile_or_its_credentials_change() {
+        crate::tls::provider();
+        let state = AppState::new().unwrap();
+        for (binding, command, args, settings) in [
+            (
+                NativeSession::gke(Some("chosen"), Some("one.json")),
+                "gke-gcloud-auth-plugin",
+                &[][..],
+                cloud_settings("chosen", "two.json", "one"),
+            ),
+            (
+                NativeSession::gke(Some("chosen"), Some("one.json")),
+                "gke-gcloud-auth-plugin",
+                &[][..],
+                cloud_settings("other", "one.json", "one"),
+            ),
+            (
+                NativeSession::aks(Some("chosen"), "one", false),
+                "kubelogin",
+                &["get-token", "-l", "azurecli"][..],
+                cloud_settings("chosen", "one.json", "two"),
+            ),
+        ] {
+            let generation = begin(&state, "prod");
+            let (ready, mut file, _path) = native_ready(&state, binding, command, args).await;
+            let answer =
+                super::land_with_settings(&state, generation, ready, &mut file, Some(&settings));
+            assert!(
+                matches!(answer, Err(Error::Auth(_))),
+                "an obsolete cloud profile landed"
+            );
+            assert!(state.client_manager.get_client("prod").is_none());
+            assert!(live(&state).is_empty());
+        }
+    }
+
+    /// A plugin reading the local account cannot repeat an SDK service
+    /// identity, even if credentials came with no deadline.
+    #[tokio::test]
+    async fn a_native_login_does_not_offer_the_local_cli_for_a_service_identity() {
+        crate::tls::provider();
+        let state = AppState::new().unwrap();
+        let settings = cloud_settings("chosen", "one.json", "one");
+        for (binding, command, args) in [
+            (
+                NativeSession::gke(Some("chosen"), Some("one.json")),
+                "gke-gcloud-auth-plugin",
+                &[][..],
+            ),
+            (
+                NativeSession::aks(Some("chosen"), "one", true),
+                "kubelogin",
+                &["get-token", "-l", "azurecli"][..],
+            ),
+        ] {
+            let generation = begin(&state, "prod");
+            let (ready, mut file, _path) = native_ready(&state, binding, command, args).await;
+            super::land_with_settings(&state, generation, ready, &mut file, Some(&settings))
+                .unwrap()
+                .unwrap();
+            assert!(state.client_manager.get_client("prod").is_some());
+            assert!(state
+                .client_manager
+                .connected_cli_target("prod")
+                .await
+                .is_err());
+            assert!(state.client_manager.cli_target("prod").await.is_err());
+        }
+    }
+
+    /// An az user can switch to another account in the same tenant.
+    /// The tenant from the file wins, yet cannot identify the original user.
+    #[tokio::test]
+    async fn a_native_login_cannot_authorize_another_azure_user_in_the_same_tenant() {
+        crate::tls::provider();
+        let state = AppState::new().unwrap();
+        let settings = cloud_settings("chosen", "one.json", "other");
+        let generation = begin(&state, "prod");
+        let (ready, mut file, _path) = native_ready(
+            &state,
+            NativeSession::aks(Some("chosen"), "one", false),
+            "kubelogin",
+            &["get-token", "-l", "azurecli", "--tenant-id=one"],
+        )
+        .await;
+        super::land_with_settings(&state, generation, ready, &mut file, Some(&settings))
+            .unwrap()
+            .unwrap();
+        assert!(state
+            .client_manager
+            .connected_cli_target("prod")
+            .await
+            .is_err());
+        assert!(state.client_manager.cli_target("prod").await.is_err());
+    }
+    /// kubelogin can let a subscription override the selected tenant.
+    /// Neither spelling is safe to hand to an external command.
+    #[tokio::test]
+    async fn a_native_login_refuses_a_cli_subscription_that_could_override_the_tenant() {
+        crate::tls::provider();
+        let state = AppState::new().unwrap();
+        let settings = cloud_settings("chosen", "one.json", "one");
+        for flag in ["--subscription", "-s"] {
+            let generation = begin(&state, "prod");
+            let (ready, mut file, _path) = native_ready(
+                &state,
+                NativeSession::aks(Some("chosen"), "one", false),
+                "kubelogin",
+                &["get-token", "-l", "azurecli", flag, "other"],
+            )
+            .await;
+            super::land_with_settings(&state, generation, ready, &mut file, Some(&settings))
+                .unwrap()
+                .unwrap();
+            assert!(state
+                .client_manager
+                .connected_cli_target("prod")
+                .await
+                .is_err());
+        }
+    }
+
+    /// Replacing the default ADC file does not replace the SDK provider.
+    /// An ADC flag cannot prove the identity that the plugin will now use.
+    #[tokio::test]
+    async fn a_native_login_cannot_authorize_the_cli_by_the_adc_flag_alone() {
+        crate::tls::provider();
+        let state = AppState::new().unwrap();
+        let adc = "--use_application_default_credentials";
+        for args in [
+            &[adc][..],
+            &[][..],
+            &[adc, "--use_application_default_credentials=false"][..],
+            &[adc, "--impersonate_service_account=other"][..],
+        ] {
+            let generation = begin(&state, "prod");
+            let (ready, mut file, _path) = native_ready(
+                &state,
+                NativeSession::gke(None, None),
+                "gke-gcloud-auth-plugin",
+                args,
+            )
+            .await;
+            super::land_with_settings(
+                &state,
+                generation,
+                ready,
+                &mut file,
+                Some(&AppConfig::default()),
+            )
+            .unwrap()
+            .unwrap();
+            assert!(state
+                .client_manager
+                .connected_cli_target("prod")
+                .await
+                .is_err());
+            assert!(state.client_manager.cli_target("prod").await.is_err());
+        }
+    }
+
+    /// The initial plugin and a first-login fallback both preceded the
+    /// profile edit. Neither may install the old identity afterwards.
+    #[tokio::test]
+    async fn a_native_login_checks_the_original_plugin_choice_at_landing() {
+        crate::tls::provider();
+        let state = AppState::new().unwrap();
+        for prefer_native in [false, true] {
+            let generation = begin(&state, "prod");
+            let (mut ready, mut file, _path) = native_ready(
+                &state,
+                NativeSession::gke(None, None),
+                "gke-gcloud-auth-plugin",
+                &[],
+            )
+            .await;
+            let mut original = cloud_settings("chosen", "old.json", "one");
+            let old = original.cloud.gcp_profiles.get_mut("chosen").unwrap();
+            old.prefer_native_auth = prefer_native;
+            old.service_account_key_path = None;
+            let requested = NativeSession::requested(
+                file.checked().unwrap(),
+                "prod",
+                super::AuthMode::Interactive(generation),
+                || Ok(original.clone()),
+            )
+            .unwrap();
+            ready.native = requested;
+            let changed = cloud_settings("chosen", "new.json", "one");
+            let result =
+                super::land_with_settings(&state, generation, ready, &mut file, Some(&changed));
+            assert!(matches!(result, Err(Error::Auth(_))));
+            assert!(state.client_manager.get_client("prod").is_none());
+            let generation = begin(&state, "prod");
+            let (mut ready, mut file, _path) = native_ready(
+                &state,
+                NativeSession::gke(None, None),
+                "gke-gcloud-auth-plugin",
+                &[],
+            )
+            .await;
+            ready.native = NativeSession::requested(
+                file.checked().unwrap(),
+                "prod",
+                super::AuthMode::Interactive(generation),
+                || Ok(original.clone()),
+            )
+            .unwrap();
+            let source = ready.source;
+            super::land_with_settings(&state, generation, ready, &mut file, Some(&original))
+                .unwrap()
+                .unwrap();
+            assert!(state
+                .client_manager
+                .native_session("prod", source)
+                .unwrap()
+                .is_none());
+            assert!(state
+                .client_manager
+                .connected_cli_target("prod")
+                .await
+                .is_ok());
+        }
+    }
+    /// A renewal on the same endpoint and deadline still belongs to the
+    /// account accepted on connect, even after the settings change back.
+    #[tokio::test]
+    async fn a_native_login_requires_the_same_profile_before_replacing_the_client() {
+        crate::tls::provider();
+        let state = AppState::new().unwrap();
+        let current = cloud_settings("chosen", "one.json", "one");
+        let changed = cloud_settings("chosen", "two.json", "one");
+        let first = NativeSession::gke(Some("chosen"), Some("one.json"));
+        let second = NativeSession::gke(Some("chosen"), Some("two.json"));
+        let generation = begin(&state, "prod");
+        let (mut ready, mut file, _path) =
+            native_ready(&state, first.clone(), "gke-gcloud-auth-plugin", &[]).await;
+        let deadline = crate::client::CredentialDeadline {
+            at: chrono::Utc::now() + chrono::Duration::minutes(20),
+            entry: ready.source,
+        };
+        ready.deadline = Some(deadline);
+        super::land_with_settings(&state, generation, ready, &mut file, Some(&current))
+            .unwrap()
+            .unwrap();
+        let manager = &state.client_manager;
+        let held = manager.get_client("prod").unwrap();
+        let loaded = manager.loaded().await;
+        let valid = |native, settings| {
+            manager.renewal_source(&loaded, "prod", deadline, native, Some(settings))
+        };
+        assert!(valid(Some(&first), &current).unwrap().is_some());
+        let replacement = NativeSession::gke(Some("chosen"), Some("one.json"));
+        assert!(matches!(
+            valid(Some(&replacement), &current),
+            Err(Error::Auth(_))
+        ));
+        assert!(matches!(valid(Some(&first), &changed), Err(Error::Auth(_))));
+        assert!(matches!(
+            valid(Some(&second), &current),
+            Err(Error::Auth(_))
+        ));
+        assert!(matches!(valid(None, &current), Err(Error::Auth(_))));
+        assert!(manager.still_holds("prod", &held));
+    }
+
+    /// A reconnect between the kubeconfig read and credential request
+    /// must never lend the new provider to the old endpoint's probe.
+    #[tokio::test]
+    async fn a_native_login_cannot_supply_a_different_endpoint_with_credentials() {
+        crate::tls::provider();
+        let state = AppState::new().unwrap();
+        let generation = begin(&state, "prod");
+        let (ready, mut file, _path) = native_ready(
+            &state,
+            NativeSession::gke(None, None),
+            "gke-gcloud-auth-plugin",
+            &[],
+        )
+        .await;
+        let source = ready.source;
+        let retained = ready.native.as_ref().unwrap().retained();
+        super::land_with_settings(
+            &state,
+            generation,
+            ready,
+            &mut file,
+            Some(&AppConfig::default()),
+        )
+        .unwrap()
+        .unwrap();
+        let manager = &state.client_manager;
+        assert!(retained());
+        assert!(manager.native_session("prod", source).unwrap().is_some());
+        assert!(matches!(
+            manager.native_session("prod", source.wrapping_add(1)),
+            Err(Error::NotConnected(_))
+        ));
+        manager.disconnect("prod");
+        assert!(!retained());
+        assert!(matches!(
+            manager.native_session("prod", source),
+            Err(Error::NotConnected(_))
+        ));
     }
 
     /// A client in the manager with no session behind it.
@@ -1274,9 +1723,9 @@ mod lifecycle_tests {
         };
         manager.record_attempt(first, earlier.clone());
         let next = begin(&state, "prod");
-        let error = super::attempt(&state, "prod", next, None)
-            .await
-            .unwrap_err();
+        let Err(error) = super::attempt(&state, "prod", next, None).await else {
+            panic!("a missing context cannot be connected");
+        };
         assert!(matches!(error, Error::NotConnected(_)));
         let record = manager.attempt_for("prod").unwrap();
         assert!(
@@ -1285,9 +1734,7 @@ mod lifecycle_tests {
         );
         let newest = begin(&state, "prod");
         manager.record_attempt(newest, earlier);
-        super::attempt(&state, "prod", next, None)
-            .await
-            .unwrap_err();
+        assert!(super::attempt(&state, "prod", next, None).await.is_err());
         assert_eq!(manager.attempt_for("prod").unwrap().at, "before");
     }
 
@@ -1392,7 +1839,7 @@ mod lifecycle_tests {
             panic!("no refresh provider")
         };
         assert!(matches!(
-            super::proxy_target(&state, "prod", None, entry, failure.oidc).await,
+            super::proxy_target(&state, "prod", "kubectl", None, entry, failure.oidc).await,
             Err(Error::NotConnected(_))
         ));
         assert!(failure.oidc.is_none());
@@ -1509,6 +1956,7 @@ mod lifecycle_tests {
                 None,
                 source,
                 loaded.bind_oidc("prod", identity),
+                None,
             );
         };
         install(ready.client.clone());
@@ -1715,19 +2163,23 @@ mod lifecycle_tests {
             .unwrap();
         let entry = crate::client::watch::entry(&config, "prod").unwrap();
         let pair = crate::client::watch::oidc(&config, "prod");
-        let target = super::proxy_target(&state, "prod", None, entry, pair)
+        let target = super::proxy_target(&state, "prod", "kubectl", None, entry, pair)
             .await
             .unwrap();
         assert_eq!(target.oidc_expires_at.unwrap().timestamp(), exp);
         update(&mut config, "refresh-token", "replacement".into());
-        assert!(super::proxy_target(&state, "prod", None, entry, pair)
-            .await
-            .is_err());
+        assert!(
+            super::proxy_target(&state, "prod", "kubectl", None, entry, pair)
+                .await
+                .is_err()
+        );
         update(&mut config, "id-token", token(1));
         let expired = crate::client::watch::oidc(&config, "prod");
-        assert!(super::proxy_target(&state, "prod", None, entry, expired)
-            .await
-            .is_err());
+        assert!(
+            super::proxy_target(&state, "prod", "kubectl", None, entry, expired)
+                .await
+                .is_err()
+        );
     }
 
     /// A valid token can expire between launch and a successful version response.
@@ -1746,7 +2198,7 @@ mod lifecycle_tests {
     async fn a_process_snapshot_keeps_the_proxy_on_the_verified_cluster() {
         let state = AppState::new().unwrap();
         let (ready, file) = reached(&state, "prod").await;
-        let target = super::proxy_target(&state, "prod", None, ready.source, ready.oidc)
+        let target = super::proxy_target(&state, "prod", "kubectl", None, ready.source, ready.oidc)
             .await
             .unwrap();
         let path = std::path::PathBuf::from(&target.cli.kubeconfig);
@@ -1781,7 +2233,7 @@ mod lifecycle_tests {
         let next = serde_json::to_vec(&next).unwrap();
         std::fs::write(file.path(), &next).unwrap();
         assert!(matches!(
-            super::proxy_target(&state, "prod", None, ready.source, ready.oidc).await,
+            super::proxy_target(&state, "prod", "kubectl", None, ready.source, ready.oidc).await,
             Err(Error::NotConnected(_))
         ));
         let (next_ready, file2) = reached(&state, "prod").await;

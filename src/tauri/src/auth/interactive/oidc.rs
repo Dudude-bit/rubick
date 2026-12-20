@@ -955,7 +955,7 @@ mod tests {
             let source = crate::client::watch::entry(config, context).unwrap();
             let identity = crate::client::watch::oidc(config, context);
             let bound = loaded.bind_oidc(context, identity);
-            manager.install_from(context, client.clone(), None, Some(source), bound);
+            manager.install_from(context, client.clone(), None, Some(source), bound, None);
         }
     }
 
@@ -1069,6 +1069,7 @@ mod tests {
             None,
             Some(entry),
             loaded.bind_browser_oidc("two", issued),
+            None,
         );
         assert!(matches!(
             manager.renewal_config("two").await,
@@ -1135,6 +1136,7 @@ mod tests {
                 None,
                 Some(entry),
                 loaded.bind_browser_oidc("two", issued),
+                None,
             );
             entry
         };
@@ -1239,14 +1241,16 @@ mod tests {
         manager.load_kubeconfig_from_path(other).await.unwrap();
         let moved = manager.loaded().await;
         assert!(manager
-            .renewal_source(&moved, "one", deadline)
+            .renewal_source(&moved, "one", deadline, None, None)
             .unwrap()
             .is_none());
         assert!(!moved.may_land("one", 7, entry, issued, false).unwrap());
         manager.load_kubeconfig_from_path(path).await.unwrap();
         let original = manager.loaded().await;
         assert_eq!(
-            manager.renewal_source(&original, "one", deadline).unwrap(),
+            manager
+                .renewal_source(&original, "one", deadline, None, None)
+                .unwrap(),
             Some(entry)
         );
         assert!(original.may_land("one", 7, entry, issued, false).unwrap());

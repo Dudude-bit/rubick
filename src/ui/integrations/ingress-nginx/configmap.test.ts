@@ -10,6 +10,18 @@ import { GLOBAL_KEYS, readSetting, readSettings } from "./configmap";
 const ru: T = (section, key, values) => translate("ru", section, key, values);
 
 describe("the global ConfigMap reader", () => {
+  /** An unknown setting value must stay visible as raw, never turn into a built-in function. */
+  it.each(["annotations-risk-level", "error-log-level", "backend-protocol"])(
+    "leaves an unrecognised value of %s undecoded",
+    (key) => {
+      expect(readSetting(key, "constructor", t)).toMatchObject({
+        value: "constructor",
+        said: null,
+        raw: "unreadableValue",
+      });
+    }
+  );
+
   /**
    * A ConfigMap key is the cluster's to choose. Fails if a key called
    * `constructor` or `toString` finds a function every object has and runs

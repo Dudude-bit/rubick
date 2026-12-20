@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
-import { render, screen } from "@testing-library/react";
+import { act, render, screen } from "@testing-library/react";
+import { usePrivacyStore } from "@/stores/privacyStore";
 import userEvent from "@testing-library/user-event";
 
 import {
@@ -20,6 +21,203 @@ const REFUSED =
   'Tauri command \'getConnections\' failed: endpointslices.discovery.k8s.io is forbidden: User "kirya" cannot list resource "endpointslices" in API group "discovery.k8s.io" in the namespace "shop"';
 
 describe("Unknown", () => {
+  /** A subresource or an assumed-role name contains slashes even when the cluster reported no local file. */
+  it.each([false, true])(
+    "preserves the denied operation while hiding unrelated paths in both layouts, compact %s",
+    (compact) => {
+      const before = usePrivacyStore.getState();
+      usePrivacyStore.setState({ hidePaths: true, identity: "unavailable" });
+      const draw = (message: string) => (
+        <Unknown
+          compact={compact}
+          question="Recent events"
+          error={{ code: "PERMISSION_DENIED", message }}
+        />
+      );
+      try {
+        const scope = 'in API group "" in the namespace "shop"';
+        const logs =
+          'pods "x" is forbidden: User "dev" cannot get resource "pods/log" ' +
+          scope;
+        const { container, rerender } = render(draw(logs));
+        const visible = (text: string) => {
+          expect(container).toHaveTextContent(text);
+          if (compact)
+            expect(
+              screen.getByTitle((title) => title.includes(text))
+            ).toBeVisible();
+        };
+        visible('cannot get resource "pods/log" ' + scope);
+        rerender(
+          draw(
+            'diagnostic marker · User "reader@example.invalid" cannot get resource "pods/log" ' +
+              scope +
+              " · extra detail"
+          )
+        );
+        visible('cannot get resource "pods/log" ' + scope);
+        expect(container.innerHTML).not.toMatch(
+          /diagnostic marker|reader@example|extra detail/
+        );
+        rerender(
+          draw(
+            'events is forbidden: User "arn:aws:sts::123:assumed-role/readonly/session" cannot list resource "events" in API group "events.k8s.io" in the namespace "shop" at /home/lena/work/config'
+          )
+        );
+        visible(
+          'cannot list resource "events" in API group "events.k8s.io" in the namespace "shop"'
+        );
+        expect(container.innerHTML).not.toContain("/home/lena");
+        expect(container.innerHTML).not.toContain("assumed-role/");
+        act(() =>
+          usePrivacyStore.setState({
+            identity: {
+              user: "log",
+              roots: [{ root: "/home/log", standIn: "~" }],
+            },
+          })
+        );
+        rerender(draw(logs + " at /home/log/config"));
+        visible('cannot get resource "pods/log" ' + scope);
+        expect(container.innerHTML).not.toContain("/home/log");
+        expect(container).toHaveTextContent("~/config");
+        act(() => usePrivacyStore.setState({ hidePaths: false }));
+        expect(container).toHaveTextContent("/home/log/config");
+      } finally {
+        act(() => usePrivacyStore.setState(before));
+      }
+    }
+  );
+
+  /** A file error can resemble a rule without being a refusal by the cluster. */
+  it.each([
+    ["CONFIG_ERROR", 'open resource "work/lena"'],
+    [
+      "CONFIG_ERROR",
+      'get resource "work/lena" in API group "" at the cluster scope',
+    ],
+    ["PERMISSION_DENIED", 'open resource "work/lena"'],
+    [
+      "PERMISSION_DENIED",
+      'open resource "work/lena" in API group "" at the cluster scope',
+    ],
+    ["PERMISSION_DENIED", 'get resource "work/lena" in API group ""'],
+  ])("masks a local path outside a full API refusal, %s %s", (code, action) => {
+    const before = usePrivacyStore.getState();
+    usePrivacyStore.setState({ hidePaths: true, identity: "unavailable" });
+    try {
+      const error = { code, message: 'User "reader" cannot ' + action };
+      const { container, rerender } = render(
+        <Unknown compact question="Read" error={error} />
+      );
+      expect(container.innerHTML).not.toContain("work/lena");
+      expect(container).toHaveTextContent("Path hidden");
+      rerender(<Unknown question="Read" error={error} />);
+      expect(container.innerHTML).not.toContain("work/lena");
+      expect(
+        screen.queryByRole("button", { name: /rule/i })
+      ).not.toBeInTheDocument();
+      act(() =>
+        usePrivacyStore.setState({ identity: { roots: [], user: "lena" } })
+      );
+      expect(container.innerHTML).not.toContain("work/lena");
+      expect(container).toHaveTextContent("work/<user>");
+    } finally {
+      act(() => usePrivacyStore.setState(before));
+    }
+  });
+
+  /** The role requested by the user must address the real subject, even when its display is hidden. */
+  it("copies the scoped rule from the original refusal", async () => {
+    const before = usePrivacyStore.getState();
+    usePrivacyStore.setState({ hidePaths: true, identity: "unavailable" });
+    try {
+      const { container } = render(
+        <Unknown
+          question="Read"
+          error={{
+            code: "PERMISSION_DENIED",
+            message:
+              'User "role/reader" cannot get resource "pods/log" in API group "" at the cluster scope',
+          }}
+        />
+      );
+      expect(container).toHaveTextContent('resource "pods/log"');
+      expect(container).toHaveTextContent("at the cluster scope");
+      expect(container.innerHTML).not.toContain("role/reader");
+      await userEvent.click(screen.getByRole("button", { name: /rule/i }));
+      const rule = writeText.mock.lastCall?.[0] as string;
+      expect(rule).toContain("kind: ClusterRole");
+      expect(rule).toContain('resources: ["pods/log"]');
+      expect(rule).toContain("name: role/reader");
+    } finally {
+      act(() => usePrivacyStore.setState(before));
+    }
+  });
+
+  /** A quoted path in a diagnostic is not an API subresource. */
+  it.each([
+    "/home/lena/config",
+    "C:\\work\\lena",
+    "pods/log/extra",
+    "name /path",
+  ])("never exempts a path in a purported RBAC field, %s", (resource) => {
+    const before = usePrivacyStore.getState();
+    usePrivacyStore.setState({ hidePaths: true, identity: "unavailable" });
+    try {
+      const { container } = render(
+        <Unknown
+          compact
+          question="Events"
+          error={{
+            code: "PERMISSION_DENIED",
+            message: `User "reader" cannot get resource "${resource}" in API group "/home/lena" in the namespace "shop"`,
+          }}
+        />
+      );
+      expect(container.innerHTML).not.toContain(resource);
+      expect(container.innerHTML).not.toContain("/home/lena");
+      expect(container).toHaveTextContent("Path hidden");
+    } finally {
+      act(() => usePrivacyStore.setState(before));
+    }
+  });
+
+  /** A failed local read carries the same home directory as the successful path display. */
+  it.each([false, true])(
+    "hides home paths in a failed read and its title (compact %s)",
+    (compact) => {
+      const previous = usePrivacyStore.getState();
+      usePrivacyStore.setState({
+        hidePaths: true,
+        identity: {
+          roots: [{ root: "/home/lena", standIn: "~" }],
+          user: "lena",
+        },
+      });
+      try {
+        const { container } = render(
+          <Unknown
+            compact={compact}
+            question="Kubeconfig"
+            error={{
+              code: "CONFIG_ERROR",
+              message: "Cannot resolve /home/lena/work/config",
+            }}
+          />
+        );
+        expect(container).toHaveTextContent("~/work/config");
+        if (compact) expect(screen.getByTitle(/~\/work\/config/)).toBeVisible();
+        act(() => usePrivacyStore.setState({ hidePaths: false }));
+        expect(container).toHaveTextContent("/home/lena/work/config");
+        act(() => usePrivacyStore.setState({ hidePaths: true }));
+        expect(container).not.toHaveTextContent("lena");
+      } finally {
+        act(() => usePrivacyStore.setState(previous));
+      }
+    }
+  );
+
   beforeEach(() => writeText.mockClear());
 
   /** Fails if a refusal and a fault look alike, which sends the reader to retry what will be refused again. */

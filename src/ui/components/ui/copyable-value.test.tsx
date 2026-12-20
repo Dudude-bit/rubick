@@ -119,6 +119,11 @@ describe("CopyableValue", () => {
     render(<CopyableValue value="10.42.0.6" />);
     await user.click(screen.getByRole("button"));
     expect(screen.queryByTestId("copyable-confirmed")).toBeNull();
+    expect(screen.getByRole("status")).toHaveTextContent("Could not copy");
+    expect(screen.getByRole("button")).toHaveAttribute(
+      "title",
+      "Could not copy"
+    );
   });
 
   it("is reachable and named without a mouse", async () => {
@@ -141,6 +146,37 @@ describe("CopyableValue", () => {
 });
 
 describe("CopyButton", () => {
+  /** A checkmark from a previous write cannot stand for a second pending or refused one. */
+  it.each(["mark", "value"])(
+    "clears confirmation before retrying a %s and announces failure",
+    async (kind) => {
+      const user = userEvent.setup();
+      const write = stubClipboard();
+      render(
+        <TooltipProvider>
+          {kind === "mark" ? (
+            <CopyButton value="api" label="Copy api" />
+          ) : (
+            <CopyableValue value="api" quietMark />
+          )}
+        </TooltipProvider>
+      );
+      const button = screen.getByRole("button");
+      await user.click(button);
+      expect(screen.getByRole("status")).toHaveTextContent("Copied");
+      let refuse!: (error: Error) => void;
+      write.mockReturnValueOnce(
+        new Promise<void>((_resolve, reject) => {
+          refuse = reject;
+        })
+      );
+      fireEvent.click(button);
+      expect(screen.getByRole("status")).not.toHaveTextContent("Copied");
+      await act(async () => refuse(new Error("refused")));
+      expect(screen.getByRole("status")).toHaveTextContent("Could not copy");
+      expect(button.querySelector("svg")).toHaveClass("text-err");
+    }
+  );
   /** The mark beside a name that is itself a link: it copies, and neither the row nor a double click sees it. */
   it("copies the name and keeps the row and a double click out of it", async () => {
     const rowClick = vi.fn();

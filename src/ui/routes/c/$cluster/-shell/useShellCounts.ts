@@ -44,13 +44,15 @@ interface Held {
 }
 
 const useHeld = create<Record<string, Held>>(() => ({}));
-keptByName(() => useHeld.setState({}, true));
-useClusterStore.subscribe(({ live }, prev) => {
-  if (live === prev.live) return;
+function keepCounts(keep: (context: string) => boolean) {
   const held = Object.entries(useHeld.getState());
-  const kept = held.filter(([, entry]) => live.includes(entry.context));
+  const kept = held.filter(([, entry]) => keep(entry.context));
   if (kept.length !== held.length)
     useHeld.setState(Object.fromEntries(kept), true);
+}
+keptByName((released) => keepCounts((name) => !released(name)));
+useClusterStore.subscribe(({ live }, prev) => {
+  if (live !== prev.live) keepCounts((name) => live.includes(name));
 });
 
 /**
