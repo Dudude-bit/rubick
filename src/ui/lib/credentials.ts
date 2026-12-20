@@ -27,6 +27,7 @@ import {
   commandOrigin,
   forgetCommandOrigins,
   type Origin,
+  type OwnerCheck,
 } from "@/lib/command-origin";
 import { currentConnection, forgetRefusals } from "@/lib/refusals";
 
@@ -103,10 +104,12 @@ export function confirmExpiry(origin: Origin): void {
     stop();
     controller.abort();
   });
-  void origin.confirmation(controller.signal).then((owner) => {
+  const settle = (owner: OwnerCheck) => {
+    if (owner === "unknown" || controller.signal.aborted) return;
     stop();
     if (owner === "previous" && reportedBy === origin) credentialsRestored();
-  });
+  };
+  void origin.confirmation(controller.signal, settle).then(settle);
 }
 
 export function readExpiredCredentials(): ExpiredCredentials | null {

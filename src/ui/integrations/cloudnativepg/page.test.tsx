@@ -11,6 +11,7 @@ import type { CustomResourceInfo } from "@/generated/types";
 import { renderWithRouter, testQueryClient } from "@/test/render";
 import { useClusterStore } from "@/stores/clusterStore";
 import { namesRebound } from "@/lib/kept-by-name";
+import { credentialsRenewed } from "@/lib/credentials";
 import { queryKeys } from "@/lib/query-keys";
 import { CLUSTERS_CRD, CLUSTERS_KEY } from "./data";
 import { FENCED } from "./model";
@@ -274,6 +275,17 @@ it("keeps the server's reason and asks the reader to check fresh data before ret
   const shown = toast.mock.calls[0][0];
   expect(shown.description).toContain("object changed");
   expect([shown.title, shown.description].join(" ")).toMatch(/refresh/i);
+});
+
+/** A credential renewal can replace the client while its session ID and cached object stay the same. */
+it("keeps a pending fence with the credentials that showed it", async () => {
+  await open();
+  const held = confirm();
+  act(() => {
+    credentialsRenewed();
+    fireEvent.click(held);
+  });
+  expect(patch).not.toHaveBeenCalled();
 });
 
 /** The next cluster can serve a copy with the same UID under a different context. */

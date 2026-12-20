@@ -1622,10 +1622,151 @@ fn a_current_event_does_not_revive_its_expired_neighbour_on_the_second_open() {
     }
 }
 
+const LAST_SECOND_OF_9999: i64 = 253_402_300_799_000;
+
+fn event_segment(dir: &std::path::Path, at: i64) -> std::path::PathBuf {
+    let path = dir.join("normal-000001.jsonl");
+    let mut row = series_row(event("late", "Normal", 1, at));
+    row.seq = 1;
+    std::fs::write(&path, format!("{}\n", serde_json::to_string(&row).unwrap())).unwrap();
+    path
+}
+
+/// An appendable file may still refuse an explicit timestamp, including the last second of 9999.
+#[test]
+fn a_refused_timestamp_does_not_stop_later_writes_or_the_next_session() {
+    disk::SET_TIME_AS.set(Some(Err(std::io::ErrorKind::PermissionDenied)));
+    let root = tempfile::tempdir().unwrap();
+    let now = ClusterTimeline::now();
+    let open = || holder(Some(root.path().to_path_buf()), true).0;
+    for (step, id) in ["far", "after", "restart"].into_iter().enumerate() {
+        let timelines = open();
+        let cluster = timelines.cluster("kind");
+        cluster.seen_cluster("uid-a".into());
+        let at = if step == 0 { LAST_SECOND_OF_9999 } else { now };
+        cluster.event(event(id, "Warning", 1, at), now);
+        recorded(&cluster, &format!("change-{step}"));
+        timelines.flush();
+        assert_eq!(cluster.page(&query(Show::All)).keeping, Keeping::Kept);
+        let saved = disk::load(&disk::dir_of(root.path(), "kind"), now);
+        assert!(saved.blocked.is_none());
+        assert_eq!(saved.unreadable, 0);
+        assert_eq!(saved.rows.len(), 2 * (step + 1));
+        assert!(saved.rows.iter().any(|row| row.id == id));
+        assert_eq!(saved.identity.as_deref(), Some("uid-a"));
+    }
+}
+
+/// A filesystem that reports success but clips the date cannot decide whether a row is current.
+#[test]
+fn a_clipped_timestamp_keeps_an_old_segment_until_its_last_event_expires() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    let now = ClusterTimeline::now();
+    let path = event_segment(dir, LAST_SECOND_OF_9999);
+    let before = segment_ms(&path);
+    let clipped = std::time::UNIX_EPOCH + std::time::Duration::from_secs(2_147_483_647);
+    disk::SET_TIME_AS.set(Some(Ok(clipped)));
+    let later = now + KEEP_FOR_MS + 60_000;
+    let mut loaded = disk::load(dir, later);
+    assert!(loaded.blocked.is_none());
+    assert_eq!(loaded.unreadable, 0);
+    assert_eq!(loaded.rows.len(), 1);
+    assert_eq!(loaded.rows[0].at, LAST_SECOND_OF_9999);
+    assert_eq!(segment_ms(&path), before);
+    let flush = |now, times: &mut disk::EventTimes| {
+        disk::write(
+            dir,
+            &disk::Pending::default(),
+            Some(&disk::State::default()),
+            now,
+            times,
+        )
+        .unwrap()
+    };
+    flush(later, &mut loaded.event_times);
+    assert!(path.exists());
+    assert_eq!(disk::load(dir, later).rows.len(), 1);
+    let loss = flush(
+        LAST_SECOND_OF_9999 + KEEP_FOR_MS + 1,
+        &mut loaded.event_times,
+    );
+    assert!(!path.exists());
+    assert!(loss.normal.is_none());
+}
+
+/// A failed verification after a successful set cannot block the next append.
+#[test]
+fn an_unreadable_timestamp_after_repair_preserves_the_original_date_and_the_next_row() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    let now = ClusterTimeline::now();
+    let path = event_segment(dir, now + 600_000);
+    let before = segment_ms(&path);
+    disk::FAIL_TIME_CHECK.set(true);
+    let mut loaded = disk::load(dir, now);
+    assert!(loaded.blocked.is_none());
+    assert_eq!(loaded.unreadable, 0);
+    assert_eq!(segment_ms(&path), before);
+    let mut next = series_row(event("next", "Normal", 1, now));
+    next.seq = 2;
+    let pending = disk::Pending {
+        rows: vec![next],
+        ..Default::default()
+    };
+    disk::write(
+        dir,
+        &pending,
+        Some(&disk::State::default()),
+        now,
+        &mut loaded.event_times,
+    )
+    .unwrap();
+    let saved = disk::load(dir, now);
+    assert!(saved.blocked.is_none());
+    assert_eq!(
+        saved
+            .rows
+            .iter()
+            .map(|row| row.id.as_str())
+            .collect::<Vec<_>>(),
+        ["late", "next"]
+    );
+}
+
+/// Dropping another cluster's rows must finish even when the remaining timestamp is out of range.
+#[test]
+fn an_unsupported_timestamp_does_not_abort_removal_of_another_clusters_rows() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    let now = ClusterTimeline::now();
+    let path = event_segment(dir, LAST_SECOND_OF_9999);
+    let mut discarded = series_row(event("other", "Normal", 1, now));
+    discarded.seq = 2;
+    crate::config::private_file::append(
+        &path,
+        format!("{}\n", serde_json::to_string(&discarded).unwrap()).as_bytes(),
+    )
+    .unwrap();
+    disk::SET_TIME_AS.set(Some(Err(std::io::ErrorKind::Unsupported)));
+    let mut times = disk::EventTimes::new();
+    let pending = disk::Pending {
+        drop: vec![(2, 2)],
+        ..Default::default()
+    };
+    disk::write(dir, &pending, None, now, &mut times).unwrap();
+    assert_eq!(times.get(&path), Some(&LAST_SECOND_OF_9999));
+    let saved = disk::load(dir, now);
+    assert!(saved.blocked.is_none());
+    assert_eq!(saved.unreadable, 0);
+    assert_eq!(saved.rows.len(), 1);
+    assert_eq!(saved.rows[0].id, "late");
+}
+
 /// A read-only disk can return the event but cannot make a rollback safe.
 #[cfg(unix)]
 #[test]
-fn a_failed_timestamp_repair_keeps_the_rows_and_reports_the_storage_problem() {
+fn a_file_reopened_for_append_after_failed_timestamp_repair_can_still_record() {
     use std::os::unix::fs::PermissionsExt;
     let root = tempfile::tempdir().unwrap();
     drop(backdated_events(root.path()));
@@ -1639,7 +1780,13 @@ fn a_failed_timestamp_repair_keeps_the_rows_and_reports_the_storage_problem() {
     let page = cluster.page(&query(Show::Warnings));
     assert_eq!(placed(&page).0, ["late"]);
     assert_eq!(page.unreadable, 0);
-    assert!(matches!(page.keeping, Keeping::Failed { .. }));
+    assert_eq!(page.keeping, Keeping::Kept);
+    let now = ClusterTimeline::now();
+    cluster.event(event("next", "Warning", 1, now), now);
+    timelines.flush();
+    let saved = disk::load(&dir, now);
+    assert!(saved.blocked.is_none());
+    assert!(saved.rows.iter().any(|row| row.id == "next"));
 }
 
 /// Opening a timeline must never change a file outside it through a segment symlink.

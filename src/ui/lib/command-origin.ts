@@ -2,7 +2,8 @@ import type { Released } from "@/lib/kept-by-name";
 
 // ClusterStore calls commands itself. It supplies the context without an import cycle.
 let current: () => string | null = () => null;
-const generations = new Map<string | null, number>();
+type Generation = { id: number; controller: AbortController };
+const generations = new Map<string | null, Generation>();
 let next = 0;
 
 export function followCommandContext(read: typeof current) {
@@ -10,8 +11,10 @@ export function followCommandContext(read: typeof current) {
 }
 
 export function forgetCommandOrigins(released: Released = () => true) {
-  for (const context of generations.keys()) {
-    if (released(context)) generations.delete(context);
+  for (const [context, generation] of [...generations]) {
+    if (!released(context) || generations.get(context) !== generation) continue;
+    generations.delete(context);
+    generation.controller.abort();
   }
 }
 
@@ -20,17 +23,25 @@ export type OwnerCheck = "current" | "previous" | "unknown";
 export interface Origin {
   context: string | null;
   generation: number;
-  confirmation?: (signal: AbortSignal) => Promise<OwnerCheck>;
+  retired: AbortSignal;
+  confirmation?: (
+    signal: AbortSignal,
+    onConfirmed?: (owner: OwnerCheck) => void
+  ) => Promise<OwnerCheck>;
 }
 
 export function commandOrigin(): Origin {
   const context = current();
   let generation = generations.get(context);
   if (generation === undefined) {
-    generation = ++next;
+    generation = { id: ++next, controller: new AbortController() };
     generations.set(context, generation);
   }
-  return { context, generation };
+  return {
+    context,
+    generation: generation.id,
+    retired: generation.controller.signal,
+  };
 }
 
 const origins = new WeakMap<Error, Origin>();
@@ -63,7 +74,8 @@ export function fromCommand(error: Error, origin: Origin): Error {
 
 /** A different kubeconfig may put another cluster behind the very same name. */
 export function knownOrigin(sent: Origin): Origin | null {
-  return sent.generation === generations.get(sent.context) ? sent : null;
+  const generation = generations.get(sent.context);
+  return generation && sent.generation === generation.id ? sent : null;
 }
 
 export function failureSource(error: unknown): Origin {

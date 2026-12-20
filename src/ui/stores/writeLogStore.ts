@@ -34,6 +34,7 @@ let next = 0;
 interface WriteLogState {
   records: WriteRecord[];
   pending: WriteRecord[];
+  retries: ReadonlyMap<WriteRecord, () => void>;
   previous: WriteRecord[];
   clear: (context: string | null) => void;
   clearPrevious: () => void;
@@ -46,6 +47,7 @@ const checks = new WeakMap<WriteRecord, AbortController>();
 export const useWriteLog = create<WriteLogState>((set) => ({
   records: [],
   pending: [],
+  retries: new Map(),
   previous: [],
   clear: (context) =>
     set(({ records, pending }) => ({
@@ -58,6 +60,12 @@ export const useWriteLog = create<WriteLogState>((set) => ({
 useWriteLog.subscribe((now, before) => {
   for (const row of before.pending)
     if (!now.pending.includes(row)) checks.get(row)?.abort();
+  if (now.pending !== before.pending && now.retries.size) {
+    const retries = new Map(now.retries);
+    for (const row of retries.keys())
+      if (!now.pending.includes(row)) retries.delete(row);
+    if (retries.size !== now.retries.size) useWriteLog.setState({ retries });
+  }
   const panel = useActivityPanelStore.getState();
   if (!panel.unseen.size) return;
   const kept = new Set(
@@ -128,22 +136,38 @@ export function recordWriteFailure(
     return;
   }
   const controller = new AbortController();
-  const check = writeConfirmation(origin, controller.signal);
+  const settle = (owner: OwnerCheck) => {
+    if (controller.signal.aborted) return;
+    if (owner === "unknown" && knownOrigin(origin) && origin.confirmation) {
+      const verify = origin.confirmation;
+      const retry = () => {
+        const { retries } = useWriteLog.getState();
+        if (controller.signal.aborted || retries.get(row) !== retry) return;
+        const rest = new Map(retries);
+        rest.delete(row);
+        useWriteLog.setState({ retries: rest });
+        void verify(controller.signal).then(settle);
+      };
+      useWriteLog.setState(({ retries }) => ({
+        retries: new Map(retries).set(row, retry),
+      }));
+      return;
+    }
+    const current = owner === "current" && knownOrigin(origin);
+    useWriteLog.setState(({ pending, records, previous }) => ({
+      pending: pending.filter((item) => item !== row),
+      ...(current
+        ? { records: recent([row, ...records]) }
+        : { previous: recent([row, ...previous]) }),
+    }));
+  };
+  const check = writeConfirmation(origin, controller.signal, settle);
   if (check) {
     checks.set(row, controller);
     useWriteLog.setState(({ pending }) => ({
       pending: recent([row, ...pending]),
     }));
-    void check.then((owner) => {
-      if (controller.signal.aborted || owner === "unknown") return;
-      const current = owner === "current" && knownOrigin(origin);
-      useWriteLog.setState(({ pending, records, previous }) => ({
-        pending: pending.filter((item) => item !== row),
-        ...(current
-          ? { records: recent([row, ...records]) }
-          : { previous: recent([row, ...previous]) }),
-      }));
-    });
+    void check.then(settle);
   } else {
     useWriteLog.setState(({ records }) => ({
       records: recent([row, ...records]),
@@ -155,9 +179,10 @@ export function recordWriteFailure(
 
 export function writeConfirmation(
   origin: Origin,
-  signal: AbortSignal
+  signal: AbortSignal,
+  onConfirmed?: (owner: OwnerCheck) => void
 ): Promise<OwnerCheck> | undefined {
-  if (origin.confirmation) return origin.confirmation(signal);
+  if (origin.confirmation) return origin.confirmation(signal, onConfirmed);
   if (
     !origin.context ||
     !useClusterStore.getState().checkingEntries.includes(origin.context)

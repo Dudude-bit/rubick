@@ -7,6 +7,7 @@
 use std::collections::BTreeMap;
 use std::io::{self, BufRead, BufReader};
 use std::path::{Path, PathBuf};
+use std::sync::Once;
 use std::time::{Duration, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -98,7 +99,7 @@ fn drop_rows(dir: &Path, drop: &[(u64, u64)], event_times: &mut EventTimes) -> s
             }
             if class != stem(Class::Changes) {
                 if let Some(at) = latest {
-                    protect_event_time(&path, modified_ms(&path), at)?;
+                    protect_event_time(&path, modified_ms(&path), at);
                     event_times.insert(path, at);
                 } else {
                     event_times.remove(&path);
@@ -237,11 +238,30 @@ fn valid_event_time(at: i64) -> bool {
     chrono::DateTime::from_timestamp_millis(at).is_some()
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static SET_TIME_AS: std::cell::Cell<Option<Result<std::time::SystemTime, io::ErrorKind>>> =
+        const { std::cell::Cell::new(None) };
+    pub(super) static FAIL_TIME_CHECK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 // Older releases decide whether to read or delete a segment solely by mtime.
-fn protect_event_time(path: &Path, modified: Option<i64>, latest: i64) -> io::Result<()> {
+fn protect_event_time(path: &Path, modified: Option<i64>, latest: i64) {
     if latest == i64::MIN || modified.is_some_and(|at| at >= latest) {
-        return Ok(());
+        return;
     }
+    if let Err(error) = set_event_time(path, latest) {
+        static FAILED: Once = Once::new();
+        FAILED.call_once(|| {
+            tracing::warn!(
+                kind = ?error.kind(),
+                "Could not set a timeline timestamp. Older releases may discard events early."
+            );
+        });
+    }
+}
+
+fn set_event_time(path: &Path, latest: i64) -> io::Result<()> {
     let millis = u64::try_from(latest).map_err(|_| io::ErrorKind::InvalidData)?;
     let target = UNIX_EPOCH
         .checked_add(Duration::from_millis(millis))
@@ -255,11 +275,34 @@ fn protect_event_time(path: &Path, modified: Option<i64>, latest: i64) -> io::Re
     let file = options.write(true).open(path)?;
     let before = file.metadata()?.modified()?;
     if before < target {
-        file.set_modified(target)?;
-        if file.metadata()?.modified()? < target {
-            file.set_modified(before)?;
-            return Err(io::ErrorKind::Unsupported.into());
+        let requested = target;
+        #[cfg(test)]
+        let requested = SET_TIME_AS.get().transpose()?.unwrap_or(requested);
+        file.set_modified(requested)?;
+        let observed = file.metadata().and_then(|meta| meta.modified());
+        #[cfg(test)]
+        let observed = if FAIL_TIME_CHECK.get() {
+            Err(io::ErrorKind::Unsupported.into())
+        } else {
+            observed
+        };
+        match observed {
+            Ok(actual) if actual >= target => return Ok(()),
+            Ok(_) => {
+                static CLIPPED: Once = Once::new();
+                CLIPPED.call_once(|| tracing::warn!(
+                    "A timeline timestamp was rounded down. Older releases may discard events early."
+                ));
+            }
+            Err(error) => {
+                static UNVERIFIED: Once = Once::new();
+                UNVERIFIED.call_once(|| tracing::warn!(
+                    kind = ?error.kind(),
+                    "Could not read back a timeline timestamp. Older releases may discard events early."
+                ));
+            }
         }
+        file.set_modified(before)?;
     }
     Ok(())
 }
@@ -321,8 +364,8 @@ pub(super) fn load(dir: &Path, now: i64) -> Loaded {
                 // A retained segment still owns every seq. Store::restore dates each row.
                 if expired && latest < now - KEEP_FOR_MS {
                     loaded.rows.truncate(start);
-                } else if let Err(error) = protect_event_time(&path, modified, latest) {
-                    loaded.blocked.get_or_insert_with(|| error.to_string());
+                } else {
+                    protect_event_time(&path, modified, latest);
                 }
                 loaded.event_times.insert(path, latest);
             }
@@ -365,7 +408,7 @@ pub(super) fn write(
     };
     private_file::dir(dir)?;
     // Before choosing where to append: a segment past its age is not one.
-    let aged = prune(&segments(dir)?, now, event_times)?;
+    let aged = prune(&segments(dir)?, now, event_times);
     let mut held = segments(dir)?;
     for class in CLASSES {
         let mut lines = Vec::new();
@@ -402,7 +445,7 @@ pub(super) fn write(
             *at = (*at).max(latest);
         }
     }
-    let let_go = merged(aged, prune(&held, now, event_times)?);
+    let let_go = merged(aged, prune(&held, now, event_times));
     let state = State {
         let_go: merged(state.let_go, let_go),
         ..state.clone()
@@ -414,7 +457,7 @@ pub(super) fn write(
 
 /// Drops segments past their age, which no window reaches, and past their
 /// class's count, which is said: a row that went with one was let go.
-fn prune(held: &Segments, now: i64, event_times: &mut EventTimes) -> io::Result<LetGoes> {
+fn prune(held: &Segments, now: i64, event_times: &mut EventTimes) -> LetGoes {
     let mut let_go = LetGoes::default();
     for class in CLASSES {
         let Some(list) = held.get(stem(class)) else {
@@ -428,7 +471,7 @@ fn prune(held: &Segments, now: i64, event_times: &mut EventTimes) -> io::Result<
             let old = at.is_some_and(|at| at < now - KEEP_FOR_MS);
             if index >= over && !old {
                 if let Some(latest) = latest {
-                    protect_event_time(path, modified, latest)?;
+                    protect_event_time(path, modified, latest);
                 }
                 continue;
             }
@@ -453,7 +496,7 @@ fn prune(held: &Segments, now: i64, event_times: &mut EventTimes) -> io::Result<
             }
         }
     }
-    Ok(let_go)
+    let_go
 }
 
 /// The later of two accounts of what each class let go.

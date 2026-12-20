@@ -114,6 +114,7 @@ function Row({
 }) {
   const t = useT();
   const show = useShownPath();
+  const retry = useWriteLog((s) => s.retries.get(record));
   const said = useShownPath(record.outcome === "refused")(record.said);
   const { icon: Icon, tone } = OUTCOME[record.outcome];
   const words =
@@ -149,6 +150,11 @@ function Row({
         <span className="block text-caption text-fg-fnt">
           {t("action", "agoSuffix", { age: formatSince(record.at, now) })}
         </span>
+        {ownership === "unconfirmed" && retry && (
+          <ActivityAction className="mt-1 text-info" onClick={retry}>
+            {t("activity", "checkWriteConnection")}
+          </ActivityAction>
+        )}
       </span>
     </div>
   );

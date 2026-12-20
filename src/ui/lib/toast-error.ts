@@ -3,6 +3,7 @@ import {
   failureOrigin,
   knownOrigin,
   type Origin,
+  type OwnerCheck,
 } from "@/lib/command-origin";
 import { withoutCredentials } from "@/lib/redact";
 import { toast } from "@/components/ui/use-toast";
@@ -34,7 +35,7 @@ export function toastWriteResult(
 ) {
   const label = writeTitle(title, origin);
   const controller = new AbortController();
-  const check = origin && writeConfirmation(origin, controller.signal);
+  const check = origin && writeConfirmation(origin, controller.signal, settle);
   if (!origin || !check) {
     return toast({ ...props, title: label });
   }
@@ -45,8 +46,8 @@ export function toastWriteResult(
       title: label,
     }),
   });
-  void check.then((owner) => {
-    if (controller.signal.aborted) return;
+  function settle(owner: OwnerCheck) {
+    if (!origin || controller.signal.aborted) return;
     if (owner === "unknown" && knownOrigin(origin)) return;
     notice.update({
       id: notice.id,
@@ -55,7 +56,8 @@ export function toastWriteResult(
         owner === "previous" ? null : knownOrigin(origin)
       ),
     });
-  });
+  }
+  void check.then(settle);
   return notice;
 }
 

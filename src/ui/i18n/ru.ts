@@ -1949,6 +1949,7 @@ export const ru: Catalogue = {
     clearPreviousWrites: "Очистить прежние записи",
     previousConnections: "Прежние подключения",
     clusterUnconfirmed: "Кластер не подтверждён",
+    checkWriteConnection: "Проверить подключение ещё раз",
     terminalCount: {
       one: "{n} оболочка",
       few: "{n} оболочки",

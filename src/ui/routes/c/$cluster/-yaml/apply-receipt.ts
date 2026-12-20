@@ -172,9 +172,50 @@ export function followApply(sent: Origin, editorId: string, session: number) {
     }
     return "unknown";
   };
+  // An unknown answer ends this attempt, but another reader may settle the same receipt.
+  const pending = new Set<(answer: OwnerCheck) => void>();
+  const check = async (
+    signal: AbortSignal | undefined,
+    onConfirmed?: (owner: OwnerCheck) => void,
+    first = false
+  ): Promise<OwnerCheck> => {
+    if (signal?.aborted) return "unknown";
+    const lifetime = new AbortController();
+    const abortCheck = () => lifetime.abort();
+    sent.retired.addEventListener("abort", abortCheck, { once: true });
+    signal?.addEventListener("abort", abortCheck, { once: true });
+    let answer: OwnerCheck;
+    try {
+      answer = await confirm(lifetime.signal, first);
+    } finally {
+      sent.retired.removeEventListener("abort", abortCheck);
+      signal?.removeEventListener("abort", abortCheck);
+    }
+    if (signal?.aborted) return "unknown";
+    const owner = previous() ? "previous" : answer;
+    if (owner !== "unknown") {
+      for (const receive of pending) receive(owner);
+      pending.clear();
+    } else if (signal && onConfirmed) {
+      const cancel = () => {
+        pending.delete(receive);
+        signal.removeEventListener("abort", cancel);
+        sent.retired.removeEventListener("abort", retire);
+      };
+      const receive = (result: OwnerCheck) => {
+        cancel();
+        onConfirmed(result);
+      };
+      const retire = () => receive("previous");
+      pending.add(receive);
+      signal.addEventListener("abort", cancel, { once: true });
+      sent.retired.addEventListener("abort", retire, { once: true });
+    }
+    return owner;
+  };
   return {
     active,
-    firstCheck: () => confirm(undefined, true),
+    firstCheck: () => check(undefined, undefined, true),
     verify: async () => active() && (await verify()) === "current" && active(),
     answered: (replaced: boolean, tracking = false) => {
       stop();
@@ -185,7 +226,7 @@ export function followApply(sent: Origin, editorId: string, session: number) {
       }
       if (!interrupted && tracking && original() && active())
         void useYamlEditorStore.getState().verifyBinding(sent);
-      if (interrupted || tracking) sent.confirmation = confirm;
+      if (interrupted || tracking) sent.confirmation = check;
       return sent;
     },
   };

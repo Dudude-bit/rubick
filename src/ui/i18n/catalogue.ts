@@ -1906,6 +1906,7 @@ export const en = {
     clearPreviousWrites: "Clear previous writes",
     previousConnections: "Previous connections",
     clusterUnconfirmed: "Cluster unconfirmed",
+    checkWriteConnection: "Check connection again",
     active: "{n} active",
   },
   checks: {

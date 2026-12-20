@@ -137,6 +137,8 @@ Or grab the build for your platform from [Releases](https://github.com/Dudude-bi
 
 Rubick 5.3.0 and older decide when to discard a whole journal segment by the file's modification time. If the cluster clock runs ahead of the computer, an older build can silently delete recent events when it next writes to that file.
 
+The current reader checks the event times inside the segment. It also tries to set the file time for older readers. If the disk cannot store that time, Rubick logs a warning and continues saving events. Keep older builds away from that journal.
+
 If you keep Changes between launches, quit Rubick completely before switching versions. Run the older build in a separate OS user profile with its own local data. To use the same profile temporarily, isolate the journal first.
 
 1. Find `k8s-gui/timeline` under `~/Library/Application Support` on macOS, `%LOCALAPPDATA%` on Windows or `$XDG_DATA_HOME` on Linux (normally `~/.local/share`, inside the sandbox for Flatpak). If there is no journal, there is nothing to move.

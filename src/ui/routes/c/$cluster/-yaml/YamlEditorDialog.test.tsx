@@ -34,7 +34,9 @@ import userEvent from "@testing-library/user-event";
 import { renderWithRouter, testQueryClient } from "@/test/render";
 import { useCopyToClipboard } from "@/hooks/useCopyToClipboard";
 import { editorSession, useYamlEditorStore } from "@/stores/yamlEditorStore";
-import { commandOrigin } from "@/lib/command-origin";
+import { commandOrigin, fromCommand } from "@/lib/command-origin";
+import { currentConnection } from "@/lib/refusals";
+import { toastWriteResult } from "@/lib/toast-error";
 import { followApply } from "./apply-receipt";
 import { useClusterIdentityStore } from "@/stores/clusterIdentityStore";
 import { usePrivacyStore } from "@/stores/privacyStore";
@@ -43,6 +45,8 @@ import { marcoReview } from "@/test/marco";
 import { WITHHELD_MARKER } from "@/lib/withheld";
 import {
   credentialsRenewed,
+  credentialsExpired,
+  confirmExpiry,
   credentialsRestored,
   readExpiredCredentials,
 } from "@/lib/credentials";
@@ -1219,6 +1223,246 @@ describe("what an apply says when it ends", () => {
 });
 
 describe("an answer that comes back after its editor is gone", () => {
+  /** Replacing the client is conclusive even while the first verification is still in flight. */
+  it("retires every outstanding reader during the first check without waiting for IPC", async () => {
+    const origin = followApply(
+      commandOrigin(),
+      "client:test",
+      editorSession()
+    ).answered(false, true)!;
+    let finish!: () => void;
+    verifyYamlEdit.mockReturnValueOnce(
+      new Promise<void>((ok) => {
+        finish = ok;
+      })
+    );
+    const update = vi.fn();
+    toast.mockReturnValueOnce({ id: "owner", update });
+    recordWriteFailure("Apply", fromCommand(new Error("no reply"), origin));
+    toastWriteResult("Apply", origin, {});
+    expect(verifyYamlEdit).toHaveBeenCalledOnce();
+    expect(useWriteLog.getState().pending).toHaveLength(1);
+    await act(async () => credentialsRenewed());
+    expect(useWriteLog.getState().pending).toHaveLength(0);
+    expect(useWriteLog.getState().previous).toHaveLength(1);
+    expect(update).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ title: "Previous cluster · Apply" })
+    );
+    await act(async () => finish());
+    expect(useWriteLog.getState().records).toHaveLength(0);
+    expect(useWriteLog.getState().previous).toHaveLength(1);
+    expect(update).toHaveBeenCalledOnce();
+    expect(applyManifest).not.toHaveBeenCalled();
+  });
+
+  /** A definitive retirement of this exact generation settles the log and notice, even offline. */
+  it.each(["renewed", "rebound", "renewed during retry"] as const)(
+    "retires every outstanding reader when an unconfirmed connection is %s",
+    async (change) => {
+      const origin = followApply(
+        commandOrigin(),
+        "client:test",
+        editorSession()
+      ).answered(false, true)!;
+      const update = vi.fn();
+      toast.mockReturnValueOnce({ id: "owner", update });
+      verifyYamlEdit.mockRejectedValueOnce(new Error("offline"));
+      let finish!: () => void;
+      if (change === "renewed during retry")
+        verifyYamlEdit.mockReturnValueOnce(
+          new Promise<void>((ok) => {
+            finish = ok;
+          })
+        );
+      recordWriteFailure("Apply", fromCommand(new Error("no reply"), origin));
+      toastWriteResult("Apply", origin, {});
+      render(<WritesTab />);
+      const retry = await screen.findByRole("button", {
+        name: "Check connection again",
+      });
+      await act(async () =>
+        namesRebound({ names: ["different"], checking: false })
+      );
+      expect(useWriteLog.getState().pending).toHaveLength(1);
+      expect(update).not.toHaveBeenCalled();
+      if (change === "renewed during retry") await userEvent.click(retry);
+      await act(async () => {
+        if (change === "rebound")
+          namesRebound({ names: ["test"], checking: false });
+        else credentialsRenewed();
+      });
+      expect(useWriteLog.getState().pending).toHaveLength(0);
+      expect(useWriteLog.getState().previous).toHaveLength(1);
+      expect(update).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ title: "Previous cluster · Apply" })
+      );
+      expect(verifyYamlEdit).toHaveBeenCalledTimes(
+        change === "renewed during retry" ? 2 : 1
+      );
+      if (change === "renewed during retry") await act(async () => finish());
+      expect(useWriteLog.getState().records).toHaveLength(0);
+      expect(useWriteLog.getState().retries.size).toBe(0);
+      expect(applyManifest).not.toHaveBeenCalled();
+    }
+  );
+
+  /** One check serves all documents, a visible notification and a provisional login warning. */
+  it.each([false, true])(
+    "updates every remaining reader of an earlier receipt, dismissed %s",
+    async (dismissed) => {
+      const origin = followApply(
+        commandOrigin(),
+        "client:test",
+        editorSession()
+      ).answered(false, true)!;
+      const update = vi.fn();
+      toast.mockReturnValueOnce({ id: "receipt", update });
+      verifyYamlEdit
+        .mockRejectedValueOnce(new Error("offline"))
+        .mockRejectedValueOnce(lost());
+      credentialsRestored();
+      try {
+        recordWriteFailure(
+          "First",
+          fromCommand(new Error("no reply one"), origin)
+        );
+        recordWriteFailure(
+          "Second",
+          fromCommand(new Error("no reply two"), origin)
+        );
+        toastWriteResult("Apply", origin, {});
+        credentialsExpired("old session", currentConnection(), origin);
+        confirmExpiry(origin);
+        await act(async () => {});
+        expect(useWriteLog.getState().pending).toHaveLength(2);
+        expect(verifyYamlEdit).toHaveBeenCalledOnce();
+        expect(readExpiredCredentials()?.reason).toBe("old session");
+        expect(update).not.toHaveBeenCalled();
+        if (dismissed) toast.mock.calls.at(-1)![0].onDismiss();
+        render(<WritesTab />);
+        await userEvent.click(
+          screen.getAllByRole("button", { name: "Check connection again" })[0]
+        );
+        await waitFor(() =>
+          expect(useWriteLog.getState().previous).toHaveLength(2)
+        );
+        expect(readExpiredCredentials()).toBeNull();
+        expect(useWriteLog.getState().pending).toHaveLength(0);
+        expect(verifyYamlEdit).toHaveBeenCalledTimes(2);
+        if (dismissed) expect(update).not.toHaveBeenCalled();
+        else
+          expect(update).toHaveBeenCalledExactlyOnceWith(
+            expect.objectContaining({ title: "Previous cluster · Apply" })
+          );
+        expect(applyManifest).not.toHaveBeenCalled();
+      } finally {
+        credentialsRestored();
+      }
+    }
+  );
+
+  /** A delayed confirmation cannot put a row back after the user cleared it. */
+  it("drops an outstanding retry when the write is cleared", async () => {
+    const origin = followApply(
+      commandOrigin(),
+      "client:test",
+      editorSession()
+    ).answered(false, true)!;
+    let finish!: () => void;
+    verifyYamlEdit
+      .mockRejectedValueOnce(new Error("offline"))
+      .mockReturnValueOnce(
+        new Promise<void>((ok) => {
+          finish = ok;
+        })
+      );
+    recordWriteFailure("Apply", fromCommand(new Error("no reply"), origin));
+    render(<WritesTab />);
+    await userEvent.click(
+      await screen.findByRole("button", { name: "Check connection again" })
+    );
+    expect(verifyYamlEdit).toHaveBeenCalledTimes(2);
+    expect(
+      screen.queryByRole("button", { name: "Check connection again" })
+    ).toBeNull();
+    await userEvent.click(screen.getByRole("button", { name: "Clear" }));
+    await act(async () => finish());
+    expect(useWriteLog.getState().records).toHaveLength(0);
+    expect(useWriteLog.getState().pending).toHaveLength(0);
+    expect(useWriteLog.getState().previous).toHaveLength(0);
+    expect(useWriteLog.getState().retries.size).toBe(0);
+  });
+
+  /** After a short outage a later reader can settle the same write without another Apply. */
+  it.each(["current", "previous", "cleared"] as const)(
+    "settles the original pending write after a second reader verifies it as %s",
+    async (outcome) => {
+      const origin = followApply(
+        commandOrigin(),
+        "client:test",
+        editorSession()
+      ).answered(false, true)!;
+      verifyYamlEdit.mockRejectedValueOnce(new Error("reader waiting"));
+      if (outcome === "previous") verifyYamlEdit.mockRejectedValueOnce(lost());
+      else verifyYamlEdit.mockResolvedValueOnce(undefined);
+      recordWriteFailure("Apply", fromCommand(new Error("no reply"), origin));
+      await act(async () => {});
+      expect(useWriteLog.getState().pending).toHaveLength(1);
+      expect(verifyYamlEdit).toHaveBeenCalledOnce();
+      if (outcome === "cleared") useWriteLog.getState().clear(origin.context);
+      expect(await origin.confirmation!(new AbortController().signal)).toBe(
+        outcome === "previous" ? "previous" : "current"
+      );
+      expect(useWriteLog.getState().pending).toHaveLength(0);
+      expect(useWriteLog.getState().records).toHaveLength(
+        outcome === "current" ? 1 : 0
+      );
+      expect(useWriteLog.getState().previous).toHaveLength(
+        outcome === "previous" ? 1 : 0
+      );
+      expect(applyManifest).not.toHaveBeenCalled();
+    }
+  );
+
+  /** The log may be the only surface still open after a failed check of a closed editor. */
+  it("rechecks an unconfirmed connection from Writes without submitting the write", async () => {
+    const origin = followApply(
+      commandOrigin(),
+      "client:test",
+      editorSession()
+    ).answered(false, true)!;
+    verifyYamlEdit
+      .mockRejectedValueOnce(new Error("offline"))
+      .mockRejectedValueOnce(new Error("still offline"))
+      .mockResolvedValueOnce(undefined);
+    recordWriteFailure(
+      "Apply",
+      fromCommand(
+        Object.assign(new Error("no reply"), { code: "NO_ANSWER" }),
+        origin
+      )
+    );
+    render(<WritesTab />);
+    const check = () =>
+      screen.findByRole("button", { name: "Check connection again" });
+    await userEvent.click(await check());
+    await waitFor(() => expect(verifyYamlEdit).toHaveBeenCalledTimes(2));
+    expect(screen.getByText("Cluster unconfirmed")).toBeVisible();
+    expect(screen.getByText(/no reply/)).toBeVisible();
+    await userEvent.click(await check());
+    await waitFor(() =>
+      expect(screen.queryByText("Cluster unconfirmed")).toBeNull()
+    );
+    expect(
+      screen.queryByRole("button", { name: "Check connection again" })
+    ).toBeNull();
+    expect(verifyYamlEdit).toHaveBeenCalledTimes(3);
+    expect(useWriteLog.getState().records).toMatchObject([
+      { title: "Apply", outcome: "unanswered" },
+    ]);
+    expect(applyManifest).not.toHaveBeenCalled();
+  });
+
   /** A temporary outage must not give a later notice the failed check from the write log. */
   it("shares the outstanding owner check and retries an unknown answer for a later reader", async () => {
     const sent = commandOrigin();
