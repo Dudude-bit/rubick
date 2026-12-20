@@ -1453,6 +1453,213 @@ fn backdated_events(root: &std::path::Path) -> Arc<Timelines> {
     timelines
 }
 
+fn segment_ms(path: &std::path::Path) -> i64 {
+    std::fs::metadata(path)
+        .unwrap()
+        .modified()
+        .unwrap()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis()
+        .try_into()
+        .unwrap()
+}
+
+/// The previous release skips and removes a whole segment by its modification time.
+#[test]
+fn reopening_an_old_segment_protects_the_current_event_without_extending_observation() {
+    let root = tempfile::tempdir().unwrap();
+    drop(backdated_events(root.path()));
+    let dir = disk::dir_of(root.path(), "kind");
+    let warning = dir.join("warnings-000001.jsonl");
+    let expired = dir.join("normal-000001.jsonl");
+    let before = std::fs::read(dir.join("state.json")).unwrap();
+    let ended = segment_ms(&expired);
+    let loaded = disk::load(&dir, ClusterTimeline::now());
+    assert_eq!(loaded.rows.len(), 1);
+    assert_eq!(loaded.rows[0].id, "late");
+    assert_eq!(segment_ms(&warning), loaded.rows[0].at);
+    assert_eq!(segment_ms(&expired), ended);
+    assert_eq!(std::fs::read(dir.join("state.json")).unwrap(), before);
+}
+
+/// Appending to the same file resets its timestamp to this machine's clock.
+#[test]
+fn a_newer_event_keeps_both_classes_visible_after_an_older_append() {
+    let root = tempfile::tempdir().unwrap();
+    let timelines = holder(Some(root.path().to_path_buf()), true).0;
+    let cluster = timelines.cluster("kind");
+    let dir = disk::dir_of(root.path(), "kind");
+    let now = ClusterTimeline::now();
+    for at in [now + 600_000, now] {
+        for kind in ["Warning", "Normal"] {
+            cluster.event(event(&format!("{kind}-{at}"), kind, 1, at), now);
+        }
+        timelines.flush();
+        for name in ["warnings-000001.jsonl", "normal-000001.jsonl"] {
+            assert_eq!(segment_ms(&dir.join(name)), now + 600_000, "{name}");
+        }
+    }
+}
+
+/// Removing a different cluster's row replaces the file even with keeping off.
+#[test]
+fn rewriting_a_segment_dates_only_the_events_that_remain() {
+    let root = tempfile::tempdir().unwrap();
+    let now = ClusterTimeline::now();
+    let mut first = series_row(event("kept", "Normal", 1, now + 300_000));
+    first.seq = 1;
+    let mut second = series_row(event("removed", "Normal", 1, now + 600_000));
+    second.seq = 2;
+    let mut times = disk::EventTimes::new();
+    let mut pending = disk::Pending {
+        rows: vec![first, second],
+        ..Default::default()
+    };
+    disk::write(
+        root.path(),
+        &pending,
+        Some(&disk::State::default()),
+        now,
+        &mut times,
+    )
+    .unwrap();
+    pending.rows.clear();
+    pending.drop.push((2, 2));
+    disk::write(root.path(), &pending, None, now, &mut times).unwrap();
+    let segment = root.path().join("normal-000001.jsonl");
+    assert_eq!(segment_ms(&segment), now + 300_000);
+    let loaded = disk::load(root.path(), now);
+    assert_eq!(loaded.rows.len(), 1);
+    assert_eq!(loaded.rows[0].id, "kept");
+}
+
+/// A bad timestamp must neither mask a recoverable row nor pin the segment forever.
+#[test]
+fn an_invalid_event_instant_is_reported_without_hiding_its_neighbour() {
+    let root = tempfile::tempdir().unwrap();
+    let now = ClusterTimeline::now();
+    let good = series_row(event("ok", "Warning", 1, now + 600_000));
+    let mut bad = series_row(event("bad", "Warning", 1, now));
+    bad.at = i64::MAX;
+    let path = root.path().join("warnings-000001.jsonl");
+    std::fs::write(
+        &path,
+        format!(
+            "{}\n{}\n",
+            serde_json::to_string(&good).unwrap(),
+            serde_json::to_string(&bad).unwrap()
+        ),
+    )
+    .unwrap();
+    let loaded = disk::load(root.path(), now);
+    assert_eq!(loaded.unreadable, 1);
+    assert_eq!(loaded.rows, vec![good]);
+    assert_eq!(segment_ms(&path), now + 600_000);
+}
+
+/// A malformed instant must fail before it can pin an otherwise valid segment.
+#[test]
+fn an_unrepresentable_event_time_is_not_appended() {
+    let dir = tempfile::tempdir().unwrap();
+    let now = ClusterTimeline::now();
+    let mut row = series_row(event("bad", "Warning", 1, now));
+    row.at = i64::MAX;
+    let pending = disk::Pending {
+        rows: vec![row],
+        ..Default::default()
+    };
+    let result = disk::write(
+        dir.path(),
+        &pending,
+        Some(&disk::State::default()),
+        now,
+        &mut disk::EventTimes::new(),
+    );
+    assert!(result.is_err());
+    assert!(!dir.path().join("warnings-000001.jsonl").exists());
+}
+
+/// Reopening the repaired file must not bring its expired rows back into the window.
+#[test]
+fn a_current_event_does_not_revive_its_expired_neighbour_on_the_second_open() {
+    let root = tempfile::tempdir().unwrap();
+    let now = ClusterTimeline::now();
+    let mut late = series_row(event("late", "Normal", 1, now - KEEP_FOR_MS + 300_000));
+    late.seq = 1;
+    let mut old = series_row(event("expired", "Normal", 1, now - KEEP_FOR_MS - 300_000));
+    old.seq = 2;
+    let path = root.path().join("normal-000001.jsonl");
+    std::fs::write(
+        &path,
+        format!(
+            "{}\n{}\n",
+            serde_json::to_string(&late).unwrap(),
+            serde_json::to_string(&old).unwrap()
+        ),
+    )
+    .unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(
+            std::time::UNIX_EPOCH + std::time::Duration::from_millis(old.at.try_into().unwrap()),
+        )
+        .unwrap();
+    for _ in 0..2 {
+        let loaded = disk::load(root.path(), now);
+        let mut store = Store::default();
+        store.restore(loaded.rows, loaded.let_go, now);
+        assert!(store.holds(&late));
+        assert!(!store.holds(&old));
+        assert_eq!(
+            store.newest(),
+            old.seq,
+            "do not reuse a number still on disk"
+        );
+        assert_eq!(segment_ms(&path), late.at);
+    }
+}
+
+/// A read-only disk can return the event but cannot make a rollback safe.
+#[cfg(unix)]
+#[test]
+fn a_failed_timestamp_repair_keeps_the_rows_and_reports_the_storage_problem() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().unwrap();
+    drop(backdated_events(root.path()));
+    let dir = disk::dir_of(root.path(), "kind");
+    let path = dir.join("warnings-000001.jsonl");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o400)).unwrap();
+    let timelines = holder(Some(root.path().to_path_buf()), true).0;
+    let cluster = timelines.cluster("kind");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    cluster.seen_cluster("uid-a".into());
+    let page = cluster.page(&query(Show::Warnings));
+    assert_eq!(placed(&page).0, ["late"]);
+    assert_eq!(page.unreadable, 0);
+    assert!(matches!(page.keeping, Keeping::Failed { .. }));
+}
+
+/// Opening a timeline must never change a file outside it through a segment symlink.
+#[cfg(unix)]
+#[test]
+fn a_link_in_place_of_an_event_segment_cannot_redate_an_unrelated_file() {
+    let root = tempfile::tempdir().unwrap();
+    let now = ClusterTimeline::now();
+    let outside = root.path().join("outside");
+    let dir = root.path().join("journal");
+    std::fs::create_dir(&dir).unwrap();
+    let row = series_row(event("late", "Warning", 1, now + 600_000));
+    std::fs::write(&outside, serde_json::to_vec(&row).unwrap()).unwrap();
+    let before = segment_ms(&outside);
+    std::os::unix::fs::symlink(&outside, dir.join("warnings-000001.jsonl")).unwrap();
+    let loaded = disk::load(&dir, now);
+    assert!(loaded.blocked.is_some());
+    assert_eq!(segment_ms(&outside), before);
+}
+
 /// A single event in an old segment may still be in the requested week.
 #[test]
 fn old_event_files_are_read_by_their_rows_time() {
@@ -1477,10 +1684,14 @@ fn old_event_files_are_read_by_their_rows_time() {
 fn a_flush_keeps_an_old_segment_only_while_an_event_still_reaches_the_window() {
     let root = tempfile::tempdir().unwrap();
     let timelines = backdated_events(root.path());
+    let dir = disk::dir_of(root.path(), "kind");
+    let warning = dir.join("warnings-000001.jsonl");
+    let latest = segment_ms(&warning) + 300_000;
+    std::fs::write(dir.join("warnings-000002.jsonl"), b"").unwrap();
     recorded(&timelines.cluster("kind"), "change");
     timelines.flush();
-    let dir = disk::dir_of(root.path(), "kind");
-    assert!(dir.join("warnings-000001.jsonl").exists());
+    assert!(warning.exists());
+    assert_eq!(segment_ms(&warning), latest);
     assert!(!dir.join("normal-000001.jsonl").exists());
 }
 

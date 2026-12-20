@@ -37,7 +37,7 @@ futures = "0.3"
 async-trait = "0.1"
 
 # Kubernetes
-tower = { version = "0.5", features = ["timeout", "buffer", "retry", "util"] }
+tower = { version = "0.5", features = ["timeout", "buffer", "retry", "util", "filter"] }
 # The error kube's HTTP client raises, read to tell a closed keep-alive connection
 # from a refused one; the version kube itself resolves.
 hyper-util = { version = "0.1", default-features = false, features = [

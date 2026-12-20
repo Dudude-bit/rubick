@@ -200,7 +200,7 @@ pub(super) fn pluralize(kind: &str) -> String {
 /// emptied it entirely and answered "No valid YAML documents found".
 pub(super) fn yaml_documents(manifest: &str) -> Result<Vec<serde_yaml::Value>> {
     let mut documents = Vec::new();
-    for document in serde_yaml::Deserializer::from_str(manifest) {
+    for document in serde_yaml::Deserializer::from_str(crate::resources::yaml_source(manifest)) {
         let value = serde_yaml::Value::deserialize(document)
             .map_err(|e| Error::InvalidInput(e.to_string()))?;
         // A document of nothing but comments — or the empty tail a trailing

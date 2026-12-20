@@ -657,7 +657,7 @@ struct Connected {
 enum Binding {
     Active {
         uid: Arc<std::sync::OnceLock<String>>,
-        editing: Arc<edits::Editing>,
+        editing: Option<Arc<edits::Editing>>,
     },
     // A standalone journal can rediscover its server, but cannot reuse an editor.
     Unbound,
@@ -779,15 +779,39 @@ fn client_with_deadline(config: Config, deadline: std::time::Duration) -> Result
 }
 
 fn client_with(
-    config: Config,
+    mut config: Config,
     deadline: std::time::Duration,
     hedge_after: std::time::Duration,
 ) -> Result<Client> {
+    use kube::client::ConfigExt;
+
+    // Keep kube's refreshable authentication, with a check between it and the transport.
+    let refresh =
+        if config.auth_info.token_file.is_some() || config.auth_info.auth_provider.is_some() {
+            let layer = config
+                .auth_layer()
+                .map_err(|e| Error::Connection(format!("Failed to create client: {e}")))?;
+            let user = &mut config.auth_info;
+            user.token_file = None;
+            user.auth_provider = None;
+            user.exec = None;
+            user.token = None;
+            user.username = None;
+            user.password = None;
+            layer
+        } else {
+            None
+        };
     let builder = kube::client::ClientBuilder::try_from(config)
         .map_err(|e| Error::Connection(format!("Failed to create client: {e}")))?;
     Ok(builder
-        // The retry clones the service under it, and kube's boxed stack cannot be cloned.
+        // Authentication and retries clone the service under them. Kube's boxed stack cannot be cloned.
         .with_layer(&tower::buffer::BufferLayer::new(1024))
+        .with_layer(
+            &tower::ServiceBuilder::new()
+                .option_layer(refresh)
+                .filter(edits::same_reader),
+        )
         .with_layer(&tower::retry::RetryLayer::new(
             send_again::SendAgain::default(),
         ))
@@ -1363,7 +1387,8 @@ impl K8sClientManager {
                 client,
                 binding: Binding::Active {
                     uid: Arc::default(),
-                    editing: Arc::new(edits::Editing::new()),
+                    // A proxy chooses the upstream account after our last check.
+                    editing: proxy.is_none().then(|| Arc::new(edits::Editing::new())),
                 },
                 oidc,
                 source,
@@ -1586,7 +1611,7 @@ impl K8sClientManager {
             .get(context)
             .filter(|held| Arc::ptr_eq(&held.client, client))
             .and_then(|held| match &held.binding {
-                Binding::Active { editing, .. } => Some(editing.clone()),
+                Binding::Active { editing, .. } => editing.clone(),
                 _ => None,
             })
             .ok_or_else(|| Error::NotConnected(context.to_owned()))

@@ -133,6 +133,18 @@ Or grab the build for your platform from [Releases](https://github.com/Dudude-bi
 
 **Requirements.** Kubernetes 1.21+ (EndpointSlices). Cloud login (EKS, GKE, AKS, OIDC, exec plugins) uses the same credentials `kubectl` does; **Settings → Clusters** shows each context, how it authenticates, and what is missing if it cannot.
 
+### Keeping Changes during a downgrade
+
+Rubick 5.3.0 and older decide when to discard a whole journal segment by the file's modification time. If the cluster clock runs ahead of the computer, an older build can silently delete recent events when it next writes to that file.
+
+If you keep Changes between launches, quit Rubick completely before switching versions. Run the older build in a separate OS user profile with its own local data. To use the same profile temporarily, isolate the journal first.
+
+1. Find `k8s-gui/timeline` under `~/Library/Application Support` on macOS, `%LOCALAPPDATA%` on Windows or `$XDG_DATA_HOME` on Linux (normally `~/.local/share`, inside the sandbox for Flatpak). If there is no journal, there is nothing to move.
+2. Make a private backup outside that directory. Preserve file times and permissions. Verify that the relative paths, file sizes, modification times and SHA-256 checksums match. Rename the original directory to an unused sibling name before starting the older build. It will start a separate journal.
+3. Before returning, quit the older build and set its journal aside separately. Restore the original directory under its original name only if the cluster identities still match and you have not cleared the history or disabled retention. Never merge the files. Each journal has its own sequence numbers.
+
+The original retention window still applies. Protect backup copies like the journal itself and remove them when they expire or when you clear history.
+
 ## Development
 
 ```bash

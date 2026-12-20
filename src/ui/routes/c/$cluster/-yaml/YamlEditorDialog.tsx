@@ -303,13 +303,15 @@ export function YamlEditorDialog() {
   const failed = bindingCheck?.status === "failed";
   const blocked =
     elsewhere ??
-    (failed
-      ? t("action", "yamlVerificationFailed", {
-          error: showPath(bindingCheck.reason),
-        })
-      : checking || bindingCheck
-        ? t("action", "yamlCheckingConnection")
-        : undefined);
+    (editor.localDraft
+      ? t("action", "yamlProxyDraft")
+      : failed
+        ? t("action", "yamlVerificationFailed", {
+            error: showPath(bindingCheck.reason),
+          })
+        : checking || bindingCheck
+          ? t("action", "yamlCheckingConnection")
+          : undefined);
   const editDenied = useEditDenied(readOnly || blocked ? null : resourceKey);
   if (preview !== null && (!showApplyConfirm || elsewhere || failed))
     setShowApplyConfirm(false);
@@ -732,7 +734,7 @@ export function YamlEditorDialog() {
                 role={blocked ? "status" : undefined}
                 className={cn(
                   "wrap-anywhere",
-                  (failed || elsewhere) && "text-warn"
+                  (failed || elsewhere || editor.localDraft) && "text-warn"
                 )}
               >
                 {blocked ??
@@ -764,7 +766,7 @@ export function YamlEditorDialog() {
               showCopy={!elsewhere}
               showReset={!readOnly}
               showDiff={true}
-              showHistory={!readOnly}
+              showHistory={!readOnly && !editor.localDraft}
               disabled={isLoading}
               hasChanges={hasChanges}
               isDiffMode={showDiff}

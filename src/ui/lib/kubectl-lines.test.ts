@@ -24,6 +24,7 @@ const SAYS_NOT_ASKS = {
     "action.copyKubectlGet",
     "action.helmUpgradeCarriesWithheld",
     "action.notThroughKubectlProxy",
+    "action.yamlProxyDraft",
     "checks.runsAsExec",
     "audit.removedApiInHelmReleaseWhy",
     "cluster.throughProxy",
@@ -43,6 +44,7 @@ const SAYS_NOT_ASKS = {
   ru: [
     "action.copyKubectlGet",
     "action.notThroughKubectlProxy",
+    "action.yamlProxyDraft",
     "checks.runsAsExec",
     "audit.removedApiInHelmReleaseWhy",
     "readings.pdbCannotAllowDetail",

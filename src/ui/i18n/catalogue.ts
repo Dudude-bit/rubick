@@ -884,6 +884,8 @@ export const en = {
     restored: "Restored",
     contentRestoredFromHistory: "Content restored from history.",
     unsavedChanges: "Unsaved Changes",
+    yamlProxyDraft:
+      "Local draft. Rubick cannot verify which account kubectl proxy will use. Copy your edits and connect directly to apply them or view your history.",
     yamlCheckingConnection:
       "Checking whether this manifest still belongs to the current connection…",
     yamlVerificationFailed:

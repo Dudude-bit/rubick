@@ -864,6 +864,8 @@ export const ru: Catalogue = {
     restored: "Восстановлено",
     contentRestoredFromHistory: "Содержимое восстановлено из истории.",
     unsavedChanges: "Несохранённые изменения",
+    yamlProxyDraft:
+      "Локальный черновик. Rubick не может проверить, от чьего имени выполнит запрос kubectl proxy. Скопируйте правки и подключитесь напрямую, чтобы применить их или открыть свою историю.",
     yamlCheckingConnection:
       "Проверяем, относится ли манифест к текущему подключению…",
     yamlVerificationFailed:

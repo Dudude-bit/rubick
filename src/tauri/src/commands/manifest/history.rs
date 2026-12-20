@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tauri::State;
 
-use crate::client::edits::{Editing, Reading, Revisions};
+use crate::client::edits::{EditRequests, Editing, Reading, Revisions};
 use crate::commands::helpers::shown_manifest;
 use crate::commands::settings::{off_main, read_config, with_config};
 use crate::config::YamlHistoryEntry;
@@ -98,12 +98,12 @@ impl Author {
     }
 }
 
-async fn verified_user(here: &Here<'_>) -> Result<Option<Author>> {
+async fn verified_user(here: &Here<'_>, requests: &EditRequests) -> Result<Option<Author>> {
     use k8s_openapi::api::{authentication::v1::SelfSubjectReview, core::v1::Namespace};
     use kube::{api::PostParams, Api};
 
-    let namespaces = Api::<Namespace>::all((*here.client).clone());
-    let reviews = Api::<SelfSubjectReview>::all((*here.client).clone());
+    let namespaces = Api::<Namespace>::all(requests.client.clone());
+    let reviews = Api::<SelfSubjectReview>::all(requests.client.clone());
     let limit = std::time::Duration::from_secs(3);
     let params = PostParams::default();
     let request = SelfSubjectReview::default();
@@ -131,6 +131,7 @@ async fn verified_user(here: &Here<'_>) -> Result<Option<Author>> {
         tokio::time::timeout(limit, reviews.create(&params, &request))
     );
     here.check_client()?;
+    requests.check(&here.context)?;
     let cluster = cluster?;
     let review = review.map_err(|_| Error::ReadDeadline { after_secs: 3 })??;
     let Some(user) = review.status.and_then(|status| status.user_info) else {
@@ -154,6 +155,7 @@ async fn verified_user(here: &Here<'_>) -> Result<Option<Author>> {
 }
 
 pub(super) struct Editor {
+    pub requests: EditRequests,
     edits: Arc<Editing>,
     author: Result<Author>,
     pub id: String,
@@ -185,7 +187,8 @@ fn check_binding(state: &AppState, here: &Here<'_>, edits: &Arc<Editing>) -> Res
 // kube-client can reread a token file without replacing the client.
 pub(super) async fn current_editor(state: &AppState, here: &Here<'_>) -> Result<Editor> {
     let edits = state.client_manager.editing(&here.context, &here.client)?;
-    let author = match verified_user(here).await {
+    let requests = EditRequests::new(&here.client);
+    let author = match verified_user(here, &requests).await {
         Err(error @ (Error::CredentialsExpired(_) | Error::NotConnected(_))) => return Err(error),
         Err(error) => Err(error),
         Ok(author) => author.ok_or(Error::Auth(crate::error::AuthError::UnverifiedAccount)),
@@ -205,7 +208,12 @@ pub(super) async fn current_editor(state: &AppState, here: &Here<'_>) -> Result<
     };
     check_binding(state, here, &edits)?;
     let id = format!("{:x}", digest.finalize());
-    Ok(Editor { edits, author, id })
+    Ok(Editor {
+        requests,
+        edits,
+        author,
+        id,
+    })
 }
 
 pub(super) async fn editor(state: &AppState, here: &Here<'_>, id: &str) -> Result<Editor> {
@@ -965,13 +973,16 @@ mod tests {
                 .client_manager
                 .install(context, replying(uid, name, id), None);
             let here = state.here().unwrap();
-            let account = verified_user(&here).await.unwrap().unwrap().key;
+            let requests = EditRequests::new(&here.client);
+            let account = verified_user(&here, &requests).await.unwrap().unwrap().key;
             let subject = object(resource, Some("shop"));
             let key = subject.key(Some(&account)).unwrap();
             assert!(!key.contains(name));
             assert_eq!(
                 subject
-                    .key(Some(&verified_user(&here).await.unwrap().unwrap().key))
+                    .key(Some(
+                        &verified_user(&here, &requests).await.unwrap().unwrap().key
+                    ))
                     .ok()
                     .as_ref(),
                 Some(&key)
@@ -983,7 +994,7 @@ mod tests {
             .client_manager
             .install("default", replying("B", "reader", "first"), None);
         assert!(matches!(
-            verified_user(&old).await,
+            verified_user(&old, &EditRequests::new(&old.client)).await,
             Err(Error::NotConnected(_))
         ));
     }
@@ -1003,7 +1014,8 @@ mod tests {
             state
                 .client_manager
                 .install("default", replying(uid, name, ""), None);
-            let result = verified_user(&state.here().unwrap()).await;
+            let here = state.here().unwrap();
+            let result = verified_user(&here, &EditRequests::new(&here.client)).await;
             if name == "denied" {
                 assert!(result.err().unwrap().is_refusal());
             } else if name == "reader" {
@@ -1119,6 +1131,34 @@ mod tests {
         let entries = &map["k"];
         assert_eq!(entries[0].content, "new");
         assert_eq!(entries[1].content, "old");
+    }
+
+    /// A byte order mark is part of the stored source, not a document before its directive.
+    #[test]
+    fn a_byte_order_mark_before_a_directive_keeps_the_accepted_revision() {
+        for prefix in ["\u{feff}", "\u{feff}# first\n", "\u{feff}# first\r\n"] {
+            let all = format!("{prefix}%YAML 1.1\n---\napiVersion: v1\nkind: ConfigMap\nmetadata: {{name: one}}\n");
+            let parsed = super::super::parse::parse_all_documents(&all).unwrap();
+            let subject = YamlSubject::applied(&parsed[0], "shop".into());
+            let saved = documents(&all, 1, &[subject], None).unwrap();
+            assert_eq!(saved[0].1, all);
+        }
+    }
+
+    /// A valid directive belongs to the document it introduces, even after an explicit end.
+    #[test]
+    fn history_keeps_directives_with_the_objects_the_server_accepted() {
+        let first = "# first\n%YAML 1.1\n---\napiVersion: v1\nkind: ConfigMap\nmetadata: {name: one}\n...\n";
+        let second = "# second\n%TAG !local! tag:example.org,2026:\n---\napiVersion: v1\nkind: ConfigMap\nmetadata: {name: two}\n";
+        let all = format!("{first}{second}");
+        let parsed = super::super::parse::parse_all_documents(&all).unwrap();
+        let subjects: Vec<_> = parsed
+            .iter()
+            .map(|p| YamlSubject::applied(p, "shop".into()))
+            .collect();
+        let saved = documents(&all, 2, &subjects, None).unwrap();
+        assert_eq!(saved[0].1, first);
+        assert_eq!(saved[1].1, second);
     }
 
     /// The caller can change the names and namespaces, repeat an object, or submit several.

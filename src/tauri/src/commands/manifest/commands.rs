@@ -113,7 +113,10 @@ async fn apply_of(
                             }
                         }
                     }
-                    let ctx = ResourceContext::held(client, Some(ns.clone()), true)?;
+                    let sender = verified
+                        .as_ref()
+                        .map_or(client.as_ref(), |e| &e.requests.client);
+                    let ctx = ResourceContext::held(sender, Some(ns.clone()), true)?;
                     let api = ctx.dynamic_api_for_resource(
                         &parsed.api_resource,
                         is_cluster_scoped(&parsed.api_resource.kind),
@@ -143,6 +146,16 @@ async fn apply_of(
                     } else {
                         send.await
                     };
+                    if answer.as_ref().is_err_and(crate::client::edits::blocked) {
+                        let error = Error::NotConnected(here.context.clone());
+                        if documents.is_empty() {
+                            return Err(error);
+                        }
+                        return Ok(ApplyOutcome::Unverified {
+                            code: error.code().to_string(),
+                            said: shown(&error),
+                        });
+                    }
                     if let Ok(object) = &answer {
                         let meta = &object.metadata;
                         revision = meta
@@ -423,8 +436,10 @@ pub(super) async fn dry_run_for_editor(
 ) -> Result<DryRun> {
     let parsed = parse_all_documents(manifest)?;
     let here = state.here()?;
-    super::history::editor(state, &here, editor_id).await?;
-    preview_documents((*here.client).clone(), parsed, namespace).await
+    let editor = super::history::editor(state, &here, editor_id).await?;
+    let answer = preview_documents(editor.requests.client.clone(), parsed, namespace).await;
+    editor.requests.check(&here.context)?;
+    answer
 }
 
 /// The parameters that make this a preview and not an apply.
@@ -537,6 +552,7 @@ impl Served {
         api_version: &str,
         namespace: Option<String>,
         here: &crate::state::Here<'_>,
+        editor: Option<&super::history::Editor>,
     ) -> Result<Self> {
         let gateway = api_version.starts_with("gateway.networking.k8s.io/");
         let api_resource = if gateway {
@@ -546,7 +562,8 @@ impl Served {
         };
         let ns = namespace.unwrap_or_else(|| "default".to_string());
         here.check_client()?;
-        let ctx = ResourceContext::held(&here.client, Some(ns), true)?;
+        let client = editor.map_or(here.client.as_ref(), |e| &e.requests.client);
+        let ctx = ResourceContext::held(client, Some(ns), true)?;
         let api =
             ctx.dynamic_api_for_resource(&api_resource, is_cluster_scoped(&api_resource.kind));
         Ok(Self { api, gateway })
@@ -570,11 +587,16 @@ async fn manifest_of(
     editor_id: Option<&str>,
 ) -> Result<String> {
     let here = state.here()?;
-    if let Some(id) = editor_id {
-        super::history::editor(state, &here, id).await?;
+    let editor = match editor_id {
+        Some(id) => Some(super::history::editor(state, &here, id).await?),
+        None => None,
+    };
+    let served = Served::at(state, kind, api_version, namespace, &here, editor.as_ref()).await?;
+    let answer = served.api.get(name).await;
+    if let Some(editor) = editor {
+        editor.requests.check(&here.context)?;
     }
-    let served = Served::at(state, kind, api_version, namespace, &here).await?;
-    let resource = served.answered(state, served.api.get(name).await)?;
+    let resource = served.answered(state, answer)?;
     here.check_client()?;
 
     // Every detail page's YAML tab comes through here, Secrets included, and
@@ -606,7 +628,7 @@ pub async fn get_object_metadata(
     crate::validation::validate_dns_subdomain(&name)?;
     crate::client::clock::timed(&state.perf, "getObjectMetadata", async {
         let here = state.here()?;
-        let served = Served::at(&state, &kind, &api_version, namespace, &here).await?;
+        let served = Served::at(&state, &kind, &api_version, namespace, &here, None).await?;
         let meta = served
             .answered(&state, served.api.get_metadata(&name).await)?
             .metadata;
@@ -1079,6 +1101,122 @@ mod tests {
             }
             super::NoAnswer::Refused(said) => panic!("a deadline is not a no: {said}"),
         }
+    }
+
+    async fn changing_reader(
+        change_on: &'static str,
+    ) -> (
+        crate::state::AppState,
+        String,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        use kube::client::Body;
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        let state = crate::state::AppState::new().unwrap();
+        let sent = Arc::new(AtomicUsize::new(0));
+        let count = sent.clone();
+        let service = tower::ServiceBuilder::new()
+            .map_request(move |mut request: http::Request<Body>| {
+                let reader = if request.uri().path().ends_with(change_on) {
+                    "second"
+                } else {
+                    "first"
+                };
+                request.headers_mut().insert(
+                    http::header::AUTHORIZATION,
+                    http::HeaderValue::from_static(reader),
+                );
+                request
+            })
+            .filter(crate::client::edits::same_reader)
+            .service_fn(move |request: http::Request<Body>| {
+                let (code, body) = match request.uri().path() {
+                    "/api/v1/namespaces/kube-system" => failure(403, "Forbidden"),
+                    "/apis/authentication.k8s.io/v1/selfsubjectreviews" => (
+                        201,
+                        r#"{"status":{"userInfo":{"username":"first"}}}"#.into(),
+                    ),
+                    path if path.contains("/configmaps/") => {
+                        count.fetch_add(1, Ordering::SeqCst);
+                        (
+                            200,
+                            r#"{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"a"}}"#
+                                .into(),
+                        )
+                    }
+                    path => panic!("unexpected editor request {path}"),
+                };
+                std::future::ready(Ok::<_, tower::BoxError>(
+                    http::Response::builder()
+                        .status(code)
+                        .body(Body::from(body.into_bytes()))
+                        .unwrap(),
+                ))
+            });
+        state.client_manager.install(
+            "default",
+            Arc::new(kube::Client::new(service, "shop")),
+            None,
+        );
+        state.set_current_context(Some("default".into()));
+        let here = state.here().unwrap();
+        let id = super::super::history::current_editor(&state, &here)
+            .await
+            .unwrap()
+            .id;
+        (state, id, sent)
+    }
+
+    /// A refresh inside a single client may happen after review but before the write.
+    #[tokio::test]
+    async fn a_changed_request_identity_stops_the_patch_without_losing_an_accepted_prefix() {
+        use std::sync::atomic::Ordering;
+        for prefix in [0, 1] {
+            let (state, id, sent) = changing_reader(if prefix == 0 {
+                "/configmaps/a"
+            } else {
+                "/configmaps/b"
+            })
+            .await;
+            let applied =
+                super::apply_of(&state, TWO_CONFIGMAPS, Some("shop"), &editing(&id)).await;
+            assert_eq!(sent.load(Ordering::SeqCst), prefix);
+            if prefix == 0 {
+                assert!(matches!(applied, Err(Error::NotConnected(_))));
+            } else {
+                let reply = applied.unwrap();
+                assert_eq!(reply.documents[0].outcome, ApplyOutcome::Applied);
+                assert!(matches!(
+                    reply.history,
+                    Some(super::super::HistoryWrite::Temporary)
+                ));
+                assert!(
+                    matches!(&reply.documents[1].outcome, ApplyOutcome::Unverified { code, .. } if code == "NOT_CONNECTED")
+                );
+            }
+        }
+    }
+
+    /// Neither preview nor Reload may copy a different reader's data into an existing buffer.
+    #[tokio::test]
+    async fn a_changed_request_identity_stops_the_preview_and_reload() {
+        let (state, id, sent) = changing_reader("/configmaps/a").await;
+        let preview = super::dry_run_for_editor(&state, TWO_CONFIGMAPS, Some("shop"), &id).await;
+        let reload = super::manifest_of(
+            &state,
+            "ConfigMap",
+            "v1",
+            "a",
+            Some("shop".into()),
+            Some(&id),
+        )
+        .await;
+        assert_eq!(sent.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(matches!(preview, Err(Error::NotConnected(_))));
+        assert!(matches!(reload, Err(Error::NotConnected(_))));
     }
 
     /// A failed identity check before a PATCH cannot be a lost reply from that PATCH.

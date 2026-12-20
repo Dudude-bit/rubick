@@ -46,6 +46,7 @@ interface YamlEditorState {
   openedConnection: number | null;
   approval: symbol;
   readOnly: boolean;
+  localDraft: boolean;
 
   // Content
   originalContent: string;
@@ -181,6 +182,7 @@ export const useYamlEditorStore = create<YamlEditorState>((set, get) => ({
   openedConnection: null,
   approval: Symbol(),
   readOnly: false,
+  localDraft: false,
   originalContent: "",
   editedContent: "",
   appliedContent: null,
@@ -196,8 +198,12 @@ export const useYamlEditorStore = create<YamlEditorState>((set, get) => ({
     const previous = get();
     if (previous.open && hasUnsavedYaml(previous)) return;
     const connection = currentConnection();
-    const { currentContext: openedOn, checkingEntries } =
-      useClusterStore.getState();
+    const {
+      currentContext: openedOn,
+      checkingEntries,
+      connectedThrough,
+    } = useClusterStore.getState();
+    const localDraft = !readOnly && connectedThrough === "kubectl_proxy";
     ++listing;
     const mine = ++opening;
     const stillOpen = () => {
@@ -218,9 +224,13 @@ export const useYamlEditorStore = create<YamlEditorState>((set, get) => ({
       openedConnection: connection,
       approval: Symbol(),
       readOnly,
+      localDraft,
       ...emptyHistory,
       bindingCheck:
-        !readOnly && openedOn && checkingEntries.includes(openedOn)
+        !readOnly &&
+        !localDraft &&
+        openedOn &&
+        checkingEntries.includes(openedOn)
           ? { status: "waiting" }
           : null,
       originalContent: "",
@@ -236,7 +246,7 @@ export const useYamlEditorStore = create<YamlEditorState>((set, get) => ({
 
     try {
       let editorId: string | null = null;
-      if (openedOn && !readOnly) {
+      if (openedOn && !readOnly && !localDraft) {
         editorId = await commands.beginYamlEdit(openedOn);
         if (!stillOpen()) return;
         set({ editorId });
@@ -266,6 +276,7 @@ export const useYamlEditorStore = create<YamlEditorState>((set, get) => ({
       openedOn: null,
       openedConnection: null,
       readOnly: false,
+      localDraft: false,
       ...emptyHistory,
       originalContent: "",
       editedContent: "",
@@ -556,6 +567,7 @@ useClusterStore.subscribe((now, before) => {
   if (
     !editor.open ||
     editor.readOnly ||
+    editor.localDraft ||
     !openedOn ||
     editor.openedConnection === null
   )

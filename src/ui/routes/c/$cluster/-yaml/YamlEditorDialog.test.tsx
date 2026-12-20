@@ -33,7 +33,9 @@ import userEvent from "@testing-library/user-event";
 
 import { renderWithRouter, testQueryClient } from "@/test/render";
 import { useCopyToClipboard } from "@/hooks/useCopyToClipboard";
-import { useYamlEditorStore } from "@/stores/yamlEditorStore";
+import { editorSession, useYamlEditorStore } from "@/stores/yamlEditorStore";
+import { commandOrigin } from "@/lib/command-origin";
+import { followApply } from "./apply-receipt";
 import { useClusterIdentityStore } from "@/stores/clusterIdentityStore";
 import { usePrivacyStore } from "@/stores/privacyStore";
 import { WritesTab } from "../-shell/activity/WritesTab";
@@ -274,6 +276,30 @@ const { useClusterStore } = await import("@/stores/clusterStore");
 // exercise what detection hands out, so the gate is opened for them.
 beforeEach(() => {
   useClusterStore.setState({ isConnected: true, currentContext: "test" });
+});
+
+/** A proxy can renew the upstream account without telling Rubick. The draft stays local. */
+it("keeps a local copyable draft when kubectl proxy cannot bind an account", async () => {
+  useClusterStore.setState({ connectedThrough: "kubectl_proxy" });
+  try {
+    const user = await openWith(PLAIN);
+    expect(
+      await screen.findByText(/kubectl proxy/, { selector: "[role=status]" })
+    ).toBeVisible();
+    expect(beginYamlEdit).not.toHaveBeenCalled();
+    expect(getYamlHistory).not.toHaveBeenCalled();
+    const apply = screen.getByRole("button", { name: "Apply" });
+    expect(apply).toHaveAttribute("aria-disabled", "true");
+    await user.click(apply);
+    expect(dryRunManifest).not.toHaveBeenCalled();
+    expect(applyManifest).not.toHaveBeenCalled();
+    await user.click(screen.getByRole("button", { name: "Copy to Clipboard" }));
+    expect(await navigator.clipboard.readText()).toBe(
+      PLAIN.replace("replicas: 2", "replicas: 4")
+    );
+  } finally {
+    useClusterStore.setState({ connectedThrough: null });
+  }
 });
 
 describe("restoring from YAML history", () => {
@@ -1193,6 +1219,38 @@ describe("what an apply says when it ends", () => {
 });
 
 describe("an answer that comes back after its editor is gone", () => {
+  /** A temporary outage must not give a later notice the failed check from the write log. */
+  it("shares the outstanding owner check and retries an unknown answer for a later reader", async () => {
+    const sent = commandOrigin();
+    const apply = followApply(sent, "client:test", editorSession());
+    const origin = apply.answered(false, true)!;
+    verifyYamlEdit
+      .mockRejectedValueOnce(new Error("reader waiting"))
+      .mockResolvedValueOnce(undefined);
+    const read = () => origin.confirmation!(new AbortController().signal);
+    expect(await Promise.all([read(), read()])).toEqual(["unknown", "unknown"]);
+    expect(verifyYamlEdit).toHaveBeenCalledExactlyOnceWith(
+      "client:test",
+      "test"
+    );
+    expect(await read()).toBe("current");
+    expect(await read()).toBe("current");
+    expect(verifyYamlEdit).toHaveBeenCalledTimes(2);
+  });
+
+  /** One closed window's old success cannot clear a later file check for its notice. */
+  it("rechecks a closed editor after another file check between readers", async () => {
+    const apply = followApply(commandOrigin(), "client:test", editorSession());
+    const origin = apply.answered(false, true)!;
+    const read = () => origin.confirmation!(new AbortController().signal);
+    expect(await read()).toBe("current");
+    useClusterStore.setState({ checkingEntries: ["test"] });
+    verifyYamlEdit.mockRejectedValueOnce(lost());
+    useClusterStore.setState({ checkingEntries: [] });
+    expect(await read()).toBe("previous");
+    expect(verifyYamlEdit).toHaveBeenCalledTimes(2);
+  });
+
   const APPLIED = {
     history: "saved",
     documents: [{ id: "deployment/shop api", outcome: { says: "applied" } }],
@@ -3970,6 +4028,53 @@ describe("a manifest whose kubectl record holds a withheld private key", () => {
 });
 
 describe("applying where the cluster says this user may not", () => {
+  /** A local draft needs only the right to read the object, even if a direct session refused PATCH. */
+  it("allows a local proxy draft of a readable object after a patch refusal", async () => {
+    checkAccess.mockImplementation(marcoReview);
+    useClusterStore.setState((s) => ({
+      connectedThrough: "direct",
+      connectionAttemptId: s.connectionAttemptId + 1,
+    }));
+    try {
+      const read = vi.fn(async () => "data:\n  setting: test\n");
+      await renderWithRouter(
+        <>
+          <YamlEditorAction
+            title="ConfigMap"
+            fetchYaml={read}
+            resourceKey={{
+              kind: "ConfigMap",
+              name: "checkout-config",
+              namespace: "team-checkout",
+            }}
+          />
+          <YamlEditorDialog />
+        </>,
+        { at: "/c/test", route: "/c/$cluster" }
+      );
+      const edit = () => screen.getByRole("button", { name: "Edit YAML" });
+      await waitFor(() =>
+        expect(edit()).toHaveAttribute("aria-disabled", "true")
+      );
+      act(() =>
+        useClusterStore.setState({ connectedThrough: "kubectl_proxy" })
+      );
+      await waitFor(() =>
+        expect(edit()).not.toHaveAttribute("aria-disabled", "true")
+      );
+      await userEvent.click(edit());
+      await waitFor(() => expect(read).toHaveBeenCalledWith(null));
+      expect(screen.getByRole("button", { name: "Apply" })).toHaveAttribute(
+        "aria-disabled",
+        "true"
+      );
+      expect(applyManifest).not.toHaveBeenCalled();
+    } finally {
+      useClusterStore.setState({ connectedThrough: null });
+      checkAccess.mockReset();
+    }
+  });
+
   /**
    * Marco opened Edit YAML on checkout-config and the editor offered a live
    * Apply that his Role refuses. Fails if Apply opens its confirmation or

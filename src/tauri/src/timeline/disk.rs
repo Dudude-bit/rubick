@@ -5,8 +5,9 @@
 //! alone, written as `config.toml` is.
 
 use std::collections::BTreeMap;
-use std::io::{BufRead, BufReader};
+use std::io::{self, BufRead, BufReader};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -87,19 +88,20 @@ fn drop_rows(dir: &Path, drop: &[(u64, u64)], event_times: &mut EventTimes) -> s
                     if dropped(drop, row.seq) {
                         continue;
                     }
-                    latest = latest.max(row.at);
+                    latest = latest.max(row.at.filter(|at| valid_event_time(*at)));
                 }
                 kept.push_str(line);
                 kept.push('\n');
             }
             if kept != text {
                 private_file::write(&path, kept.as_bytes())?;
-                if class != stem(Class::Changes) {
-                    if let Some(at) = latest {
-                        event_times.insert(path, at);
-                    } else {
-                        event_times.remove(&path);
-                    }
+            }
+            if class != stem(Class::Changes) {
+                if let Some(at) = latest {
+                    protect_event_time(&path, modified_ms(&path), at)?;
+                    event_times.insert(path, at);
+                } else {
+                    event_times.remove(&path);
                 }
             }
         }
@@ -197,7 +199,8 @@ fn segments(dir: &Path) -> std::io::Result<Segments> {
         Err(error) => return Err(error),
     };
     for entry in entries {
-        let path = entry?.path();
+        let entry = entry?;
+        let path = entry.path();
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
@@ -213,6 +216,9 @@ fn segments(dir: &Path) -> std::io::Result<Segments> {
         ) else {
             continue;
         };
+        if !entry.file_type()?.is_file() {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
         out.entry(class).or_default().push((number, path));
     }
     for list in out.values_mut() {
@@ -223,8 +229,39 @@ fn segments(dir: &Path) -> std::io::Result<Segments> {
 
 fn modified_ms(path: &Path) -> Option<i64> {
     let modified = std::fs::metadata(path).ok()?.modified().ok()?;
-    let since = modified.duration_since(std::time::UNIX_EPOCH).ok()?;
+    let since = modified.duration_since(UNIX_EPOCH).ok()?;
     i64::try_from(since.as_millis()).ok()
+}
+
+fn valid_event_time(at: i64) -> bool {
+    chrono::DateTime::from_timestamp_millis(at).is_some()
+}
+
+// Older releases decide whether to read or delete a segment solely by mtime.
+fn protect_event_time(path: &Path, modified: Option<i64>, latest: i64) -> io::Result<()> {
+    if latest == i64::MIN || modified.is_some_and(|at| at >= latest) {
+        return Ok(());
+    }
+    let millis = u64::try_from(latest).map_err(|_| io::ErrorKind::InvalidData)?;
+    let target = UNIX_EPOCH
+        .checked_add(Duration::from_millis(millis))
+        .ok_or(io::ErrorKind::InvalidData)?;
+    let mut options = std::fs::File::options();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = options.write(true).open(path)?;
+    let before = file.metadata()?.modified()?;
+    if before < target {
+        file.set_modified(target)?;
+        if file.metadata()?.modified()? < target {
+            file.set_modified(before)?;
+            return Err(io::ErrorKind::Unsupported.into());
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn load(dir: &Path, now: i64) -> Loaded {
@@ -252,7 +289,8 @@ pub(super) fn load(dir: &Path, now: i64) -> Loaded {
     for (class, list) in segments {
         for (_, path) in list {
             let events = class != stem(Class::Changes);
-            let expired = modified_ms(&path).is_some_and(|at| at < now - KEEP_FOR_MS);
+            let modified = modified_ms(&path);
+            let expired = modified.is_some_and(|at| at < now - KEEP_FOR_MS);
             if expired && !events {
                 continue;
             }
@@ -263,14 +301,14 @@ pub(super) fn load(dir: &Path, now: i64) -> Loaded {
                     continue;
                 }
             };
+            let start = loaded.rows.len();
             let mut latest = i64::MIN;
             for line in BufReader::new(file).lines() {
                 match line.map(|line| serde_json::from_str::<TimelineRow>(&line)) {
+                    Ok(Ok(row)) if events && !valid_event_time(row.at) => loaded.unreadable += 1,
                     Ok(Ok(row)) => {
                         latest = latest.max(row.at);
-                        if !expired || row.at >= now - KEEP_FOR_MS {
-                            loaded.rows.push(row);
-                        }
+                        loaded.rows.push(row);
                     }
                     Ok(Err(_)) => loaded.unreadable += 1,
                     Err(error) => {
@@ -280,6 +318,12 @@ pub(super) fn load(dir: &Path, now: i64) -> Loaded {
                 }
             }
             if events {
+                // A retained segment still owns every seq. Store::restore dates each row.
+                if expired && latest < now - KEEP_FOR_MS {
+                    loaded.rows.truncate(start);
+                } else if let Err(error) = protect_event_time(&path, modified, latest) {
+                    loaded.blocked.get_or_insert_with(|| error.to_string());
+                }
                 loaded.event_times.insert(path, latest);
             }
         }
@@ -321,7 +365,7 @@ pub(super) fn write(
     };
     private_file::dir(dir)?;
     // Before choosing where to append: a segment past its age is not one.
-    let aged = prune(&segments(dir)?, now, event_times);
+    let aged = prune(&segments(dir)?, now, event_times)?;
     let mut held = segments(dir)?;
     for class in CLASSES {
         let mut lines = Vec::new();
@@ -331,6 +375,9 @@ pub(super) fn write(
             .iter()
             .filter(|row| Class::of(&row.what) == class && !dropped(&pending.drop, row.seq))
         {
+            if class != Class::Changes && !valid_event_time(row.at) {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
             latest = latest.max(row.at);
             serde_json::to_writer(&mut lines, row).map_err(std::io::Error::other)?;
             lines.push(b'\n');
@@ -355,7 +402,7 @@ pub(super) fn write(
             *at = (*at).max(latest);
         }
     }
-    let let_go = merged(aged, prune(&held, now, event_times));
+    let let_go = merged(aged, prune(&held, now, event_times)?);
     let state = State {
         let_go: merged(state.let_go, let_go),
         ..state.clone()
@@ -367,7 +414,7 @@ pub(super) fn write(
 
 /// Drops segments past their age, which no window reaches, and past their
 /// class's count, which is said: a row that went with one was let go.
-fn prune(held: &Segments, now: i64, event_times: &mut EventTimes) -> LetGoes {
+fn prune(held: &Segments, now: i64, event_times: &mut EventTimes) -> io::Result<LetGoes> {
     let mut let_go = LetGoes::default();
     for class in CLASSES {
         let Some(list) = held.get(stem(class)) else {
@@ -375,9 +422,14 @@ fn prune(held: &Segments, now: i64, event_times: &mut EventTimes) -> LetGoes {
         };
         let over = list.len().saturating_sub(segments_of(class));
         for (index, (_, path)) in list.iter().enumerate() {
-            let at = modified_ms(path).max(event_times.get(path).copied());
+            let modified = modified_ms(path);
+            let latest = event_times.get(path).copied();
+            let at = modified.max(latest);
             let old = at.is_some_and(|at| at < now - KEEP_FOR_MS);
             if index >= over && !old {
+                if let Some(latest) = latest {
+                    protect_event_time(path, modified, latest)?;
+                }
                 continue;
             }
             if std::fs::remove_file(path).is_err() {
@@ -401,7 +453,7 @@ fn prune(held: &Segments, now: i64, event_times: &mut EventTimes) -> LetGoes {
             }
         }
     }
-    let_go
+    Ok(let_go)
 }
 
 /// The later of two accounts of what each class let go.

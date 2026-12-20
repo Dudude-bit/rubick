@@ -103,10 +103,12 @@ export function followApply(sent: Origin, editorId: string, session: number) {
 
   // The log and a notice can release their interest in the same IPC at different times.
   const checkClosed = () => {
+    const { checkingEntries } = useClusterStore.getState();
+    const checkedOn = currentConnection();
     const controller = new AbortController();
     const answer = verify(controller.signal);
     let readers = 0;
-    return async (signal?: AbortSignal) => {
+    const read = async (signal?: AbortSignal) => {
       readers++;
       const leave = () => {
         if (--readers === 0) controller.abort();
@@ -119,6 +121,10 @@ export function followApply(sent: Origin, editorId: string, session: number) {
         if (!signal?.aborted) leave();
       }
     };
+    const valid = () =>
+      checkingEntries === useClusterStore.getState().checkingEntries &&
+      checkedOn === currentConnection();
+    return { read, valid };
   };
   let probe: ReturnType<typeof checkClosed> | undefined;
   const confirm = async (
@@ -132,11 +138,13 @@ export function followApply(sent: Origin, editorId: string, session: number) {
         continue;
       }
       if (!original()) {
-        const request = (probe ??= checkClosed());
-        const answer = await request(signal);
+        if (!probe?.valid()) probe = checkClosed();
+        const request = probe;
+        const answer = await request.read(signal);
+        if (answer === "unknown" && request === probe) probe = undefined;
         if (
           answer !== null &&
-          !waiting() &&
+          request.valid() &&
           !(original() && useYamlEditorStore.getState().bindingCheck)
         )
           return previous() ? "previous" : answer;

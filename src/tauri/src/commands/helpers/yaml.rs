@@ -64,6 +64,9 @@ pub fn shown_manifest(manifest: &str) -> (String, Vec<WithheldDocument>) {
             ""
         };
         text.extend([document.head, opens, &body]);
+        if document.explicit_end() {
+            text.push_str("...\n");
+        }
     }
     (text, withheld)
 }
@@ -179,6 +182,43 @@ mod tests {
 
         assert_eq!(shown, manifest);
         assert_eq!(withheld, []);
+    }
+
+    /// A mark at the start of the manifest cannot hide which template supplied a withheld value.
+    #[test]
+    fn a_byte_order_mark_before_a_source_preserves_the_template_name() {
+        for directive in ["", "%YAML 1.1\n---\n"] {
+            let text = format!("\u{feff}# Source: web/templates/tls.yaml\n{directive}apiVersion: v1\nkind: Secret\nmetadata: {{name: pair}}\ntype: kubernetes.io/tls\ndata: {{tls.key: c2FtcGxl}}\n");
+            let (shown, withheld) = shown_manifest(&text);
+            assert!(!shown.contains("c2FtcGxl"));
+            assert_eq!(withheld.len(), 1);
+            assert_eq!(
+                withheld[0].source.as_deref(),
+                Some("web/templates/tls.yaml")
+            );
+        }
+    }
+
+    /// Directives belong to the following object even when the previous object had to be rewritten.
+    #[test]
+    fn a_rewritten_secret_keeps_the_directives_and_boundaries_of_both_documents() {
+        let text = concat!(
+            "%YAML 1.1\n---\n# Source: example/secret.yaml\n",
+            "apiVersion: v1\nkind: Secret\nmetadata: {name: pair}\ntype: kubernetes.io/tls\n",
+            "data: {tls.key: c2FtcGxl, other: b2s=}\n...\n",
+            "# next\n%YAML 1.1\n---\napiVersion: v1\nkind: ConfigMap\nmetadata: {name: next}\n"
+        );
+        let (shown, withheld) = shown_manifest(text);
+        assert_eq!(withheld.len(), 1);
+        assert_eq!(withheld[0].source.as_deref(), Some("example/secret.yaml"));
+        assert_eq!(withheld[0].position, 1);
+        assert!(!shown.contains("c2FtcGxl"));
+        assert_eq!(shown.matches("%YAML 1.1").count(), 2);
+        let objects = read_back(&shown);
+        assert_eq!(objects.len(), 2);
+        assert_eq!(objects[0]["data"]["tls.key"], WITHHELD_MARKER);
+        assert_eq!(objects[0]["data"]["other"], "b2s=");
+        assert_eq!(objects[1]["metadata"]["name"], "next");
     }
 
     /// Where a document's lines do not say plainly which hold the key, it is
