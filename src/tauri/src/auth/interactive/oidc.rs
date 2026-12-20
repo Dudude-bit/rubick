@@ -334,9 +334,7 @@ pub(super) async fn run_oidc_login(
     let Some((session_id, mut cancel_rx)) =
         state.create_auth_session(context, "oidc", mode.generation())
     else {
-        return Err(Error::Auth(AuthError::Oidc(
-            "Authentication cancelled".to_string(),
-        )));
+        return Err(Error::Auth(AuthError::Cancelled));
     };
 
     state.announce_auth(AppEvent::AuthUrlRequested {
@@ -347,23 +345,17 @@ pub(super) async fn run_oidc_login(
         redirect_uri: Some(redirect_uri.clone()),
     });
 
-    let finish = || {
-        state
-            .remove_auth_session(&session_id)
-            .map(|_| ())
-            .ok_or_else(|| Error::Auth(AuthError::Oidc("Authentication cancelled".to_string())))
-    };
     let callback_fut = wait_for_oidc_callback(listener);
     tokio::pin!(callback_fut);
 
     let callback_result = tokio::select! {
         biased;
-        _ = &mut cancel_rx => {
-            return Err(Error::Auth(AuthError::Oidc("Authentication cancelled".to_string())));
+        reason = &mut cancel_rx => {
+            return Err(Error::Auth(reason.unwrap_or(AuthError::Cancelled)));
         }
         result = &mut callback_fut => result,
         () = tokio::time::sleep(Duration::from_mins(3)) => {
-            finish()?;
+            state.finish_auth_session(&session_id, &mut cancel_rx)?;
             // A provider that refuses the redirect never reaches this
             // listener, so the wait simply runs out — and the reader is
             // looking at the browser's "Unregistered redirect_uri" with no
@@ -386,7 +378,7 @@ pub(super) async fn run_oidc_login(
     let callback = match callback_result {
         Ok(callback) => callback,
         Err(err) => {
-            finish()?;
+            state.finish_auth_session(&session_id, &mut cancel_rx)?;
             state.emit(AppEvent::AuthFlowCompleted {
                 session_id,
                 context: context.to_string(),
@@ -400,7 +392,7 @@ pub(super) async fn run_oidc_login(
     };
 
     if callback.state != auth_url.state {
-        finish()?;
+        state.finish_auth_session(&session_id, &mut cancel_rx)?;
         state.emit(AppEvent::AuthFlowCompleted {
             session_id,
             context: context.to_string(),
@@ -412,11 +404,13 @@ pub(super) async fn run_oidc_login(
         )));
     }
 
-    let exchanged = auth
-        .exchange_code(&callback.code, &redirect_uri, &auth_url.code_verifier)
-        .await;
+    let exchanged = tokio::select! {
+        biased;
+        reason = &mut cancel_rx => return Err(Error::Auth(reason.unwrap_or(AuthError::Cancelled))),
+        answer = auth.exchange_code(&callback.code, &redirect_uri, &auth_url.code_verifier) => answer,
+    };
 
-    finish()?;
+    state.finish_auth_session(&session_id, &mut cancel_rx)?;
     state.emit(AppEvent::AuthFlowCompleted {
         session_id,
         context: context.to_string(),
@@ -609,6 +603,14 @@ mod tests {
 
     /// A provider that answers discovery, and its token endpoint with `body`.
     async fn provider_answering(status: &'static str, body: String) -> String {
+        local_provider(status, body, None).await
+    }
+
+    async fn local_provider(
+        status: &'static str,
+        body: String,
+        mut hold: Option<tokio::sync::oneshot::Sender<()>>,
+    ) -> String {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.expect("bind");
         let issuer = format!("http://{}", listener.local_addr().expect("addr"));
         let base = issuer.clone();
@@ -622,6 +624,11 @@ mod tests {
                     );
                     ("200 OK", endpoints)
                 } else {
+                    if let Some(started) = hold.take() {
+                        let _ = started.send(());
+                        while socket.read(&mut buf).await.unwrap_or(0) > 0 {}
+                        break;
+                    }
                     (status, body.clone())
                 };
                 let answer = format!(
@@ -674,7 +681,13 @@ mod tests {
             run_oidc_login(&state, "ctx", "alice", &provider, AuthMode::Interactive(0)),
             replace
         );
-        assert!(result.is_err());
+        let Err(error) = result else {
+            panic!("a cancelled login returned a session");
+        };
+        assert_eq!(
+            serde_json::to_value(crate::client::ConnectFailure::of(&error)).unwrap(),
+            "signInCancelled"
+        );
         assert!(matches!(
             events.try_recv(),
             Ok(AppEvent::AuthFlowCancelled {
@@ -691,10 +704,27 @@ mod tests {
     /// failed, and the session was left for the next connect to call cancelled.
     #[tokio::test]
     async fn a_code_the_provider_refuses_ends_the_sign_in_out_loud() {
+        finish_in_browser(refusing_provider().await, None).await;
+    }
+
+    /// The browser can return while the provider still holds the connection open.
+    #[tokio::test]
+    async fn cancel_after_the_browser_returns_does_not_wait_for_the_provider() {
+        let (start, started) = tokio::sync::oneshot::channel();
+        let issuer = local_provider("200 OK", String::new(), Some(start)).await;
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            finish_in_browser(issuer, Some(started)),
+        )
+        .await
+        .expect("cancellation was held up by the provider");
+    }
+
+    async fn finish_in_browser(issuer: String, cancel: Option<tokio::sync::oneshot::Receiver<()>>) {
         let provider = AuthProviderConfig {
             name: "oidc".to_string(),
             config: HashMap::from([
-                ("idp-issuer-url".to_string(), refusing_provider().await),
+                ("idp-issuer-url".to_string(), issuer),
                 ("client-id".to_string(), "kubernetes".to_string()),
                 ("id-token".to_string(), token_expiring_in(-60)),
             ]),
@@ -703,6 +733,7 @@ mod tests {
         let state = AppState::new().expect("state");
         state.set_current_context(Some("ctx".to_string()));
         let mut events = state.subscribe();
+        let cancelling = cancel.is_some();
         let browser = async {
             let AppEvent::AuthUrlRequested {
                 url, redirect_uri, ..
@@ -726,6 +757,10 @@ mod tests {
             let callback = format!("GET /?code=abc&state={sent} HTTP/1.1\r\n\r\n");
             socket.write_all(callback.as_bytes()).await.expect("sent");
             let _ = socket.read(&mut [0u8; 512]).await;
+            if let Some(started) = cancel {
+                started.await.expect("the provider received a request");
+                assert_eq!(state.cancel_auth_sessions_for_context("ctx").len(), 1);
+            }
         };
 
         let (result, ()) = tokio::join!(
@@ -733,6 +768,15 @@ mod tests {
             browser
         );
 
+        if cancelling {
+            assert!(matches!(result, Err(Error::Auth(AuthError::Cancelled))));
+            assert!(
+                events.try_recv().is_err(),
+                "cancellation is already reported"
+            );
+            assert!(state.auth_sessions.is_empty());
+            return;
+        }
         assert!(result.is_err(), "the code was refused");
         let ended = events.try_recv();
         assert!(

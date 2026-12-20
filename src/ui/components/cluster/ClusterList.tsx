@@ -304,15 +304,16 @@ function ClusterListRow({
         }
         onClick={() => onSelect(context)}
         className={cn(
-          "group mx-[-7px] rounded-[5px] text-left transition-colors hover:bg-hover",
+          "group @container mx-[-7px] rounded-[5px] text-left transition-colors hover:bg-hover",
           "focus:bg-sel focus:outline-hidden"
         )}
       >
         <ClusterRow
           context={context}
           failed={failed}
+          className="@max-[420px]:grid-cols-[6px_minmax(0,1fr)] @max-[420px]:gap-y-1 @max-[420px]:[&>:last-child]:col-start-2"
           meta={
-            <span className="flex items-center gap-1.5">
+            <span className="flex min-h-[18px] flex-wrap items-center gap-1.5">
               {live ? (
                 <span className="text-ok">{t("cluster", "liveInline")}</span>
               ) : failed ? (
@@ -328,11 +329,11 @@ function ClusterListRow({
                   the glyph here is decoration and says so. */}
               <Kbd
                 shortcut="Enter"
-                className="hidden leading-[13px] group-focus:inline-block"
+                className="hidden leading-[13px] group-focus:inline-block @max-[420px]:invisible @max-[420px]:inline-block @max-[420px]:group-focus:visible"
               />
               <span
                 aria-hidden="true"
-                className="hidden items-center gap-1 group-focus:inline-flex"
+                className="hidden items-center gap-1 group-focus:inline-flex @max-[420px]:invisible @max-[420px]:inline-flex @max-[420px]:group-focus:visible"
               >
                 <Kbd shortcut="→" className="leading-[13px]" />
                 {t("cluster", "rename")}

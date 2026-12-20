@@ -589,11 +589,14 @@ function Failed({
   );
   const attempt = useClusterStore((s) => s.failedAttempt);
   const loginError = useClusterStore((s) => s.loginError);
-  const failure: ConnectFailure = loginError
-    ? "signIn"
-    : attempt?.direct.state === "failed"
-      ? attempt.direct.failure
-      : "unknown";
+  const failure: ConnectFailure =
+    loginError === "loginCancelled"
+      ? "signInCancelled"
+      : loginError
+        ? "signIn"
+        : attempt?.direct.state === "failed"
+          ? attempt.direct.failure
+          : "unknown";
   const {
     data: login,
     isLoading,
@@ -602,26 +605,33 @@ function Failed({
     failure === "credentials" || isSignInFailure(failure) ? context : null
   );
   const { icon: Icon, title } = FAILURE[failure];
+  const cancelled = failure === "signInCancelled";
 
   return (
     <>
       <div className="flex items-start gap-2.5">
         <Icon
           aria-hidden="true"
-          className="mt-0.5 h-4 w-4 flex-none text-err"
+          className={`mt-0.5 h-4 w-4 flex-none ${cancelled ? "text-fg-mut" : "text-err"}`}
         />
         <Heading
-          title={t("cluster", title, { context })}
+          title={
+            cancelled
+              ? t("auth", "cancelled")
+              : t("cluster", title, { context })
+          }
           sub={
-            loginError
-              ? message
-              : failureLine(
-                  t,
-                  failure,
-                  context,
-                  info?.server,
-                  info?.exec_command
-                )
+            cancelled
+              ? context
+              : loginError
+                ? message
+                : failureLine(
+                    t,
+                    failure,
+                    context,
+                    info?.server,
+                    info?.exec_command
+                  )
           }
         />
       </div>

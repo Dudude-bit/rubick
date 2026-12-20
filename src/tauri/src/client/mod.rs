@@ -63,6 +63,8 @@ pub enum ConnectFailure {
     Credentials,
     SignIn,
     SignInTimeout,
+    SignInCancelled,
+    SignInWindowFailed,
     Unknown,
 }
 
@@ -75,6 +77,8 @@ impl ConnectFailure {
         match error {
             Error::Timeout(_) | Error::ReadDeadline { .. } => Self::Timeout,
             Error::CredentialsExpired(_) => Self::Credentials,
+            Error::Auth(crate::error::AuthError::Cancelled) => Self::SignInCancelled,
+            Error::Auth(crate::error::AuthError::WindowFailed) => Self::SignInWindowFailed,
             Error::Auth(_) => Self::SignIn,
             _ => Self::from_text(&error.to_string()),
         }

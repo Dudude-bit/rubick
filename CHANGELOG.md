@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- **Retry a failed sign-in right away.** If the credential provider fails,
+  Rubick offers sign-in or **Retry** without starting the same login again
+  through `kubectl proxy`. A login timeout and a server timeout now have
+  separate messages. Anonymous contexts and a server's HTTP 401 response
+  can still use the proxy. (#376)
+
 ## [5.3.0] - 2026-12-19
 
 ### Added

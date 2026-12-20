@@ -37,7 +37,7 @@ pub struct AuthSessionControl {
     /// renewal: cancelling one still cancels it, but must not toast
     /// "authentication cancelled" at a reader who started none.
     pub seen: bool,
-    pub cancel_tx: tokio::sync::oneshot::Sender<()>,
+    pub(super) cancel_tx: Option<tokio::sync::oneshot::Sender<crate::error::AuthError>>,
     /// A check can finish the browser wait, but only for this exact login.
     pub(crate) cloud_wait: Option<(
         crate::auth::cloud_login::CloudLoginTarget,

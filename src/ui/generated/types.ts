@@ -3861,6 +3861,8 @@ export type ConnectFailure =
   | "credentials"
   | "signIn"
   | "signInTimeout"
+  | "signInCancelled"
+  | "signInWindowFailed"
   | "unknown";
 
 export type ConnectionPath = "direct" | "kubectl_proxy";

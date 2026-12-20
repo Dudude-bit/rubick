@@ -580,6 +580,25 @@ export const useClusterStore = create<ClusterState>((set, get) => ({
     }
 
     outdated.delete(targetContext);
+    const endLogin = (loginError: LoginError) => {
+      set({
+        pendingLogin: null,
+        pendingContext: null,
+        connectStartedAt: null,
+        loginError,
+        errorContext: targetContext,
+        isLoading: false,
+        isAuthenticating: false,
+        failures:
+          loginError === "loginCancelled"
+            ? withoutEntry(get().failures, targetContext)
+            : withEntry(get().failures, targetContext, {
+                kind: "signIn",
+                loginError,
+              }),
+      });
+      void get().release();
+    };
     set({
       // Focus already moved the window. A tab may have set its own scope since.
       ...(focusing ? { connectedThrough: null } : moving),
@@ -606,22 +625,7 @@ export const useClusterStore = create<ClusterState>((set, get) => ({
             changed: "loginChanged",
             timedOut: "loginTimeout",
           } as const;
-          const loginError = message[result.status];
-          set({
-            pendingLogin: null,
-            pendingContext: null,
-            connectStartedAt: null,
-            loginError,
-            errorContext: targetContext,
-            isLoading: false,
-            isAuthenticating: false,
-            failures: withEntry(get().failures, targetContext, {
-              kind: "signIn",
-              loginError,
-            }),
-          });
-          void get().release();
-          return;
+          return endLogin(message[result.status]);
         }
         info = result.info;
       } else {
@@ -651,6 +655,11 @@ export const useClusterStore = create<ClusterState>((set, get) => ({
       if (get().connectionAttemptId !== attemptId) {
         return;
       }
+      if (
+        attempt?.direct.state === "failed" &&
+        attempt.direct.failure === "signInCancelled"
+      )
+        return endLogin("loginCancelled");
       const shown = errorToShow(error);
       set({
         // Every reader of this field puts it on screen.

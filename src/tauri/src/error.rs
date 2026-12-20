@@ -171,6 +171,12 @@ pub enum Error {
 /// Authentication-specific errors
 #[derive(Error, Debug, Clone, Serialize, Deserialize)]
 pub enum AuthError {
+    #[error("Authentication cancelled")]
+    Cancelled,
+
+    #[error("Could not open the sign-in window")]
+    WindowFailed,
+
     #[error("Token refresh failed: {0}")]
     RefreshFailed(String),
 

@@ -16,7 +16,12 @@ import { useClusterStore, type ConnectFailed } from "@/stores/clusterStore";
 export const AUTH_TOAST_DURATION_MS = 10 * 60 * 1000;
 
 export function isSignInFailure(kind: ConnectFailure | undefined) {
-  return kind === "signIn" || kind === "signInTimeout";
+  return (
+    kind === "signIn" ||
+    kind === "signInTimeout" ||
+    kind === "signInCancelled" ||
+    kind === "signInWindowFailed"
+  );
 }
 
 export const FAILURE: Record<
@@ -32,6 +37,8 @@ export const FAILURE: Record<
       | "failCredentials"
       | "failSignIn"
       | "failSignInTimeout"
+      | "failSignInWindow"
+      | "loginCancelled"
       | "notReachable";
   }
 > = {
@@ -53,6 +60,16 @@ export const FAILURE: Record<
     icon: TimerOff,
     title: "couldNotConnect",
     line: "failSignInTimeout",
+  },
+  signInWindowFailed: {
+    icon: SquareTerminal,
+    title: "couldNotConnect",
+    line: "failSignInWindow",
+  },
+  signInCancelled: {
+    icon: Ban,
+    title: "couldNotConnect",
+    line: "loginCancelled",
   },
   unknown: { icon: WifiOff, title: "didNotAnswer", line: "notReachable" },
 };

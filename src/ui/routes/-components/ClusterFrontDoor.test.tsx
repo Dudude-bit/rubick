@@ -102,6 +102,7 @@ beforeEach(() => {
     pendingLogin: null,
     error: null,
     errorContext: null,
+    loginError: null,
     failedAttempt: undefined,
   });
   useClusterRecencyStore.setState({ lastUsed: {} });
@@ -520,6 +521,41 @@ describe("a cluster that could not be reached", () => {
     expect(screen.getByRole("textbox")).toBe(filter);
   });
 
+  /** A local launch error must survive cleanup of the browser session. */
+  it("explains a sign-in window that could not open without reporting cancellation", async () => {
+    report({
+      context: "acme-prod-eu",
+      at: "2026-10-04T08:28:40Z",
+      direct: {
+        state: "failed",
+        error: "window unavailable",
+        failure: "signInWindowFailed",
+      },
+      proxy: { state: "notTried" },
+    });
+    fail("window unavailable", { exec_command: "gke-gcloud-auth-plugin" });
+    await mount();
+    expect(
+      await screen.findByText("Could not open sign-in. Try again.")
+    ).toBeVisible();
+    expect(screen.queryByText("Sign-in cancelled")).toBeNull();
+  });
+
+  /** Closing a login prompt leaves its context available for another try. */
+  it("offers a retry after cancellation without a connection failure", async () => {
+    useClusterStore.setState({
+      errorContext: "acme-prod-eu",
+      loginError: "loginCancelled",
+    });
+    await mount();
+    expect(
+      await screen.findByRole("heading", { name: "Sign-in cancelled" })
+    ).toBeVisible();
+    expect(screen.getByRole("button", { name: "Retry" })).toBeEnabled();
+    expect(screen.queryByText(/Could not connect to/)).toBeNull();
+  });
+
+  /** Neither timeout nor exit is a reason to wait for a second plugin invocation. */
   it.each(["signIn", "signInTimeout"] as const)(
     "offers the GKE account after %s without printing the plugin output",
     async (failure) => {

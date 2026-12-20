@@ -2,29 +2,11 @@ import React, { useEffect, useRef, useState } from "react";
 import { HostWindow, openOutside } from "@/lib/host";
 import { useToast } from "@/components/ui/use-toast";
 import { AUTH_TOAST_DURATION_MS } from "@/components/cluster/connect-failure";
-import { useClusterStore } from "@/stores/clusterStore";
 import { useT, type T } from "@/i18n/useT";
+import { useClusterStore } from "@/stores/clusterStore";
 import { ToastAction } from "@/components/ui/toast";
 import { commands } from "@/lib/commands";
 import { listenEvent } from "@/lib/events";
-import type { AuthOutcome } from "@/generated/types";
-
-function outcomeWords(why: AuthOutcome, t: T): string | null {
-  switch (why.says) {
-    case "said":
-      return null;
-    case "timedOut":
-      return t("cluster", "failSignInTimeout");
-    case "noTokenInCredential":
-      return t("readings", "authNoTokenInCredential");
-    case "stateMismatch":
-      return t("readings", "authStateMismatch");
-    case "superseded":
-      return t("readings", "authSuperseded");
-    case "switchedAway":
-      return t("readings", "authSwitchedAway");
-  }
-}
 
 interface AuthTerminalSession {
   authSessionId: string;
@@ -52,13 +34,14 @@ const HOLD_BACK_MS = 1500;
 const REPLAY_MAX = 64 * 1024;
 
 export function useAuthFlowEvents() {
-  const { toast, dismiss } = useToast();
+  const { toast } = useToast();
   const t = useT();
   const windowsRef = useRef<Record<string, HostWindow>>({});
-  const toastIdsRef = useRef<Record<string, string>>({});
+  const prompts = useRef(
+    new Map<string, { dismiss: () => void; translate: (t: T) => void }>()
+  );
   // Use refs for toast functions to avoid re-running effect when they change
   const toastRef = useRef(toast);
-  const dismissRef = useRef(dismiss);
   // Same reason, and one more: listing `t` as a dependency would tear down
   // every listener on a language change, dropping any sign-in in flight.
   const tRef = useRef(t);
@@ -71,12 +54,16 @@ export function useAuthFlowEvents() {
   useEffect(() => {
     toastRef.current = toast;
     tRef.current = t;
-    dismissRef.current = dismiss;
-  }, [toast, dismiss, t]);
+  }, [toast, t]);
+
+  useEffect(() => {
+    for (const prompt of prompts.current.values()) prompt.translate(t);
+  }, [t]);
 
   useEffect(() => {
     let mounted = true;
     const active = new Set<string>();
+    const terminals = new Set<string>();
     const unlistenFns: (() => void)[] = [];
     // Sessions created but not yet shown, by auth session id, with whatever
     // they have printed meanwhile. Local because the effect runs once and
@@ -99,16 +86,10 @@ export function useAuthFlowEvents() {
       return session;
     };
 
-    const dismissToast = (sessionId: string) => {
-      const toastId = toastIdsRef.current[sessionId];
-      if (toastId) {
-        dismissRef.current(toastId);
-        delete toastIdsRef.current[sessionId];
-      }
-    };
-
     const closeWindow = async (sessionId: string) => {
-      dismissToast(sessionId);
+      const prompt = prompts.current.get(sessionId);
+      prompts.current.delete(sessionId);
+      prompt?.dismiss();
 
       try {
         const existing = windowsRef.current[sessionId];
@@ -148,6 +129,28 @@ export function useAuthFlowEvents() {
       }
     };
 
+    const stop = (id: string) => {
+      releaseHold(id);
+      active.delete(id);
+      terminals.delete(id);
+      setAuthTerminalSession((current) =>
+        current?.authSessionId === id ? null : current
+      );
+      void closeWindow(id);
+    };
+    // A command can finish before its events, even when the next attempt has the same name.
+    const unsubscribe = useClusterStore.subscribe((now, before) => {
+      if (
+        now.connectionAttemptId === before.connectionAttemptId &&
+        now.pendingContext === before.pendingContext
+      )
+        return;
+      for (const id of active) stop(id);
+      terminals.clear();
+      for (const id of Object.keys(held)) releaseHold(id);
+      setAuthTerminalSession(null);
+    });
+
     const setupListeners = async () => {
       // Listener for auth URL requests
       const unlistenRequested = await listenEvent(
@@ -162,9 +165,25 @@ export function useAuthFlowEvents() {
             return;
           }
 
-          if (active.has(sessionId)) return;
+          if (
+            active.has(sessionId) ||
+            (payload.flow === "exec" && !terminals.has(sessionId)) ||
+            useClusterStore.getState().pendingContext !== payload.context
+          )
+            return;
           active.add(sessionId);
           const current = () => mounted && active.has(sessionId);
+          const failedToOpen = () => {
+            if (!current()) return;
+            commands.cancelAuthSession(sessionId, true).catch(() => {
+              if (current())
+                toastRef.current({
+                  title: tRef.current("auth", "windowFailed"),
+                  description: tRef.current("auth", "windowFailedBody"),
+                  variant: "destructive",
+                });
+            });
+          };
 
           await closeWindow(sessionId);
           if (!current()) return;
@@ -184,39 +203,48 @@ export function useAuthFlowEvents() {
                 await openOutside(payload.url);
               } catch {
                 if (!current()) return;
-                globalThis.open(payload.url, "_blank");
+                if (!globalThis.open(payload.url, "_blank"))
+                  return failedToOpen();
               }
 
               if (!current()) return;
-              const { id: toastId } = toastRef.current({
-                title: tRef.current("auth", "started"),
+              const text = (t: T) => ({
+                title: t("auth", "started"),
                 description: [
-                  tRef.current("auth", "startedIn", {
+                  t("auth", "startedIn", {
                     context: payload.context,
                   }),
                   payload.redirect_uri
-                    ? tRef.current("auth", "waitingOn", {
+                    ? t("auth", "waitingOn", {
                         uri: payload.redirect_uri,
                       })
                     : null,
                 ]
                   .filter(Boolean)
                   .join(" "),
-                duration: AUTH_TOAST_DURATION_MS,
                 action: React.createElement(
                   ToastAction,
                   {
-                    altText: tRef.current("auth", "cancelAlt"),
+                    altText: t("auth", "cancelAlt"),
                     onClick: () => {
-                      commands.cancelAuthSession(sessionId).catch((e) => {
-                        console.error("Failed to cancel auth session:", e);
-                      });
+                      commands
+                        .cancelAuthSession(sessionId, false)
+                        .catch((e) => {
+                          console.error("Failed to cancel auth session:", e);
+                        });
                     },
                   },
-                  tRef.current("action", "cancel")
+                  t("action", "cancel")
                 ),
               });
-              toastIdsRef.current[sessionId] = toastId;
+              const notice = toastRef.current({
+                ...text(tRef.current),
+                duration: AUTH_TOAST_DURATION_MS,
+              });
+              prompts.current.set(sessionId, {
+                dismiss: notice.dismiss,
+                translate: (t) => notice.update({ id: notice.id, ...text(t) }),
+              });
             } else {
               // For local callback URLs, use HostWindow
               const label = `${AUTH_WINDOW_PREFIX}${sessionId}`;
@@ -232,19 +260,12 @@ export function useAuthFlowEvents() {
                 focus: true,
               });
 
-              window.once("tauri://error", () => {
-                if (!current()) return;
-                toastRef.current({
-                  title: tRef.current("auth", "windowFailed"),
-                  description: tRef.current("auth", "windowFailedBody"),
-                  variant: "destructive",
-                });
-                commands.cancelAuthSession(sessionId).catch(() => {});
-              });
+              window.once("tauri://error", failedToOpen).catch(failedToOpen);
 
               window
                 .onCloseRequested(async () => {
-                  await commands.cancelAuthSession(sessionId);
+                  if (current())
+                    await commands.cancelAuthSession(sessionId, false);
                 })
                 .catch(() => {
                   // ignore
@@ -253,86 +274,23 @@ export function useAuthFlowEvents() {
               windowsRef.current[sessionId] = window;
             }
           } catch {
-            if (!current()) return;
-            toastRef.current({
-              title: tRef.current("auth", "failed"),
-              description: tRef.current("auth", "couldNotOpen"),
-              variant: "destructive",
-            });
-            await commands.cancelAuthSession(sessionId).catch(() => {});
+            failedToOpen();
           }
         }
       );
       unlistenFns.push(unlistenRequested);
 
-      const unlistenCompleted = await listenEvent(
-        "auth-flow-completed",
-        async (event) => {
-          if (!mounted) return;
-
-          const payload = event.payload;
-          releaseHold(payload.session_id);
-          active.delete(payload.session_id);
-          await closeWindow(payload.session_id);
-
-          setAuthTerminalSession((current) =>
-            current?.authSessionId === payload.session_id ? null : current
-          );
-
-          if (payload.success) {
-            toastRef.current({
-              title: tRef.current("auth", "complete"),
-              description: tRef.current("auth", "completeFor", {
-                context: payload.context,
-              }),
-            });
-          } else {
-            const { pendingContext, errorContext } = useClusterStore.getState();
-            if (
-              pendingContext === payload.context ||
-              errorContext === payload.context
-            )
-              return;
-            toastRef.current({
-              title: tRef.current("auth", "failed"),
-              description:
-                (payload.why && outcomeWords(payload.why, tRef.current)) ||
-                tRef.current("auth", "failedFor", { context: payload.context }),
-              variant: "destructive",
-              duration: AUTH_TOAST_DURATION_MS,
-            });
-          }
-        }
-      );
-      unlistenFns.push(unlistenCompleted);
-
-      const unlistenCancelled = await listenEvent(
-        "auth-flow-cancelled",
-        async (event) => {
-          if (!mounted) return;
-
-          const payload = event.payload;
-          releaseHold(payload.session_id);
-          active.delete(payload.session_id);
-          await closeWindow(payload.session_id);
-
-          // Close auth terminal modal if this is the active session
-          setAuthTerminalSession((current) =>
-            current?.authSessionId === payload.session_id ? null : current
-          );
-
-          if (payload.why?.says === "superseded") return;
-          toastRef.current({
-            title: tRef.current("auth", "cancelled"),
-            description:
-              (payload.why && outcomeWords(payload.why, tRef.current)) ||
-              tRef.current("auth", "cancelledFor", {
-                context: payload.context,
-              }),
-          });
-        }
-      );
-      unlistenFns.push(unlistenCancelled);
+      // Only the connection attempt knows whether the cluster accepted the result.
+      const finish = ({
+        payload: { session_id: id },
+      }: {
+        payload: { session_id: string };
+      }) => {
+        if (!mounted) return;
+        stop(id);
+      };
+      unlistenFns.push(await listenEvent("auth-flow-completed", finish));
+      unlistenFns.push(await listenEvent("auth-flow-cancelled", finish));
 
       // Everything a held-back session prints, so the pane that eventually
       // opens is not missing the prompt it is being asked to answer.
@@ -367,6 +325,9 @@ export function useAuthFlowEvents() {
             // is exactly the case the hold-back exists for.
           });
 
+          if (useClusterStore.getState().pendingContext !== payload.context)
+            return;
+          terminals.add(authSessionId);
           held[authSessionId] = {
             terminalSessionId: payload.terminal_session_id,
             output: "",
@@ -399,6 +360,8 @@ export function useAuthFlowEvents() {
 
     return () => {
       mounted = false;
+      unsubscribe();
+      for (const id of active) void closeWindow(id);
       for (const authSessionId of Object.keys(held)) {
         releaseHold(authSessionId);
       }

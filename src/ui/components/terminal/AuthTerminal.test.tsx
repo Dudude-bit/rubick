@@ -676,7 +676,7 @@ describe("AuthTerminal", () => {
     // Radix Dialog: ESC triggers onOpenChange(false)
     await user.keyboard("{Escape}");
 
-    expect(commands.cancelAuthSession).toHaveBeenCalledWith("auth-1");
+    expect(commands.cancelAuthSession).toHaveBeenCalledWith("auth-1", false);
     expect(props.onClose).toHaveBeenCalledTimes(1);
   });
 

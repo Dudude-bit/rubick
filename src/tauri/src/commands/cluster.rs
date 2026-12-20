@@ -693,7 +693,11 @@ fn proxy_could_help(direct: &PathOutcome, dialled: bool) -> bool {
         return false;
     };
     match failure {
-        ConnectFailure::SignIn | ConnectFailure::SignInTimeout | ConnectFailure::Timeout => false,
+        ConnectFailure::SignIn
+        | ConnectFailure::SignInTimeout
+        | ConnectFailure::SignInCancelled
+        | ConnectFailure::SignInWindowFailed
+        | ConnectFailure::Timeout => false,
         ConnectFailure::Refused | ConnectFailure::Dns if dialled => false,
         ConnectFailure::Tls if dialled => error.contains("CaUsedAsEndEntity"),
         ConnectFailure::Refused
@@ -975,10 +979,8 @@ mod proxy_tests {
     /// An expired browser flow must not start a second sign-in through kubectl.
     #[test]
     fn a_cancelled_login_files_as_auth_and_is_still_not_retried() {
-        let filed = prepared_failure(Error::Auth(AuthError::Oidc(
-            "Authentication cancelled".into(),
-        )));
-        assert!(matches!(filed, Error::Auth(_)));
+        let filed = prepared_failure(Error::Auth(AuthError::Cancelled));
+        assert_eq!(ConnectFailure::of(&filed), ConnectFailure::SignInCancelled);
         assert!(!proxy_could_help(&filed, false));
     }
 
