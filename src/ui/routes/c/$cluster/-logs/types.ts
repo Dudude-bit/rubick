@@ -6,6 +6,7 @@ import type {
 } from "@/generated/types";
 import { formatDecimal, formatDuration, formatTimeUnit } from "@/lib/utils";
 import { formatCount } from "@/lib/count";
+import { entryOf } from "@/lib/named";
 
 export type ViewMode = "compact" | "table" | "raw";
 
@@ -332,7 +333,9 @@ function matchesTerm(log: StreamedLogLine, term: QueryTerm): boolean {
       ? log.container
       : term.key === "pod"
         ? log.pod
-        : log.fields?.[term.key];
+        : log.fields
+          ? entryOf(log.fields, term.key)
+          : undefined;
   return term.op === "="
     ? actual === term.value
     : actual !== undefined && actual !== term.value;

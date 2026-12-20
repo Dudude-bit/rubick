@@ -20,10 +20,11 @@ import {
   it,
   vi,
 } from "vite-plus/test";
-import { act, screen, waitFor } from "@testing-library/react";
+import { act, renderHook, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 
 import { renderWithRouter, testQueryClient } from "@/test/render";
+import { useCopyToClipboard } from "@/hooks/useCopyToClipboard";
 import { useYamlEditorStore } from "@/stores/yamlEditorStore";
 import { useClusterIdentityStore } from "@/stores/clusterIdentityStore";
 import { marcoReview } from "@/test/marco";
@@ -57,6 +58,10 @@ const applyManifest = vi.fn();
 const dryRunManifest = vi.fn();
 const checkAccess = vi.fn();
 const toast = vi.fn();
+const hostWrite = vi.hoisted(() => vi.fn(async (_text: string) => {}));
+vi.mock("@tauri-apps/plugin-clipboard-manager", () => ({
+  writeText: hostWrite,
+}));
 const validateManifest = vi.fn();
 const getYamlHistory = vi.fn();
 const addYamlHistoryEntry = vi.fn(async (..._: unknown[]) => {});
@@ -325,6 +330,65 @@ describe("restoring from YAML history", () => {
 });
 
 describe("applying an edited manifest", () => {
+  /** The toolbar copies the current edit, and no older command may arrive over it. */
+  it("keeps the edited YAML and waits for its write before saying it was copied", async () => {
+    const user = await openWith(PLAIN);
+    const { result } = renderHook(() => useCopyToClipboard());
+    let answer!: (text: string) => void;
+    const earlier = result.current(
+      () =>
+        new Promise((resolve) => {
+          answer = resolve;
+        })
+    );
+    let written!: () => void;
+    const write = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          written = resolve;
+        })
+    );
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText: write },
+    });
+    await user.click(screen.getByRole("button", { name: "Copy to Clipboard" }));
+    expect(write).toHaveBeenCalledWith(
+      PLAIN.replace("replicas: 2", "replicas: 4")
+    );
+    expect(toast).not.toHaveBeenCalled();
+    await act(async () => written());
+    expect(toast).toHaveBeenCalledWith(
+      expect.objectContaining({ description: "YAML copied to clipboard." })
+    );
+    await act(async () => {
+      answer("older");
+      await earlier;
+    });
+    expect(hostWrite).not.toHaveBeenCalled();
+    expect(toast).toHaveBeenCalledTimes(1);
+  });
+
+  /** A rejected write leaves the edited buffer ready for another try. */
+  it("reports a refused write of the manifest", async () => {
+    const user = await openWith(PLAIN);
+    const write = vi
+      .fn()
+      .mockRejectedValueOnce(new Error("YAML write refused"));
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText: write },
+    });
+    const button = screen.getByRole("button", { name: "Copy to Clipboard" });
+    await user.click(button);
+    expect(toast).toHaveBeenCalledWith(
+      expect.objectContaining({
+        title: "Could not copy",
+        description: "YAML write refused",
+      })
+    );
+    expect(button).toBeEnabled();
+  });
   /**
    * The load-bearing one. Most objects on most clusters are delivered by
    * nothing, and the interception has to cost them exactly zero: the same

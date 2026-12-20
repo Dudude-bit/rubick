@@ -74,14 +74,14 @@ function SettingsShell() {
       : undefined;
 
   return (
-    <div className="flex h-full min-h-0 flex-row">
+    <div className="flex h-full min-h-0 flex-col gap-3 sm:flex-row sm:gap-0">
       <SettingsNav
         activeId={active.id}
         onSelect={openSettings}
         firstMatch={elsewhere?.id}
       />
 
-      <div className="min-w-0 flex-1 overflow-auto scrollbar-lane [scrollbar-gutter:stable] pb-8 pl-5 pt-1">
+      <div className="min-h-0 min-w-0 flex-1 overflow-auto scrollbar-lane [scrollbar-gutter:stable] pb-8 pt-1 sm:pl-5">
         {/* Capped, because a row 950px wide puts the control it belongs to
             at the other end of the screen from its label. */}
         <div className="max-w-3xl">

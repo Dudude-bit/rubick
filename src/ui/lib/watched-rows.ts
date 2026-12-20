@@ -1,4 +1,4 @@
-import { replaceEqualDeep } from "@tanstack/react-query";
+import { replaceEqualDeep } from "@tanstack/react-router";
 
 const written = new WeakSet<object>();
 
@@ -15,9 +15,10 @@ export function watched<T extends object>(value: T): T {
  * objects for one new pod.
  */
 export function shareStructure(previous: unknown, next: unknown): unknown {
-  return typeof next === "object" && next !== null && written.has(next)
-    ? next
-    : replaceEqualDeep(previous, next);
+  if (typeof next === "object" && next !== null && written.has(next))
+    return next;
+  // The router can build copies without a prototype, keeping __proto__ as data.
+  return replaceEqualDeep(previous, next, true);
 }
 
 // Keep no chain of prior lists alive while the pointer holds an old answer.

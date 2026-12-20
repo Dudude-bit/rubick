@@ -8,6 +8,7 @@
  * pointed at the one object under the cursor.
  */
 
+import { settingWords } from "./middleware";
 import { sayWords } from "@/i18n/say";
 import type { T } from "@/i18n/useT";
 import { ResourceRef } from "@/components/object/ResourceRef";
@@ -206,7 +207,7 @@ export function peekIngressRoute(
   };
 }
 
-/** Scalar settings of the one key a Middleware's spec carries. */
+/** Settings of the one key a Middleware’s spec carries. */
 export function peekMiddleware(
   resource: CustomResourceDetailInfo,
   t: T
@@ -218,10 +219,12 @@ export function peekMiddleware(
       typeof config === "object" && config !== null
         ? Object.entries(config).map(([label, value]): KeyValue => ({
             label,
-            value: Array.isArray(value) ? value.join(" · ") : String(value),
+            value: settingWords(label, value, " · "),
             mono: true,
           }))
-        : ([{ label: type, value: String(config), mono: true }] as KeyValue[]),
+        : ([
+            { label: type, value: settingWords(type, config), mono: true },
+          ] as KeyValue[]),
     emptyMessage: t("empty", "nothingConfigured"),
   }));
   return {

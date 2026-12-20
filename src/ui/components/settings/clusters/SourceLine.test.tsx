@@ -1,4 +1,4 @@
-import { render, screen } from "@testing-library/react";
+import { act, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
@@ -47,6 +47,49 @@ function mount() {
 }
 
 describe("the kubeconfig line while names and paths are hidden", () => {
+  /** Two identically hidden files must not be a guessing game when removing one. */
+  it("only lets the reader unpin individual files when the paths are distinguishable", async () => {
+    const identity = usePrivacyStore.getState().identity;
+    usePrivacyStore.setState({ identity: "unavailable" });
+    const pins = ["/home/lena/work", "/home/lena/shared"];
+    vi.mocked(commands.getKubeconfigPaths).mockResolvedValueOnce(pins);
+    vi.mocked(commands.getKubeconfigSource).mockResolvedValueOnce({
+      candidates: pins.map((path) => ({
+        path,
+        origin: "override",
+        contexts: [],
+        exists: true,
+        error: null,
+      })),
+      kubeconfig_env: null,
+      counts: { contexts: 0, clusters: 0, users: 0 },
+      error: null,
+    });
+    const page = mount();
+    try {
+      await screen.findByText(/file 1 .*path hidden/i);
+      expect(screen.getByText(/file 2 .*path hidden/i)).toBeVisible();
+      expect(
+        screen.queryByRole("button", { name: "Choose files to keep" })
+      ).toBeNull();
+      expect(
+        screen.queryByRole("button", { name: /stop reading this file/i })
+      ).toBeNull();
+      expect(document.body.innerHTML).not.toContain("/home/lena");
+      act(() => usePrivacyStore.setState({ identity }));
+      await userEvent.click(
+        screen.getByRole("button", { name: "Choose files to keep" })
+      );
+      expect(screen.getByRole("checkbox", { name: "~/work" })).toBeChecked();
+      expect(screen.getByRole("checkbox", { name: "~/shared" })).toBeChecked();
+      act(() => usePrivacyStore.setState({ identity: "unavailable" }));
+      expect(screen.queryByRole("dialog")).toBeNull();
+    } finally {
+      page.unmount();
+      usePrivacyStore.setState({ identity });
+    }
+  });
+
   /** Accessible names in the multi-file picker must mask home paths too. */
   it("masks both the paths and the errors while choosing files to keep", async () => {
     const pins = ["/home/lena/work", "/home/lena/shared"];

@@ -82,6 +82,7 @@ export function YamlEditorToolbar({
               variant="outline"
               size="sm"
               onClick={onCopy}
+              aria-label={t("action", "copyToClipboard")}
               disabled={disabled}
             >
               <Copy className="h-4 w-4" />

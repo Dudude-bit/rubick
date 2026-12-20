@@ -1,5 +1,11 @@
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
-import { fireEvent, screen, waitFor, within } from "@testing-library/react";
+import {
+  act,
+  fireEvent,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import { QueryClient } from "@tanstack/react-query";
 import {
   ScreenShareProvider,
@@ -9,6 +15,8 @@ import { renderWithRouter } from "@/test/render";
 import type { NodeInfo, NodeMetrics, Scoped } from "@/generated/types";
 import { queryKeys } from "@/lib/query-keys";
 import { ResourceType } from "@/lib/resource-registry";
+import { useWindowActivity } from "@/lib/window-activity";
+import { commands } from "@/lib/commands";
 
 const store = vi.hoisted(() => ({
   state: { isConnected: true, namespaceScope: [] as string[], contexts: [] },
@@ -66,6 +74,39 @@ function open(client: QueryClient, search = "") {
 }
 
 describe("NodeList", () => {
+  /** Drain can finish while the window is hidden and the file check can still be waiting on return. */
+  it.each([true, false])(
+    "refreshes Utilisation when the window returns with the file rechecked = %s",
+    async (rechecked) => {
+      const client = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      });
+      const key = queryKeys.resources(ResourceType.Node, null);
+      const previous = { ...node, name: "before" };
+      client.setQueryData(key, { rows: [previous], unread: [] });
+      const visible = useWindowActivity.getState().visible;
+      const read = vi.mocked(commands.listNodes);
+      const view = await open(client, "?view=utilisation");
+      try {
+        await waitFor(() => expect(drawn.nodes).toEqual([previous]));
+        read.mockClear();
+        act(() => useWindowActivity.setState({ visible: false }));
+        if (rechecked)
+          await client.invalidateQueries({
+            queryKey: key,
+            refetchType: "none",
+          });
+        expect(read).not.toHaveBeenCalled();
+        act(() => useWindowActivity.setState({ visible: true }));
+        await waitFor(() => expect(drawn.nodes).toEqual([node]));
+        expect(read).toHaveBeenCalledExactlyOnceWith(null);
+      } finally {
+        view.unmount();
+        useWindowActivity.setState({ visible });
+      }
+    }
+  );
+
   /**
    * The Utilisation view reads the key the table and the node watch write,
    * and they write `{rows, unread}`. Reading that entry as an array threw

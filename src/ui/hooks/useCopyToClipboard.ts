@@ -1,4 +1,4 @@
-import { useCallback } from "react";
+import { useCallback, type ReactElement } from "react";
 import { toast } from "@/components/ui/use-toast";
 import { useT } from "@/i18n/useT";
 import { writeClipboard } from "@/lib/clipboard";
@@ -10,7 +10,9 @@ export function useCopyToClipboard(via: "browser" | "desktop" = "browser") {
   return useCallback(
     async (
       text: string | (() => Promise<string>),
-      success: string | { title: string; description?: string } = t(
+      success:
+        | string
+        | { title: string; description?: string | ReactElement } = t(
         "action",
         "copiedToClipboard"
       ),

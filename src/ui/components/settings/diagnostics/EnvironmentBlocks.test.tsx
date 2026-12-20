@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it } from "vite-plus/test";
 import type { Diagnostics } from "@/generated/types";
 import { useLocaleStore } from "@/stores/localeStore";
 import { EnvironmentBlocks } from "./EnvironmentBlocks";
+import { asMarkdown } from "./report";
 
 afterEach(() => useLocaleStore.setState({ choice: "en" }));
 
@@ -106,6 +107,50 @@ describe("EnvironmentBlocks", () => {
     const row = screen.getByText("kubectl-oidc_login").closest("li");
     expect(row).toHaveTextContent("not found");
     expect(row).toHaveTextContent("context-1");
+  });
+
+  /** A custom launcher must not be reported missing beside the working plugin or in a pasted report. */
+  it("uses the chosen kubectl in both rows and the copied report", () => {
+    const diagnostics = (path: string | null): Diagnostics => ({
+      ...sample,
+      tools: [{ name: "kubectl", path, version: path ? "v1.31" : null }],
+      plugins: [
+        {
+          name: "kubectl-oidc_login",
+          path: "/plugins/kubectl-oidc_login",
+          requiredBy: ["orders"],
+        },
+      ],
+      contexts: [
+        {
+          context: "orders",
+          method: "exec",
+          command: "kubectl",
+          commandPath: path,
+        },
+      ],
+      connections: [],
+    });
+    const selected = diagnostics("/vendor/custom-kubectl");
+    const { rerender } = render(<EnvironmentBlocks diagnostics={selected} />);
+    const context = () => screen.getByText("orders").closest("li");
+    expect(
+      screen.getByText("/vendor/custom-kubectl").closest("li")
+    ).toHaveTextContent("v1.31");
+    expect(
+      screen.getByText("kubectl-oidc_login").closest("li")
+    ).toHaveTextContent("/plugins/kubectl-oidc_login");
+    expect(context()).toHaveTextContent("kubectl");
+    expect(context()).not.toHaveTextContent("not found");
+    expect(asMarkdown(selected)).toContain("`kubectl`: /vendor/custom-kubectl");
+    expect(asMarkdown(selected)).toContain("`orders`: exec (`kubectl`)");
+
+    const missing = diagnostics(null);
+    rerender(<EnvironmentBlocks diagnostics={missing} />);
+    expect(context()).toHaveTextContent("not found");
+    expect(asMarkdown(missing)).toContain(
+      "`orders`: exec (`kubectl`, not found)"
+    );
   });
 
   it("says a kubeconfig was never loaded rather than showing an empty path", () => {

@@ -1,10 +1,9 @@
 import { keepPreviousData, useQuery } from "@tanstack/react-query";
-import { copyText } from "@/lib/host";
 import { CircleX, ClipboardCopy, RefreshCw } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
-import { useToast } from "@/components/ui/use-toast";
+import { useCopyToClipboard } from "@/hooks/useCopyToClipboard";
 import { commands } from "@/lib/commands";
 import { Unknown } from "@/components/ui/unknown";
 import {
@@ -17,7 +16,7 @@ import { PerformancePanel } from "./diagnostics/PerformancePanel";
 import { asMarkdown } from "./diagnostics/report";
 import { useT } from "@/i18n/useT";
 import { cn, formatWhen } from "@/lib/utils";
-import { usePrivacyStore } from "@/stores/privacyStore";
+import { loadPathIdentity, usePrivacyStore } from "@/stores/privacyStore";
 
 /**
  * The page while the machine is read, in the room the read page takes when
@@ -55,8 +54,13 @@ function Reading() {
 export function DiagnosticsSettings() {
   const t = useT();
   const redact = usePrivacyStore((state) => state.hidePaths);
+  const unavailable = usePrivacyStore(
+    (state) => state.identity === "unavailable"
+  );
+  const checking = usePrivacyStore((state) => state.checkingIdentity);
+  const unsaved = usePrivacyStore((state) => state.preferenceUnsaved);
   const setRedact = usePrivacyStore((state) => state.setHidePaths);
-  const { toast } = useToast();
+  const copy = useCopyToClipboard("desktop");
 
   // The other read stays on screen while this one loads, so the sections
   // the reader opened stay open; it is never what Copy hands over. Read on
@@ -66,7 +70,7 @@ export function DiagnosticsSettings() {
     useQuery({
       queryKey: ["diagnostics", redact],
       queryFn: () => commands.collectDiagnostics(redact),
-      placeholderData: keepPreviousData,
+      placeholderData: redact ? undefined : keepPreviousData,
       refetchOnWindowFocus: false,
     });
   const asked = isPlaceholderData ? undefined : data;
@@ -90,15 +94,17 @@ export function DiagnosticsSettings() {
         <Reading />
       )}
 
-      <div className="mt-6 flex items-center gap-4 border-t border-hair pt-4">
+      <div className="mt-6 flex flex-wrap items-center gap-x-4 gap-y-2 border-t border-hair pt-4">
         <Button
           variant="outline"
           size="sm"
+          className="h-auto min-h-7 max-w-full whitespace-normal py-1"
           disabled={!asked}
-          onClick={async () => {
+          onClick={() => {
             if (!asked) return;
-            await copyText(asMarkdown(asked));
-            toast({ title: t("settings", "diagnosticsCopied") });
+            void copy(asMarkdown(asked), {
+              title: t("settings", "diagnosticsCopied"),
+            });
           }}
         >
           <ClipboardCopy className="mr-1.5 h-3.5 w-3.5" />
@@ -108,6 +114,7 @@ export function DiagnosticsSettings() {
         <Button
           variant="outline"
           size="sm"
+          className="h-auto min-h-7 max-w-full whitespace-normal py-1"
           pending={isFetching}
           onClick={() => void refetch()}
         >
@@ -145,6 +152,35 @@ export function DiagnosticsSettings() {
       <p className="mt-1.5 text-caption text-fg-fnt">
         {t("settings", "redactEverywhere")}
       </p>
+
+      {unsaved && (
+        <div
+          role="status"
+          className="mt-2 flex flex-wrap items-center gap-2 text-xs text-warn"
+        >
+          <span>{t("settings", "pathProtectionUnsaved")}</span>
+          <Button size="sm" variant="outline" onClick={() => setRedact(redact)}>
+            {t("action", "retry")}
+          </Button>
+        </div>
+      )}
+      {redact && unavailable && (
+        <div
+          role="status"
+          className="mt-2 flex flex-wrap items-center gap-2 text-xs text-warn"
+        >
+          <span>{t("settings", "pathProtectionUnavailable")}</span>
+          <Button
+            size="sm"
+            variant="outline"
+            className="h-auto min-h-7 max-w-full whitespace-normal py-1"
+            pending={checking}
+            onClick={() => void loadPathIdentity()}
+          >
+            {t("settings", "retryPathProtection")}
+          </Button>
+        </div>
+      )}
 
       <PerformancePanel />
       <KeptPanel />

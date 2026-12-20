@@ -9,12 +9,17 @@ import { EventRows } from "./detail-blocks";
 import type { EventInfo } from "@/generated/types";
 
 const openInBrowser = vi.hoisted(() => vi.fn(async () => {}));
+const fallback = vi.hoisted(() => vi.fn(async (_text: string) => {}));
+vi.mock("@tauri-apps/plugin-clipboard-manager", () => ({
+  writeText: fallback,
+}));
 const toast = vi.hoisted(() => vi.fn());
 vi.mock("@tauri-apps/plugin-shell", () => ({ open: openInBrowser }));
 vi.mock("@/components/ui/use-toast", () => ({ toast }));
 
 beforeEach(() => {
   openInBrowser.mockReset();
+  fallback.mockReset();
   openInBrowser.mockResolvedValue(undefined);
   toast.mockReset();
 });
@@ -216,7 +221,8 @@ describe("the way out to a registry", () => {
     Object.assign(navigator, { clipboard: { writeText: write } });
     await wrap(<ImageRef image="nginx:1.25" />);
     await userEvent.click(screen.getByRole("link"));
-    expect(write).toHaveBeenCalledWith(
+    expect(write).not.toHaveBeenCalled();
+    expect(fallback).toHaveBeenCalledWith(
       "https://hub.docker.com/_/nginx/tags?name=1.25"
     );
     expect(toast).toHaveBeenCalledWith(

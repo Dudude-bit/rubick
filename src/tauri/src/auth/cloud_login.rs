@@ -1,7 +1,7 @@
 //! Browser sign-in for credential plugins that delegate to a local cloud CLI.
 //! Never interpret diagnostics, links, or command lines printed by a plugin.
 use crate::client::ClusterInfo;
-use crate::commands::binaries::locate_on_user_path;
+use crate::commands::binaries::{locate_on_user_path, same_name_on, ExecProgram};
 use crate::config::AppConfig;
 use crate::error::Result;
 use crate::shell::{ShellCommand, ShellError};
@@ -74,16 +74,11 @@ pub enum CloudLoginCheck {
     TimedOut,
 }
 
-fn executable(exec: &ExecConfig) -> Option<&str> {
-    let exe = exec.command.as_deref()?.rsplit(['/', '\\']).next()?;
-    Some(
-        exe.strip_suffix(".exe")
-            .or_else(|| exe.strip_suffix(".cmd"))
-            .unwrap_or(exe),
-    )
+pub(super) fn executable(exec: &ExecConfig) -> Option<ExecProgram> {
+    ExecProgram::from_command(exec.command.as_deref()?)
 }
 
-fn flag(args: &[String], names: &[&str]) -> Option<String> {
+pub(super) fn flag(args: &[String], names: &[&str]) -> Option<String> {
     args.iter().enumerate().rev().find_map(|(i, arg)| {
         if names.contains(&arg.as_str()) {
             return Some(args.get(i + 1).cloned().unwrap_or_default());
@@ -93,7 +88,7 @@ fn flag(args: &[String], names: &[&str]) -> Option<String> {
     })
 }
 
-fn azure_tenant_variable(args: &[String]) -> Option<&'static str> {
+pub(super) fn azure_tenant_variable(args: &[String]) -> Option<&'static str> {
     let enabled = |name| args.iter().any(|arg| arg.trim_end_matches("=true") == name);
     if enabled("--disable-environment-override") {
         None
@@ -102,6 +97,36 @@ fn azure_tenant_variable(args: &[String]) -> Option<&'static str> {
     } else {
         Some("AZURE_TENANT_ID")
     }
+}
+
+pub(super) fn invalid_subscription(value: &str) -> bool {
+    value.trim().is_empty() || value.starts_with('-') || value.chars().any(char::is_control)
+}
+
+pub(super) fn adc_argument(arg: &str) -> bool {
+    matches!(
+        arg.split('=').next(),
+        Some("--use_application_default_credentials" | "--use-application-default-credentials")
+    )
+}
+
+pub(super) fn google_adc(args: &[String]) -> Option<bool> {
+    let mut selected = None;
+    for arg in args.iter().take_while(|arg| arg.as_str() != "--") {
+        if !adc_argument(arg) {
+            continue;
+        }
+        let value = arg.split_once('=').map_or("true", |(_, value)| value);
+        let value = match value {
+            "true" | "1" | "t" | "T" | "True" | "TRUE" => true,
+            "false" | "0" | "f" | "F" | "False" | "FALSE" => false,
+            _ => return None,
+        };
+        if selected.replace(value).is_some_and(|prior| prior != value) {
+            return None;
+        }
+    }
+    Some(selected.unwrap_or(false))
 }
 
 fn target(exec: &ExecConfig) -> Option<CloudLoginTarget> {
@@ -113,7 +138,10 @@ fn target(exec: &ExecConfig) -> Option<CloudLoginTarget> {
             .as_deref()?
             .iter()
             .rev()
-            .find(|var| var.get("name").is_some_and(|s| s == key))?
+            .find(|var| {
+                var.get("name")
+                    .is_some_and(|s| same_name_on(s, key, cfg!(windows)))
+            })?
             .get("value")
             .cloned()
     };
@@ -124,17 +152,11 @@ fn target(exec: &ExecConfig) -> Option<CloudLoginTarget> {
     // Login CLIs run from the user's PATH or the app's settings. Never inherit
     // a kubeconfig's paths, browser, proxy, or other executable overrides.
     let (provider, identity) = match exe {
-        "gke-gcloud-auth-plugin"
+        ExecProgram::GkePlugin
             if configured("CLOUDSDK_CONFIG").is_none()
                 && setting("CLOUDSDK_AUTH_ACCESS_TOKEN").is_none() =>
         {
-            if args.iter().any(|arg| {
-                matches!(
-                    arg.trim_end_matches("=true"),
-                    "--use_application_default_credentials"
-                        | "--use-application-default-credentials"
-                )
-            }) {
+            if google_adc(args)? {
                 if setting("GOOGLE_APPLICATION_CREDENTIALS").is_some() {
                     return None;
                 }
@@ -146,7 +168,9 @@ fn target(exec: &ExecConfig) -> Option<CloudLoginTarget> {
                 )
             }
         }
-        "aws" if subcommand("eks", "get-token") && configured("AWS_CONFIG_FILE").is_none() => {
+        ExecProgram::Aws
+            if subcommand("eks", "get-token") && configured("AWS_CONFIG_FILE").is_none() =>
+        {
             // Static credentials and web identity can take precedence over
             // a named profile. An SSO session cannot renew either source.
             let profile = flag(&["--profile"]);
@@ -171,7 +195,7 @@ fn target(exec: &ExecConfig) -> Option<CloudLoginTarget> {
                     .or_else(|| setting("AWS_PROFILE")),
             )
         }
-        "kubelogin"
+        ExecProgram::Kubelogin
             if args.first().is_some_and(|arg| arg == "get-token")
                 && flag(&["-l", "--login"]).as_deref() == Some("azurecli")
                 && configured("AZURE_CONFIG_DIR").is_none() =>
@@ -217,7 +241,7 @@ pub(crate) struct Login {
     profiles: Vec<String>,
 }
 
-fn hint(value: &str) -> bool {
+pub(super) fn hint(value: &str) -> bool {
     value.len() <= 254
         && value.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
         && value
@@ -660,7 +684,7 @@ async fn recheck(
     login.select(target).ok_or(CloudLoginCheck::Changed)
 }
 
-fn exec_for<'a>(file: &'a Kubeconfig, user: &str) -> Result<&'a ExecConfig> {
+pub(super) fn exec_for<'a>(file: &'a Kubeconfig, user: &str) -> Result<&'a ExecConfig> {
     file.auth_infos
         .iter()
         .find(|info| info.name == user)
@@ -717,9 +741,7 @@ fn configured_login(file: &Kubeconfig, context: &str, config: &AppConfig) -> Res
             } else if subscription.is_none() && target.identity.is_none() {
                 subscription = profile.and_then(|p| p.default_subscription.clone());
             }
-            if subscription.as_ref().is_some_and(|s| {
-                s.trim().is_empty() || s.starts_with('-') || s.chars().any(char::is_control)
-            }) {
+            if subscription.as_deref().is_some_and(invalid_subscription) {
                 return Ok(None);
             }
             kubelogin_path = profile.and_then(|p| p.kubelogin_path.clone());
@@ -775,6 +797,32 @@ pub(crate) struct CloudSession {
     cli_config: std::sync::OnceLock<tempfile::TempPath>,
 }
 
+fn prepare_cli_environment(exec: &mut ExecConfig, windows: bool) -> Result<()> {
+    let Some(env) = &mut exec.env else {
+        return Ok(());
+    };
+    // Validate before discarding PATH or shadowed entries, so no malformed
+    // record can disappear before the export checks the remaining names.
+    let invalid = || crate::error::Error::Config("Invalid credential plugin environment.".into());
+    for pair in &mut *env {
+        if pair.len() != 2 || !pair.contains_key("value") {
+            return Err(invalid());
+        }
+        let name = pair
+            .get_mut("name")
+            .filter(|name| !name.is_empty())
+            .ok_or_else(invalid)?;
+        if windows {
+            name.make_ascii_uppercase();
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
+    env.reverse();
+    env.retain(|pair| pair["name"] != "PATH" && seen.insert(pair["name"].clone()));
+    env.reverse();
+    Ok(())
+}
+
 impl CloudSession {
     pub(crate) fn matches_settings(
         &self,
@@ -814,12 +862,7 @@ impl CloudSession {
         }
         // The plugin calls gcloud or az by name. Its PATH comes from Rubick,
         // never from the kubeconfig's exec environment.
-        if let Some(env) = &mut exec.env {
-            env.retain(|pair| {
-                pair.get("name")
-                    .is_none_or(|key| !key.eq_ignore_ascii_case("PATH"))
-            });
-        }
+        prepare_cli_environment(exec, cfg!(windows))?;
         if let Some(program) = &self.program {
             if self.target.provider == AwsSso {
                 exec.command = Some(program.clone());
@@ -872,10 +915,10 @@ impl CloudSession {
         if azure_plugin {
             if let Some(key) = azure_tenant_variable(args) {
                 let env = exec.env.get_or_insert_default();
-                if !env
-                    .iter()
-                    .any(|pair| pair.get("name").is_some_and(|name| name == key))
-                {
+                if !env.iter().any(|pair| {
+                    pair.get("name")
+                        .is_some_and(|name| same_name_on(name, key, cfg!(windows)))
+                }) {
                     env.push(
                         [
                             ("name".to_string(), key.to_owned()),
@@ -1195,6 +1238,193 @@ esac
             &[("AZURE_TENANT_ID", "unrelated")],
         );
         assert!(target(&exec).is_none());
+    }
+
+    /// A browser login offered for a different program could replace the
+    /// identity that its own get-token command would have used.
+    #[test]
+    fn a_direct_plugin_offers_azure_only_for_the_platforms_executable_name() {
+        for (name, expected) in [
+            ("/tools/kubelogin.exe", true),
+            ("kubelogin.cmd", true),
+            ("KuBeLoGiN.ExE", cfg!(windows)),
+            ("kubelogin.CMD", cfg!(windows)),
+            ("kubelogin.exe.bak", false),
+        ] {
+            let login = target(&plugin(
+                name,
+                &["get-token", "-l", "azurecli", "--tenant-id=example.org"],
+                &[],
+            ));
+            assert_eq!(
+                login.is_some_and(|t| t.provider == Azure),
+                expected,
+                "{name}"
+            );
+        }
+        let exec = plugin(
+            "kubelogin.exe",
+            &["get-token", "--login=azurecli"],
+            &[
+                ("AZURE_TENANT_ID", "first.example.org"),
+                ("Azure_Tenant_Id", "last.example.org"),
+            ],
+        );
+        let tenant = if cfg!(windows) {
+            "last.example.org"
+        } else {
+            "first.example.org"
+        };
+        assert_eq!(target(&exec).unwrap().identity.as_deref(), Some(tenant));
+    }
+
+    /// A selected SDK owns PATH. A Unix variable named Path is distinct,
+    /// while a Windows tenant already present under another case is the same key.
+    #[test]
+    fn an_exec_environment_preserves_only_independent_names_when_selecting_a_cli() {
+        let mut file = gke();
+        file.auth_infos[0].auth_info.as_mut().unwrap().exec = Some(plugin(
+            "kubelogin.exe",
+            &[
+                "get-token",
+                "--login=azurecli",
+                "--tenant-id=last.example.org",
+            ],
+            &[
+                ("PATH", "/from-file"),
+                ("Path", "separate"),
+                ("Azure_Tenant_Id", "last.example.org"),
+            ],
+        ));
+        let (target, _) = last_account::for_context(&file, "prod").unwrap().unwrap();
+        let session = CloudSession {
+            file_binding: target.binding.clone(),
+            target,
+            subscription: None,
+            program: None,
+            kubelogin_path: None,
+            cli_config: std::sync::OnceLock::new(),
+        };
+        session.apply(&mut file, "prod").unwrap();
+        let exec = file.auth_infos[0]
+            .auth_info
+            .as_ref()
+            .unwrap()
+            .exec
+            .as_ref()
+            .unwrap();
+        let env = exec.env.as_ref().unwrap();
+        assert!(!env.iter().any(|pair| pair["name"] == "PATH"));
+        assert_eq!(
+            env.iter()
+                .any(|pair| pair["name"] == "Path" && pair["value"] == "separate"),
+            !cfg!(windows)
+        );
+        let tenants = env
+            .iter()
+            .filter(|pair| pair["name"].eq_ignore_ascii_case("AZURE_TENANT_ID"))
+            .count();
+        assert_eq!(tenants, if cfg!(windows) { 1 } else { 2 });
+    }
+
+    fn copy_exec(exec: ExecConfig) -> Result<ExecConfig> {
+        let mut file = gke();
+        file.auth_infos[0].auth_info.as_mut().unwrap().exec = Some(exec);
+        let (target, _) = last_account::for_context(&file, "prod")?.expect("fixture has a login");
+        let session = CloudSession {
+            file_binding: target.binding.clone(),
+            target,
+            subscription: None,
+            program: Some("selected".into()),
+            kubelogin_path: None,
+            cli_config: std::sync::OnceLock::new(),
+        };
+        let mut cli = crate::client::CliTarget {
+            context: "prod".into(),
+            source: 0,
+            kubeconfig: std::ffi::OsString::default(),
+            aws_profile: None,
+            google_account: None,
+            azure_tenant: None,
+        };
+        let mut files = CliFiles::default();
+        session.aim(&file, &mut cli, &mut files)?;
+        let copied = Kubeconfig::read_from(cli.kubeconfig).unwrap();
+        Ok(exec_for(&copied, "gke")?.clone())
+    }
+
+    /// The Windows plugin and the copied command need the same last
+    /// value. On Unix an unknown case variant still blocks the export.
+    #[test]
+    fn an_exec_environment_exports_the_selected_azure_arm_and_aws_values() {
+        for (command, args, canonical, mixed) in [
+            (
+                "kubelogin.exe",
+                &["get-token", "--login=azurecli", "--tenant-id=last"][..],
+                "AZURE_TENANT_ID",
+                "Azure_Tenant_Id",
+            ),
+            (
+                "kubelogin.exe",
+                &[
+                    "get-token",
+                    "--login=azurecli",
+                    "--tenant-id=last",
+                    "--use-azurerm-env-vars",
+                ][..],
+                "ARM_TENANT_ID",
+                "Arm_Tenant_Id",
+            ),
+            (
+                "aws",
+                &["eks", "get-token", "--profile=last"][..],
+                "AWS_PROFILE",
+                "Aws_Profile",
+            ),
+        ] {
+            let first = mixed.to_ascii_lowercase();
+            let mut exec = plugin(command, args, &[(&first, "first"), (mixed, "last")]);
+            if !cfg!(windows) {
+                assert!(matches!(
+                    copy_exec(exec.clone()),
+                    Err(crate::error::Error::Config(_))
+                ));
+                prepare_cli_environment(&mut exec, true).unwrap();
+            }
+            let copied = copy_exec(exec).expect("known Windows settings can be copied");
+            let env = copied.env.unwrap();
+            assert_eq!(env.len(), 1);
+            assert_eq!(env[0]["name"], canonical);
+            assert_eq!(env[0]["value"], "last");
+        }
+    }
+
+    /// Neither a shadowed entry nor a removed PATH may conceal a malformed
+    /// record. A private override must never be copied into an export.
+    #[test]
+    fn an_exec_environment_blocks_malformed_and_unknown_entries_before_copying() {
+        for pair in [
+            serde_json::json!({"name":"PATH","value":"unused","extra":"unrecognised"}),
+            serde_json::json!({"name":"PATH"}),
+            serde_json::json!({"name":"AWS_PROFILE","extra":"unrecognised","value":"first"}),
+            serde_json::json!({"name":"AWS_PROFILE"}),
+            serde_json::json!({"value":"incomplete"}),
+            serde_json::json!({"name":"Private_Override","value":"unrecognised"}),
+        ] {
+            let mut exec = plugin(
+                "aws",
+                &["eks", "get-token", "--profile=last"],
+                &[("AWS_PROFILE", "last")],
+            );
+            exec.env
+                .as_mut()
+                .unwrap()
+                .insert(0, serde_json::from_value(pair).unwrap());
+            assert!(matches!(
+                copy_exec(exec),
+                Err(crate::error::Error::Config(_))
+            ));
+        }
     }
 
     /// The unrelated OIDC kubelogin must still receive its terminal prompts.

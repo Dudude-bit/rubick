@@ -1,6 +1,6 @@
 /**
  * Which namespaces this user may actually use, asked before the picker offers
- * them: the wall {@link useListAccess} spares the nav, spared the picker. An
+ * them: the wall {@link useListLocks} spares the nav, spared the picker. An
  * offer is only ever removed on a firm answer that nothing there may be
  * listed: a namespace the authorizer could not be asked about is absent, never
  * refused, so "could not check" is never drawn as "turned away", and one that
@@ -13,7 +13,7 @@ import { commands } from "@/lib/commands";
 import { useRightsAsked } from "@/lib/refusals";
 import { useClusterStore } from "@/stores/clusterStore";
 
-/** Rights change rarely, never within an open picker; matches useListAccess. */
+/** Rights change rarely, never within an open picker; matches useListLocks. */
 const REVIEW_FRESH_MS = 5 * 60 * 1000;
 
 export interface NamespaceAccessMap {

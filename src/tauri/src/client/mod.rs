@@ -648,6 +648,7 @@ struct Connected {
     client: Arc<Client>,
     oidc: Option<BoundOidc>,
     source: Option<u64>,
+    native: Option<crate::auth::NativeSession>,
 }
 
 impl Connected {
@@ -990,6 +991,18 @@ impl K8sClientManager {
         }
     }
 
+    pub(crate) fn native_session(
+        &self,
+        context: &str,
+        source: u64,
+    ) -> Result<Option<crate::auth::NativeSession>> {
+        self.clients
+            .get(context)
+            .filter(|held| held.source == Some(source))
+            .map(|held| held.native.clone())
+            .ok_or_else(|| Error::NotConnected(context.to_string()))
+    }
+
     pub(crate) async fn renewal_config(&self, context: &str) -> Result<(Kubeconfig, AuthMode)> {
         let loaded = self.loaded.read().await;
         let mut file = loaded.checked()?.clone();
@@ -1070,8 +1083,23 @@ impl K8sClientManager {
     }
 
     pub(crate) async fn connected_process_target(&self, context: &str) -> Result<ProcessTarget> {
+        let owner = self
+            .get_client(context)
+            .ok_or_else(|| Error::NotConnected(context.to_owned()))?;
+        let needs_kubectl = watch::user(self.loaded.read().await.checked()?, context)
+            .and_then(|auth| auth.exec.as_ref()?.command.as_deref())
+            .is_some_and(crate::commands::binaries::bare_kubectl);
+        // Resolving a user-selected binary can wait for its version. Don't hold a client or file lock.
+        let kubectl = if needs_kubectl {
+            Some(crate::auth::kubectl_command().await?)
+        } else {
+            None
+        };
         self.with_connected_target(context, |loaded, session, held| {
-            self.process_target_from(loaded, context, session, Some(held))
+            if !Arc::ptr_eq(&owner, &held.client) {
+                return Err(Error::NotConnected(context.to_owned()));
+            }
+            self.process_target_from(loaded, context, session, Some(held), kubectl.as_deref())
         })
         .await
     }
@@ -1108,10 +1136,11 @@ impl K8sClientManager {
         &self,
         context: &str,
         session: Option<&CloudSession>,
+        kubectl: &str,
     ) -> Result<ProcessTarget> {
         let mut loaded = self.selection().await;
         loaded.recheck()?;
-        self.process_target_from(&loaded, context, session, None)
+        self.process_target_from(&loaded, context, session, None, Some(kubectl))
     }
 
     fn checked_target<'a>(
@@ -1128,6 +1157,9 @@ impl K8sClientManager {
         if held.is_some_and(|client| !client.matches(loaded, context, source)) {
             return Err(Error::NotConnected(context.to_string()));
         }
+        if let Some(native) = held.and_then(|client| client.native.as_ref()) {
+            native.require_cli()?;
+        }
         Ok((file, source))
     }
 
@@ -1137,11 +1169,17 @@ impl K8sClientManager {
         context: &str,
         session: Option<&CloudSession>,
         held: Option<&Connected>,
+        kubectl: Option<&str>,
     ) -> Result<ProcessTarget> {
         let (file, source) = Self::checked_target(loaded, context, held)?;
-        self.cli_files
-            .lock()
-            .process_target(file, context, source, session, held.is_none())
+        self.cli_files.lock().process_target(
+            file,
+            context,
+            source,
+            session,
+            held.is_none(),
+            kubectl,
+        )
     }
 
     fn target_from(
@@ -1256,7 +1294,7 @@ impl K8sClientManager {
         let client = Self::prepared_client(context, kubeconfig).await?;
         let loaded = self.loaded.read().await;
         let oidc = loaded.bind_oidc(context, oidc);
-        self.install_from(context, client.clone(), None, Some(source), oidc);
+        self.install_from(context, client.clone(), None, Some(source), oidc, None);
         tracing::info!("Connected to cluster with prepared config: {}", context);
         Ok(client)
     }
@@ -1284,7 +1322,7 @@ impl K8sClientManager {
     /// Make `client` the one `context` is reached with: through `proxy`
     /// where there is one, which then lives as long as the client does.
     pub fn install(&self, context: &str, client: Arc<Client>, proxy: Option<KubectlProxy>) {
-        self.install_from(context, client, proxy, None, None);
+        self.install_from(context, client, proxy, None, None, None);
     }
 
     pub(crate) fn install_from(
@@ -1294,6 +1332,7 @@ impl K8sClientManager {
         proxy: Option<KubectlProxy>,
         source: Option<u64>,
         oidc: Option<BoundOidc>,
+        native: Option<crate::auth::NativeSession>,
     ) {
         self.clients.insert(
             context.to_string(),
@@ -1301,6 +1340,7 @@ impl K8sClientManager {
                 client,
                 oidc,
                 source,
+                native,
             },
         );
         if let Some(proxy) = proxy {
@@ -1487,6 +1527,8 @@ impl K8sClientManager {
         loaded: &LoadedKubeconfig,
         context: &str,
         bound: CredentialDeadline,
+        native: Option<&crate::auth::NativeSession>,
+        settings: Option<&crate::config::AppConfig>,
     ) -> Result<Option<u64>> {
         let file = loaded.checked()?;
         let Some(source) = watch::find_entry(file, context) else {
@@ -1498,6 +1540,16 @@ impl K8sClientManager {
             .is_some_and(|held| held.matches(loaded, context, source))
         {
             return Ok(None);
+        }
+        if self.native_session(context, source)?.as_ref() != native {
+            return Err(crate::auth::NativeSession::changed());
+        }
+        if let Some(native) = native {
+            native.check(
+                file,
+                context,
+                settings.ok_or_else(crate::auth::NativeSession::changed)?,
+            )?;
         }
         let effective = if let Some(profile) = self.cloud_sessions.get(context) {
             let mut file = file.clone();
@@ -2598,7 +2650,7 @@ users:
             .unwrap();
         assert!(manager.cli_target("prod").await.is_err());
         let proxy = manager
-            .process_target_for_login("prod", None)
+            .process_target_for_login("prod", None, "kubectl")
             .await
             .unwrap();
         crate::tls::provider();

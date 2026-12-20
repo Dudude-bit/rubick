@@ -35,6 +35,7 @@ vi.mock("@/lib/pod-rows", () => ({
 import { commands } from "@/lib/commands";
 import type { ClusterInfo } from "@/generated/types";
 import { useNamespaceList } from "@/hooks/useClusterSummary";
+import { followClusterCache } from "@/lib/cluster-cache";
 import { namesRebound } from "@/lib/kept-by-name";
 import { queryKeys } from "@/lib/query-keys";
 import { ResourceType } from "@/lib/resource-registry";
@@ -58,6 +59,7 @@ const PARKED = queryKeys.resources(ResourceType.ConfigMap, null);
  */
 describe("usePrefetchCoreLists", () => {
   let client: QueryClient;
+  let stop: () => void;
   let invalidate: ReturnType<typeof vi.spyOn>;
 
   const wrapper = ({ children }: { children: ReactNode }) => (
@@ -78,9 +80,11 @@ describe("usePrefetchCoreLists", () => {
       live: ["prod-eu"],
       pendingContext: null,
     });
+    stop = followClusterCache(client);
   });
 
   afterEach(() => {
+    stop();
     useClusterStore.setState({ isConnected: false, currentContext: null });
   });
 
@@ -143,6 +147,73 @@ describe("usePrefetchCoreLists", () => {
     switchTo("staging-eu");
     expect(client.getQueryData(PARKED)).toEqual(["stage"]);
   });
+
+  /** Replacing staging must not evict the rows of an unrelated production session. */
+  it.each(["staging-eu", "prod-eu", "dev"])(
+    "keeps only the unrelated held and current lists when %s gets another client",
+    async (replaced) => {
+      client.setDefaultOptions({ queries: { gcTime: Infinity } });
+      renderHook(() => usePrefetchCoreLists(), { wrapper });
+      await waitFor(() => expect(invalidate).toHaveBeenCalledTimes(1));
+      client.setQueryData(PARKED, ["prod"]);
+      switchTo("staging-eu");
+      client.setQueryData(PARKED, ["stage"]);
+      act(() => namesRebound({ names: [replaced], checking: false }));
+      switchTo("prod-eu");
+      expect
+        .soft(client.getQueryData(PARKED))
+        .toEqual(replaced === "prod-eu" ? undefined : ["prod"]);
+      switchTo("staging-eu");
+      expect(client.getQueryData(PARKED)).toEqual(
+        replaced === "staging-eu" ? undefined : ["stage"]
+      );
+    }
+  );
+
+  /** The shell does not receive the notice at the front door. It still owns the same active cache. */
+  it.each(["prod-eu", "dev"])(
+    "clears the returning list for %s only if that was its owner",
+    async (name) => {
+      client.setQueryDefaults(PARKED, { gcTime: Infinity });
+      client.setQueryData(PARKED, ["prod"]);
+      useClusterStore.setState({ isConnected: false });
+      namesRebound({ names: [name], checking: false });
+      renderHook(() => usePrefetchCoreLists(), { wrapper });
+      act(() => useClusterStore.setState({ isConnected: true }));
+      expect(client.getQueryData(PARKED)).toEqual(
+        name === "prod-eu" ? undefined : ["prod"]
+      );
+    }
+  );
+
+  /** A deep link can unmount the shell while an already connected client is replaced in the background. */
+  it.each(["prod-eu", "dev", "all"])(
+    "keeps the previous answer out of the first frame if %s changed before the shell remounted",
+    async (changed) => {
+      client.setQueryDefaults(PARKED, { gcTime: Infinity });
+      const shell = renderHook(() => usePrefetchCoreLists(), { wrapper });
+      await waitFor(() => expect(invalidate).toHaveBeenCalledTimes(1));
+      client.setQueryData(PARKED, [{ name: "payments" }]);
+      shell.unmount();
+      act(() => {
+        if (changed === "all") namesRebound();
+        else namesRebound({ names: [changed], checking: false });
+        useClusterStore.setState({ isConnected: false });
+        useClusterStore.setState({ isConnected: true });
+      });
+      const expected = changed === "dev" ? [{ name: "payments" }] : undefined;
+      expect.soft(client.getQueryData(PARKED)).toEqual(expected);
+      const first: unknown[] = [];
+      renderHook(
+        () => {
+          usePrefetchCoreLists();
+          first.push(client.getQueryData(PARKED));
+        },
+        { wrapper }
+      );
+      expect(first[0]).toEqual(expected);
+    }
+  );
 
   it.each(["released", "rebound", "expired"])(
     "does not restore a %s session's list",

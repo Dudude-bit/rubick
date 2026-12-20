@@ -20,6 +20,7 @@ import { useShownPath } from "@/lib/hide-paths";
 import { useSettingSearchMatch } from "../settings-search";
 import { cn } from "@/lib/utils";
 import { useT, type T } from "@/i18n/useT";
+import { usePrivacyStore } from "@/stores/privacyStore";
 import { useSettingsStore } from "@/stores/settingsStore";
 
 /**
@@ -70,7 +71,11 @@ export function SourceLine() {
   // of the two knobs put it there. Only a pinned file can be un-pinned
   // here; the app cannot unset somebody's environment variable.
   const files = source?.candidates ?? [];
+  const hidden = usePrivacyStore(
+    (state) => state.hidePaths && state.identity === "unavailable"
+  );
   const canChoose =
+    !hidden &&
     !kubeconfig.sourceError &&
     files.length > 1 &&
     pinned.length === files.length &&
@@ -306,7 +311,7 @@ export function SourceLine() {
           {files.map((file, index) => {
             const path = file.path;
             const removable =
-              file.origin === "override" && pinned[index] === path;
+              !hidden && file.origin === "override" && pinned[index] === path;
             return (
               <li
                 key={`${index}:${path}`}
@@ -314,7 +319,9 @@ export function SourceLine() {
               >
                 <div className="flex min-w-0 flex-1 flex-wrap items-baseline gap-x-2">
                   <span className="min-w-0 whitespace-pre-wrap font-mono text-caption text-fg-mid">
-                    {show(path)}
+                    {hidden
+                      ? t("settings", "hiddenFileNumber", { n: index + 1 })
+                      : show(path)}
                   </span>
                   {fileIssue(file) ?? (
                     <span className="text-caption text-fg-fnt">

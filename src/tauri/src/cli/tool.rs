@@ -63,6 +63,7 @@ pub struct CliAvailability {
 /// for any CLI tool implementing the `CliTool` trait.
 pub struct CliToolManager<T: CliTool> {
     tool: T,
+    configured_path: Option<String>,
     resolved_path: OnceCell<PathBuf>,
 }
 
@@ -70,9 +71,14 @@ impl<T: CliTool> CliToolManager<T> {
     /// Create a new CLI tool manager
     pub fn new(tool: T) -> Self {
         Self {
+            configured_path: tool.custom_path().filter(|path| !path.is_empty()),
             tool,
             resolved_path: OnceCell::new(),
         }
+    }
+
+    pub(crate) fn configured_path(&self) -> Option<&str> {
+        self.configured_path.as_deref()
     }
 
     /// Resolve the path to the CLI tool binary.
@@ -87,22 +93,17 @@ impl<T: CliTool> CliToolManager<T> {
             return Ok(path.clone());
         }
 
-        // If custom path is set, use ONLY that path (no fallback to system paths)
-        if let Some(custom_path) = self.tool.custom_path() {
-            if !custom_path.is_empty() {
-                if let Some(_version) = self.try_path(&custom_path).await {
-                    let path = PathBuf::from(custom_path);
-                    // Cache the result
-                    let _ = self.resolved_path.set(path.clone());
-                    return Ok(path);
-                }
-                // Custom path was specified but is invalid
-                return Err(Error::Plugin(PluginError::NotFound(format!(
-                    "{} not found at custom path: {}. Check your Settings.",
-                    self.tool.name(),
-                    custom_path
-                ))));
+        if let Some(custom_path) = self.configured_path() {
+            if self.try_path(custom_path).await.is_some() {
+                let path = PathBuf::from(custom_path);
+                let _ = self.resolved_path.set(path.clone());
+                return Ok(path);
             }
+            return Err(Error::Plugin(PluginError::NotFound(format!(
+                "{} not found at custom path: {}. Check your Settings.",
+                self.tool.name(),
+                custom_path
+            ))));
         }
 
         // No custom path set - try search paths
@@ -133,32 +134,28 @@ impl<T: CliTool> CliToolManager<T> {
     pub async fn check_availability(&self) -> CliAvailability {
         let mut searched_paths = Vec::new();
 
-        // If custom path is set, use ONLY that path (no fallback to system paths)
-        if let Some(custom_path) = self.tool.custom_path() {
-            if !custom_path.is_empty() {
-                searched_paths.push(custom_path.clone());
-                if let Some(version) = self.try_path(&custom_path).await {
-                    return CliAvailability {
-                        available: true,
-                        version: Some(version),
-                        error: None,
-                        path: Some(custom_path),
-                        searched_paths,
-                    };
-                }
-                // Custom path was specified but is invalid - return error immediately
+        if let Some(custom_path) = self.configured_path() {
+            searched_paths.push(custom_path.to_owned());
+            if let Some(version) = self.try_path(custom_path).await {
                 return CliAvailability {
-                    available: false,
-                    version: None,
-                    error: Some(format!(
-                        "{} not found at custom path: {}",
-                        self.tool.name(),
-                        custom_path
-                    )),
-                    path: None,
+                    available: true,
+                    version: Some(version),
+                    error: None,
+                    path: Some(custom_path.to_owned()),
                     searched_paths,
                 };
             }
+            return CliAvailability {
+                available: false,
+                version: None,
+                error: Some(format!(
+                    "{} not found at custom path: {}",
+                    self.tool.name(),
+                    custom_path
+                )),
+                path: None,
+                searched_paths,
+            };
         }
 
         // No custom path set - try search paths
@@ -227,8 +224,7 @@ impl<T: CliTool> CliToolManager<T> {
     /// This is useful when configuration changes (e.g., custom path updated)
     /// and the manager needs to re-resolve the tool path.
     pub fn reload(&mut self, new_tool: T) {
-        self.tool = new_tool;
-        self.clear_cache();
+        *self = Self::new(new_tool);
     }
 }
 
@@ -276,6 +272,25 @@ mod tests {
             // Simple parser for testing
             output.lines().next().map(|s| s.trim().to_string())
         }
+    }
+
+    /// Settings can replace or clear a custom launcher after the manager
+    /// has already cached the previous installation.
+    #[test]
+    fn a_kubectl_choice_changes_with_settings_and_an_empty_path_clears_it() {
+        let tool = |path: &str| MockTool {
+            name: "kubectl",
+            binary: "kubectl",
+            custom_path: Some(path.into()),
+            search_paths: Vec::new(),
+        };
+        let mut manager = CliToolManager::new(tool("/old"));
+        manager.resolved_path.set("/old".into()).unwrap();
+        manager.reload(tool("/selected"));
+        assert_eq!(manager.configured_path(), Some("/selected"));
+        assert!(manager.resolved_path.get().is_none());
+        manager.reload(tool(""));
+        assert_eq!(manager.configured_path(), None);
     }
 
     #[test]

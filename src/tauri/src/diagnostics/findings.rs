@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::commands::binaries::{kubectl_plugin_binary, locate_on_user_path, search_directories};
+use crate::commands::binaries::{kubectl_plugin_binary, PluginSearch};
 use crate::shell::ShellEnvReport;
 
 /// How much a finding costs the reader, worst first.
@@ -161,7 +161,21 @@ pub fn shell_env_finding(report: &ShellEnvReport) -> Option<Finding> {
 /// refuse commands that work today.
 #[must_use]
 pub fn missing_plugin_finding(context: &str, command: &str, args: &[String]) -> Option<Finding> {
-    missing_plugin_finding_given(context, command, args, crate::shell::env_report())
+    missing_plugin_at_path(
+        context,
+        command,
+        args,
+        PluginSearch::Inherited(Some(command)),
+    )
+}
+
+pub(crate) fn missing_plugin_at_path(
+    context: &str,
+    command: &str,
+    args: &[String],
+    path: PluginSearch<'_>,
+) -> Option<Finding> {
+    missing_plugin_finding_given(context, command, args, crate::shell::env_report(), path)
 }
 
 /// Split from the above so a test can say what the shell did.
@@ -170,18 +184,19 @@ fn missing_plugin_finding_given(
     command: &str,
     args: &[String],
     shell: Option<&ShellEnvReport>,
+    path: PluginSearch<'_>,
 ) -> Option<Finding> {
     let plugin = kubectl_plugin_binary(command, args)?;
-    if locate_on_user_path(&plugin).is_some() {
+    if path.locate(&plugin).is_some() {
         return None;
     }
     // "Not installed" is only as good as the list that was searched, and
     // without the shell's answer that list is a guess; say so in the same
     // sentence rather than one block away.
     let caveat = match shell {
-        Some(report) if !report.answered() => {
-            " The login shell did not answer at startup, so this list is only the \
-             well-known directories; the plugin may be on one your profile adds."
+        Some(report) if matches!(path, PluginSearch::Inherited(_)) && !report.answered() => {
+            " The login shell did not answer at startup. The plugin may be in a \
+             directory your profile adds."
         }
         _ => "",
     };
@@ -191,11 +206,17 @@ fn missing_plugin_finding_given(
         .find(|a| !a.starts_with('-'))
         .cloned()
         .unwrap_or_default();
-    let searched = search_directories()
-        .iter()
-        .map(|d| d.to_string_lossy().into_owned())
-        .collect::<Vec<_>>()
-        .join(", ");
+    // A report may be shared. Name the setting without quoting its contents.
+    let searched = match path {
+        PluginSearch::Explicit("") => "exec.env[PATH] = \"\"".to_string(),
+        PluginSearch::Explicit(_) => "exec.env[PATH]".to_string(),
+        PluginSearch::Inherited(_) => path
+            .directories()
+            .iter()
+            .map(|d| d.to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+            .join(", "),
+    };
 
     Some(Finding {
         severity: Severity::Blocking,
@@ -367,6 +388,27 @@ mod tests {
         assert!(shell_env_finding(&ShellEnvReport::NotRecorded).is_some());
     }
 
+    /// An explicit plugin environment is independent of the login shell.
+    /// A support report must not include the raw kubeconfig environment.
+    #[test]
+    fn an_exec_path_limits_the_search_without_publishing_its_contents() {
+        let marker = "/not-a-directory/private-path-marker";
+        let finding = missing_plugin_finding_given(
+            "ctx",
+            "kubectl",
+            &args(&["rubick-path-fixture"]),
+            Some(&ShellEnvReport::TimedOut {
+                shell: "/bin/zsh".into(),
+                seconds: 30,
+            }),
+            PluginSearch::Explicit(marker),
+        )
+        .expect("missing on the configured path");
+        assert!(finding.detail.contains("exec.env"));
+        assert!(!finding.detail.contains("did not answer"));
+        assert!(!finding.detail.contains(marker) && !finding.title.contains(marker));
+    }
+
     /// "Not installed" after a search the app could not complete is the
     /// third state collapsing into the second. The verdict stays, because
     /// the spawn really would fail, but the sentence has to carry the doubt.
@@ -381,6 +423,7 @@ mod tests {
                 shell: "/bin/zsh".into(),
                 seconds: 30,
             }),
+            PluginSearch::Inherited(None),
         )
         .expect("still missing from the directories that were searched");
         assert!(
@@ -398,6 +441,7 @@ mod tests {
                 adopted: 2,
                 removed: 0,
             }),
+            PluginSearch::Inherited(None),
         )
         .expect("missing for real");
         assert!(!sure.detail.contains("did not answer"), "{}", sure.detail);

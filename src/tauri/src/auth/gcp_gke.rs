@@ -17,6 +17,7 @@ use std::sync::Arc;
 /// - GCE metadata server (when running on GCP)
 /// - User credentials from `gcloud auth application-default login`
 pub struct GcpGkeAuth {
+    session_provider: tokio::sync::OnceCell<Arc<dyn gcp_auth::TokenProvider>>,
     /// Optional path to service account JSON key file
     service_account_key_path: Option<PathBuf>,
     /// Scopes for the token (defaults to cloud-platform)
@@ -33,15 +34,53 @@ impl GcpGkeAuth {
     #[must_use]
     pub fn new(service_account_key_path: Option<PathBuf>) -> Self {
         Self {
+            session_provider: tokio::sync::OnceCell::new(),
             service_account_key_path,
             scopes: vec!["https://www.googleapis.com/auth/cloud-platform".to_string()],
         }
     }
 
-    /// Get an access token using `gcp_auth`
-    async fn get_token(&self) -> Result<(String, Option<chrono::DateTime<chrono::Utc>>)> {
-        let provider = self.create_auth_provider().await?;
+    pub(super) async fn authenticate_session(&self) -> Result<AuthResult> {
+        let provider = self
+            .session_provider
+            .get_or_try_init(|| self.native_provider())
+            .await?;
+        self.authenticate_using(provider.as_ref()).await
+    }
 
+    pub(super) fn may_use_plugin(&self) -> bool {
+        self.service_account_key_path.is_none() && self.session_provider.get().is_none()
+    }
+
+    // The SDK's last resort asks the active gcloud account every time.
+    // Leave that choice to the original plugin at initial sign-in.
+    async fn native_provider(&self) -> Result<Arc<dyn gcp_auth::TokenProvider>> {
+        if self.service_account_key_path.is_some() {
+            return self.create_auth_provider().await;
+        }
+        if let Some(account) = gcp_auth::CustomServiceAccount::from_env().map_err(|_| {
+            Error::Auth(AuthError::NeedsPerson(
+                "Cannot read the configured Google credentials. Check the key and reconnect."
+                    .into(),
+            ))
+        })? {
+            return Ok(Arc::new(account));
+        }
+        if let Ok(account) = gcp_auth::ConfigDefaultCredentials::new().await {
+            return Ok(Arc::new(account));
+        }
+        let metadata = gcp_auth::MetadataServiceAccount::new().await.map_err(|_| {
+            Error::Auth(AuthError::GcpAuth(
+                "No native Google credentials available.".into(),
+            ))
+        })?;
+        Ok(Arc::new(metadata))
+    }
+
+    async fn authenticate_using(
+        &self,
+        provider: &dyn gcp_auth::TokenProvider,
+    ) -> Result<AuthResult> {
         let scopes: Vec<&str> = self.scopes.iter().map(String::as_str).collect();
         let token = provider.token(&scopes).await.map_err(|e| {
             Error::Auth(AuthError::GcpAuth(format!(
@@ -49,10 +88,12 @@ impl GcpGkeAuth {
             )))
         })?;
 
-        // gcp_auth Token doesn't expose expiry directly, but tokens are typically valid for 1 hour
-        let expires_at = chrono::Utc::now() + chrono::Duration::minutes(55);
-
-        Ok((token.as_str().to_string(), Some(expires_at)))
+        Ok(AuthResult {
+            token: token.as_str().to_string(),
+            expires_at: Some(token.expires_at()),
+            refresh_token: None,
+            token_type: "Bearer".to_string(),
+        })
     }
 
     /// Create the appropriate authentication provider based on configuration
@@ -97,14 +138,8 @@ impl GcpGkeAuth {
 #[async_trait]
 impl AuthProvider for GcpGkeAuth {
     async fn authenticate(&self) -> Result<AuthResult> {
-        let (token, expires_at) = self.get_token().await?;
-
-        Ok(AuthResult {
-            token,
-            expires_at,
-            refresh_token: None,
-            token_type: "Bearer".to_string(),
-        })
+        let provider = self.create_auth_provider().await?;
+        self.authenticate_using(provider.as_ref()).await
     }
 
     async fn refresh(&self, _auth: &AuthResult) -> Result<AuthResult> {
@@ -136,6 +171,47 @@ pub fn is_gke_exec_command(command: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct Cached(Arc<gcp_auth::Token>);
+
+    #[async_trait]
+    impl gcp_auth::TokenProvider for Cached {
+        async fn token(
+            &self,
+            _: &[&str],
+        ) -> std::result::Result<Arc<gcp_auth::Token>, gcp_auth::Error> {
+            Ok(self.0.clone())
+        }
+
+        async fn project_id(&self) -> std::result::Result<Arc<str>, gcp_auth::Error> {
+            unreachable!()
+        }
+    }
+
+    /// Re-reading a cached token must not give it another 55 minutes, or
+    /// read another account from the key path while renewing this session.
+    #[tokio::test]
+    async fn a_native_login_uses_the_same_google_provider_and_the_token_deadline() {
+        let token: gcp_auth::Token =
+            serde_json::from_str(r#"{"access_token":"fake","expires_in":90}"#).unwrap();
+        let expires_at = token.expires_at();
+        let provider = Arc::new(Cached(Arc::new(token)));
+        let defaults = GcpGkeAuth::new(None);
+        assert!(defaults.may_use_plugin());
+        assert!(defaults.session_provider.set(provider.clone()).is_ok());
+        assert!(!defaults.may_use_plugin());
+        drop(defaults);
+        let weak = Arc::downgrade(&provider);
+        let directory = tempfile::tempdir().unwrap();
+        let auth = GcpGkeAuth::new(Some(directory.path().join("gone.json")));
+        assert!(auth.session_provider.set(provider).is_ok());
+        for _ in 0..2 {
+            let result = auth.authenticate_session().await.unwrap();
+            assert_eq!(result.expires_at, Some(expires_at));
+        }
+        drop(auth);
+        assert!(weak.upgrade().is_none());
+    }
 
     #[test]
     fn test_gcp_gke_auth_creation() {

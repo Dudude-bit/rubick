@@ -79,6 +79,61 @@ describe("SettingsOverlay", () => {
   });
 
   describe("a section is a place you can open", () => {
+    /** A narrow nav has two columns. Down from Diagnostics must not select its neighbour on the right. */
+    it("moves focus along the displayed rows and columns, including after resizing", async () => {
+      open("diagnostics");
+      await renderOver();
+      const nav = await screen.findByRole("navigation", {
+        name: "Settings sections",
+      });
+      const rows = within(nav).getAllByRole("button");
+      const section = (name: string) =>
+        within(nav).getByRole("button", { name });
+      let columns = 2;
+      for (const [index, item] of rows.entries()) {
+        vi.spyOn(item, "getBoundingClientRect").mockImplementation(
+          () =>
+            new DOMRect(
+              14 + (index % columns) * 157,
+              90 + Math.floor(index / columns) * 28,
+              157,
+              28
+            )
+        );
+      }
+      const diagnostics = section("Diagnostics");
+      await waitFor(() => expect(diagnostics).toHaveFocus());
+      const move = (key: string, name: string) => {
+        fireEvent.keyDown(document.activeElement!, { key });
+        expect(section(name)).toHaveFocus();
+        expect(diagnostics).toHaveAttribute("aria-current", "true");
+      };
+      move("ArrowDown", "Search and hand-off");
+      move("ArrowDown", "Search and hand-off");
+      move("ArrowRight", "About");
+      move("ArrowUp", "Sharing");
+      move("ArrowRight", "Sharing");
+      move("ArrowLeft", "Diagnostics");
+      move("ArrowLeft", "Diagnostics");
+      move("ArrowUp", "Appearance");
+      move("ArrowRight", "Clusters");
+      move("ArrowUp", "Clusters");
+      move("End", "About");
+      move("Home", "Appearance");
+      columns = 1;
+      move("ArrowDown", "Clusters");
+      move("ArrowRight", "Diagnostics");
+      move("ArrowUp", "Clusters");
+      move("ArrowLeft", "Appearance");
+      move("ArrowUp", "Appearance");
+      move("End", "About");
+      move("ArrowDown", "About");
+      move("Home", "Appearance");
+      await userEvent.keyboard("{Enter}");
+      expect(section("Appearance")).toHaveAttribute("aria-current", "true");
+      expect(diagnostics).not.toHaveAttribute("aria-current");
+    });
+
     it.each(SETTINGS_SECTIONS.map((section) => section.id))(
       "opens straight into %s",
       async (id) => {

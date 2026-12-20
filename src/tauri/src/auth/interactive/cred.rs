@@ -5,12 +5,12 @@ use kube::config::ExecAuthCluster;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 pub(super) struct ExecCredential {
     pub status: Option<ExecCredentialStatus>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 pub(super) struct ExecCredentialStatus {
     #[serde(rename = "expirationTimestamp")]
     pub expiration_timestamp: Option<String>,
@@ -250,7 +250,8 @@ pub(super) fn extract_exec_credential(buffer: &[u8]) -> Result<ExecCredential, S
                 // accurate when nothing better turns up.
                 fallback_no_status.get_or_insert(cred);
             }
-            Err(e) => last_parse_err = Some(e.to_string()),
+            // A serde type error may quote the offending credential.
+            Err(_) => last_parse_err = Some("invalid credential JSON".into()),
         }
     }
 
@@ -318,35 +319,100 @@ fn unwrap_console_breaks(slice: &[u8]) -> Vec<u8> {
 /// doesn't close the object.
 fn find_balanced_object_end(slice: &[u8]) -> Option<usize> {
     debug_assert_eq!(slice.first().copied(), Some(b'{'));
+    let mut frame = ObjectFrame::default();
+    slice.iter().position(|&byte| {
+        frame.push(byte);
+        frame.depth == 0
+    })
+}
 
-    let mut depth = 0usize;
-    let mut in_string = false;
-    let mut escaped = false;
+#[derive(Default)]
+struct ObjectFrame {
+    depth: usize,
+    quoted: bool,
+    escaped: bool,
+}
 
-    for (i, &b) in slice.iter().enumerate() {
-        if in_string {
-            if escaped {
-                escaped = false;
-            } else if b == b'\\' {
-                escaped = true;
-            } else if b == b'"' {
-                in_string = false;
+impl ObjectFrame {
+    fn push(&mut self, byte: u8) {
+        if self.quoted {
+            if self.escaped {
+                self.escaped = false;
+            } else if byte == b'\\' {
+                self.escaped = true;
+            } else if byte == b'"' {
+                self.quoted = false;
             }
-            continue;
-        }
-        match b {
-            b'"' => in_string = true,
-            b'{' => depth += 1,
-            b'}' => {
-                depth -= 1;
-                if depth == 0 {
-                    return Some(i);
-                }
+        } else {
+            match byte {
+                b'"' => self.quoted = true,
+                b'{' => self.depth += 1,
+                b'}' => self.depth -= 1,
+                _ => {}
             }
-            _ => {}
         }
     }
-    None
+}
+
+/// A PTY carries prompts and the final reply together. Keep every object
+/// private from its opening brace, even if the child never finishes it.
+#[derive(Default)]
+pub(crate) struct PromptText {
+    frame: ObjectFrame,
+    pending: Vec<u8>,
+    damaged: bool,
+}
+
+impl PromptText {
+    pub(crate) fn new_prompts(&mut self, data: &[u8]) -> Vec<u8> {
+        let mut visible = Vec::new();
+        if self.damaged {
+            return visible;
+        }
+        let mut start = 0;
+        for (offset, &byte) in data.iter().enumerate() {
+            if self.frame.depth == 0 {
+                if byte != b'{' {
+                    visible.push(byte);
+                    continue;
+                }
+                start = offset;
+            }
+            if offset - start >= crate::auth::MAX_EXEC_OUTPUT - self.pending.len() {
+                self.damaged = true;
+                return visible;
+            }
+            self.frame.push(byte);
+            if self.frame.depth != 0 {
+                continue;
+            }
+            let segment = &data[start..=offset];
+            let object = if self.pending.is_empty() {
+                segment
+            } else {
+                self.pending.extend_from_slice(segment);
+                self.pending.as_slice()
+            };
+            let name = &object[1..object.len() - 1];
+            if std::str::from_utf8(name).is_ok_and(|s| {
+                !s.trim().is_empty()
+                    && s.chars()
+                        .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | ' '))
+            }) {
+                visible.extend_from_slice(object);
+            } else if serde_json::from_slice::<&serde_json::value::RawValue>(object).is_err() {
+                // A broken prefix can invert quote state. Its apparent end
+                // might be a brace inside the next credential's token.
+                self.damaged = true;
+                return visible;
+            }
+            self.pending.clear();
+        }
+        if self.frame.depth != 0 {
+            self.pending.extend_from_slice(&data[start..]);
+        }
+        visible
+    }
 }
 
 #[cfg(test)]

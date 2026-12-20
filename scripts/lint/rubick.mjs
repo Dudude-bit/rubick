@@ -49,22 +49,17 @@ const takesString = (type) =>
   type?.type === "TSStringKeyword" ||
   (type?.type === "TSUnionType" && type.types.some(takesString));
 
-/** `Record<string, …>` named by `name` with `args`, however it is reached. */
-const recordOfString = (name, args) =>
-  name === "Record" && takesString(args?.params?.[0]);
-
-const keyedByString = (node) => {
+const keyedByString = (node, sourceCode) => {
+  if (node.type === "TSIndexSignature")
+    return takesString(node.parameters?.[0]?.typeAnnotation?.typeAnnotation);
+  const name = node.typeName ?? node.expression;
   const args = node.typeArguments ?? node.typeParameters;
-  switch (node.type) {
-    case "TSIndexSignature":
-      return takesString(node.parameters?.[0]?.typeAnnotation?.typeAnnotation);
-    // `interface S extends Record<string, …>`, or a class implementing one.
-    case "TSInterfaceHeritage":
-    case "TSClassImplements":
-      return recordOfString(node.expression?.name, args);
-    default:
-      return recordOfString(node.typeName?.name, args);
-  }
+  if (name?.name !== "Record" || !takesString(args?.params?.[0])) return false;
+  // Oxlint leaves TypeScript's built-in utility types unresolved.
+  const reference = sourceCode
+    .getScope(name)
+    .references.find((ref) => ref.identifier === name);
+  return !reference?.resolved?.defs.length;
 };
 
 export default {
@@ -149,7 +144,7 @@ export default {
       create(context) {
         if (!STORE_FILE.test(context.filename)) return {};
         const check = (node) => {
-          if (keyedByString(node))
+          if (keyedByString(node, context.sourceCode))
             context.report({ node, messageId: "refused" });
         };
         return {

@@ -1,4 +1,4 @@
-import { useEffect } from "react";
+import { createElement, useEffect } from "react";
 import { useCopyToClipboard } from "@/hooks/useCopyToClipboard";
 import { useLocationHref } from "@/hooks/useLocationHref";
 import { buildDeepLink } from "@/lib/deep-link";
@@ -71,7 +71,10 @@ export function useCopyLink(): void {
       if (clusterOf(href) === null) return;
       event.preventDefault();
       const link = buildDeepLink(href);
-      void copy(link, { title: t("cluster", "linkCopied"), description: link });
+      void copy(link, {
+        title: t("cluster", "linkCopied"),
+        description: createElement("code", null, link),
+      });
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);

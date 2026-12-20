@@ -5,17 +5,17 @@ import { en } from "@/i18n/catalogue";
 import { ru } from "@/i18n/ru";
 import { CODE_FILES } from "@/test/source-files";
 
-/** A kubectl or helm line: the tool's name and a word after it. */
-const LINE = /\b(kubectl|helm) [a-z]/g;
+/** A command may start with a global flag rather than the verb. */
+const LINE = /\b(?:kubectl|helm)[ \t]+(?:--?[a-zA-Z]|[a-z])/;
 
-/**
- * Where the tools are named in words that are not a line to run, each
- * counted. `helm plugin install` puts a plugin on this machine and acts on
- * no cluster; the diagnostics report names the tool and its proxy.
- */
-const NAMED_NOT_RUN: Record<string, number> = {
-  "src/ui/components/settings/diagnostics/report.ts": 2,
-  "src/ui/routes/c/$cluster/-audit/fix-yaml.ts": 1,
+const NAMED_NOT_RUN: Record<string, string[]> = {
+  "src/ui/components/settings/diagnostics/report.ts": [
+    "kubectl proxy: ",
+    "no kubectl on the search path",
+  ],
+  "src/ui/routes/c/$cluster/-audit/fix-yaml.ts": [
+    "helm plugin install https://github.com/helm/helm-mapkubeapis",
+  ],
 };
 
 /** Catalogue sentences that tell what the tools do, and ask nothing run. */
@@ -62,7 +62,7 @@ const SAYS_NOT_ASKS = {
 
 function linesIn(value: unknown, path: string, found: string[]): string[] {
   if (typeof value === "string") {
-    if (new RegExp(LINE.source).test(value)) found.push(path);
+    if (LINE.test(value)) found.push(path);
   } else if (value && typeof value === "object") {
     for (const [key, inner] of Object.entries(value))
       linesIn(inner, path ? `${path}.${key}` : key, found);
@@ -78,7 +78,7 @@ describe("every kubectl or helm line the app hands out", () => {
    * with `cliLine`. Comments are not read.
    */
   it("is built by cliLine and nowhere else in code", () => {
-    const written: Record<string, number> = {};
+    const written: string[] = [];
     for (const path of CODE_FILES) {
       if (
         path === "src/ui/lib/kubectl.ts" ||
@@ -86,15 +86,18 @@ describe("every kubectl or helm line the app hands out", () => {
         path.startsWith("src/ui/i18n/")
       )
         continue;
-      const code = readFileSync(path, "utf8")
+      let code = readFileSync(path, "utf8")
         .split("\n")
         .filter((line) => !/^\s*(\/\/|\/?\*)/.test(line))
         .join("\n");
-      const count = code.match(LINE)?.length ?? 0;
-      if (count > 0) written[path] = count;
+      for (const mention of NAMED_NOT_RUN[path] ?? []) {
+        expect(code, path).toContain(mention);
+        code = code.replace(mention, "");
+      }
+      if (LINE.test(code)) written.push(path);
     }
     expect(CODE_FILES.length).toBeGreaterThan(500);
-    expect(written).toEqual(NAMED_NOT_RUN);
+    expect(written).toEqual([]);
   });
 
   /**
@@ -104,7 +107,7 @@ describe("every kubectl or helm line the app hands out", () => {
    * of the sentences above, read and found to ask nothing run.
    */
   it("is never spelled in a catalogue sentence", () => {
-    expect(linesIn(en, "", [])).toEqual(SAYS_NOT_ASKS.en);
-    expect(linesIn(ru, "", [])).toEqual(SAYS_NOT_ASKS.ru);
+    expect(linesIn(en, "", []).sort()).toEqual([...SAYS_NOT_ASKS.en].sort());
+    expect(linesIn(ru, "", []).sort()).toEqual([...SAYS_NOT_ASKS.ru].sort());
   });
 });

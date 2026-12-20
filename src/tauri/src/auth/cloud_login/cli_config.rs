@@ -273,6 +273,38 @@ fn has_bearer(auth: &AuthInfo) -> bool {
             .is_some_and(|path| !path.is_empty())
 }
 
+fn pin_kubectl(exec: &mut kube::config::ExecConfig, kubectl: Option<&str>) -> Result<()> {
+    use crate::commands::binaries::{
+        bare_kubectl, exec_path, launcher_path, user_path, ExecProgram,
+    };
+    let Some(command) = exec.command.as_deref() else {
+        return Ok(());
+    };
+    if ExecProgram::from_command(command) != Some(ExecProgram::Kubectl) {
+        return Ok(());
+    }
+    if bare_kubectl(command) {
+        let path = kubectl
+            .filter(|file| std::path::Path::new(file).is_absolute())
+            .ok_or_else(|| Error::Plugin(crate::error::PluginError::NotFound("kubectl".into())))?;
+        exec.command = Some(path.to_owned());
+    }
+    if exec_path(exec).is_none() {
+        let path = launcher_path(
+            exec.command.as_deref().map(std::path::Path::new),
+            user_path(),
+        );
+        exec.env.get_or_insert_default().push(
+            [
+                ("name".to_owned(), "PATH".to_owned()),
+                ("value".to_owned(), path),
+            ]
+            .into(),
+        );
+    }
+    Ok(())
+}
+
 fn process_credentials(
     auth: &mut AuthInfo,
     for_proxy: bool,
@@ -358,6 +390,7 @@ impl CliFiles {
         source: u64,
         session: Option<&CloudSession>,
         for_proxy: bool,
+        kubectl: Option<&str>,
     ) -> Result<ProcessTarget> {
         let oidc = crate::client::watch::oidc(file, context);
         let mut config = selected(file, context)?;
@@ -378,6 +411,13 @@ impl CliFiles {
             Some(auth) => process_credentials(auth, for_proxy)?,
             None => None,
         };
+        if let Some(exec) = config
+            .auth_infos
+            .first_mut()
+            .and_then(|entry| entry.auth_info.as_mut()?.exec.as_mut())
+        {
+            pin_kubectl(exec, kubectl)?;
+        }
         let file = self.write(&config)?;
         let Self::Open { closing, .. } = self else {
             return Err(Error::Config("Rubick is closing.".into()));
@@ -506,7 +546,9 @@ mod tests {
                 manager.cli_target("prod").await,
                 Err(Error::Config(_))
             ));
-            let process = manager.process_target_for_login("prod", None).await;
+            let process = manager
+                .process_target_for_login("prod", None, "kubectl")
+                .await;
             if other.starts_with("auth-provider") {
                 let snapshot =
                     Kubeconfig::read_from(&process.as_ref().unwrap().cli.kubeconfig).unwrap();
@@ -627,7 +669,7 @@ mod tests {
             let session = super::CloudSession::fixture(&file).await;
             let (manager, _original) = loaded(&file).await;
             let held = manager
-                .process_target_for_login("prod", Some(&session))
+                .process_target_for_login("prod", Some(&session), "kubectl")
                 .await
                 .unwrap();
             manager.use_cloud_session("prod", session);
@@ -660,7 +702,7 @@ mod tests {
             let (manager, _file) = loaded(&file).await;
             assert!(matches!(
                 manager
-                    .process_target_for_login("prod", Some(&session))
+                    .process_target_for_login("prod", Some(&session), "kubectl")
                     .await,
                 Err(Error::Config(_))
             ));
@@ -669,6 +711,134 @@ mod tests {
                 manager.cli_target("prod").await,
                 Err(Error::Config(_))
             ));
+        }
+    }
+
+    fn credential_file(launcher: &str, path: Option<&str>) -> Kubeconfig {
+        let mut file = Kubeconfig::from_yaml(
+            "clusters: [{name: c, cluster: {server: 'https://test.invalid'}}]\n\
+             contexts: [{name: prod, context: {cluster: c, user: a}}]\n\
+             users: [{name: a, user: {exec: {command: kubectl, args: [oidc-login, get-token]}}}]",
+        )
+        .unwrap();
+        let exec = file.auth_infos[0]
+            .auth_info
+            .as_mut()
+            .unwrap()
+            .exec
+            .as_mut()
+            .unwrap();
+        exec.command = Some(launcher.to_owned());
+        exec.env = path.map(|value| {
+            vec![[
+                ("name".to_owned(), "PATH".to_owned()),
+                ("value".to_owned(), value.to_owned()),
+            ]
+            .into()]
+        });
+        file
+    }
+
+    /// The child must use the same kubectl as sign-in even if its own PATH would choose another one.
+    #[test]
+    fn a_kubectl_choice_reaches_helm_and_the_proxy_without_replacing_the_helpers_path() {
+        let root = tempfile::tempdir().unwrap();
+        let launcher = root.path().join("custom-kubectl");
+        std::fs::write(&launcher, b"fixture").unwrap();
+        let selected = launcher.to_str().unwrap();
+        for proxy in [true, false] {
+            for path in [None, Some(""), Some("plugin-tools")] {
+                let input = credential_file("kubectl", path);
+                let mut files = super::CliFiles::Unused;
+                let target = files
+                    .process_target(&input, "prod", 0, None, proxy, Some(selected))
+                    .unwrap();
+                let file = Kubeconfig::read_from(&target.cli.kubeconfig).unwrap();
+                let exec = file.auth_infos[0]
+                    .auth_info
+                    .as_ref()
+                    .unwrap()
+                    .exec
+                    .as_ref()
+                    .unwrap();
+                assert_eq!(exec.command.as_deref(), Some(selected));
+                let actual = crate::commands::binaries::exec_path(exec).unwrap();
+                if let Some(path) = path {
+                    assert_eq!(actual, path);
+                } else {
+                    assert_eq!(
+                        std::env::split_paths(actual).next().as_deref(),
+                        Some(root.path())
+                    );
+                }
+                assert_eq!(
+                    crate::client::watch::user(&input, "prod")
+                        .unwrap()
+                        .exec
+                        .as_ref()
+                        .unwrap()
+                        .command
+                        .as_deref(),
+                    Some("kubectl")
+                );
+            }
+        }
+    }
+
+    /// An absolute kubeconfig entry owns its helper directory, even with a different configured proxy.
+    #[test]
+    fn a_kubectl_choice_does_not_override_an_explicit_launcher_or_its_helper_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join("explicit");
+        let exact = directory.join("kubectl");
+        let configured = root.path().join("custom-kubectl");
+        let input = credential_file(exact.to_str().unwrap(), None);
+        let mut files = super::CliFiles::Unused;
+        let target = files
+            .process_target(&input, "prod", 0, None, true, configured.to_str())
+            .unwrap();
+        let file = Kubeconfig::read_from(&target.cli.kubeconfig).unwrap();
+        let exec = crate::client::watch::user(&file, "prod")
+            .unwrap()
+            .exec
+            .as_ref()
+            .unwrap();
+        assert_eq!(exec.command.as_deref(), exact.to_str());
+        let search = crate::commands::binaries::exec_path(exec).unwrap();
+        assert_eq!(
+            std::env::split_paths(search).next().as_deref(),
+            Some(directory.as_path())
+        );
+    }
+
+    /// An unavailable selection cannot silently authorize a PATH-based fallback in the snapshot.
+    #[test]
+    fn a_kubectl_choice_is_required_for_a_bare_snapshot_launcher_only() {
+        for proxy in [false, true] {
+            let mut files = super::CliFiles::Unused;
+            assert!(matches!(
+                files.process_target(
+                    &credential_file("kubectl", None),
+                    "prod",
+                    0,
+                    None,
+                    proxy,
+                    None
+                ),
+                Err(Error::Plugin(_))
+            ));
+            let other = credential_file("other", None);
+            let target = files
+                .process_target(&other, "prod", 0, None, proxy, None)
+                .unwrap();
+            let file = Kubeconfig::read_from(&target.cli.kubeconfig).unwrap();
+            let exec = crate::client::watch::user(&file, "prod")
+                .unwrap()
+                .exec
+                .as_ref()
+                .unwrap();
+            assert_eq!(exec.command.as_deref(), Some("other"));
+            assert!(exec.env.is_none());
         }
     }
 
@@ -694,7 +864,7 @@ current-context: other",
         .unwrap();
         let (manager, original) = loaded(&file).await;
         let target = manager
-            .process_target_for_login("prod", None)
+            .process_target_for_login("prod", None, "kubectl")
             .await
             .unwrap();
         let path = PathBuf::from(&target.cli.kubeconfig);
@@ -765,7 +935,7 @@ users:
         let (manager, original) = loaded(&file).await;
         let before = std::fs::read(original.path()).unwrap();
         let target = manager
-            .process_target_for_login("prod", None)
+            .process_target_for_login("prod", None, "kubectl")
             .await
             .unwrap();
         assert!(target.oidc_expires_at.is_some());
@@ -850,7 +1020,7 @@ users:
     async fn a_process_snapshot_refuses_an_expired_oidc_identity() {
         let (manager, _original) = loaded(&oidc(1)).await;
         assert!(manager
-            .process_target_for_login("prod", None)
+            .process_target_for_login("prod", None, "kubectl")
             .await
             .is_err());
     }
@@ -862,11 +1032,11 @@ users:
         let session = super::CloudSession::fixture(&file).await;
         let (manager, _original) = loaded(&file).await;
         let first = manager
-            .process_target_for_login("prod", Some(&session))
+            .process_target_for_login("prod", Some(&session), "kubectl")
             .await
             .unwrap();
         let next = manager
-            .process_target_for_login("prod", Some(&session))
+            .process_target_for_login("prod", Some(&session), "kubectl")
             .await
             .unwrap();
         assert_ne!(first.cli.kubeconfig, next.cli.kubeconfig);
@@ -897,7 +1067,7 @@ users:
     async fn a_child_snapshot_cannot_launch_after_shutdown() {
         let (manager, _original) = loaded(&gke()).await;
         let target = manager
-            .process_target_for_login("prod", None)
+            .process_target_for_login("prod", None, "kubectl")
             .await
             .unwrap();
         let path = target.file.to_path_buf();
@@ -1068,7 +1238,7 @@ users:
         let mut files = super::CliFiles::default();
         let exported = session.pinned_file(file, "prod", &mut files).unwrap();
         let process = files
-            .process_target(file, "prod", 0, Some(&session), true)
+            .process_target(file, "prod", 0, Some(&session), true, None)
             .unwrap();
         for config in [exported, process.cli.kubeconfig] {
             let copy = Kubeconfig::read_from(config).unwrap();
