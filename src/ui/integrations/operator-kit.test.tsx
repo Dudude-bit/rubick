@@ -4,7 +4,7 @@ import { fireEvent, render, screen } from "@testing-library/react";
 import { en } from "@/i18n/catalogue";
 import { TONE_TEXT } from "@/lib/tone";
 import { renderWithRouter } from "@/test/render";
-import { ControllerLine, OperatorActionButton } from "./operator-kit";
+import { ControllerLine, Fact, OperatorActionButton } from "./operator-kit";
 import { OperatorStrip } from "./cloudnativepg/page";
 import { OperatorStrip as ScyllaStrip } from "./scylla/page";
 
@@ -13,6 +13,15 @@ const wrap = (ui: React.ReactElement) =>
   renderWithRouter(ui, { at: "/c/prod", route: "/c/$cluster" });
 
 describe("the controller's line on an operator page", () => {
+  /** An unbroken selector used to push every controller fact beyond a narrow window. */
+  it("lets a long controller selector wrap within its fact", () => {
+    const selector = "app.kubernetes.io/name=cloudnative-pg";
+    render(<Fact label="Controller">{selector}</Fact>);
+    const value = screen.getByText(selector);
+    expect(value.parentElement).toHaveClass("min-w-0");
+    expect(value).toHaveClass("wrap-anywhere");
+  });
+
   /** A refused Deployment list is "could not look", never "not running". */
   it("says the Deployments could not be read rather than that none exists", async () => {
     await wrap(

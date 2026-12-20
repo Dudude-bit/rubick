@@ -24,9 +24,9 @@ export function Fact({
   children: ReactNode;
 }) {
   return (
-    <div className="flex items-baseline gap-3">
+    <div className="flex min-w-0 items-baseline gap-3">
       <span className="w-28 flex-none text-caption text-fg-fnt">{label}</span>
-      <span className="min-w-0">{children}</span>
+      <span className="min-w-0 wrap-anywhere">{children}</span>
     </div>
   );
 }

@@ -49,10 +49,22 @@ function ClampedSaid({ said }: { said: string }) {
   const [open, setOpen] = useState(false);
   const [cut, setCut] = useState(false);
   const ref = useRef<HTMLSpanElement>(null);
+  const toggle = useRef<HTMLButtonElement>(null);
   useLayoutEffect(() => {
     const el = ref.current;
-    if (!el || open) return;
-    const measure = () => setCut(el.scrollHeight > el.clientHeight + 1);
+    if (!el) return;
+    const measure = () => {
+      const limit = open
+        ? 2 * Number.parseFloat(getComputedStyle(el).lineHeight)
+        : el.clientHeight;
+      const clipped = el.scrollHeight > (limit || el.clientHeight) + 1;
+      if (!clipped) {
+        if (toggle.current && document.activeElement === toggle.current)
+          el.focus({ preventScroll: true });
+        setOpen(false);
+      }
+      setCut(clipped);
+    };
     measure();
     if (typeof ResizeObserver === "undefined") return;
     const watch = new ResizeObserver(measure);
@@ -60,19 +72,21 @@ function ClampedSaid({ said }: { said: string }) {
     return () => watch.disconnect();
   }, [said, open]);
   return (
-    <span className="flex min-w-0 flex-1 basis-40 flex-col items-start">
+    <span className="flex min-h-6 min-w-0 flex-1 basis-40 flex-col items-start justify-center">
       <span
         ref={ref}
+        tabIndex={-1}
         className={cn(
-          "w-full min-w-0 break-words text-fg-mut",
+          "w-full min-w-0 break-words text-fg-mut focus:outline-2 focus:outline-offset-1 focus:outline-info",
           !open && "line-clamp-2"
         )}
         title={said}
       >
         {said}
       </span>
-      {(cut || open) && (
+      {cut && (
         <button
+          ref={toggle}
           type="button"
           aria-expanded={open}
           onClick={() => setOpen((previous) => !previous)}
@@ -128,10 +142,21 @@ export function Unknown({
           />
           <span className="min-w-0">{question}</span>
         </span>
-        <ClampedSaid said={said} />
-        {onRetry && (
-          <ReadAgain error={error} onRetry={onRetry} className="flex-none" />
-        )}
+        <div
+          className={cn(
+            "flex min-w-0 flex-1 items-start gap-2 self-start",
+            onRetry ? "basis-80" : "basis-40"
+          )}
+        >
+          <ClampedSaid said={said} />
+          {onRetry && (
+            <ReadAgain
+              error={error}
+              onRetry={onRetry}
+              className="max-w-1/2 flex-none wrap-anywhere"
+            />
+          )}
+        </div>
       </div>
     );
 
