@@ -6,10 +6,12 @@ import {
   within,
 } from "@testing-library/react";
 import { beforeEach, expect, it, vi } from "vite-plus/test";
+import { load } from "js-yaml";
 
 import type { CustomResourceInfo } from "@/generated/types";
 import { renderWithRouter, testQueryClient } from "@/test/render";
 import { useClusterStore } from "@/stores/clusterStore";
+import { recordWriteFailure, useWriteLog } from "@/stores/writeLogStore";
 import { namesRebound } from "@/lib/kept-by-name";
 import { credentialsRenewed } from "@/lib/credentials";
 import { queryKeys } from "@/lib/query-keys";
@@ -144,9 +146,195 @@ beforeEach(() => {
     checkingEntries: [],
   });
   backup.mockReset();
+  useWriteLog.setState({ records: [], pending: [], previous: [] });
   toast.mockClear();
   list.mockReset().mockResolvedValue([cluster()]);
   patch.mockReset().mockResolvedValue(undefined);
+});
+
+const openBackup = async () => {
+  const trigger = () => screen.getByRole("button", { name: "Backup now" });
+  await waitFor(() => expect(trigger()).toBeEnabled());
+  fireEvent.click(trigger());
+  return within(screen.getByRole("alertdialog"));
+};
+
+const backupConfirmation = () =>
+  within(screen.getByRole("alertdialog")).getByRole("button", {
+    name: "Backup now",
+  });
+
+/** A second submission picks a new name. The first Backup may already be running. */
+it.each(["same", "replaced", "transport", "evicted"] as const)(
+  "keeps the unanswered Backup address and requires a check before another, %s",
+  async (where) => {
+    const dismiss = vi.fn();
+    toast.mockReturnValueOnce({ dismiss });
+    const resource = {
+      ...cluster(),
+      spec: { instances: 3, backup: { barmanObjectStore: {} } },
+    };
+    list.mockResolvedValue([resource]);
+    let finish!: () => void;
+    backup.mockReturnValueOnce(
+      new Promise((resolve, reject) => {
+        finish = () => {
+          if (where === "transport") {
+            reject(
+              Object.assign(new Error("lost reply"), { code: "NO_ANSWER" })
+            );
+            return;
+          }
+          resolve({
+            documents: [
+              { outcome: { says: "unanswered", said: "session ended" } },
+            ],
+          });
+        };
+      })
+    );
+    await renderWithRouter(<CloudNativePgPage />, {
+      at: "/c/test/integrations/cloudnativepg",
+      route: "/c/$cluster/integrations/$vendor",
+    });
+    await openBackup();
+    fireEvent.click(backupConfirmation());
+    await waitFor(() => expect(backup).toHaveBeenCalledOnce());
+    const manifest = backup.mock.calls[0][0] as string;
+    const { name } = (load(manifest) as { metadata: { name: string } })
+      .metadata;
+    expect(name).toMatch(/^orders-[a-z0-9-]+$/);
+    if (where === "replaced") {
+      act(() => {
+        namesRebound({ names: ["test"], checking: false });
+        useClusterStore.setState({ sessionId: "next" });
+      });
+      await waitFor(() => expect(fence()).toBeEnabled());
+      expect
+        .soft(screen.getByRole("button", { name: "Backup now" }))
+        .toBeDisabled();
+    }
+    await act(async () => finish());
+    await waitFor(() => expect(toast).toHaveBeenCalledOnce());
+    const notice = toast.mock.calls[0][0];
+    const text = [notice.title, notice.description].join(" ");
+    expect.soft(text).toContain(name);
+    expect.soft(text).toContain("shop");
+    expect.soft(text).toContain("The cluster did not answer");
+    if (where === "replaced") expect.soft(text).toContain("Previous cluster");
+    const log = useWriteLog.getState();
+    expect
+      .soft(where === "replaced" ? log.previous : log.records)
+      .toMatchObject([
+        {
+          outcome: "unanswered",
+          context: "test",
+          document: `backup/shop ${name}`,
+        },
+      ]);
+    expect(dismiss).not.toHaveBeenCalled();
+    const review = await openBackup();
+    expect.soft(dismiss).toHaveBeenCalledOnce();
+    if (where === "evicted") {
+      act(() => {
+        for (let i = 0; i < 50; i++)
+          recordWriteFailure("Apply", new Error("refused"));
+      });
+      expect(useWriteLog.getState().records.some((row) => row.document)).toBe(
+        false
+      );
+    }
+    expect.soft(backupConfirmation()).toBeDisabled();
+    expect(screen.getByRole("alertdialog")).toHaveTextContent(name);
+    expect(screen.getByRole("alertdialog")).toHaveTextContent("shop");
+    fireEvent.click(review.getByRole("checkbox"));
+    expect(backupConfirmation()).toBeEnabled();
+    fireEvent.click(review.getByRole("button", { name: "Cancel" }));
+    const retry = await openBackup();
+    expect(backupConfirmation()).toBeDisabled();
+    fireEvent.click(retry.getByRole("checkbox"));
+    expect(backup).toHaveBeenCalledOnce();
+    backup.mockResolvedValueOnce({
+      documents: [{ outcome: { says: "applied" } }],
+    });
+    fireEvent.click(backupConfirmation());
+    await waitFor(() => expect(backup).toHaveBeenCalledTimes(2));
+    const another = load(backup.mock.calls[1][0]) as {
+      metadata: { name: string };
+    };
+    expect.soft(another.metadata.name).not.toBe(name);
+    await openBackup();
+    expect(backupConfirmation()).toBeEnabled();
+    expect(screen.queryByRole("checkbox")).not.toBeInTheDocument();
+  }
+);
+
+/** A pending snapshot blocks other methods without claiming those jobs started too. */
+it("shows only the submitted Backup method as running after reconnecting", async () => {
+  list.mockResolvedValue([
+    {
+      ...cluster(),
+      spec: {
+        instances: 3,
+        backup: { barmanObjectStore: {}, volumeSnapshot: {} },
+      },
+    },
+  ]);
+  let finish!: () => void;
+  backup.mockReturnValueOnce(
+    new Promise((resolve) => {
+      finish = () => resolve({ documents: [{ outcome: { says: "applied" } }] });
+    })
+  );
+  await renderWithRouter(<CloudNativePgPage />, {
+    at: "/c/test/integrations/cloudnativepg",
+    route: "/c/$cluster/integrations/$vendor",
+  });
+  const snapshot = "Backup now (volumeSnapshot)";
+  const store = "Backup now (barmanObjectStore)";
+  fireEvent.click(await screen.findByRole("button", { name: snapshot }));
+  fireEvent.click(backupConfirmation());
+  await waitFor(() => expect(backup).toHaveBeenCalledOnce());
+  act(() => useClusterStore.setState({ sessionId: "other" }));
+  await waitFor(() => expect(fence()).toBeEnabled());
+  const selected = screen.getByRole("button", { name: snapshot });
+  const other = screen.getByRole("button", { name: store });
+  expect(selected).toBeDisabled();
+  expect(selected).toHaveAttribute("aria-busy", "true");
+  expect(other).toBeDisabled();
+  expect.soft(other).not.toHaveAttribute("aria-busy", "true");
+  await act(async () => finish());
+  await waitFor(() =>
+    expect(screen.getByRole("button", { name: store })).toBeEnabled()
+  );
+  expect(backup).toHaveBeenCalledOnce();
+});
+
+/** A different Cluster can take the same name. The old receipt stays in Writes. */
+it("keeps an unanswered Backup out of a different object's confirmation", async () => {
+  const withBackups = (uid: string) => ({
+    ...cluster(uid),
+    spec: { instances: 3, backup: { barmanObjectStore: {} } },
+  });
+  list.mockResolvedValue([withBackups("old")]);
+  backup.mockResolvedValueOnce({
+    documents: [{ outcome: { says: "unanswered", said: "timeout" } }],
+  });
+  const { client } = await renderWithRouter(<CloudNativePgPage />, {
+    at: "/c/test/integrations/cloudnativepg",
+    route: "/c/$cluster/integrations/$vendor",
+  });
+  await openBackup();
+  fireEvent.click(backupConfirmation());
+  await waitFor(() => expect(toast).toHaveBeenCalledOnce());
+  const old = screen.getByRole("button", { name: "Backup now" });
+  list.mockResolvedValue([withBackups("new")]);
+  await act(async () => client.refetchQueries({ queryKey }));
+  await waitFor(() => expect(old).not.toBeInTheDocument());
+  await openBackup();
+  expect(backupConfirmation()).toBeEnabled();
+  expect(screen.queryByRole("checkbox")).not.toBeInTheDocument();
+  expect(backup).toHaveBeenCalledOnce();
 });
 
 /** A completed Backup belongs to its sending context, even when both Clusters have the same object name. */

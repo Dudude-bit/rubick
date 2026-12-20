@@ -1098,6 +1098,373 @@ fn skip_entry(path: Option<&std::path::Path>) {
     disk::FAILED_ENTRY.with(|slot| *slot.borrow_mut() = path.map(std::path::Path::to_path_buf));
 }
 
+/// A state write can fail after all three classes reached disk. The last row has another owner.
+#[test]
+fn an_append_without_its_new_state_cannot_follow_a_context_to_another_cluster() {
+    for isolated in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let open = || holder(Some(root.path().to_path_buf()), true).0;
+        let dir = disk::dir_of(root.path(), "kind");
+        {
+            let timelines = open();
+            let cluster = timelines.cluster("kind");
+            cluster.seen_cluster("uid-a".into());
+            recorded(&cluster, "before");
+            timelines.flush();
+            if isolated {
+                skip_entry(Some(&dir.join("changes-000001.jsonl")));
+                recorded(&cluster, "split");
+                timelines.flush();
+                skip_entry(None);
+            }
+            let active = if isolated {
+                dir.join("recovered-000001")
+            } else {
+                dir.clone()
+            };
+            let state = active.join("state.json");
+            let prior = std::fs::read(&state).unwrap();
+            let now = ClusterTimeline::now();
+            recorded(&cluster, "after");
+            cluster.event(event("alert", "Warning", 1, now), now);
+            cluster.event(event("notice", "Normal", 1, now), now);
+            timelines.client_replaced("kind");
+            cluster.handed_over();
+            cluster.not_identified("unavailable".into());
+            recorded(&cluster, "unrelated");
+            disk::FAIL_FINAL_STATE.set(true);
+            timelines.flush();
+            assert!(matches!(
+                cluster.page(&query(Show::All)).keeping,
+                Keeping::Failed { .. }
+            ));
+            assert_eq!(std::fs::read(&state).unwrap(), prior);
+            assert!(std::fs::read_to_string(active.join("changes-000001.jsonl"))
+                .unwrap()
+                .contains("after"));
+        }
+        let restored = open();
+        let cluster = restored.cluster("kind");
+        cluster.seen_cluster("uid-b".into());
+        let expected = vec!["unrelated".to_owned()];
+        assert_eq!(
+            placed(&cluster.page(&query(Show::All))),
+            (vec![], expected.clone())
+        );
+        recorded(&cluster, "new-b");
+        restored.flush();
+        let again = open().cluster("kind");
+        again.seen_cluster("uid-b".into());
+        assert_eq!(
+            placed(&again.page(&query(Show::All))),
+            (vec!["new-b".into()], expected)
+        );
+    }
+}
+
+/// A missing or unreadable first state cannot make a row ownerless or fabricate watched time.
+#[test]
+fn a_row_can_vouch_for_itself_after_the_first_state_write_fails() {
+    for broken in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let open = || holder(Some(root.path().to_path_buf()), true).0;
+        let dir = disk::dir_of(root.path(), "kind");
+        {
+            let first = open();
+            let cluster = first.cluster("kind");
+            cluster.seen_cluster("uid-a".into());
+            cluster.spans(|spans, at| spans.begin(Source::Meta, at, Cover::default()));
+            recorded(&cluster, "mine");
+            disk::FAIL_FINAL_STATE.set(true);
+            first.flush();
+            assert!(!dir.join("state.json").exists());
+        }
+        if broken {
+            std::fs::write(dir.join("state.json"), b"broken").unwrap();
+        }
+        let same = open().cluster("kind");
+        same.seen_cluster("uid-a".into());
+        let page = same.page(&query(Show::All));
+        assert_eq!(placed(&page), (vec!["mine".into()], vec![]));
+        assert_eq!(page.unreadable, usize::from(broken));
+        assert!(page.spans.meta.is_empty());
+        let other = open().cluster("kind");
+        other.seen_cluster("uid-b".into());
+        assert!(other.page(&query(Show::All)).rows.is_empty());
+    }
+}
+
+/// Only the matching recording may inherit a UID read after the previous state was saved.
+#[test]
+fn a_late_uid_in_an_uncommitted_tail_does_not_adopt_a_neighbour() {
+    let root = tempfile::tempdir().unwrap();
+    let open = || holder(Some(root.path().to_path_buf()), true).0;
+    {
+        let first = open();
+        let cluster = first.cluster("kind");
+        cluster.not_identified("unavailable".into());
+        recorded(&cluster, "other");
+        first.client_replaced("kind");
+        cluster.handed_over();
+        cluster.not_identified("unavailable".into());
+        recorded(&cluster, "before");
+        first.flush();
+        cluster.seen_cluster("uid-a".into());
+        recorded(&cluster, "confirmed");
+        disk::FAIL_FINAL_STATE.set(true);
+        first.flush();
+    }
+    let restored = open().cluster("kind");
+    restored.seen_cluster("uid-a".into());
+    assert_eq!(
+        placed(&restored.page(&query(Show::All))),
+        (
+            vec!["before".into(), "confirmed".into()],
+            vec!["other".into()]
+        )
+    );
+    let other = open().cluster("kind");
+    other.seen_cluster("uid-b".into());
+    assert_eq!(
+        placed(&other.page(&query(Show::All))),
+        (vec![], vec!["other".into()])
+    );
+}
+
+/// A missing journal is empty. A journal we could not open has no usable size.
+#[test]
+fn a_failed_storage_count_is_not_reported_as_an_empty_journal() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("timeline");
+    let timelines = holder(Some(path.clone()), true).0;
+    let empty = timelines.kept().unwrap();
+    assert_eq!((empty.bytes, empty.clusters), (0, 0));
+    std::fs::write(&path, b"inaccessible").unwrap();
+    assert!(timelines.kept().is_err());
+}
+
+/// A valid first directory must not hide a failure in a recovery directory or one of its entries.
+#[test]
+fn settings_never_shows_a_partial_recovery_size() {
+    let root = tempfile::tempdir().unwrap();
+    let timelines = holder(Some(root.path().to_path_buf()), true).0;
+    let dir = disk::dir_of(root.path(), "kind");
+    let cluster = timelines.cluster("kind");
+    recorded(&cluster, "before");
+    timelines.flush();
+    let first = dir.join("changes-000001.jsonl");
+    skip_entry(Some(&first));
+    recorded(&cluster, "after");
+    timelines.flush();
+    skip_entry(None);
+    let recovery = dir.join("recovered-000001");
+    let tail = recovery.join("changes-000001.jsonl");
+    assert!(tail.is_file());
+    let full = timelines.kept().unwrap();
+    for missing in [&dir, &first, &recovery, &tail] {
+        skip_entry(Some(missing));
+        let answer = timelines.kept();
+        skip_entry(None);
+        assert!(answer.is_err(), "omitted {missing:?}");
+    }
+    let again = timelines.kept().unwrap();
+    assert_eq!(again.bytes, full.bytes);
+    assert_eq!(again.clusters, 1);
+    timelines.clear().unwrap();
+    assert_eq!(timelines.kept().unwrap().bytes, 0);
+}
+
+/// A partial scan seals a set for new appends, but not for expiry of its verified neighbours.
+#[test]
+fn a_partial_set_expires_verified_segments_and_rechecks_the_missing_one_in_place() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    let now = ClusterTimeline::now();
+    let old = now - KEEP_FOR_MS - 60_000;
+    let stamp = |path: &std::path::Path| {
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(
+                std::time::UNIX_EPOCH + std::time::Duration::from_millis(old.try_into().unwrap()),
+            )
+            .unwrap();
+    };
+    let expired = dir.join("changes-000001.jsonl");
+    let mut row = change("expired", old, "Deployment", None, "api");
+    row.seq = 1;
+    std::fs::write(
+        &expired,
+        format!("{}\n", serde_json::to_string(&row).unwrap()),
+    )
+    .unwrap();
+    stamp(&expired);
+    let broken = dir.join("changes-000002.jsonl");
+    std::fs::write(&broken, b"{broken\n").unwrap();
+    stamp(&broken);
+    let hidden = dir.join("warnings-000001.jsonl");
+    let mut warning = series_row(event("late", "Warning", 1, old));
+    warning.seq = 3;
+    std::fs::write(
+        &hidden,
+        format!("{}\n", serde_json::to_string(&warning).unwrap()),
+    )
+    .unwrap();
+    stamp(&hidden);
+    let current = event_segment(dir, old + 300_000);
+    stamp(&current);
+    let current_bytes = std::fs::read(&current).unwrap();
+    skip_entry(Some(&hidden));
+    let mut loaded = disk::load(dir, now);
+    assert!(loaded.blocked.is_some());
+    let tick = |journal: &mut disk::Journal| {
+        disk::write(
+            dir,
+            &disk::Pending::default(),
+            Some(&disk::State::default()),
+            now,
+            journal,
+        )
+        .unwrap()
+    };
+    tick(&mut loaded.journal);
+    assert!(!expired.exists());
+    assert!(hidden.exists());
+    assert_eq!(std::fs::read(&broken).unwrap(), b"{broken\n");
+    assert_eq!(std::fs::read(&current).unwrap(), current_bytes);
+    skip_entry(None);
+    tick(&mut loaded.journal);
+    assert!(!hidden.exists());
+    assert_eq!(std::fs::read(&broken).unwrap(), b"{broken\n");
+    assert_eq!(std::fs::read(&current).unwrap(), current_bytes);
+    assert_eq!(segment_ms(&current), old);
+}
+
+/// Old binaries could leave a row with no recording between two otherwise continuous witnesses.
+#[test]
+fn an_unlabelled_hole_between_owned_rows_stays_unplaced() {
+    let root = tempfile::tempdir().unwrap();
+    let open = || holder(Some(root.path().to_path_buf()), true).0;
+    let dir = disk::dir_of(root.path(), "kind");
+    let path = dir.join("changes-000001.jsonl");
+    {
+        let timelines = open();
+        let cluster = timelines.cluster("kind");
+        cluster.seen_cluster("uid-a".into());
+        recorded(&cluster, "before");
+        timelines.flush();
+        for id in ["first", "unknown", "last"] {
+            recorded(&cluster, id);
+        }
+        disk::FAIL_FINAL_STATE.set(true);
+        timelines.flush();
+    }
+    let text = std::fs::read_to_string(&path).unwrap();
+    let mut mixed = String::new();
+    for line in text.lines() {
+        let mut row: Value = serde_json::from_str(line).unwrap();
+        if row["id"] == "unknown" {
+            row.as_object_mut().unwrap().remove("origin");
+        }
+        mixed.push_str(&row.to_string());
+        mixed.push('\n');
+    }
+    std::fs::write(&path, mixed).unwrap();
+    let other = open().cluster("kind");
+    other.seen_cluster("uid-b".into());
+    assert_eq!(
+        placed(&other.page(&query(Show::All))),
+        (vec![], vec!["unknown".into()])
+    );
+}
+
+/// A recovered file with an inherited future mtime must not stay pinned by an earlier failed read.
+#[test]
+fn a_repaired_file_is_rechecked_before_the_next_session() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    let base = ClusterTimeline::now();
+    let now = base + KEEP_FOR_MS + 86_400_000;
+    let path = event_segment(dir, base);
+    let mut good: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    good["recordedAt"] = json!(base);
+    let replace = |data: &str| {
+        std::fs::write(&path, data).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(2_147_483_647))
+            .unwrap();
+    };
+    replace("{broken\n");
+    let mut partial = disk::load(dir, now);
+    assert_eq!(partial.unreadable, 1);
+    let tick = |journal: &mut disk::Journal| {
+        disk::write(
+            dir,
+            &disk::Pending::default(),
+            Some(&disk::State::default()),
+            now,
+            journal,
+        )
+        .unwrap();
+    };
+    tick(&mut partial.journal);
+    assert_eq!(std::fs::read(&path).unwrap(), b"{broken\n");
+    replace(&format!("{good}\n"));
+    tick(&mut partial.journal);
+    assert!(!path.exists());
+}
+
+/// Removing an expired segment also ends the lifetime of its temporary date.
+#[test]
+fn an_expired_segment_does_not_leave_its_deferred_date_behind() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    let base = ClusterTimeline::now();
+    let day = 86_400_000;
+    let path = future_legacy_pair(dir, base);
+    let sibling = dir.join("changes-000001.jsonl");
+    std::fs::write(&sibling, b"").unwrap();
+    skip_entry(Some(&sibling));
+    let mut loaded = disk::load(dir, base + 6 * day);
+    let dates = dir.join("recovered-times-v1");
+    assert_eq!(std::fs::read_dir(&dates).unwrap().count(), 2);
+    disk::write(
+        dir,
+        &disk::Pending::default(),
+        Some(&disk::State::default()),
+        base + 14 * day,
+        &mut loaded.journal,
+    )
+    .unwrap();
+    skip_entry(None);
+    assert!(!path.exists());
+    assert_eq!(std::fs::read_dir(&dates).unwrap().count(), 1);
+}
+
+/// A registered segment that cannot be measured cannot be treated as unrelated and free.
+#[test]
+fn a_segment_replaced_by_a_directory_is_not_silently_removed_from_the_size() {
+    let root = tempfile::tempdir().unwrap();
+    let timelines = holder(Some(root.path().to_path_buf()), true).0;
+    let dir = disk::dir_of(root.path(), "kind");
+    let cluster = timelines.cluster("kind");
+    recorded(&cluster, "first");
+    timelines.flush();
+    let path = dir.join("changes-000001.jsonl");
+    let aside = root.path().join("aside");
+    let size = timelines.kept().unwrap().bytes;
+    std::fs::rename(&path, &aside).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    assert!(timelines.kept().is_err());
+    std::fs::remove_dir(&path).unwrap();
+    std::fs::rename(&aside, &path).unwrap();
+    assert_eq!(timelines.kept().unwrap().bytes, size);
+}
+
 /// A hidden tail can contain a newer sequence than the last successful state write.
 #[test]
 fn a_bad_entry_keeps_the_other_segments_and_reserves_numbers_when_the_tail_returns() {
@@ -1151,7 +1518,9 @@ fn a_bad_entry_keeps_the_other_segments_and_reserves_numbers_when_the_tail_retur
         for (bytes, path) in &originals {
             assert_eq!(std::fs::read(path).unwrap(), *bytes);
         }
-        assert_eq!(timelines.kept().clusters, 1);
+        skip_entry(None);
+        assert_eq!(timelines.kept().unwrap().clusters, 1);
+        skip_entry(Some(&hidden));
     }
     skip_entry(None);
     for _ in 0..2 {
@@ -1342,6 +1711,7 @@ fn the_class_bound_applies_to_the_combined_recovered_journal() {
         .cluster("kind")
         .event(event("new", "Warning", 1, now), now);
     isolated.flush();
+    assert!(!dir.join("warnings-000001.jsonl").exists());
     skip_entry(None);
     let repaired = open();
     let cluster = repaired.cluster("kind");
@@ -1631,10 +2001,10 @@ fn a_link_at_a_recovery_path_cannot_capture_or_block_new_rows() {
     let page = next.cluster("kind").page(&query(Show::All));
     assert_eq!(page.unreadable, 1);
     assert_eq!(page.rows[0].id, "safe");
-    let bytes = next.kept().bytes;
+    let bytes = next.kept().unwrap().bytes;
     std::fs::remove_file(&link).unwrap();
     let restored = open();
-    assert_eq!(restored.kept().bytes, bytes);
+    assert_eq!(restored.kept().unwrap().bytes, bytes);
     let cluster = restored.cluster("kind");
     assert_eq!(cluster.page(&query(Show::All)).rows[0].id, "safe");
     recorded(&cluster, "more");
@@ -1954,7 +2324,7 @@ fn an_actual_interruption_survives_a_split_and_two_reopens() {
 /// Revocation and confirmation can both happen between writer ticks.
 #[test]
 fn an_unflushed_uid_confirmation_is_still_revoked_while_the_file_is_hidden() {
-    for keep in [true, false] {
+    for (keep, fail) in [(true, false), (false, false), (true, true)] {
         let root = tempfile::tempdir().unwrap();
         let open = || holder(Some(root.path().to_path_buf()), true).0;
         let dir = disk::dir_of(root.path(), "kind");
@@ -1977,7 +2347,14 @@ fn an_unflushed_uid_confirmation_is_still_revoked_while_the_file_is_hidden() {
         cluster.handed_over();
         cluster.seen_cluster("uid-b".into());
         recorded(&cluster, "new-b");
+        disk::FAIL_FINAL_STATE.set(fail);
         timelines.flush();
+        if fail {
+            assert!(matches!(
+                cluster.page(&query(Show::All)).keeping,
+                Keeping::Failed { .. }
+            ));
+        }
         skip_entry(None);
         for _ in 0..2 {
             let restored = open();
@@ -1991,6 +2368,1121 @@ fn an_unflushed_uid_confirmation_is_still_revoked_while_the_file_is_hidden() {
             restored.flush();
         }
     }
+}
+
+/// A later split must carry a confirmation recovered from another class even when that file vanishes.
+#[test]
+fn an_older_recovered_confirmation_is_still_revocable_after_a_second_split() {
+    for fail in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let open = || holder(Some(root.path().to_path_buf()), true).0;
+        let dir = disk::dir_of(root.path(), "kind");
+        {
+            let timelines = open();
+            let cluster = timelines.cluster("kind");
+            cluster.not_identified("unavailable".into());
+            recorded(&cluster, "unrelated");
+            timelines.client_replaced("kind");
+            cluster.handed_over();
+            cluster.not_identified("unavailable".into());
+            recorded(&cluster, "before");
+            timelines.flush();
+            cluster.seen_cluster("uid-a".into());
+            let now = ClusterTimeline::now();
+            cluster.event(event("proof", "Warning", 1, now), now);
+            disk::FAIL_FINAL_STATE.set(true);
+            timelines.flush();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        {
+            let same = open();
+            let cluster = same.cluster("kind");
+            cluster.seen_cluster("uid-a".into());
+            assert_eq!(
+                placed(&cluster.page(&query(Show::All))),
+                (
+                    vec!["before".into(), "proof".into()],
+                    vec!["unrelated".into()]
+                )
+            );
+            skip_entry(Some(&dir.join("warnings-000001.jsonl")));
+            disk::FAIL_FINAL_STATE.set(fail);
+            same.flush();
+        }
+        let other = open();
+        let cluster = other.cluster("kind");
+        cluster.seen_cluster("uid-b".into());
+        recorded(&cluster, "new-b");
+        other.flush();
+        skip_entry(None);
+        let fresh = open().cluster("kind");
+        fresh.seen_cluster("uid-b".into());
+        assert_eq!(
+            placed(&fresh.page(&query(Show::All))),
+            (vec!["new-b".into()], vec!["unrelated".into()]),
+            "failed checkpoint={fail}"
+        );
+    }
+}
+
+/// A missing current UID cannot withdraw a recovered row's confirmed owner.
+#[test]
+fn an_unknown_identity_does_not_discard_a_recovered_owner_during_a_split() {
+    recover_before_identification(false);
+}
+
+/// A stale state may still name A while its surviving rows belong to B.
+#[test]
+fn a_stale_identity_does_not_discard_a_recovered_owner_during_a_split() {
+    recover_before_identification(true);
+}
+
+fn recover_before_identification(stale: bool) {
+    for uid in ["uid-b", "uid-c"] {
+        for keep in [true, false] {
+            let root = tempfile::tempdir().unwrap();
+            let open = || holder(Some(root.path().to_path_buf()), true).0;
+            let dir = disk::dir_of(root.path(), "kind");
+            {
+                let first = open();
+                let cluster = first.cluster("kind");
+                if stale {
+                    cluster.seen_cluster("uid-a".into());
+                    recorded(&cluster, "old-a");
+                    first.flush();
+                }
+                cluster.seen_cluster("uid-b".into());
+                recorded(&cluster, "mine-b");
+                disk::FAIL_FINAL_STATE.set(true);
+                first.flush();
+            }
+            {
+                let unsettled = open();
+                let cluster = unsettled.cluster("kind");
+                cluster.not_identified("unavailable".into());
+                assert_eq!(
+                    placed(&cluster.page(&query(Show::All))),
+                    (vec![], vec!["mine-b".into()])
+                );
+                skip_entry(Some(&dir.join("changes-000001.jsonl")));
+                unsettled.flush();
+                skip_entry(None);
+            }
+            let expected: Vec<String> = if uid == "uid-b" {
+                vec!["mine-b".into()]
+            } else {
+                vec![]
+            };
+            for _ in 0..2 {
+                let current = open();
+                current.set_keep(keep);
+                let cluster = current.cluster("kind");
+                cluster.seen_cluster(uid.into());
+                assert_eq!(
+                    placed(&cluster.page(&query(Show::All))),
+                    (expected.clone(), vec![]),
+                    "uid={uid}, keep={keep}, stale={stale}"
+                );
+                current.flush();
+            }
+        }
+    }
+}
+
+/// A failed checkpoint must retry without waiting for a row that may never arrive.
+#[test]
+fn an_unwritten_confirmation_retries_even_while_nothing_is_recorded() {
+    retry_confirmation(false);
+}
+
+/// A newly appended row cannot be the only trace of a retried confirmation.
+#[test]
+fn an_unwritten_confirmation_is_durable_before_the_next_append() {
+    retry_confirmation(true);
+}
+
+fn retry_confirmation(with_row: bool) {
+    let root = tempfile::tempdir().unwrap();
+    let open = || holder(Some(root.path().to_path_buf()), true).0;
+    let dir = disk::dir_of(root.path(), "kind");
+    {
+        let first = open();
+        let cluster = first.cluster("kind");
+        cluster.not_identified("unavailable".into());
+        recorded(&cluster, "unknown");
+        first.flush();
+        cluster.seen_cluster("uid-a".into());
+        let now = ClusterTimeline::now();
+        cluster.event(event("proof", "Warning", 1, now), now);
+        disk::FAIL_FINAL_STATE.set(true);
+        first.flush();
+    }
+    {
+        let same = open();
+        let cluster = same.cluster("kind");
+        cluster.seen_cluster("uid-a".into());
+        skip_entry(Some(&dir.join("warnings-000001.jsonl")));
+        disk::FAIL_CHECKPOINT.set(true);
+        same.flush();
+        assert!(matches!(
+            cluster.page(&query(Show::All)).keeping,
+            Keeping::Failed { .. }
+        ));
+        if with_row {
+            recorded(&cluster, "another-a");
+            disk::FAIL_FINAL_STATE.set(true);
+        }
+        same.flush();
+        if !with_row {
+            assert_eq!(cluster.page(&query(Show::All)).keeping, Keeping::Kept);
+        }
+    }
+    let next = open();
+    let cluster = next.cluster("kind");
+    cluster.seen_cluster("uid-b".into());
+    let remaining = cluster.page(&query(Show::All));
+    skip_entry(None);
+    assert!(remaining.rows.is_empty(), "{:?}", placed(&remaining));
+}
+
+/// A real turn to B cannot leave A's identity beside an appended B row, even across a second split.
+#[test]
+fn a_hidden_new_owner_survives_the_next_identification_even_without_a_final_state() {
+    for mode in ["on", "off-then-on", "first", "unknown"] {
+        let root = tempfile::tempdir().unwrap();
+        let open = || holder(Some(root.path().to_path_buf()), true).0;
+        let dir = disk::dir_of(root.path(), "kind");
+        {
+            let timelines = open();
+            let cluster = timelines.cluster("kind");
+            if mode != "first" {
+                if mode == "unknown" {
+                    cluster.not_identified("unavailable".into());
+                } else {
+                    cluster.seen_cluster("uid-a".into());
+                }
+                recorded(&cluster, "before");
+                timelines.flush();
+                timelines.client_replaced("kind");
+                cluster.handed_over();
+            }
+            if mode == "off-then-on" {
+                timelines.set_keep(false);
+            }
+            cluster.seen_cluster("uid-b".into());
+            if mode == "off-then-on" {
+                recorded(&cluster, "private-b");
+                timelines.flush();
+                assert!(!std::fs::read_to_string(dir.join("state.json"))
+                    .unwrap()
+                    .contains("uid-b"));
+                timelines.set_keep(true);
+            }
+            recorded(&cluster, "mine-b");
+            disk::FAIL_FINAL_STATE.set(true);
+            timelines.flush();
+            assert!(matches!(
+                cluster.page(&query(Show::All)).keeping,
+                Keeping::Failed { .. }
+            ));
+        }
+        skip_entry(Some(&dir.join("changes-000001.jsonl")));
+        {
+            let same = open();
+            let cluster = same.cluster("kind");
+            cluster.seen_cluster("uid-b".into());
+            recorded(&cluster, "new-b");
+            same.flush();
+        }
+        skip_entry(None);
+        for _ in 0..2 {
+            let same = open();
+            let cluster = same.cluster("kind");
+            cluster.seen_cluster("uid-b".into());
+            let unknown = if mode == "unknown" {
+                vec!["before".into()]
+            } else {
+                vec![]
+            };
+            assert_eq!(
+                placed(&cluster.page(&query(Show::All))),
+                (vec!["mine-b".into(), "new-b".into()], unknown),
+                "{mode}"
+            );
+            same.flush();
+        }
+    }
+}
+
+/// A failed checkpoint precedes every append. Retry that packet exactly once unless the user revokes it.
+#[test]
+fn the_unappended_packet_survives_a_checkpoint_failure_until_it_is_revoked() {
+    for action in ["retry", "switch", "clear", "off", "toggle"] {
+        let root = tempfile::tempdir().unwrap();
+        let open = || holder(Some(root.path().to_path_buf()), true).0;
+        let dir = disk::dir_of(root.path(), "kind");
+        let timelines = open();
+        let cluster = timelines.cluster("kind");
+        cluster.not_identified("unavailable".into());
+        recorded(&cluster, "old-a");
+        timelines.flush();
+        cluster.seen_cluster("uid-a".into());
+        recorded(&cluster, "queued-a");
+        skip_entry(Some(&dir.join("changes-000001.jsonl")));
+        disk::FAIL_CHECKPOINT.set(true);
+        timelines.flush();
+        skip_entry(None);
+        assert!(matches!(
+            cluster.page(&query(Show::All)).keeping,
+            Keeping::Failed { .. }
+        ));
+        assert!(!dir.join("recovered-000001/changes-000001.jsonl").exists());
+        let uid = if action == "switch" { "uid-b" } else { "uid-a" };
+        match action {
+            "switch" => {
+                cluster.seen_cluster(uid.into());
+            }
+            "clear" => timelines.clear().unwrap(),
+            "off" | "toggle" => {
+                timelines.set_keep(false);
+                recorded(&cluster, "private");
+                if action == "off" {
+                    timelines.flush();
+                }
+                timelines.set_keep(true);
+            }
+            _ => {}
+        }
+        timelines.flush();
+        recorded(&cluster, "next");
+        timelines.flush();
+        let restored = open().cluster("kind");
+        restored.seen_cluster(uid.into());
+        let (actual, unknown) = placed(&restored.page(&query(Show::All)));
+        let expected = match action {
+            "retry" => vec!["next", "old-a", "queued-a"],
+            "off" | "toggle" => vec!["next", "old-a"],
+            _ => vec!["next"],
+        };
+        assert_eq!(actual, expected, "{action}");
+        assert!(unknown.is_empty(), "{action}: {unknown:?}");
+    }
+}
+
+/// A failed final state must not let the next split reuse a number already appended to a hidden file.
+#[test]
+fn a_turn_keeps_its_appended_rows_when_the_same_writer_then_splits() {
+    for with_row in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        let open = || holder(Some(root.path().to_path_buf()), true).0;
+        let dir = disk::dir_of(root.path(), "kind");
+        let timelines = open();
+        let cluster = timelines.cluster("kind");
+        cluster.seen_cluster("uid-a".into());
+        recorded(&cluster, "old-a");
+        timelines.flush();
+        cluster.seen_cluster("uid-b".into());
+        recorded(&cluster, "mine-b");
+        disk::FAIL_FINAL_STATE.set(true);
+        timelines.flush();
+        assert!(matches!(
+            cluster.page(&query(Show::All)).keeping,
+            Keeping::Failed { .. }
+        ));
+        skip_entry(Some(&dir.join("changes-000001.jsonl")));
+        if with_row {
+            recorded(&cluster, "new-b");
+        }
+        timelines.flush();
+        skip_entry(None);
+        assert!(dir.join("recovered-000001").is_dir());
+        for _ in 0..2 {
+            let same = open();
+            let cluster = same.cluster("kind");
+            cluster.seen_cluster("uid-b".into());
+            let expected = if with_row {
+                vec!["mine-b".into(), "new-b".into()]
+            } else {
+                vec!["mine-b".into()]
+            };
+            assert_eq!(placed(&cluster.page(&query(Show::All))), (expected, vec![]));
+            same.flush();
+        }
+    }
+}
+
+/// A second class may never have reached the file. The first cannot be appended twice.
+#[test]
+fn a_failure_after_the_first_append_blocks_replay_and_marks_the_observation_gap() {
+    let root = tempfile::tempdir().unwrap();
+    let open = || holder(Some(root.path().to_path_buf()), true).0;
+    let timelines = open();
+    let cluster = timelines.cluster("kind");
+    cluster.seen_cluster("uid-a".into());
+    recorded(&cluster, "before");
+    timelines.flush();
+    recorded(&cluster, "first");
+    let now = ClusterTimeline::now();
+    cluster.event(event("lost", "Warning", 1, now), now);
+    disk::FAIL_AFTER_APPEND.set(true);
+    timelines.flush();
+    assert!(matches!(
+        cluster.page(&query(Show::All)).keeping,
+        Keeping::Failed { .. }
+    ));
+    assert!(!cluster.inner.lock().unkept.is_empty());
+    assert_eq!(cluster.publishing.lock().high, 3);
+    timelines.flush();
+    recorded(&cluster, "after");
+    timelines.flush();
+    let again = open().cluster("kind");
+    again.seen_cluster("uid-a".into());
+    assert_eq!(
+        placed(&again.page(&query(Show::All))),
+        (
+            vec!["after".into(), "before".into(), "first".into()],
+            vec![]
+        )
+    );
+}
+
+/// A short write can leave half an object in a file this same writer still holds.
+#[test]
+fn the_next_row_is_not_glued_to_a_torn_json_record() {
+    cut_last_append(false);
+}
+
+/// A complete JSON object can be read but is not a boundary for the next append.
+#[test]
+fn a_complete_object_without_a_newline_survives_the_next_append() {
+    cut_last_append(true);
+}
+
+fn cut_last_append(full: bool) {
+    for restart in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let open = || holder(Some(root.path().to_path_buf()), true).0;
+        let path = disk::dir_of(root.path(), "kind").join("changes-000001.jsonl");
+        let first = open();
+        let cluster = first.cluster("kind");
+        cluster.seen_cluster("uid-a".into());
+        recorded(&cluster, "before");
+        first.flush();
+        recorded(&cluster, "cut");
+        disk::CUT_APPEND.set(Some(full));
+        first.flush();
+        assert!(matches!(
+            cluster.page(&query(Show::All)).keeping,
+            Keeping::Failed { .. }
+        ));
+        let original = std::fs::read(&path).unwrap();
+        assert!(!original.ends_with(b"\n"));
+        let next = if restart { open() } else { first };
+        let cluster = next.cluster("kind");
+        cluster.seen_cluster("uid-a".into());
+        recorded(&cluster, "after");
+        next.flush();
+        let restored = open().cluster("kind");
+        restored.seen_cluster("uid-a".into());
+        let page = restored.page(&query(Show::All));
+        let expected = if full {
+            vec!["after".into(), "before".into(), "cut".into()]
+        } else {
+            vec!["after".into(), "before".into()]
+        };
+        assert_eq!(placed(&page), (expected, vec![]), "restart={restart}");
+        assert_eq!(page.unreadable, usize::from(!full));
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+    }
+}
+
+/// A long outage must not turn a bounded store into an unbounded retry queue.
+#[test]
+fn failed_packets_keep_the_newest_rows_per_class_and_report_every_eviction() {
+    let root = tempfile::tempdir().unwrap();
+    let open = || holder(Some(root.path().to_path_buf()), true).0;
+    let dir = disk::dir_of(root.path(), "kind");
+    let timelines = open();
+    let cluster = timelines.cluster("kind");
+    cluster.seen_cluster("uid-a".into());
+    std::fs::write(&dir, b"unavailable").unwrap();
+    let base = ClusterTimeline::now() - 1000;
+    disk::RETRY_CAPS.set(Some([2, 1, 1]));
+    for (id, delta) in [("c3", 3), ("c1", 1), ("c2", 2)] {
+        cluster.change(change(id, base + delta, "Pod", None, "api"));
+    }
+    for (id, class, delta) in [
+        ("w2", "Warning", 2),
+        ("w1", "Warning", 1),
+        ("n1", "Normal", 1),
+        ("n2", "Normal", 2),
+    ] {
+        cluster.event(event(id, class, 1, base + delta), base + delta);
+    }
+    timelines.flush();
+    assert!(matches!(
+        cluster.page(&query(Show::All)).keeping,
+        Keeping::Failed { .. }
+    ));
+    cluster.change(change("c4", base + 4, "Pod", None, "api"));
+    timelines.flush();
+    assert!(matches!(
+        cluster.page(&query(Show::All)).keeping,
+        Keeping::Failed { .. }
+    ));
+    std::fs::rename(&dir, root.path().join("moved")).unwrap();
+    for id in ["fresh-1", "fresh-2", "fresh-3"] {
+        recorded(&cluster, id);
+    }
+    timelines.flush();
+    disk::RETRY_CAPS.set(None);
+    let restored = open().cluster("kind");
+    restored.seen_cluster("uid-a".into());
+    let page = restored.page(&query(Show::All));
+    let (actual, unknown) = placed(&page);
+    assert_eq!(
+        actual,
+        ["c3", "c4", "fresh-1", "fresh-2", "fresh-3", "n2", "w2"]
+    );
+    assert!(unknown.is_empty());
+    assert_eq!(page.let_go.changes.unwrap().before, base + 2);
+    assert_eq!(page.let_go.warnings.unwrap().before, base + 1);
+    assert_eq!(page.let_go.normal.unwrap().before, base + 1);
+    assert!(!cluster.inner.lock().unkept.is_empty());
+}
+
+/// Repeating one event during an outage cannot evict an independent warning.
+#[test]
+fn the_retry_budget_counts_a_series_once_within_its_recording() {
+    retry_series(4);
+}
+
+/// A correction may move an event backwards. Its newest version is the last one received.
+#[test]
+fn a_retry_keeps_the_corrected_count_even_when_its_timestamp_moves_backwards() {
+    retry_series(1);
+}
+
+fn retry_series(corrected: i64) {
+    let root = tempfile::tempdir().unwrap();
+    let dir = disk::dir_of(root.path(), "kind");
+    let timelines = holder(Some(root.path().to_path_buf()), true).0;
+    let cluster = timelines.cluster("kind");
+    cluster.seen_cluster("uid-a".into());
+    std::fs::write(&dir, b"unavailable").unwrap();
+    let base = ClusterTimeline::now() - 1000;
+    disk::RETRY_CAPS.set(Some([2, 2, 2]));
+    cluster.event(event("w1", "Warning", 1, base + 2), base + 2);
+    cluster.event(event("w2", "Warning", 1, base + 3), base + 3);
+    timelines.flush();
+    cluster.event(event("w2", "Warning", 2, base + corrected), base + 4);
+    timelines.flush();
+    assert!(matches!(
+        cluster.page(&query(Show::All)).keeping,
+        Keeping::Failed { .. }
+    ));
+    std::fs::rename(&dir, root.path().join("moved")).unwrap();
+    timelines.flush();
+    disk::RETRY_CAPS.set(None);
+    let restored = holder(Some(root.path().to_path_buf()), true)
+        .0
+        .cluster("kind");
+    restored.seen_cluster("uid-a".into());
+    let page = restored.page(&query(Show::All));
+    assert_eq!(placed(&page), (vec!["w1".into(), "w2".into()], vec![]));
+    let row = page.rows.iter().find(|r| r.id == "w2").unwrap();
+    assert!(matches!(&row.what, RowSays::Event { event } if event.count == Some(2)));
+    assert_eq!(row.at, base + corrected);
+    assert_eq!(page.let_go.warnings, None);
+    assert!(cluster.inner.lock().unkept.is_empty());
+}
+
+/// A later connection's confirmation can still be revoked while the unplaced event stays.
+#[test]
+fn a_retry_never_merges_the_same_event_id_from_two_recordings() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = disk::dir_of(root.path(), "kind");
+    let timelines = holder(Some(root.path().to_path_buf()), true).0;
+    let cluster = timelines.cluster("kind");
+    cluster.not_identified("unavailable".into());
+    std::fs::write(&dir, b"unavailable").unwrap();
+    let base = ClusterTimeline::now() - 1000;
+    disk::RETRY_CAPS.set(Some([2, 2, 2]));
+    cluster.event(event("shared", "Warning", 1, base), base);
+    timelines.flush();
+    timelines.client_replaced("kind");
+    cluster.handed_over();
+    cluster.seen_cluster("uid-a".into());
+    cluster.event(event("shared", "Warning", 2, base + 1), base + 1);
+    timelines.flush();
+    cluster.seen_cluster("uid-b".into());
+    std::fs::rename(&dir, root.path().join("moved")).unwrap();
+    timelines.flush();
+    disk::RETRY_CAPS.set(None);
+    let restored = holder(Some(root.path().to_path_buf()), true)
+        .0
+        .cluster("kind");
+    restored.seen_cluster("uid-b".into());
+    let page = restored.page(&query(Show::All));
+    assert_eq!(placed(&page), (vec![], vec!["shared".into()]));
+    assert!(matches!(&page.rows[0].what, RowSays::Event { event } if event.count == Some(1)));
+}
+
+/// A tail the writer cannot read must not cost the remaining classes of an already started batch.
+#[cfg(unix)]
+#[test]
+fn a_write_only_tail_is_reported_and_the_next_event_starts_its_own_segment() {
+    use std::os::unix::fs::PermissionsExt;
+    for changes in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        let open = || holder(Some(root.path().to_path_buf()), true).0;
+        let dir = disk::dir_of(root.path(), "kind");
+        let path = dir.join("normal-000001.jsonl");
+        let base = ClusterTimeline::now() - 1000;
+        let first = open();
+        let cluster = first.cluster("kind");
+        cluster.seen_cluster("uid-a".into());
+        cluster.event(event("before", "Normal", 1, base), base);
+        first.flush();
+        let original = std::fs::read(&path).unwrap();
+        let permissions = std::fs::metadata(&path).unwrap().permissions();
+        let next = open();
+        let cluster = next.cluster("kind");
+        cluster.seen_cluster("uid-a".into());
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o200)).unwrap();
+        if changes {
+            recorded(&cluster, "change");
+        }
+        cluster.event(event("after", "Normal", 1, base + 1), base + 1);
+        next.flush();
+        std::fs::set_permissions(&path, permissions).unwrap();
+        let restored = open().cluster("kind");
+        restored.seen_cluster("uid-a".into());
+        let page = restored.page(&query(Show::All));
+        let mut expected = vec!["after".into(), "before".into()];
+        if changes {
+            expected.push("change".into());
+        }
+        assert_eq!(placed(&page), (expected, vec![]), "changes={changes}");
+        assert_eq!(page.unreadable, 0);
+        assert!(dir.join("normal-000002.jsonl").is_file());
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        let current = cluster.page(&query(Show::All));
+        assert_eq!(current.keeping, Keeping::Kept);
+        assert_eq!(current.unreadable, 1);
+        assert!(cluster.inner.lock().unkept.is_empty());
+    }
+}
+
+/// A correction older than the window removes the previous version without saving its text.
+#[test]
+fn an_expired_correction_retires_the_saved_warning() {
+    correct_outside_window("Warning", "Warning", false);
+}
+
+/// Losing the directory must not turn an expired correction into a forgotten update.
+#[test]
+fn an_expired_correction_still_retires_the_saved_warning_after_a_retry() {
+    correct_outside_window("Warning", "Warning", true);
+}
+
+/// The superseded version may be in the other class's file.
+#[test]
+fn an_expired_correction_retires_the_other_event_class() {
+    for (before, after) in [("Warning", "Normal"), ("Normal", "Warning")] {
+        correct_outside_window(before, after, false);
+    }
+}
+
+/// A class change and a storage outage must agree with the live series.
+#[test]
+fn an_expired_correction_retires_the_other_event_class_after_a_retry() {
+    for (before, after) in [("Warning", "Normal"), ("Normal", "Warning")] {
+        correct_outside_window(before, after, true);
+    }
+}
+
+fn correct_outside_window(before: &str, after: &str, outage: bool) {
+    let root = tempfile::tempdir().unwrap();
+    let open = || holder(Some(root.path().to_path_buf()), true).0;
+    let dir = disk::dir_of(root.path(), "kind");
+    let held = root.path().join("held");
+    let first = open();
+    let cluster = first.cluster("kind");
+    cluster.seen_cluster("uid-a".into());
+    let now = ClusterTimeline::now();
+    let edge = now - KEEP_FOR_MS;
+    cluster.event(event("peer", before, 1, now), now);
+    cluster.event(event("corrected", before, 1, edge + 60_000), now);
+    first.flush();
+    let saved = open().cluster("kind");
+    saved.seen_cluster("uid-a".into());
+    assert_eq!(
+        placed(&saved.page(&query(Show::All))),
+        (vec!["corrected".into(), "peer".into()], vec![])
+    );
+    if outage {
+        std::fs::rename(&dir, &held).unwrap();
+        std::fs::write(&dir, b"unavailable").unwrap();
+    }
+    let mut correction = event("corrected", after, 2, edge - 60_000);
+    correction.message = Some("already-expired-update".into());
+    cluster.event(correction, now);
+    let expected = (vec!["peer".into()], vec![]);
+    assert_eq!(placed(&cluster.page(&query(Show::All))), expected);
+    first.flush();
+    if outage {
+        assert!(matches!(
+            cluster.page(&query(Show::All)).keeping,
+            Keeping::Failed { .. }
+        ));
+        std::fs::rename(&dir, root.path().join("moved")).unwrap();
+        std::fs::rename(&held, &dir).unwrap();
+        first.flush();
+    }
+    assert_eq!(cluster.page(&query(Show::All)).keeping, Keeping::Kept);
+    for _ in 0..2 {
+        let restored = open();
+        let cluster = restored.cluster("kind");
+        cluster.seen_cluster("uid-a".into());
+        let page = cluster.page(&query(Show::All));
+        assert_eq!(
+            placed(&page),
+            expected,
+            "{before} to {after}, outage={outage}"
+        );
+        assert_eq!(page.unreadable, 0);
+        assert_eq!(page.let_go, LetGoes::default());
+        restored.flush();
+    }
+    for entry in std::fs::read_dir(&dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_file() {
+            assert!(!std::fs::read_to_string(path)
+                .unwrap()
+                .contains("already-expired-update"));
+        }
+    }
+}
+
+/// The client can identify the cluster after its first event, even after the first flush.
+#[test]
+fn the_same_connection_can_confirm_a_correction_after_the_event_expires() {
+    for tick in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        let open = || holder(Some(root.path().to_path_buf()), true).0;
+        let now = ClusterTimeline::now();
+        let first = open();
+        let cluster = first.cluster("kind");
+        cluster.seen_cluster("uid-a".into());
+        cluster.event(event("w", "Warning", 1, now), now);
+        cluster.event(event("peer", "Warning", 1, now), now);
+        first.flush();
+        let next = open();
+        let cluster = next.cluster("kind");
+        cluster.event(event("w", "Normal", 2, now - KEEP_FOR_MS - 1000), now);
+        if tick {
+            next.flush();
+        }
+        cluster.seen_cluster("uid-a".into());
+        next.flush();
+        let restored = open().cluster("kind");
+        restored.seen_cluster("uid-a".into());
+        assert_eq!(
+            placed(&restored.page(&query(Show::All))),
+            (vec!["peer".into()], vec![]),
+            "tick={tick}"
+        );
+    }
+}
+
+/// An upgrade can leave a confirmed recording without the newer per-connection ID.
+#[test]
+fn an_expired_update_also_retires_a_pre_upgrade_version_on_the_same_cluster() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = disk::dir_of(root.path(), "kind");
+    let open = || holder(Some(root.path().to_path_buf()), true).0;
+    let now = ClusterTimeline::now();
+    let first = open();
+    let cluster = first.cluster("kind");
+    cluster.seen_cluster("uid-a".into());
+    cluster.event(event("legacy", "Warning", 1, now), now);
+    cluster.event(event("peer", "Warning", 1, now), now);
+    first.flush();
+    let state = dir.join("state.json");
+    let mut value: Value = serde_json::from_slice(&std::fs::read(&state).unwrap()).unwrap();
+    for line in value["lineages"].as_array_mut().unwrap() {
+        line.as_object_mut().unwrap().remove("recording");
+    }
+    std::fs::write(&state, value.to_string()).unwrap();
+    let segment = dir.join("warnings-000001.jsonl");
+    let mut old = String::new();
+    for line in std::fs::read_to_string(&segment).unwrap().lines() {
+        let mut row: Value = serde_json::from_str(line).unwrap();
+        row.as_object_mut().unwrap().remove("origin");
+        old.push_str(&row.to_string());
+        old.push('\n');
+    }
+    std::fs::write(&segment, old).unwrap();
+    let next = open();
+    let cluster = next.cluster("kind");
+    cluster.seen_cluster("uid-a".into());
+    cluster.event(event("legacy", "Normal", 2, now - KEEP_FOR_MS - 1000), now);
+    next.flush();
+    let restored = open().cluster("kind");
+    restored.seen_cluster("uid-a".into());
+    assert_eq!(
+        placed(&restored.page(&query(Show::All))),
+        (vec!["peer".into()], vec![])
+    );
+}
+
+/// A different connection can never confirm an unknown client's correction.
+#[test]
+fn a_new_connection_cannot_apply_someone_elses_unconfirmed_correction() {
+    let root = tempfile::tempdir().unwrap();
+    let open = || holder(Some(root.path().to_path_buf()), true).0;
+    let now = ClusterTimeline::now();
+    let first = open();
+    let cluster = first.cluster("kind");
+    cluster.seen_cluster("uid-a".into());
+    cluster.event(event("w", "Warning", 1, now), now);
+    first.flush();
+    let next = open();
+    let cluster = next.cluster("kind");
+    cluster.not_identified("unavailable".into());
+    cluster.event(event("w", "Normal", 2, now - KEEP_FOR_MS - 1000), now);
+    next.flush();
+    next.client_replaced("kind");
+    cluster.handed_over();
+    cluster.seen_cluster("uid-a".into());
+    next.flush();
+    let restored = open().cluster("kind");
+    restored.seen_cluster("uid-a".into());
+    assert_eq!(
+        placed(&restored.page(&query(Show::All))),
+        (vec!["w".into()], vec![])
+    );
+}
+
+/// Corrections to a series never saved must not leave the private Event ID in state.
+#[test]
+fn no_correction_is_written_for_an_event_seen_only_with_saving_off() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = disk::dir_of(root.path(), "kind");
+    let timelines = holder(Some(root.path().to_path_buf()), true).0;
+    let cluster = timelines.cluster("kind");
+    let now = ClusterTimeline::now();
+    cluster.seen_cluster("uid-a".into());
+    recorded(&cluster, "before");
+    timelines.flush();
+    timelines.set_keep(false);
+    cluster.event(event("private-id", "Warning", 1, now), now);
+    timelines.set_keep(true);
+    recorded(&cluster, "after");
+    timelines.flush();
+    cluster.event(
+        event("private-id", "Normal", 2, now - KEEP_FOR_MS - 1000),
+        now,
+    );
+    timelines.flush();
+    let text = std::fs::read_to_string(dir.join("state.json")).unwrap();
+    assert!(!text.contains("private-id"));
+    assert!(!dir.join("normal-000001.jsonl").exists());
+    assert!(!dir.join("warnings-000001.jsonl").exists());
+}
+
+/// Repeatedly correcting fresh events while storage is down cannot create an unbounded index.
+#[test]
+fn unsaved_event_versions_do_not_leave_any_correction_after_a_retry() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = disk::dir_of(root.path(), "kind");
+    let timelines = holder(Some(root.path().to_path_buf()), true).0;
+    let cluster = timelines.cluster("kind");
+    let now = ClusterTimeline::now();
+    cluster.seen_cluster("uid-a".into());
+    std::fs::write(&dir, b"unavailable").unwrap();
+    for uid in ["only-a", "only-b"] {
+        cluster.event(event(uid, "Warning", 1, now), now);
+        timelines.flush();
+        cluster.event(event(uid, "Warning", 2, now - KEEP_FOR_MS - 1000), now);
+        timelines.flush();
+    }
+    std::fs::rename(&dir, root.path().join("moved")).unwrap();
+    recorded(&cluster, "saved");
+    timelines.flush();
+    let text = std::fs::read_to_string(dir.join("state.json")).unwrap();
+    assert!(!text.contains("only-a") && !text.contains("only-b"));
+    assert!(!dir.join("warnings-000001.jsonl").exists());
+    let saved = disk::load(&dir, now);
+    assert_eq!(
+        saved.rows.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+        ["saved"]
+    );
+}
+
+/// The last short-lived version cannot let the first, longer-lived version return.
+#[test]
+fn successive_corrections_keep_the_longest_deadline_across_classes() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = disk::dir_of(root.path(), "kind");
+    let timelines = holder(Some(root.path().to_path_buf()), true).0;
+    let cluster = timelines.cluster("kind");
+    let now = ClusterTimeline::now();
+    let day = 86_400_000;
+    cluster.seen_cluster("uid-a".into());
+    cluster.event(event("peer", "Normal", 1, now), now);
+    for (count, class, age) in [
+        (1, "Warning", 0),
+        (2, "Normal", 2),
+        (3, "Warning", 3),
+        (4, "Normal", 8),
+    ] {
+        cluster.event(event("many", class, count, now - age * day), now);
+        timelines.flush();
+    }
+    let saved = disk::load(&dir, now + 6 * day);
+    assert_eq!(saved.unreadable, 0);
+    assert_eq!(
+        saved.rows.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+        ["peer"]
+    );
+}
+
+/// A first correction may be the only evidence for a new client's confirmed identity.
+#[test]
+fn the_correction_checkpoint_survives_a_failed_final_state() {
+    failed_correction_state(false, false);
+}
+
+/// A recovered set may lose its final state before the corrected row is readable again.
+#[test]
+fn a_correction_reaches_the_checkpoint_before_a_split_appends() {
+    failed_correction_state(true, false);
+}
+
+/// Learning the UID can be the only change after the first correction reached disk.
+#[test]
+fn a_late_correction_confirmation_is_durable_before_the_next_row() {
+    failed_correction_state(false, true);
+}
+
+fn failed_correction_state(split: bool, late: bool) {
+    let root = tempfile::tempdir().unwrap();
+    let dir = disk::dir_of(root.path(), "kind");
+    let open = || holder(Some(root.path().to_path_buf()), true).0;
+    let now = ClusterTimeline::now();
+    let first = open();
+    let cluster = first.cluster("kind");
+    cluster.seen_cluster("uid-a".into());
+    cluster.event(event("old", "Warning", 1, now), now);
+    cluster.event(event("peer", "Warning", 1, now), now);
+    first.flush();
+    let second = open();
+    let cluster = second.cluster("kind");
+    cluster.event(event("old", "Normal", 2, now - KEEP_FOR_MS - 1000), now);
+    if late {
+        second.flush();
+    }
+    cluster.seen_cluster("uid-a".into());
+    if split {
+        skip_entry(Some(&dir.join("warnings-000001.jsonl")));
+    }
+    recorded(&cluster, "new");
+    disk::FAIL_FINAL_STATE.set(true);
+    second.flush();
+    skip_entry(None);
+    assert!(matches!(
+        cluster.page(&query(Show::All)).keeping,
+        Keeping::Failed { .. }
+    ));
+    let restored = open().cluster("kind");
+    restored.seen_cluster("uid-a".into());
+    let page = restored.page(&query(Show::All));
+    assert_eq!(placed(&page), (vec!["new".into(), "peer".into()], vec![]));
+    assert_eq!(page.unreadable, 0);
+}
+
+/// An already expired event with no previous version never creates an event segment.
+#[test]
+fn a_new_expired_event_leaves_neither_a_segment_nor_an_id_on_disk() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = disk::dir_of(root.path(), "kind");
+    let timelines = holder(Some(root.path().to_path_buf()), true).0;
+    let cluster = timelines.cluster("kind");
+    cluster.seen_cluster("uid-a".into());
+    let now = ClusterTimeline::now();
+    cluster.event(
+        event("not-retained", "Normal", 1, now - KEEP_FOR_MS - 1000),
+        now,
+    );
+    timelines.flush();
+    assert_eq!(cluster.page(&query(Show::All)).keeping, Keeping::Kept);
+    assert!(!dir.join("normal-000001.jsonl").exists());
+    assert!(!std::fs::read_to_string(dir.join("state.json"))
+        .unwrap()
+        .contains("not-retained"));
+}
+
+/// The earlier set may receive proof only from a later recovery, after its rows were decoded.
+#[test]
+fn an_earlier_correction_reaches_the_owner_proved_by_a_later_recovery() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = disk::dir_of(root.path(), "kind");
+    let open = || holder(Some(root.path().to_path_buf()), true).0;
+    let now = ClusterTimeline::now();
+    let first = open();
+    let cluster = first.cluster("kind");
+    cluster.seen_cluster("uid-a".into());
+    cluster.event(event("w", "Warning", 1, now), now);
+    cluster.event(event("peer", "Warning", 1, now), now);
+    first.flush();
+    let next = open();
+    let cluster = next.cluster("kind");
+    cluster.event(event("w", "Normal", 2, now - KEEP_FOR_MS - 1000), now);
+    next.flush();
+    cluster.seen_cluster("uid-a".into());
+    skip_entry(Some(&dir.join("warnings-000001.jsonl")));
+    next.flush();
+    skip_entry(None);
+    assert!(dir.join("recovered-000001/state.json").is_file());
+    for _ in 0..2 {
+        let restored = open();
+        let cluster = restored.cluster("kind");
+        cluster.seen_cluster("uid-a".into());
+        let page = cluster.page(&query(Show::All));
+        assert_eq!(placed(&page), (vec!["peer".into()], vec![]));
+        assert_eq!(page.unreadable, 0);
+        restored.flush();
+    }
+}
+
+/// A different connection's appended row cannot prove who made an expired correction.
+#[test]
+fn a_correction_is_confirmed_even_when_only_another_connection_appends() {
+    let root = tempfile::tempdir().unwrap();
+    let open = || holder(Some(root.path().to_path_buf()), true).0;
+    let now = ClusterTimeline::now();
+    let first = open();
+    let cluster = first.cluster("kind");
+    cluster.seen_cluster("uid-a".into());
+    cluster.event(event("old", "Warning", 1, now), now);
+    cluster.event(event("peer", "Warning", 1, now), now);
+    first.flush();
+    let next = open();
+    let cluster = next.cluster("kind");
+    cluster.seen_cluster("uid-a".into());
+    recorded(&cluster, "new");
+    next.client_replaced("kind");
+    cluster.handed_over();
+    cluster.seen_cluster("uid-a".into());
+    cluster.event(event("old", "Normal", 2, now - KEEP_FOR_MS - 1000), now);
+    disk::FAIL_FINAL_STATE.set(true);
+    next.flush();
+    assert!(matches!(
+        cluster.page(&query(Show::All)).keeping,
+        Keeping::Failed { .. }
+    ));
+    let restored = open().cluster("kind");
+    restored.seen_cluster("uid-a".into());
+    let page = restored.page(&query(Show::All));
+    assert_eq!(placed(&page), (vec!["new".into(), "peer".into()], vec![]));
+    assert_eq!(page.unreadable, 0);
+}
+
+/// The first successful flush after a week cannot revive expired rows or a far-ahead event.
+#[test]
+fn an_expired_retry_never_reaches_a_new_segment() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = disk::dir_of(root.path(), "kind");
+    let timelines = holder(Some(root.path().to_path_buf()), true).0;
+    let cluster = timelines.cluster("kind");
+    cluster.seen_cluster("uid-a".into());
+    std::fs::write(&dir, b"unavailable").unwrap();
+    let old = ClusterTimeline::now() - KEEP_FOR_MS - 86_400_000;
+    cluster.change(change("expired", old, "Pod", None, "api"));
+    cluster.event(event("future", "Normal", 1, LAST_SECOND_OF_9999), old);
+    let mut packet = Timelines::take(&cluster, true);
+    packet.now = old;
+    packet.since = old - 100;
+    timelines.write(&cluster, true, packet);
+    assert!(matches!(
+        cluster.page(&query(Show::All)).keeping,
+        Keeping::Failed { .. }
+    ));
+    std::fs::rename(&dir, root.path().join("moved")).unwrap();
+    recorded(&cluster, "fresh");
+    timelines.flush();
+    let saved = disk::load(&dir, ClusterTimeline::now());
+    assert_eq!(
+        saved.rows.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+        ["fresh"]
+    );
+    assert_eq!(saved.unreadable, 0);
+    assert!(!dir.join("normal-000001.jsonl").exists());
+    assert_eq!(saved.let_go, LetGoes::default());
+}
+
+/// Time spent waiting for storage must not restart a skewed event's retention clock.
+#[test]
+fn a_retry_keeps_the_first_local_observation_time() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = disk::dir_of(root.path(), "kind");
+    let timelines = holder(Some(root.path().to_path_buf()), true).0;
+    let cluster = timelines.cluster("kind");
+    cluster.seen_cluster("uid-a".into());
+    std::fs::write(&dir, b"unavailable").unwrap();
+    let first = ClusterTimeline::now() - 86_400_000;
+    cluster.event(event("future", "Warning", 1, LAST_SECOND_OF_9999), first);
+    let mut packet = Timelines::take(&cluster, true);
+    packet.now = first;
+    packet.since = first - 100;
+    timelines.write(&cluster, true, packet);
+    timelines.flush();
+    std::fs::rename(&dir, root.path().join("moved")).unwrap();
+    timelines.flush();
+    let saved = disk::load(&dir, ClusterTimeline::now());
+    assert_eq!(saved.rows.len(), 1);
+    assert_eq!(saved.rows[0].at, LAST_SECOND_OF_9999);
+    let text = std::fs::read_to_string(dir.join("warnings-000001.jsonl")).unwrap();
+    let written: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(written["recordedAt"], first);
+    assert!(disk::load(&dir, first + KEEP_FOR_MS + 3_600_000)
+        .rows
+        .is_empty());
+}
+
+/// Creating the isolated directory can fail before the first checkpoint or append.
+#[cfg(unix)]
+#[test]
+fn a_failed_recovery_directory_creation_retries_the_packet_on_an_idle_tick() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().unwrap();
+    let open = || holder(Some(root.path().to_path_buf()), true).0;
+    let dir = disk::dir_of(root.path(), "kind");
+    let timelines = open();
+    let cluster = timelines.cluster("kind");
+    cluster.seen_cluster("uid-a".into());
+    recorded(&cluster, "old-a");
+    timelines.flush();
+    recorded(&cluster, "queued-a");
+    skip_entry(Some(&dir.join("changes-000001.jsonl")));
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+    timelines.flush();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    skip_entry(None);
+    assert!(matches!(
+        cluster.page(&query(Show::All)).keeping,
+        Keeping::Failed { .. }
+    ));
+    timelines.flush();
+    assert_eq!(cluster.page(&query(Show::All)).keeping, Keeping::Kept);
+    let same = open().cluster("kind");
+    same.seen_cluster("uid-a".into());
+    assert_eq!(
+        placed(&same.page(&query(Show::All))),
+        (vec!["old-a".into(), "queued-a".into()], vec![])
+    );
 }
 
 fn future_legacy_pair(dir: &std::path::Path, base: i64) -> std::path::PathBuf {
@@ -2681,7 +4173,7 @@ fn an_unreadable_first_date_keeps_the_input_and_reports_the_gap() {
     let prior = std::fs::read_to_string(&marker).unwrap();
     assert!(!prior.contains("late"));
     assert!(!prior.contains("near"));
-    let size = disk::measure(root.path()).0;
+    let size = disk::measure(root.path()).unwrap().0;
     assert_eq!(size, (original.len() + prior.len()) as u64);
     std::fs::write(&marker, b"broken").unwrap();
     let uncertain = disk::load(&dir, base + 9 * day);
@@ -3202,6 +4694,14 @@ fn backdated_events(root: &std::path::Path) -> Arc<Timelines> {
     }
     timelines.flush();
     let dir = disk::dir_of(root, "kind");
+    // The older writer kept this entire file until its next sweep.
+    let mut expired = series_row(event("expired", "Normal", 1, ended));
+    expired.seq = 2;
+    crate::config::private_file::write(
+        &dir.join("normal-000001.jsonl"),
+        format!("{}\n", serde_json::to_string(&expired).unwrap()).as_bytes(),
+    )
+    .unwrap();
     let at = std::time::UNIX_EPOCH + std::time::Duration::from_millis(ended.try_into().unwrap());
     for name in ["warnings-000001.jsonl", "normal-000001.jsonl"] {
         std::fs::File::options()
@@ -3866,7 +5366,12 @@ fn a_kept_file_without_a_word_of_its_connections_vouches_for_nothing() {
         timelines.flush();
         start
     };
-    let path = disk::dir_of(root.path(), "kind").join("state.json");
+    let dir = disk::dir_of(root.path(), "kind");
+    let segment = dir.join("changes-000001.jsonl");
+    let mut legacy: Value = serde_json::from_slice(&std::fs::read(&segment).unwrap()).unwrap();
+    legacy.as_object_mut().unwrap().remove("origin");
+    std::fs::write(&segment, format!("{legacy}\n")).unwrap();
+    let path = dir.join("state.json");
     let written: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     let read_back = |state: &Value, same_millisecond: bool| {
         std::fs::write(&path, serde_json::to_vec(state).unwrap()).unwrap();
@@ -3983,7 +5488,7 @@ fn with_keeping_off_nothing_is_written() {
     timelines.flush();
     assert!(!disk::dir_of(root.path(), "kind").exists());
     assert_eq!(cluster.page(&query(Show::All)).keeping, Keeping::Off);
-    assert_eq!(timelines.kept().bytes, 0);
+    assert_eq!(timelines.kept().unwrap().bytes, 0);
 }
 
 /// Enabling keeping before the next tick must not retroactively save a

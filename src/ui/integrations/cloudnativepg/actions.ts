@@ -4,7 +4,7 @@ import { applyError } from "@/lib/apply-error";
 import { commandOrigin, fromCommand } from "@/lib/command-origin";
 import type { en } from "@/i18n/catalogue";
 import type { T } from "@/i18n/useT";
-import { CLUSTERS_CRD } from "./data";
+import { CLUSTERS_CRD, GROUP } from "./data";
 import { operatorUid } from "../operator-writes";
 import {
   FENCED,
@@ -204,6 +204,15 @@ export const NO_FENCE_VERSION = "cnpg:missing-resource-version";
 const WOULD_NARROW =
   "the whole cluster is fenced with `*`; one instance cannot be taken out of it";
 
+export function backupSubject(cluster: PgCluster, stamp: string) {
+  return {
+    group: GROUP,
+    kind: "Backup",
+    name: `${cluster.name}-${stamp.replace(/[-:.]/g, "").slice(0, 18).toLowerCase()}`,
+    namespace: cluster.namespace,
+  };
+}
+
 /** Perform one action. The patch is a merge patch on the annotation CNPG watches. */
 export async function perform(
   action: PgAction,
@@ -242,7 +251,7 @@ export async function perform(
       if (!action.method) throw new Error(NO_METHOD);
       if (!session) throw new Error(BACKUP_REFUSED);
       const { method, plugin } = action.method;
-      const name = `${cluster.name}-${stamp.replace(/[-:]/g, "").slice(0, 15).toLowerCase()}`;
+      const { name } = backupSubject(cluster, stamp);
       const manifest = [
         "apiVersion: postgresql.cnpg.io/v1",
         "kind: Backup",

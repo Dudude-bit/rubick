@@ -1,9 +1,11 @@
 import { useMemo, useState } from "react";
+import { create } from "zustand";
 import { Reading } from "@/components/ui/states";
 import { Link } from "@tanstack/react-router";
 import { Archive, Box, Database, Network } from "lucide-react";
 
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
+import { Checkbox } from "@/components/ui/checkbox";
 import { SectionHeader } from "@/components/ui/section";
 import { DetailTabs } from "@/components/object/DetailTabs";
 import {
@@ -43,6 +45,7 @@ import {
   BACKUP_REFUSED,
   NO_FENCE_VERSION,
   actionsFor,
+  backupSubject,
   explain,
   labelOf,
   methodName,
@@ -407,6 +410,23 @@ const TONE_OF: Record<"err" | "warn" | "none", "err" | "warn" | "ok"> = {
   none: "ok",
 };
 
+// A row can remount while the request is in flight. Writes only keeps the last 50 failures.
+type BackupAttempt = {
+  name: string;
+  sending: PgAction | null;
+  dismiss?: () => void;
+};
+const useBackupAttempts = create<ReadonlyMap<string, BackupAttempt>>(
+  () => new Map()
+);
+
+function rememberBackup(key: string, attempt: BackupAttempt | null) {
+  const next = new Map(useBackupAttempts.getState());
+  if (attempt) next.set(key, attempt);
+  else next.delete(key);
+  useBackupAttempts.setState(next, true);
+}
+
 function ClusterRow({
   cluster,
   writes,
@@ -425,6 +445,16 @@ function ClusterRow({
   const t = useT();
   const [pending, setPending] = useState<PgAction | null>(null);
   const [busy, setBusy] = useState(false);
+  const key = JSON.stringify([
+    writes.session?.context,
+    cluster.namespace,
+    cluster.uid,
+  ]);
+  const attempt = useBackupAttempts((attempts) => attempts.get(key));
+  const previous =
+    pending?.id === "backup" && !attempt?.sending ? attempt : null;
+  const [checked, setChecked] = useState<BackupAttempt | null>(null);
+  if (checked && checked !== previous) setChecked(null);
   const now = useNow();
 
   const backups = companions ? backupsOf(cluster, companions.backups) : null;
@@ -435,23 +465,34 @@ function ClusterRow({
   if (
     pending &&
     (!writes.known ||
-      (pending.id === "backup" && !writes.session) ||
+      (pending.id === "backup" && (!writes.session || attempt?.sending)) ||
       !actions.some((action) => !action.reason && sameAction(pending, action)))
   )
     setPending(null);
 
   const run = async (action: PgAction) => {
+    const backup = action.id === "backup";
+    const prior = backup ? useBackupAttempts.getState().get(key) : undefined;
     if (
       busy ||
+      prior?.sending ||
+      (prior && prior !== checked) ||
       !writes.current() ||
-      (action.id === "backup" && !writes.session)
+      (backup && !writes.session)
     ) {
       setPending(null);
       return;
     }
+    const started = new Date();
+    const subject = backup
+      ? backupSubject(cluster, started.toISOString())
+      : undefined;
+    if (subject) rememberBackup(key, { name: subject.name, sending: action });
+    let unanswered = false;
+    let dismiss: (() => void) | undefined;
     setBusy(true);
     try {
-      await perform(action, cluster, writes.session);
+      await perform(action, cluster, writes.session, started);
       await writes.succeeded(
         t("operators", "actionDone", {
           action: t("operators", action.label),
@@ -463,12 +504,15 @@ function ClusterRow({
         action: t("operators", action.label),
         cluster: cluster.name,
       });
-      if (
-        !toastedUnanswered(
-          error,
-          `${t("operators", action.label)} · ${cluster.name}`
-        )
-      ) {
+      unanswered = toastedUnanswered(
+        error,
+        `${t("operators", action.label)} · ${cluster.name}`,
+        subject,
+        (close) => {
+          dismiss = close;
+        }
+      );
+      if (!unanswered) {
         recordWriteFailure(title, error);
         toastWriteResult(
           operatorFailure(title, error, t),
@@ -480,6 +524,11 @@ function ClusterRow({
         );
       }
     } finally {
+      if (subject)
+        rememberBackup(
+          key,
+          unanswered ? { name: subject.name, sending: null, dismiss } : null
+        );
       setBusy(false);
       setPending(null);
     }
@@ -620,10 +669,17 @@ function ClusterRow({
                       busy={
                         busy ||
                         !writes.known ||
-                        (action.id === "backup" && !writes.session)
+                        (action.id === "backup" &&
+                          (!writes.session || !!attempt?.sending))
                       }
-                      running={busy && sameAction(pending, action)}
-                      onPick={setPending}
+                      running={
+                        (busy && sameAction(pending, action)) ||
+                        sameAction(attempt?.sending ?? null, action)
+                      }
+                      onPick={(next) => {
+                        if (next.id === "backup") attempt?.dismiss?.();
+                        setPending(next);
+                      }}
                     />
                   ))}
                 {actions
@@ -656,12 +712,32 @@ function ClusterRow({
         description={pending ? explain(pending, t) : undefined}
         confirmLabel={pending ? t("operators", pending.label) : undefined}
         confirmVariant={pending?.danger ? "destructive" : "default"}
-        confirmDisabled={busy}
+        confirmDisabled={busy || (!!previous && checked !== previous)}
         onOpenChange={(open) => {
           if (!open) setPending(null);
         }}
         onConfirm={() => pending && void run(pending)}
-      />
+      >
+        {previous && (
+          <div className="space-y-2 text-xs">
+            <p className="break-words text-warn">
+              {t("operators", "backupUnconfirmed", {
+                name: previous.name,
+                namespace: cluster.namespace,
+              })}
+            </p>
+            <label className="flex items-center gap-2">
+              <Checkbox
+                checked={checked === previous}
+                onCheckedChange={(value) =>
+                  setChecked(value === true ? previous : null)
+                }
+              />
+              {t("operators", "backupChecked")}
+            </label>
+          </div>
+        )}
+      </ConfirmDialog>
     </>
   );
 }

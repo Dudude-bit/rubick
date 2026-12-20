@@ -313,10 +313,28 @@ impl Inner {
     fn change(&mut self, row: TimelineRow) {
         let now = ClusterTimeline::now();
         self.current.recorded(disk::retained_at(row.at, now));
-        let row = self.store.record(row, now);
+        let event = matches!(row.what, RowSays::Event { .. });
+        let save = self.off_since.is_none();
+        if event && save {
+            if let (Some(recording), Some((at, first, through))) = (
+                self.current.recording,
+                self.store
+                    .series_version(&row.id)
+                    .filter(|(at, _, _)| *at > row.at),
+            ) {
+                self.pending.corrections.note(
+                    recording,
+                    &row.id,
+                    first,
+                    through,
+                    disk::retained_at(at, now),
+                );
+            }
+        }
+        let row = self.store.record_from(row, now, self.current.first, save);
         if let Some(since) = self.off_since {
             self.unkept_from(since, now + 1);
-        } else {
+        } else if !event || row.at >= now.saturating_sub(KEEP_FOR_MS) {
             self.pending.rows.push(row);
         }
         self.told.rows = true;
@@ -496,7 +514,7 @@ impl ClusterTimeline {
             inner.current.last_row_at = None;
         }
         if another || !gone.is_empty() {
-            publishing.replaced();
+            publishing.replaced(&identity);
             inner.past.retain(|lineage| !theirs(lineage));
             inner
                 .store
@@ -508,10 +526,7 @@ impl ClusterTimeline {
                 inner.spans = SpanSets::default();
             }
             inner.disk_let_go = LetGoes::default();
-            inner
-                .pending
-                .rows
-                .retain(|row| !gone.iter().any(|revoked| revoked.contains(row.seq)));
+            inner.pending.forget(&gone);
             inner.pending.drop.extend(gone);
             inner.epoch += 1;
             inner.told.rows = true;
@@ -792,7 +807,15 @@ impl Timelines {
             if keep {
                 inner.off_since = None;
             } else {
-                inner.off_since.get_or_insert_with(ClusterTimeline::now);
+                let now = ClusterTimeline::now();
+                inner.off_since.get_or_insert(now);
+                if inner.pending.has_rows() {
+                    let since = inner.flushed_at;
+                    inner.unkept_from(since, now + 1);
+                    inner.pending.rows.clear();
+                    inner.pending.retry.clear();
+                    inner.pending.corrections = disk::Corrections::default();
+                }
             }
             inner.told.spans = true;
         }
@@ -951,9 +974,10 @@ impl Timelines {
         let now = ClusterTimeline::now();
         let mut inner = cluster.inner.lock();
         let told = std::mem::take(&mut inner.told);
-        let pending = std::mem::take(&mut inner.pending);
+        let mut pending = std::mem::take(&mut inner.pending);
+        pending.expire(now);
         let since = std::mem::replace(&mut inner.flushed_at, now);
-        if !keep && cluster.dir.is_some() && !pending.rows.is_empty() {
+        if !keep && cluster.dir.is_some() && pending.has_rows() {
             inner.unkept_from(since, now);
         }
         inner.unkept.retain(|(_, to)| now - to < KEEP_FOR_MS);
@@ -977,6 +1001,7 @@ impl Timelines {
                 let_go: disk::merged(inner.store.let_go(), inner.disk_let_go),
                 lineages,
                 recovery: None,
+                corrections: disk::Corrections::default(),
             }
         });
         Taken {
@@ -1015,7 +1040,7 @@ impl Timelines {
         // A cluster with nothing new since is not written again: an idle
         // one was a full fsync a second, and a context merely read was a
         // folder in Settings.
-        let changed = told.rows || told.spans;
+        let changed = told.rows || told.spans || publishing.checkpoint_due;
         let deletes = pending.wipe || !pending.drop.is_empty();
         if let (Some(dir), true) = (&cluster.dir, writable && ((keep && changed) || deletes)) {
             let written = disk::write(dir, &pending, state.as_ref(), now, &mut publishing);
@@ -1027,17 +1052,23 @@ impl Timelines {
                     inner.disk_let_go = disk::merged(inner.disk_let_go, let_go);
                     keeping_of(keep, Some(dir), None)
                 }
-                Err(error) => {
-                    // A wipe not done is done next time: written over, the old
-                    // cluster's rows would read back as this one's.
-                    if pending.wipe {
-                        inner.pending.wipe = true;
+                Err(disk::WriteFailure::BeforeAppend(error)) => {
+                    let mut pending = pending;
+                    let lost = pending.bound_retry(now, state.as_ref(), publishing.high);
+                    if lost != LetGoes::default() {
+                        inner.disk_let_go = disk::merged(inner.disk_let_go, lost);
+                        inner.unkept_from(since, now.saturating_add(1));
                     }
-                    inner.pending.drop.extend(pending.drop);
-                    if !pending.rows.is_empty() {
-                        inner.unkept_from(since, now);
-                        inner.told.spans = true;
+                    inner.pending.retry_before(pending, keep);
+                    inner.flushed_at = since;
+                    inner.told.spans = true;
+                    Keeping::Failed {
+                        message: error.to_string(),
                     }
+                }
+                Err(disk::WriteFailure::AppendAttempted(error)) => {
+                    inner.unkept_from(since, now.saturating_add(1));
+                    inner.told.spans = true;
                     Keeping::Failed {
                         message: error.to_string(),
                     }
@@ -1074,14 +1105,14 @@ impl Timelines {
     }
 
     /// What is kept on disk, for Settings. Blocks on the disk.
-    #[must_use]
-    pub fn kept(&self) -> Kept {
-        let (bytes, clusters) = self.root.as_deref().map_or((0, 0), disk::measure);
-        Kept {
+    pub fn kept(&self) -> std::io::Result<Kept> {
+        let _io = self.io.lock();
+        let (bytes, clusters) = self.root.as_deref().map_or(Ok((0, 0)), disk::measure)?;
+        Ok(Kept {
             keep: self.keeps(),
             bytes,
             clusters,
-        }
+        })
     }
 
     /// Forgets every cluster's timeline, in memory and on disk. Blocks on

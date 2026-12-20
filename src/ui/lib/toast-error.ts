@@ -13,6 +13,8 @@ import { shownError, shownPath } from "@/lib/hide-paths";
 import { writeToastsHeld } from "@/lib/write-hold";
 import { currentLocale } from "@/stores/localeStore";
 import { recordWriteFailure, writeConfirmation } from "@/stores/writeLogStore";
+import type { YamlSubject } from "@/generated/types";
+import { appliedAddress } from "@/lib/apply-error";
 
 export function writeTitle(title: string, origin: Origin | null) {
   const label = shownPath(withoutCredentials(title));
@@ -75,16 +77,23 @@ export function toastError(title: string, error: unknown) {
  * answered. Not a failure, so not drawn as one, and `true` so the caller
  * does not go on to call it one.
  */
-export function toastedUnanswered(error: unknown, action?: string): boolean {
+export function toastedUnanswered(
+  error: unknown,
+  action?: string,
+  subject?: YamlSubject,
+  onNotice?: (dismiss: () => void) => void
+): boolean {
   if (!isUnanswered(error)) return false;
   const locale = currentLocale();
-  recordWriteFailure(
-    action ?? translate(locale, "action", "writeUnanswered"),
-    error
-  );
+  const title = translate(locale, "action", "writeUnanswered");
+  recordWriteFailure(action ?? title, error, subject);
   if (writeToastsHeld()) return true;
-  toastWriteResult(
-    translate(locale, "action", "writeUnanswered"),
+  const notice = toastWriteResult(
+    subject && appliedAddress(subject)
+      ? [title, `${subject.kind} ${subject.name}`, subject.namespace]
+          .filter(Boolean)
+          .join(" · ")
+      : title,
     failureOrigin(error),
     {
       description: translate(locale, "action", "writeUnansweredDetail", {
@@ -92,6 +101,7 @@ export function toastedUnanswered(error: unknown, action?: string): boolean {
       }),
     }
   );
+  if (notice) onNotice?.(notice.dismiss);
   return true;
 }
 

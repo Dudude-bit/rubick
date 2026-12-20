@@ -3864,6 +3864,9 @@ export const ru: Catalogue = {
     actionReloadExplained:
       "Перечитывает postgresql.conf и pg_hba без перезапуска, через отметку cnpg.io/reloadedAt на Cluster.",
     actionBackup: "Бэкап сейчас",
+    backupUnconfirmed:
+      "На предыдущий запрос не пришёл ответ. Проверьте в исходном подключении, создан ли Backup {name} в пространстве имён {namespace}. Повторный запуск может создать вторую копию.",
+    backupChecked: "Наличие Backup проверено",
     actionBackupExplained:
       "Создаёт объект Backup для этого кластера с методом {method}: он настроен в спецификации кластера. Оператор выполняет его и пишет результат на этом объекте.",
     noBackupMethod:

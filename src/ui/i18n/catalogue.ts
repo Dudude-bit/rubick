@@ -3627,6 +3627,9 @@ export const en = {
     actionReloadExplained:
       "Re-reads postgresql.conf and pg_hba without restarting, by stamping cnpg.io/reloadedAt on the Cluster.",
     actionBackup: "Backup now",
+    backupUnconfirmed:
+      "The previous request got no reply. Check for Backup {name} in namespace {namespace} on the original connection. Starting another backup may create a duplicate.",
+    backupChecked: "I checked for this Backup",
     actionBackupExplained:
       "Creates a Backup object for this cluster with method {method}, which the cluster's spec configures. The operator runs it and writes the outcome on that object.",
     noBackupMethod:

@@ -244,7 +244,7 @@ pub async fn timeline_hold(scope: Option<Vec<String>>, state: State<'_, AppState
 #[tauri::command]
 pub async fn timeline_kept(state: State<'_, AppState>) -> Result<Kept> {
     let timelines = state.timeline.clone();
-    off_main(move || Ok(timelines.kept())).await
+    off_main(move || timelines.kept().map_err(Error::from)).await
 }
 
 /// Keeping between restarts on or off. Off stops writing; what is kept
