@@ -4,6 +4,7 @@ import type { ContainerInfo } from "@/generated/types";
 
 import {
   countReadings,
+  hasStarted,
   readingOf,
   followsAgain,
   readLanes,
@@ -136,6 +137,16 @@ describe("what one stream is doing", () => {
     expect(readingOf({ kind: "broken" }, backoff, followed)).toBe("lost");
     expect(readingOf({ kind: "broken" }, container(), followed)).toBe("lost");
     expect(readingOf({ kind: "broken" }, undefined, followed)).toBe("lost");
+  });
+
+  it("reads a container its pod's status names no state for as not started, not as a lost stream", () => {
+    const unplaced = container({ state: { type: "unknown" }, started: false });
+    expect(readingOf({ kind: "broken" }, unplaced, followed)).toBe(
+      "notStarted"
+    );
+    expect(hasStarted(unplaced)).toBe(false);
+    expect(hasStarted(container({ state: exited(0) }))).toBe(true);
+    expect(hasStarted(backoff)).toBe(true);
   });
 
   it("keeps the node's give-up, a dropped log and a missing earlier run apart", () => {

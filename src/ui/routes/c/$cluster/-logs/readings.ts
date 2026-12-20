@@ -47,10 +47,11 @@ export const CHIP_WORD: Record<StreamReading, keyof typeof en.empty | null> = {
   absent: "chipNoEarlierRun",
 };
 
-/** A waiting container that has run is in back-off, and its last run's log reads like any other. */
 export function hasStarted(container: ContainerInfo): boolean {
   return (
-    container.state.type !== "waiting" || container.lastTerminated !== null
+    container.state.type === "running" ||
+    container.state.type === "terminated" ||
+    container.lastTerminated !== null
   );
 }
 

@@ -785,6 +785,68 @@ describe("a pod's own pane when the pod is made again under its name", () => {
   });
 });
 
+describe("a pod no node has taken yet", () => {
+  beforeEach(() => {
+    for (const k of Object.keys(listeners)) delete listeners[k];
+    vi.clearAllMocks();
+  });
+
+  const unplaced = (name: string) =>
+    container(name, {
+      state: { type: "unknown" },
+      started: false,
+      ready: false,
+    });
+
+  const closed = (name: string) =>
+    `The log stream from default/log-demo-7f9 closed, and the state of ${name} could not be read: the pod's status says nothing of ${name}.`;
+
+  async function renderUnplaced() {
+    const view = await mount(
+      <LogViewer
+        {...props}
+        containers={[unplaced("web"), unplaced("worker")]}
+      />
+    );
+    await waitFor(() => expect(listeners["stream-failed"]).toBeDefined());
+    act(() => {
+      fireFailure("broken", closed("web"), "stream-web");
+      fireFailure("broken", closed("worker"), "stream-worker");
+    });
+    await screen.findByTestId("log-not-started");
+    return view;
+  }
+
+  it("says once that its containers have not started, and never that their streams were lost", async () => {
+    await renderUnplaced();
+
+    expect(screen.getByTestId("log-not-started")).toHaveTextContent(
+      "Not started yet: web, worker."
+    );
+    expect(screen.queryByTestId("log-stream-failure")).toBeNull();
+    expect(screen.queryByText(/Lost the log stream/)).toBeNull();
+    expect(screen.getByTestId("log-legend")).toHaveTextContent("not started");
+    expect(screen.getByTestId("log-legend")).not.toHaveTextContent("lost");
+  });
+
+  it("reads every container by itself once the pod's status says it runs", async () => {
+    const { rerender } = await renderUnplaced();
+    expect(commands.streamPodLogs).toHaveBeenCalledTimes(2);
+
+    await rerender(
+      <LogViewer
+        {...props}
+        containers={[container("web"), container("worker")]}
+      />
+    );
+
+    await waitFor(() =>
+      expect(commands.streamPodLogs).toHaveBeenCalledTimes(4)
+    );
+    expect(screen.queryByTestId("log-not-started")).toBeNull();
+  });
+});
+
 describe("a text query", () => {
   beforeEach(() => {
     for (const k of Object.keys(listeners)) delete listeners[k];

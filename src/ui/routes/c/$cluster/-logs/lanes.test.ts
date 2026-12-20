@@ -10,6 +10,7 @@ import {
   shortLane,
   laneNameCounts,
   laneOrderWith,
+  sourcesOf,
   type LanePod,
 } from "./lanes";
 
@@ -143,5 +144,43 @@ describe("lane names", () => {
     expect(laneName(one, one.name, "node")).toBe("api-a");
     expect(laneName(one, one.name, "run")).toBe("api-a");
     expect(laneName(null, "api-gone", "pod")).toBe("api-gone");
+  });
+});
+
+describe("the streams a set of pods needs", () => {
+  const info = (
+    name: string,
+    state: ContainerInfo["state"]
+  ): ContainerInfo => ({
+    name,
+    image: "busybox",
+    ready: false,
+    started: false,
+    phase: "app",
+    state,
+    lastTerminated: null,
+    restartCount: 0,
+    ports: [],
+    env: [],
+    resources: { requests: {}, limits: {} },
+    envFrom: [],
+  });
+
+  it("holds a container its pod's status says nothing of as not started, so its log is asked for again once it runs", () => {
+    const sources = sourcesOf([
+      pod("web-0", {
+        node: null,
+        containers: [
+          info("web", { type: "unknown" }),
+          info("db", { type: "running" }),
+        ],
+      }),
+    ]);
+    expect(
+      sources.map(({ container, started }) => [container, started])
+    ).toEqual([
+      ["web", false],
+      ["db", true],
+    ]);
   });
 });

@@ -8326,6 +8326,8 @@ export const en = {
     chipRestarting: "restarting",
     noneHasRestarted:
       ": none of them has restarted, so there is nothing before the run they are on.",
+    notStartedYetOf:
+      "Not started yet: {names}. Each one is read as soon as it starts.",
     everyContainerHidden: "Every container is hidden.",
     noLineMatchesQuery: "No line matches the query.",
     filteringLines: {

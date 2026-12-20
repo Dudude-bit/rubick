@@ -46,6 +46,7 @@ import {
   GroupedNotice,
   IntakeQuietNotice,
   NoEarlierRunNotice,
+  NotStartedNotice,
   StreamFailureNotice,
 } from "./LogNotices";
 import { LaneCoverage } from "./LaneCoverage";
@@ -53,6 +54,7 @@ import {
   countReadings,
   followedOf,
   followsAgain,
+  hasStarted,
   readingOf,
   readLanes,
   type ReadSource,
@@ -1017,10 +1019,7 @@ export function LogViewer({
     if (gone.length > 0) return `${podName}/${gone.join(", ")}`;
     const unstarted = containerInfos.filter(
       (info) =>
-        !hidden.has(info.name) &&
-        info.state.type === "waiting" &&
-        info.lastTerminated === null &&
-        info.restartCount === 0
+        !hidden.has(info.name) && !hasStarted(info) && info.restartCount === 0
     );
     if (unstarted.length > 0) {
       return `${podName}/${unstarted.map((info) => info.name).join(", ")}`;
@@ -1046,6 +1045,18 @@ export function LogViewer({
           })),
     [lanes, pods, containerInfos, podName]
   );
+  const unstartedInView = bannered.filter(
+    (failure) => readingOfFailure(failure) === "notStarted"
+  );
+  const notStartedAsOne = unstartedInView.length > 1;
+  const notStartedNames = [
+    ...new Set(readSources.map((source) => source.lane)),
+  ].filter((lane) =>
+    unstartedInView.some((failure) => laneOfFailure(failure) === lane)
+  );
+  const banners = notStartedAsOne
+    ? bannered.filter((failure) => readingOfFailure(failure) !== "notStarted")
+    : bannered;
   const readings = useMemo(
     () =>
       readLanes(readSources, failures, {
@@ -1215,10 +1226,12 @@ export function LogViewer({
         />
       )}
 
+      {notStartedAsOne && <NotStartedNotice names={notStartedNames} />}
+
       {/* One notice per container whose stream died. Four containers can
           still be streaming while the fifth is gone, and a single verdict
           could not say which. */}
-      {bannered.map((failure) => (
+      {banners.map((failure) => (
         <StreamFailureNotice
           key={`${failure.pod}/${failure.container}`}
           failure={failure}
