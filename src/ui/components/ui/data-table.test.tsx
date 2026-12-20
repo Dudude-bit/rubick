@@ -3292,6 +3292,44 @@ describe("typing in the search box", () => {
     expect(writes).toBe(1);
   });
 
+  it("keeps a search typed just before a link to the same list away from that list", async () => {
+    function SameList() {
+      const navigate = useNavigate();
+      return (
+        <button type="button" onClick={() => navigate({ href: LIST })}>
+          same list
+        </button>
+      );
+    }
+    await wrap(
+      <>
+        <DataTable<Item> columns={columns} data={DATA} searchParam="q" />
+        <SameList />
+      </>
+    );
+    fireEvent.change(search(), { target: { value: "a-1" } });
+    fireEvent.blur(search());
+    fireEvent.click(screen.getByRole("button", { name: "same list" }));
+
+    await waitFor(() => expect(search()).toHaveValue(""));
+    await new Promise((done) => setTimeout(done, 400));
+    await staysAt(LIST);
+  });
+
+  it("does not carry a search typed in one tab into the tab opened next", async () => {
+    await wrap(
+      <DataTable<Item> columns={columns} data={DATA} searchParam="q" />
+    );
+    fireEvent.change(search(), { target: { value: "a-1" } });
+    act(() => {
+      useScopeTabStore.setState({ activeId: "another-tab" });
+    });
+
+    expect(search()).toHaveValue("");
+    await new Promise((done) => setTimeout(done, 400));
+    await staysAt(LIST);
+  });
+
   /**
    * Every name link in a list read the whole query to learn the peek, so a
    * keystroke that wrote `?q=` drew them all again, and the shell's dock with

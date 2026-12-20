@@ -890,11 +890,13 @@ export function LogViewer({
   // status: on a workload pane the failure names which pod it is about.
   const infoOfFailure = useCallback(
     (failure: ContainerFailure) =>
-      lanes
-        ? podByName
-            .get(failure.pod)
-            ?.containers.find((info) => info.name === failure.container)
-        : containerInfos.find((info) => info.name === failure.container),
+      failure.unsubscribed
+        ? undefined
+        : lanes
+          ? podByName
+              .get(failure.pod)
+              ?.containers.find((info) => info.name === failure.container)
+          : containerInfos.find((info) => info.name === failure.container),
     [lanes, podByName, containerInfos]
   );
   const restartsAlways =
@@ -1018,8 +1020,7 @@ export function LogViewer({
       .map((failure) => failure.container);
     if (gone.length > 0) return `${podName}/${gone.join(", ")}`;
     const unstarted = containerInfos.filter(
-      (info) =>
-        !hidden.has(info.name) && !hasStarted(info) && info.restartCount === 0
+      (info) => !hidden.has(info.name) && !hasStarted(info)
     );
     if (unstarted.length > 0) {
       return `${podName}/${unstarted.map((info) => info.name).join(", ")}`;

@@ -845,6 +845,26 @@ describe("a pod no node has taken yet", () => {
     );
     expect(screen.queryByTestId("log-not-started")).toBeNull();
   });
+
+  it("says a pane that could not subscribe lost its streams, with the reason and a reconnect each", async () => {
+    const { listen } = await import("@tauri-apps/api/event");
+    vi.mocked(listen).mockRejectedValueOnce(
+      new Error("the event bridge is closed")
+    );
+    await mount(
+      <LogViewer
+        {...props}
+        containers={[unplaced("web"), unplaced("worker")]}
+      />
+    );
+
+    await waitFor(() =>
+      expect(screen.getAllByTestId("log-stream-failure")).toHaveLength(2)
+    );
+    expect(screen.queryByTestId("log-not-started")).toBeNull();
+    expect(screen.getAllByText(/the event bridge is closed/)).toHaveLength(2);
+    expect(screen.getAllByText(/Lost the log stream/)).toHaveLength(2);
+  });
 });
 
 describe("a text query", () => {

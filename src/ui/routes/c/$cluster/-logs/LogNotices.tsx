@@ -71,11 +71,7 @@ export function StreamFailureNotice({
   // this run's, so they are not drawn beside it.
   const unfollowed = failure.kind === "follow-stopped";
   const unstarted =
-    !refused &&
-    !unfollowed &&
-    info !== undefined &&
-    !hasStarted(info) &&
-    info.restartCount === 0;
+    !refused && !unfollowed && info !== undefined && !hasStarted(info);
   // Not a failure at all: the container has never restarted, so the
   // previous run that was asked for does not exist. Reconnecting would
   // ask the same unanswerable question again.

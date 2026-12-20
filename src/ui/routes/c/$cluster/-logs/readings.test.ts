@@ -149,6 +149,22 @@ describe("what one stream is doing", () => {
     expect(hasStarted(backoff)).toBe(true);
   });
 
+  it("reads a container that has restarted as started, whatever its status says now", () => {
+    const restarted = container({
+      state: { type: "unknown" },
+      restartCount: 2,
+    });
+    expect(hasStarted(restarted)).toBe(true);
+    expect(readingOf({ kind: "broken" }, restarted, followed)).toBe("lost");
+  });
+
+  it("reads a stream the pane never subscribed to as lost, even for a container that has not started", () => {
+    const unplaced = container({ state: { type: "unknown" }, started: false });
+    expect(
+      readingOf({ kind: "broken", unsubscribed: true }, unplaced, followed)
+    ).toBe("lost");
+  });
+
   it("keeps the node's give-up, a dropped log and a missing earlier run apart", () => {
     expect(readingOf({ kind: "follow-stopped" }, container(), followed)).toBe(
       "notFollowed"
