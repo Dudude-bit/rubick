@@ -142,17 +142,33 @@ pub async fn get_node(name: String, state: State<'_, AppState>) -> Result<NodeIn
 
 /// Cordon a node (mark as unschedulable)
 #[tauri::command]
-pub async fn cordon_node(name: String, state: State<'_, AppState>) -> Result<()> {
-    crate::validation::validate_dns_subdomain(&name)?;
-    let ctx = ResourceContext::for_list(&state, None)?;
-    let api: kube::Api<Node> = ctx.cluster_api();
+pub async fn cordon_node(
+    context: String,
+    name: String,
+    session_id: String,
+    state: State<'_, AppState>,
+) -> Result<()> {
+    schedule_on(&state, &context, &session_id, &name, true).await
+}
+
+async fn schedule_on(
+    state: &AppState,
+    context: &str,
+    session_id: &str,
+    name: &str,
+    unschedulable: bool,
+) -> Result<()> {
+    crate::validation::validate_dns_subdomain(name)?;
+    let (client, _) = node_session(state, context.to_owned(), session_id.to_owned())()
+        .ok_or_else(|| Error::NotConnected(context.to_owned()))?;
+    let api: kube::Api<Node> = kube::Api::all(client);
 
     let patch = serde_json::json!({
-        "spec": { "unschedulable": true }
+        "spec": { "unschedulable": unschedulable }
     });
 
     api.patch(
-        &name,
+        name,
         &kube::api::PatchParams::default(),
         &kube::api::Patch::Merge(&patch),
     )
@@ -163,23 +179,13 @@ pub async fn cordon_node(name: String, state: State<'_, AppState>) -> Result<()>
 
 /// Uncordon a node (mark as schedulable)
 #[tauri::command]
-pub async fn uncordon_node(name: String, state: State<'_, AppState>) -> Result<()> {
-    crate::validation::validate_dns_subdomain(&name)?;
-    let ctx = ResourceContext::for_list(&state, None)?;
-    let api: kube::Api<Node> = ctx.cluster_api();
-
-    let patch = serde_json::json!({
-        "spec": { "unschedulable": false }
-    });
-
-    api.patch(
-        &name,
-        &kube::api::PatchParams::default(),
-        &kube::api::Patch::Merge(&patch),
-    )
-    .await?;
-
-    Ok(())
+pub async fn uncordon_node(
+    context: String,
+    name: String,
+    session_id: String,
+    state: State<'_, AppState>,
+) -> Result<()> {
+    schedule_on(&state, &context, &session_id, &name, false).await
 }
 
 /// Start draining a node, and return at once.
@@ -192,16 +198,17 @@ pub async fn uncordon_node(name: String, state: State<'_, AppState>) -> Result<(
 /// Everything after this arrives as `drain-progress` / `drain-finished`
 /// events, including a cordon that was refused.
 ///
-/// `context` is the cluster the dialog was opened on. The window's own may
-/// be another by the time this arrives, and a drain evicts.
+/// The dialog names the connection it opened on. By the time the start
+/// arrives, even the same context name may point at another cluster.
 #[tauri::command]
 pub async fn start_node_drain(
     context: String,
     name: String,
     options: DrainOptions,
+    session_id: String,
     state: State<'_, AppState>,
 ) -> Result<DrainHandle> {
-    drain_on(&state, context, name, options)
+    drain_on(&state, context, name, options, session_id)
 }
 
 fn drain_on(
@@ -209,12 +216,38 @@ fn drain_on(
     context: String,
     name: String,
     options: DrainOptions,
+    session_id: String,
 ) -> Result<DrainHandle> {
     crate::validation::validate_dns_subdomain(&name)?;
-    let client = (*state.client_of(&context)?).clone();
+    let missing = Error::NotConnected(context.clone());
+    let current = node_session(state, context, session_id);
+    let (_, released) = current().ok_or(missing)?;
+    let client = move || current().map(|(held, _)| held);
+    Ok(state
+        .drain_manager
+        .start_bound(client, released.child_token(), name, options))
+}
+
+fn node_session(
+    state: &AppState,
+    context: String,
+    session_id: String,
+) -> impl Fn() -> Option<(kube::Client, tokio_util::sync::CancellationToken)> + 'static {
+    let sessions = state.sessions.clone();
+    let lifecycle = state.cluster_lifecycle.clone();
     let clients = state.client_manager.clone();
-    let renewed = move || clients.get_client(&context).map(|held| (*held).clone());
-    Ok(state.drain_manager.start(client, renewed, name, options))
+    move || {
+        // A renewal moves the client within this session. A reconnect replaces both.
+        let _lifecycle = lifecycle.lock();
+        let session = sessions.get(&context)?;
+        if session.id != session_id {
+            return None;
+        }
+        Some((
+            (*clients.get_client(&context)?).clone(),
+            session.released.clone(),
+        ))
+    }
 }
 
 /// Release the first event once the frontend is listening.
@@ -226,6 +259,13 @@ fn drain_on(
 #[tauri::command]
 pub fn node_drain_subscribed(drain_id: String, state: State<'_, AppState>) -> Result<()> {
     state.drain_manager.mark_subscribed(&drain_id)
+}
+
+/// Recover a missed ending without opening the start gate.
+#[must_use]
+#[tauri::command]
+pub fn node_drain_active(drain_id: String, state: State<'_, AppState>) -> bool {
+    state.drain_manager.is_active(&drain_id)
 }
 
 /// Stop asking. Pods already evicted stay evicted — an eviction is not a
@@ -240,7 +280,9 @@ mod tests {
     use super::*;
     use crate::client::served::test_server::{connected, failure};
     use crate::client::served::ServedIndex;
+    use crate::drain::{DrainOutcome, DrainReport};
     use crate::state::AppEvent;
+    use std::sync::Arc;
     use std::time::Duration;
 
     fn options() -> DrainOptions {
@@ -249,6 +291,427 @@ mod tests {
             evict_unmanaged_pods: false,
             evict_pods_with_emptydir: false,
         }
+    }
+
+    type Calls = Arc<parking_lot::Mutex<Vec<String>>>;
+
+    fn server(occupied: bool) -> (Arc<kube::Client>, Calls) {
+        server_with(occupied, |_| None)
+    }
+
+    fn server_with(
+        occupied: bool,
+        on_request: impl Fn(&str) -> Option<(u16, &'static str)> + Send + Sync + 'static,
+    ) -> (Arc<kube::Client>, Calls) {
+        use http::{Request, Response};
+        use kube::client::Body;
+        let calls = Calls::default();
+        let heard = calls.clone();
+        let service = tower::service_fn(move |request: Request<Body>| {
+            let path = request.uri().path();
+            let first = {
+                let mut called = heard.lock();
+                let unseen = !called.iter().any(|entry| entry == path);
+                called.push(path.to_owned());
+                unseen
+            };
+            let body = match path {
+                "/api/v1/nodes/node-1" => {
+                    r#"{"apiVersion":"v1","kind":"Node","metadata":{"name":"node-1"}}"#
+                }
+                "/api/v1/pods" if occupied && first => {
+                    r#"{"apiVersion":"v1","kind":"PodList","metadata":{},"items":[{"metadata":{"name":"p","namespace":"n","uid":"original","ownerReferences":[{"apiVersion":"apps/v1","kind":"ReplicaSet","name":"rs","uid":"o"}]},"spec":{"containers":[]}}]}"#
+                }
+                "/api/v1/pods" => {
+                    r#"{"apiVersion":"v1","kind":"PodList","metadata":{},"items":[]}"#
+                }
+                "/api/v1/namespaces/n/pods/p/eviction" => {
+                    r#"{"kind":"Status","apiVersion":"v1","status":"Success"}"#
+                }
+                _ => panic!("unexpected drain request: {path}"),
+            };
+            let (code, body) = on_request(path).unwrap_or((200, body));
+            async move {
+                Ok::<_, std::convert::Infallible>(
+                    Response::builder()
+                        .status(code)
+                        .body(Body::from(body.as_bytes().to_vec()))
+                        .unwrap(),
+                )
+            }
+        });
+        (Arc::new(kube::Client::new(service, "n")), calls)
+    }
+
+    fn session(state: &AppState, context: &str) -> String {
+        state
+            .create_session(&crate::client::ClusterInfo {
+                context: context.into(),
+                session_id: None,
+                server_version: "1.31".into(),
+                platform: "linux/amd64".into(),
+                git_version: "v1.31.0".into(),
+                credentials_expire_at: None,
+                connected_through: crate::client::ConnectionPath::Direct,
+            })
+            .id
+    }
+
+    /// Either button can be clicked before a same-name reconnect and reach Rust after it.
+    #[tokio::test]
+    async fn scheduling_refuses_the_replacement_behind_the_same_context() {
+        let state = AppState::new().unwrap();
+        let (client, calls) = server(false);
+        let old = session(&state, "prod");
+        state.client_manager.install("prod", client, None);
+        session(&state, "prod");
+        state.set_current_context(Some("prod".into()));
+        for cordon in [true, false] {
+            let result = schedule_on(&state, "prod", &old, "node-1", cordon).await;
+            assert!(matches!(result, Err(Error::NotConnected(name)) if name == "prod"));
+        }
+        assert!(calls.lock().is_empty());
+    }
+
+    /// The window can have focused another cluster while a node patch was in transit.
+    #[tokio::test]
+    async fn scheduling_patches_only_the_requested_session_with_the_requested_value() {
+        use http::{Request, Response};
+        use kube::client::Body;
+        let state = AppState::new().unwrap();
+        let (other, unrelated) = server(false);
+        state.client_manager.install("other", other, None);
+        session(&state, "other");
+        let id = session(&state, "prod");
+        let values = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let received = values.clone();
+        let service = tower::service_fn(move |request: Request<Body>| {
+            let received = received.clone();
+            async move {
+                assert_eq!(request.method(), http::Method::PATCH);
+                assert_eq!(request.uri().path(), "/api/v1/nodes/node-1");
+                let bytes = request.into_body().collect_bytes().await.unwrap();
+                let patch: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                received
+                    .lock()
+                    .push(patch["spec"]["unschedulable"].as_bool().unwrap());
+                Ok::<_, std::convert::Infallible>(Response::new(Body::from(
+                    br#"{"metadata":{"name":"node-1"}}"#.to_vec(),
+                )))
+            }
+        });
+        state
+            .client_manager
+            .install("prod", Arc::new(kube::Client::new(service, "n")), None);
+        state.set_current_context(Some("other".into()));
+        for cordon in [true, false] {
+            schedule_on(&state, "prod", &id, "node-1", cordon)
+                .await
+                .unwrap();
+        }
+        assert_eq!(*values.lock(), [true, false]);
+        assert!(unrelated.lock().is_empty());
+    }
+
+    fn starting(state: &AppState, occupied: bool) -> (DrainHandle, Calls) {
+        let (client, calls) = server(occupied);
+        state.client_manager.install("prod", client, None);
+        let handle = drain_on(
+            state,
+            "prod".into(),
+            "node-1".into(),
+            options(),
+            session(state, "prod"),
+        )
+        .unwrap();
+        (handle, calls)
+    }
+
+    async fn finished(
+        events: &mut tokio::sync::broadcast::Receiver<AppEvent>,
+        id: &str,
+    ) -> (DrainOutcome, DrainReport) {
+        let result = tokio::time::timeout(Duration::from_secs(9), async {
+            loop {
+                if let AppEvent::DrainFinished {
+                    drain_id,
+                    outcome,
+                    report,
+                    ..
+                } = events.recv().await.unwrap()
+                {
+                    assert_eq!(drain_id, id);
+                    return (outcome, report);
+                }
+            }
+        })
+        .await
+        .unwrap();
+        tokio::task::yield_now().await;
+        while let Ok(event) = events.try_recv() {
+            assert!(!matches!(event, AppEvent::DrainFinished { drain_id, .. } if drain_id == id));
+        }
+        result
+    }
+
+    /// The start command itself may only reach Rust after the dialog's session was released.
+    #[tokio::test]
+    async fn a_bound_drain_refuses_a_late_start_for_a_previous_session() {
+        let state = AppState::new().unwrap();
+        let (replacement, calls) = server(false);
+        let previous = session(&state, "prod");
+        state.client_manager.install("prod", replacement, None);
+        session(&state, "prod");
+        let refused = drain_on(&state, "prod".into(), "node-1".into(), options(), previous);
+        assert!(matches!(refused, Err(Error::NotConnected(name)) if name == "prod"));
+        assert_eq!(state.drain_manager.active_drains(), 0);
+        assert!(calls.lock().is_empty());
+    }
+
+    /// A renewed credential changes the client without changing the connection at the gate.
+    #[tokio::test]
+    async fn a_bound_drain_uses_the_renewed_client_before_the_first_request() {
+        let state = AppState::new().unwrap();
+        let mut events = state.subscribe();
+        let (handle, first) = starting(&state, false);
+        let (renewed, next) = server(false);
+        state.client_manager.install("prod", renewed, None);
+        state
+            .drain_manager
+            .mark_subscribed(&handle.drain_id)
+            .unwrap();
+        state
+            .drain_manager
+            .mark_subscribed(&handle.drain_id)
+            .unwrap();
+        let (outcome, _) = finished(&mut events, &handle.drain_id).await;
+        assert!(first.lock().is_empty(), "the expired client was reused");
+        assert_eq!(
+            next.lock().as_slice(),
+            ["/api/v1/nodes/node-1", "/api/v1/pods"]
+        );
+        assert_eq!(outcome, DrainOutcome::Drained);
+    }
+
+    /// Cancelling a delayed id after a reconnect must leave a successor's gate alone.
+    #[tokio::test]
+    async fn a_bound_drain_can_still_be_stopped_by_id_after_a_reconnect() {
+        let state = AppState::new().unwrap();
+        let mut events = state.subscribe();
+        let (old, first) = starting(&state, false);
+        let (new, second) = starting(&state, false);
+        state.drain_manager.cancel(&old.drain_id);
+        state.drain_manager.cancel(&old.drain_id);
+        let (outcome, _) = finished(&mut events, &old.drain_id).await;
+        assert_eq!(outcome, DrainOutcome::Cancelled);
+        assert!(first.lock().is_empty());
+        assert_eq!(
+            state
+                .drain_manager
+                .mark_subscribed(&old.drain_id)
+                .unwrap_err()
+                .code(),
+            "NOT_FOUND"
+        );
+        state.drain_manager.mark_subscribed(&new.drain_id).unwrap();
+        let (outcome, _) = finished(&mut events, &new.drain_id).await;
+        assert_eq!(outcome, DrainOutcome::Drained);
+        assert_eq!(second.lock().len(), 2);
+    }
+
+    /// An old dialog can acknowledge its subscription just after a reconnect of the same name.
+    #[tokio::test]
+    async fn a_bound_drain_stops_before_cordon_if_the_connection_changed_at_the_gate() {
+        let state = AppState::new().unwrap();
+        let mut events = state.subscribe();
+        let (handle, first) = starting(&state, false);
+        let (replacement, next) = server(false);
+        state.client_manager.install("prod", replacement, None);
+        session(&state, "prod");
+        assert!(matches!(
+            state.drain_manager.mark_subscribed(&handle.drain_id),
+            Err(Error::NotFound { kind, name, .. }) if kind == "Drain" && name == handle.drain_id
+        ));
+        let (outcome, report) = finished(&mut events, &handle.drain_id).await;
+        assert!(!report.cordon_unanswered);
+        assert!(report.refused.is_empty());
+        assert!(
+            first.lock().is_empty() && next.lock().is_empty(),
+            "a stale drain sent a request"
+        );
+        assert_eq!(outcome, DrainOutcome::Cancelled);
+        assert!(state
+            .drain_manager
+            .mark_subscribed(&handle.drain_id)
+            .is_err());
+    }
+
+    /// Losing the session during the first pass must stop even before a later retry is needed.
+    #[tokio::test]
+    async fn a_bound_drain_checks_the_session_before_survey_and_eviction() {
+        for (lose_after, count) in [("/api/v1/nodes/node-1", 1), ("/api/v1/pods", 2)] {
+            let state = AppState::new().unwrap();
+            let sessions = state.sessions.clone();
+            let (client, calls) = server_with(true, move |path| {
+                if path == lose_after {
+                    sessions.remove("prod");
+                }
+                None
+            });
+            let mut events = state.subscribe();
+            state.client_manager.install("prod", client, None);
+            let handle = drain_on(
+                &state,
+                "prod".into(),
+                "node-1".into(),
+                options(),
+                session(&state, "prod"),
+            )
+            .unwrap();
+            state
+                .drain_manager
+                .mark_subscribed(&handle.drain_id)
+                .unwrap();
+            let (outcome, report) = finished(&mut events, &handle.drain_id).await;
+            assert_eq!(calls.lock().len(), count);
+            assert_eq!(outcome, DrainOutcome::Cancelled);
+            assert_eq!(report.evicted, 0);
+        }
+    }
+
+    /// Losing a session must wake a drain even when the server deferred its next retry for an hour.
+    #[tokio::test]
+    async fn a_released_session_drain_interrupts_a_long_retry_without_a_window_event() {
+        let state = AppState::new().unwrap();
+        let mut events = state.subscribe();
+        let (client, calls) = server_with(true, |path| {
+            path.ends_with("/eviction").then_some((429, r#"{"kind":"Status","apiVersion":"v1","status":"Failure","reason":"TooManyRequests","code":429,"message":"retry later","details":{"retryAfterSeconds":3600}}"#))
+        });
+        state.client_manager.install("prod", client, None);
+        let handle = drain_on(
+            &state,
+            "prod".into(),
+            "node-1".into(),
+            options(),
+            session(&state, "prod"),
+        )
+        .unwrap();
+        state
+            .drain_manager
+            .mark_subscribed(&handle.drain_id)
+            .unwrap();
+        let progress = tokio::time::timeout(Duration::from_secs(3), events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(progress, AppEvent::DrainProgress { ref drain_id, attempt: 1, ref report, .. } if *drain_id == handle.drain_id && report.refused.len() == 1)
+        );
+        state.remove_session("prod");
+        let (outcome, report) = tokio::time::timeout(
+            Duration::from_secs(1),
+            finished(&mut events, &handle.drain_id),
+        )
+        .await
+        .expect("the closed session must wake the drain");
+        assert_eq!(outcome, DrainOutcome::Cancelled);
+        assert_eq!(report.refused.len(), 1);
+        assert_eq!(calls.lock().len(), 3);
+    }
+
+    /// Cancelling a drain must not cancel any other operation of the same session.
+    #[tokio::test]
+    async fn a_released_session_drain_id_never_stops_its_sibling() {
+        let state = AppState::new().unwrap();
+        let mut events = state.subscribe();
+        let (first, original) = starting(&state, false);
+        let id = state.sessions.get("prod").unwrap().id.clone();
+        let second = drain_on(&state, "prod".into(), "node-1".into(), options(), id).unwrap();
+        state.drain_manager.cancel(&first.drain_id);
+        let (outcome, _) = finished(&mut events, &first.drain_id).await;
+        assert_eq!(outcome, DrainOutcome::Cancelled);
+        let (renewed, calls) = server(false);
+        state.client_manager.install("prod", renewed, None);
+        state
+            .drain_manager
+            .mark_subscribed(&second.drain_id)
+            .unwrap();
+        let (outcome, _) = finished(&mut events, &second.drain_id).await;
+        assert_eq!(outcome, DrainOutcome::Drained);
+        assert!(original.lock().is_empty());
+        assert_eq!(calls.lock().len(), 2);
+    }
+
+    /// A namesake cluster's empty list is no proof that an evicted pod has left the original node.
+    #[tokio::test]
+    async fn a_bound_drain_cannot_finish_on_the_next_cluster_or_continue_after_disconnect() {
+        enum Change {
+            Reconnect,
+            Disconnect,
+            Renew,
+        }
+        for change in [Change::Reconnect, Change::Disconnect, Change::Renew] {
+            let state = AppState::new().unwrap();
+            let mut events = state.subscribe();
+            let (handle, first) = starting(&state, true);
+            state
+                .drain_manager
+                .mark_subscribed(&handle.drain_id)
+                .unwrap();
+            let progress = tokio::time::timeout(Duration::from_secs(3), events.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(
+                matches!(progress, AppEvent::DrainProgress { ref drain_id, attempt: 1, ref report, .. } if *drain_id == handle.drain_id && report.leaving == 1)
+            );
+            let (replacement, next) = server(false);
+            if !matches!(change, Change::Renew) {
+                state.client_manager.disconnect("prod");
+                state.remove_session("prod");
+            }
+            if !matches!(change, Change::Disconnect) {
+                state.client_manager.install("prod", replacement, None);
+            }
+            if matches!(change, Change::Reconnect) {
+                session(&state, "prod");
+            }
+            let (outcome, report) = finished(&mut events, &handle.drain_id).await;
+            assert_eq!(first.lock().len(), 3, "the released connection was reused");
+            if matches!(change, Change::Renew) {
+                assert_eq!(next.lock().as_slice(), ["/api/v1/pods"]);
+                assert_eq!(outcome, DrainOutcome::Drained);
+                assert_eq!((report.evicted, report.leaving), (1, 0));
+            } else {
+                assert!(
+                    next.lock().is_empty(),
+                    "the next cluster received a drain request"
+                );
+                assert_eq!(outcome, DrainOutcome::Cancelled);
+                assert_eq!((report.evicted, report.leaving), (1, 1));
+            }
+        }
+    }
+
+    /// A missed start response gives the dialog no id it could use to stop an unattended drain.
+    #[tokio::test]
+    async fn a_bound_drain_without_a_listener_never_cordons_the_node() {
+        let state = AppState::new().unwrap();
+        let mut events = state.subscribe();
+        let (handle, calls) = starting(&state, false);
+        assert!(state.drain_manager.is_active(&handle.drain_id));
+        assert!(!state.drain_manager.is_active("a-different-drain"));
+        let (outcome, _) = finished(&mut events, &handle.drain_id).await;
+        assert!(!state.drain_manager.is_active(&handle.drain_id));
+        assert!(
+            calls.lock().is_empty(),
+            "the gate opened without an acknowledgement"
+        );
+        assert_eq!(outcome, DrainOutcome::Cancelled);
+        assert!(state
+            .drain_manager
+            .mark_subscribed(&handle.drain_id)
+            .is_err());
     }
 
     /// The dialog was opened on prod and the window is on another cluster by
@@ -260,7 +723,13 @@ mod tests {
         let (state, hits) =
             connected(ServedIndex::default(), |_, _| failure(404, "NotFound")).await;
 
-        let refused = drain_on(&state, "prod".into(), "node-1".into(), options());
+        let refused = drain_on(
+            &state,
+            "prod".into(),
+            "node-1".into(),
+            options(),
+            session(&state, "fake"),
+        );
 
         assert!(matches!(
             refused,
@@ -279,8 +748,14 @@ mod tests {
         state.set_current_context(Some("elsewhere".into()));
         let mut events = state.event_tx.subscribe();
 
-        let handle = drain_on(&state, "fake".into(), "node-1".into(), options())
-            .expect("the cluster it names is held");
+        let handle = drain_on(
+            &state,
+            "fake".into(),
+            "node-1".into(),
+            options(),
+            session(&state, "fake"),
+        )
+        .expect("the cluster it names is held");
         state
             .drain_manager
             .mark_subscribed(&handle.drain_id)

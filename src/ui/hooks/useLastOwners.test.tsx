@@ -28,6 +28,20 @@ beforeEach(() => {
   useClusterStore.setState({ currentContext: "test" });
 });
 
+/** Once a pod is gone, a new read cannot recover its owner after an unrelated kubeconfig change. */
+it("keeps the previous owner until its own context is replaced or lost while unheld", () => {
+  const remembered = () => renderHook(() => useLastOwners(CORE)).result.current;
+  renderHook(() => useRememberOwners(CORE, { ownerReferences: [owner] }));
+  namesRebound({ names: ["test", "other"], checking: true, missed: true });
+  namesRebound({ names: ["other"], checking: false });
+  expect.soft(remembered()).toEqual([owner]);
+  namesRebound({ names: ["test"], checking: false });
+  expect(remembered()).toBeUndefined();
+  renderHook(() => useRememberOwners(CORE, { ownerReferences: [owner] }));
+  namesRebound({ names: ["other"], checking: true, missed: true });
+  expect(remembered()).toBeUndefined();
+});
+
 /**
  * Knative's Service and the core Service it makes share a kind name, a
  * namespace and a name. Fails if the owners one's read named are given out

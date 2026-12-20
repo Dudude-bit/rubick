@@ -3,18 +3,19 @@ import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
+import { commands } from "@/lib/commands";
 import { usePrivacyStore } from "@/stores/privacyStore";
 
 const setKubeconfigPath = vi.fn(async (_path: string) => undefined);
 vi.mock("@/lib/commands", () => ({
   commands: {
-    getKubeconfigPath: vi.fn(async () => "/home/lena/work/kubeconfig"),
     getKubeconfigPaths: vi.fn(async () => ["/home/lena/work/kubeconfig"]),
     getKubeconfigSource: vi.fn(async () => ({
       candidates: [
         {
           path: "/home/lena/work/kubeconfig",
           exists: true,
+          error: null,
           origin: "override",
           contexts: [],
         },
@@ -46,6 +47,56 @@ function mount() {
 }
 
 describe("the kubeconfig line while names and paths are hidden", () => {
+  /** Accessible names in the multi-file picker must mask home paths too. */
+  it("masks both the paths and the errors while choosing files to keep", async () => {
+    const pins = ["/home/lena/work", "/home/lena/shared"];
+    vi.mocked(commands.getKubeconfigPaths).mockResolvedValueOnce(pins);
+    vi.mocked(commands.getKubeconfigSource).mockResolvedValueOnce({
+      candidates: pins.map((path) => ({
+        path,
+        origin: "override",
+        contexts: [],
+        exists: null,
+        error: `no access to ${path}`,
+      })),
+      kubeconfig_env: null,
+      counts: null,
+      error: "cannot read the saved paths",
+    });
+    mount();
+    await userEvent.click(
+      await screen.findByRole("button", { name: "Choose files to keep" })
+    );
+    expect(screen.getByRole("checkbox", { name: "~/work" })).toBeChecked();
+    expect(screen.getByRole("checkbox", { name: "~/shared" })).toBeChecked();
+    expect(screen.getByRole("dialog")).toHaveTextContent("no access to ~/work");
+    expect(document.body.innerHTML).not.toContain("/home/lena");
+  });
+
+  /** Both the candidate and the lookup error can contain the user's home path. */
+  it("keeps an uncheckable path distinct from a missing one while hiding the home folder", async () => {
+    const path = "/home/lena/work/kubeconfig";
+    vi.mocked(commands.getKubeconfigSource).mockResolvedValueOnce({
+      candidates: [
+        {
+          path,
+          exists: null,
+          error: `no access to ${path}`,
+          origin: "override",
+          contexts: [],
+        },
+      ],
+      kubeconfig_env: null,
+      counts: null,
+      error: "cannot read the saved paths",
+    });
+    mount();
+    await screen.findByText(/cannot read the saved paths/);
+    expect(screen.queryByText("this file is not there")).toBeNull();
+    expect(screen.getByText(/no access to ~\/work\/kubeconfig/)).toBeVisible();
+    expect(document.body.innerHTML).not.toContain("/home/lena");
+  });
+
   /**
    * "Use another file" opens a field pre-filled with the pinned path so it
    * can be corrected. The real path is allowed there because the field has
@@ -63,6 +114,16 @@ describe("the kubeconfig line while names and paths are hidden", () => {
     expect(field).toHaveFocus();
     expect(field).toHaveValue("/home/lena/work/kubeconfig");
 
+    await user.tab();
+    expect(
+      screen.getByRole("button", { name: "Browse for a kubeconfig file" })
+    ).toHaveFocus();
+    expect(field).toHaveValue("~/work/kubeconfig");
+    expect(document.body.innerHTML).not.toContain("/home/lena");
+    await user.tab({ shift: true });
+    expect(field).toHaveFocus();
+    expect(field).toHaveValue("/home/lena/work/kubeconfig");
+    await user.tab();
     await user.tab();
     expect(
       screen.queryByRole("textbox", { name: "Kubeconfig file" })

@@ -1,5 +1,9 @@
 import { useEffect, useState, type ReactNode } from "react";
-import { useMutation, useQueryClient } from "@tanstack/react-query";
+import {
+  useMutation,
+  useMutationState,
+  useQueryClient,
+} from "@tanstack/react-query";
 
 import { DrainDialog } from "./drain-dialog";
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
@@ -7,21 +11,34 @@ import { useToast } from "@/components/ui/use-toast";
 import { useAsk } from "../../../-object/useAsk";
 import { useCritical } from "@/hooks/useCritical";
 import {
+  canStartDrain,
+  canWatchDrain,
   drainKey,
   drainOf,
   forgetDrain,
   onDrainFinished,
   startDrain,
-  stopDrain,
+  stopDrainByKey,
   useDrainStore,
 } from "@/stores/drainStore";
 import { useClusterStore } from "@/stores/clusterStore";
+import { refreshNodes } from "@/hooks/useDrainEndings";
+import { entryOf } from "@/lib/named";
 import { commands } from "@/lib/commands";
 import { queryKeys } from "@/lib/query-keys";
 import { listQueryFor, ResourceType } from "@/lib/resource-registry";
 import { useT } from "@/i18n/useT";
-import { toastWriteError } from "@/lib/toast-error";
+import { toastWriteError, writeTitle } from "@/lib/toast-error";
+import { commandOrigin, knownOrigin, type Origin } from "@/lib/command-origin";
 import { guardedOf, noteDenied, useDenied, useRowDenial } from "@/lib/access";
+
+interface Change {
+  action: "cordon" | "uncordon";
+  context: string;
+  sessionId: string;
+  node: string;
+  origin: Origin;
+}
 
 export interface NodeActions {
   cordon: (node: string) => unknown;
@@ -54,69 +71,119 @@ export function useNodeActions(asked: string | null): NodeActions {
   useDenied(asked ? guardedOf(ResourceType.Node, null, asked) : null);
   const rowDenied = useRowDenial(listQueryFor(ResourceType.Node), "patch");
 
-  const invalidate = () => {
-    void queryClient.invalidateQueries({
-      queryKey: queryKeys.resources(ResourceType.Node, null),
-    });
-    void queryClient.invalidateQueries({
-      queryKey: queryKeys.details(ResourceType.Node),
-    });
-  };
-
-  const cordonMutation = useMutation({
-    mutationFn: (nodeName: string) => commands.cordonNode(nodeName),
-    onSuccess: (_, nodeName) => {
-      invalidate();
+  const current = (change: Change) =>
+    canStartDrain(change.context, change.sessionId);
+  const blocked = () => toast({ title: t("action", "nodeChangeNotSent") });
+  const changing = useMutationState({
+    filters: { mutationKey: queryKeys.nodeScheduling(), status: "pending" },
+    select: (mutation) => mutation.state.variables as Change,
+  });
+  const scheduling = useMutation({
+    mutationKey: queryKeys.nodeScheduling(),
+    mutationFn: async (change: Change) => {
+      if (!current(change)) return false;
+      const { action, context, sessionId, node } = change;
+      if (action === "cordon")
+        await commands.cordonNode(context, node, sessionId);
+      else await commands.uncordonNode(context, node, sessionId);
+      return true;
+    },
+    onSuccess: (sent, change) => {
+      if (!sent) {
+        blocked();
+        return;
+      }
+      refreshNodes(queryClient, change.context, change.sessionId);
+      const cordon = change.action === "cordon";
       toast({
-        title: t("action", "nodeCordoned"),
-        description: t("action", "nodeCordonedDetail", { name: nodeName }),
+        title: writeTitle(
+          t("action", cordon ? "nodeCordoned" : "nodeUncordoned"),
+          knownOrigin(change.origin)
+        ),
+        description: t(
+          "action",
+          cordon ? "nodeCordonedDetail" : "nodeUncordonedDetail",
+          { name: change.node }
+        ),
       });
     },
-    onError: (error, nodeName) => {
-      toastWriteError(t("action", "cordonFailed", { node: nodeName }), error);
-      noteDenied("patch", guardedOf(ResourceType.Node, null, nodeName), error);
+    onError: (error, change) => {
+      const { action, node } = change;
+      if (action === "cordon")
+        toastWriteError(t("action", "cordonFailed", { node }), error);
+      else toastWriteError(t("action", "uncordonFailed", { node }), error);
+      if (current(change))
+        noteDenied("patch", guardedOf(ResourceType.Node, null, node), error);
     },
   });
 
-  const uncordonMutation = useMutation({
-    mutationFn: (nodeName: string) => commands.uncordonNode(nodeName),
-    onSuccess: (_, nodeName) => {
-      invalidate();
-      toast({
-        title: t("action", "nodeUncordoned"),
-        description: t("action", "nodeUncordonedDetail", { name: nodeName }),
-      });
-    },
-    onError: (error, nodeName) => {
-      toastWriteError(t("action", "uncordonFailed", { node: nodeName }), error);
-      noteDenied("patch", guardedOf(ResourceType.Node, null, nodeName), error);
-    },
-  });
-
-  const [open, setOpen] = useState<string | null>(null);
+  const [open, setOpen] = useState<{
+    context: string;
+    node: string;
+    sessionId: string | null;
+    key: string;
+  } | null>(null);
   // Cordon and uncordon fire straight from a list row. On a critical cluster
   // they are still a change to that cluster, so they route through the
   // typed-name gate the ConfirmDialog carries; elsewhere they stay one-click.
   const critical = useCritical();
   const criticalActive = critical.critical && !!critical.context;
-  const [pendingSchedulable, setPendingSchedulable] = useState<{
-    action: "cordon" | "uncordon";
-    node: string;
-  } | null>(null);
+  const [pendingSchedulable, setPendingSchedulable] = useState<Change | null>(
+    null
+  );
 
   // A drain is not a mutation: it outlives its own command call, this
   // dialog and this page. The store holds every one the window started; this
   // hook only owns which node's dialog is open.
   const context = useClusterStore((s) => s.currentContext) ?? "";
+  const sessionId = useClusterStore((s) => s.sessionId);
+  const connected = useClusterStore((s) => s.isConnected);
+  const checking = useClusterStore((s) => s.checkingEntries.includes(context));
+  if (
+    pendingSchedulable &&
+    (!connected ||
+      pendingSchedulable.context !== context ||
+      pendingSchedulable.sessionId !== sessionId)
+  )
+    setPendingSchedulable(null);
+  const schedule = (action: Change["action"], node: string) => {
+    if (!sessionId || !canStartDrain(context, sessionId)) {
+      blocked();
+      return;
+    }
+    const change = {
+      action,
+      context,
+      node,
+      sessionId,
+      origin: commandOrigin(),
+    };
+    if (criticalActive) setPendingSchedulable(change);
+    else scheduling.mutate(change);
+  };
   const drains = useDrainStore((s) => s.drains);
-  const state = drainOf(drains, context, open);
-  const shown = open ? drainKey(context, open) : null;
+  const shown = open?.key ?? null;
+  const previous = useDrainStore((s) =>
+    shown ? entryOf(s.detached, shown) : undefined
+  );
+  const state = (shown && entryOf(drains, shown)) || { phase: "idle" as const };
+  const moved =
+    open && (open.context !== context || open.sessionId !== sessionId);
+  if (moved && state.phase === "idle") setOpen(null);
   useEffect(() => {
     useDrainStore.setState({ shown });
     // A node that emptied has nothing left to read, so its dialog gets out
     // of the way of the toast that says so.
     const off = onDrainFinished((result) => {
-      if (result.outcome === "drained" && result.key === shown) setOpen(null);
+      if (
+        result.phase === "done" &&
+        result.outcome === "drained" &&
+        result.key !== null &&
+        result.key === shown &&
+        canStartDrain(result.context, result.sessionId) &&
+        entryOf(useDrainStore.getState().detached, result.key) === undefined
+      )
+        setOpen(null);
     });
     return () => {
       off();
@@ -128,8 +195,18 @@ export function useNodeActions(asked: string | null): NodeActions {
     <>
       {asking.dialog}
       <ConfirmDialog
+        key={pendingSchedulable?.sessionId}
         open={pendingSchedulable !== null}
-        onOpenChange={(next) => !next && setPendingSchedulable(null)}
+        confirmDisabled={checking}
+        description={
+          checking ? t("action", "checkingNodeConnection") : undefined
+        }
+        onOpenChange={(next) => {
+          if (!next)
+            setPendingSchedulable((was) =>
+              was === pendingSchedulable ? null : was
+            );
+        }}
         title={
           pendingSchedulable
             ? t(
@@ -147,16 +224,28 @@ export function useNodeActions(asked: string | null): NodeActions {
         )}
         confirmVariant="destructive"
         onConfirm={() => {
-          if (!pendingSchedulable) return;
-          const { action, node } = pendingSchedulable;
-          return action === "cordon"
-            ? cordonMutation.mutateAsync(node)
-            : uncordonMutation.mutateAsync(node);
+          if (!pendingSchedulable || !current(pendingSchedulable)) return;
+          return scheduling.mutateAsync(pendingSchedulable);
         }}
       />
       <DrainDialog
-        node={open}
-        onItsPage={open !== null && open === asked}
+        node={open?.node ?? null}
+        onItsPage={open !== null && open.node === asked}
+        previous={
+          previous !== undefined && open
+            ? t("action", "previousDrain", {
+                context: previous,
+                name: open.node,
+              })
+            : undefined
+        }
+        blocked={
+          !sessionId || !connected
+            ? t("action", "drainNoSession")
+            : checking
+              ? t("action", "drainChecking")
+              : undefined
+        }
         state={state}
         onOpenChange={(next) => {
           if (next) return;
@@ -167,34 +256,53 @@ export function useNodeActions(asked: string | null): NodeActions {
           if (shown) forgetDrain(shown);
         }}
         onConfirm={(node, { tellMeWhen, ...choices }) => {
-          if (tellMeWhen) {
-            asking.ask({ kind: "Node", namespace: null, name: node });
-          }
-          void startDrain(context, node, {
-            ignoreDaemonsets: true,
-            ...choices,
-          });
+          if (!open || !canStartDrain(open.context, open.sessionId)) return;
+          void startDrain(
+            open.context,
+            node,
+            {
+              ignoreDaemonsets: true,
+              ...choices,
+            },
+            open.sessionId,
+            tellMeWhen
+              ? (drainId) =>
+                  asking.ask(
+                    {
+                      kind: "Node",
+                      namespace: null,
+                      name: node,
+                      sessionId: drainId,
+                    },
+                    undefined,
+                    () => canWatchDrain(open.key, drainId)
+                  )
+              : undefined
+          );
         }}
-        onCancelDrain={() => open && stopDrain(context, open)}
+        onCancelDrain={() => {
+          if (shown) void stopDrainByKey(shown);
+        }}
       />
     </>
   );
 
   return {
-    cordon: (node) =>
-      criticalActive
-        ? setPendingSchedulable({ action: "cordon", node })
-        : cordonMutation.mutate(node),
-    uncordon: (node) =>
-      criticalActive
-        ? setPendingSchedulable({ action: "uncordon", node })
-        : uncordonMutation.mutate(node),
+    cordon: (node) => schedule("cordon", node),
+    uncordon: (node) => schedule("uncordon", node),
     pending: (node) =>
-      (cordonMutation.isPending && cordonMutation.variables === node) ||
-      (uncordonMutation.isPending && uncordonMutation.variables === node),
+      changing.some(
+        (change) => change.node === node && change.sessionId === sessionId
+      ),
     // Each node has its own drain, so reopening one shows what is running
     // on it and never another node's report.
-    drain: setOpen,
+    drain: (node) =>
+      setOpen({
+        context,
+        node,
+        sessionId,
+        key: drainKey(context, node, sessionId),
+      }),
     draining: (node) => {
       const { phase } = drainOf(drains, context, node);
       return phase === "starting" || phase === "running";

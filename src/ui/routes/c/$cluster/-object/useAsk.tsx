@@ -31,7 +31,7 @@ export interface AskTarget {
  * mounted by the caller beside its other dialogs.
  */
 export function useAsk(): {
-  ask: (target: AskTarget, after?: After) => void;
+  ask: (target: AskTarget, after?: After, stillOpen?: () => boolean) => void;
   stop: (target: AskTarget) => void;
   watching: (target: AskTarget) => boolean;
   dialog: ReactNode;
@@ -42,8 +42,16 @@ export function useAsk(): {
   const add = useTellMeWhenStore((s) => s.add);
   const replace = useTellMeWhenStore((s) => s.replace);
   const remove = useTellMeWhenStore((s) => s.remove);
-  const [pending, setPending] = useState<Watch | null>(null);
+  const [pending, setPending] = useState<{
+    watch: Watch;
+    stillOpen?: () => boolean;
+  } | null>(null);
   const [dropId, setDropId] = useState<string | null>(null);
+  const canReplace = () =>
+    pending !== null &&
+    pending.watch.context === useClusterStore.getState().currentContext &&
+    (pending.stillOpen?.() ?? true);
+  if (pending && !canReplace()) setPending(null);
 
   const find = (target: AskTarget) =>
     watches.find(
@@ -56,7 +64,7 @@ export function useAsk(): {
         isOpen(w)
     );
 
-  const ask = (target: AskTarget, after?: After) => {
+  const ask = (target: AskTarget, after?: After, stillOpen?: () => boolean) => {
     if (!context) return;
     // An action already being followed is followed afresh: the new click is
     // the one whose outcome the reader wants, and the old baseline is stale.
@@ -82,7 +90,7 @@ export function useAsk(): {
       deadline: after ? Date.now() + OUTCOME_DEADLINE_MS : null,
     };
     if (add(watch) === "full") {
-      setPending(watch);
+      setPending({ watch, stillOpen });
       setDropId(null);
     }
   };
@@ -101,12 +109,26 @@ export function useAsk(): {
       description={t("tell", "fullBody")}
       confirmLabel={t("tell", "swap")}
       cancelLabel={t("tell", "keepAll")}
-      confirmDisabled={dropId === null}
+      confirmDisabled={!open.some((w) => w.id === dropId)}
       onOpenChange={(next) => {
         if (!next) setPending(null);
       }}
       onConfirm={() => {
-        if (pending && dropId) replace(dropId, pending);
+        if (pending && dropId && canReplace()) {
+          // A slot may have opened, or the selected question may have been answered.
+          if (
+            add(pending.watch) === "full" &&
+            useTellMeWhenStore
+              .getState()
+              .watches.some(
+                (w) =>
+                  w.id === dropId &&
+                  w.context === pending.watch.context &&
+                  isOpen(w)
+              )
+          )
+            replace(dropId, pending.watch);
+        }
         setPending(null);
       }}
     >

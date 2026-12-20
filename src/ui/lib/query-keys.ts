@@ -237,6 +237,7 @@ export const queryKeys = {
     "budget",
     name,
   ],
+  nodeScheduling: (): string[] => ["node", "scheduling"],
   /**
    * One object's neighbourhood. `routeReads` is the Gateway API read
    * versions the backend drew route hops with, `null` where none is served.
@@ -355,7 +356,6 @@ export const queryKeys = {
   // Contexts and what is bound to them
   contexts: (): string[] => ["contexts"],
   // The kubeconfig files read, pinned or found, and where they came from.
-  kubeconfigPath: (): string[] => ["kubeconfig-path"],
   kubeconfigPaths: (): string[] => ["kubeconfig-paths"],
   kubeconfigSource: (): string[] => ["kubeconfig-source"],
   cloudLoginTarget: (...context: [] | [string | null]) =>

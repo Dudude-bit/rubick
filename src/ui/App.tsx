@@ -11,6 +11,7 @@ import { useWatchForKubeconfig } from "@/hooks/useWatchForKubeconfig";
 import { AuthTerminal } from "@/components/terminal/AuthTerminal";
 import { usePortForwardEvents } from "@/hooks/usePortForwardEvents";
 import { useDrainEndings } from "@/hooks/useDrainEndings";
+import { PreviousDrains } from "@/components/DrainLive";
 import { useTellMeWhen } from "@/hooks/useTellMeWhen";
 import { forgetOldJournal, useTimelineFollow } from "@/hooks/useTimeline";
 import { usePortForwardAutoStart } from "@/hooks/usePortForwardAutoStart";
@@ -119,6 +120,7 @@ export default function App() {
         <ShellVisibility>
           <Outlet />
         </ShellVisibility>
+        <PreviousDrains />
         {/* Beside the routes, not under them: Settings has to open over a
             refused session, the front door and a tab mid-switch, the
             screens where something in it is usually the fix. */}

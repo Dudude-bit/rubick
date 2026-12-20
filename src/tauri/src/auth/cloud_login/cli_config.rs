@@ -1,4 +1,5 @@
-use super::CloudSession;
+use super::{CloudLoginProvider, CloudSession};
+use crate::client::{CliTarget, ProcessTarget};
 use crate::error::{Error, Result};
 use kube::config::{AuthInfo, Kubeconfig};
 use std::ffi::OsString;
@@ -9,12 +10,24 @@ use std::ffi::OsString;
 pub(crate) enum CliFiles {
     #[default]
     Unused,
-    Open(tempfile::TempDir),
+    Open {
+        directory: tempfile::TempDir,
+        closing: tokio::sync::watch::Sender<bool>,
+    },
     Closed,
 }
 
 impl CliFiles {
+    pub(crate) fn ensure_open(&self) -> Result<()> {
+        match self {
+            Self::Unused => Ok(()),
+            Self::Open { closing, .. } if !*closing.borrow() => Ok(()),
+            _ => Err(Error::Config("Rubick is closing.".into())),
+        }
+    }
+
     fn directory(&mut self) -> Result<&std::path::Path> {
+        self.ensure_open()?;
         if matches!(self, Self::Unused) {
             let mut builder = tempfile::Builder::new();
             builder.prefix("rubick-cli-");
@@ -23,11 +36,33 @@ impl CliFiles {
                 use std::os::unix::fs::PermissionsExt;
                 builder.permissions(std::fs::Permissions::from_mode(0o700));
             }
-            *self = Self::Open(builder.tempdir()?);
+            // On Windows inherit the user's profile ACL, even with a shared TEMP.
+            #[cfg(windows)]
+            let directory = builder.tempdir_in(dirs::data_local_dir().ok_or_else(|| {
+                Error::Config("No private directory for a cluster command.".into())
+            })?)?;
+            #[cfg(not(windows))]
+            let directory = builder.tempdir()?;
+            *self = Self::Open {
+                directory,
+                closing: tokio::sync::watch::Sender::new(false),
+            };
         }
         match self {
-            Self::Open(dir) => Ok(dir.path()),
-            _ => Err(Error::Config("Rubick is closing.".into())),
+            Self::Open { directory, .. } => Ok(directory.path()),
+            _ => Err(Error::Config(
+                "No private directory for a cluster command.".into(),
+            )),
+        }
+    }
+
+    pub(crate) fn begin_shutdown(&mut self) -> Option<tokio::sync::watch::Sender<bool>> {
+        if let Self::Open { closing, .. } = self {
+            closing.send_replace(true);
+            Some(closing.clone())
+        } else {
+            *self = Self::Closed;
+            None
         }
     }
 }
@@ -110,96 +145,307 @@ fn portable_exec(exec: &mut kube::config::ExecConfig) -> Result<()> {
     Ok(())
 }
 
+fn selected(file: &Kubeconfig, context: &str) -> Result<Kubeconfig> {
+    let absent = || Error::NotConnected(context.to_owned());
+    let mut entry = file
+        .contexts
+        .iter()
+        .find(|c| c.name == context)
+        .cloned()
+        .ok_or_else(absent)?;
+    let ctx = entry.context.as_mut().ok_or_else(absent)?;
+    entry.other.clear();
+    ctx.other.clear();
+    ctx.extensions = None;
+    let mut cluster = file
+        .clusters
+        .iter()
+        .find(|c| c.name == ctx.cluster)
+        .cloned()
+        .ok_or_else(absent)?;
+    let api = cluster.cluster.as_mut().ok_or_else(absent)?;
+    if api
+        .server
+        .as_deref()
+        .is_none_or(|server| server.trim().is_empty())
+    {
+        return Err(absent());
+    }
+    cluster.other.clear();
+    api.other.clear();
+    let mut users = Vec::new();
+    if let Some(user) = ctx.user.as_deref().filter(|name| !name.is_empty()) {
+        let mut named = file
+            .auth_infos
+            .iter()
+            .find(|u| u.name == user)
+            .cloned()
+            .ok_or_else(absent)?;
+        named.other.clear();
+        if let Some(auth) = &mut named.auth_info {
+            auth.other.clear();
+            auth.extensions = None;
+            if let Some(exec) = &mut auth.exec {
+                exec.other.clear();
+                exec.install_hint = None;
+            }
+        }
+        users.push(named);
+    }
+    if let Some(extensions) = &mut api.extensions {
+        let needed = users
+            .first()
+            .and_then(|u| u.auth_info.as_ref()?.exec.as_ref())
+            .is_some_and(|exec| exec.provide_cluster_info);
+        extensions.retain(|ext| needed && ext.name == "client.authentication.k8s.io/exec");
+    }
+    Ok(Kubeconfig {
+        api_version: Some("v1".into()),
+        kind: Some("Config".into()),
+        current_context: Some(context.to_owned()),
+        contexts: vec![entry],
+        clusters: vec![cluster],
+        auth_infos: users,
+        ..Default::default()
+    })
+}
+
+fn plugin_only(auth: &mut AuthInfo) {
+    *auth = AuthInfo {
+        exec: auth.exec.take(),
+        impersonate: auth.impersonate.take(),
+        impersonate_uid: auth.impersonate_uid.take(),
+        impersonate_groups: auth.impersonate_groups.take(),
+        impersonate_user_extra: auth.impersonate_user_extra.take(),
+        ..Default::default()
+    };
+}
+
+fn has_certificate(auth: &AuthInfo) -> bool {
+    use secrecy::ExposeSecret;
+    let present = |value: &str| !value.is_empty();
+    let certificate = auth.client_certificate.as_deref().is_some_and(present)
+        || auth.client_certificate_data.as_deref().is_some_and(present);
+    let key = auth.client_key.as_deref().is_some_and(present)
+        || auth
+            .client_key_data
+            .as_ref()
+            .is_some_and(|key| !key.expose_secret().is_empty());
+    certificate && key
+}
+
+fn incomplete_basic(auth: &AuthInfo) -> bool {
+    auth.username
+        .as_deref()
+        .is_some_and(|name| !name.is_empty())
+        && auth.password.is_none()
+}
+
+fn check_method(auth: &AuthInfo) -> Result<()> {
+    let oidc = auth
+        .auth_provider
+        .as_ref()
+        .is_some_and(|p| p.name == "oidc");
+    if (auth.exec.is_some() || oidc || has_bearer(auth))
+        && auth.username.is_some()
+        && auth.password.is_some()
+    {
+        return Err(Error::Config(
+            "The kubeconfig combines Basic authentication with another sign-in method. Choose one before running this command.".into(),
+        ));
+    }
+    if auth.exec.is_some() && has_certificate(auth) {
+        return Err(Error::Config(
+            "The CLI would skip the plugin because a client certificate is also configured. Choose one sign-in method in the kubeconfig.".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn has_bearer(auth: &AuthInfo) -> bool {
+    use secrecy::ExposeSecret;
+    auth.token
+        .as_ref()
+        .is_some_and(|t| !t.expose_secret().is_empty())
+        || auth
+            .token_file
+            .as_ref()
+            .is_some_and(|path| !path.is_empty())
+}
+
+fn process_credentials(
+    auth: &mut AuthInfo,
+    for_proxy: bool,
+) -> Result<Option<chrono::DateTime<chrono::Utc>>> {
+    check_method(auth)?;
+    if auth.exec.is_some() {
+        if has_bearer(auth) {
+            return Err(Error::Config(
+                "The credential plugin may return a certificate alongside a separate bearer token. Choose one sign-in method in the kubeconfig.".into(),
+            ));
+        }
+        plugin_only(auth);
+        return Ok(None);
+    }
+    let Some(provider) = auth.auth_provider.as_mut().filter(|p| p.name == "oidc") else {
+        if incomplete_basic(auth) {
+            if !has_bearer(auth) && !has_certificate(auth) {
+                return Err(Error::Config(
+                    "The kubeconfig has a username without a password. Complete or remove Basic authentication before running this command.".into(),
+                ));
+            }
+            auth.username = None;
+        }
+        return Ok(None);
+    };
+    // A child refreshing a private copy would spend the source's one-use refresh token.
+    let token = provider
+        .config
+        .remove("id-token")
+        .filter(|token| {
+            if for_proxy {
+                // The caller verifies the exact issued pair, including a recent short rotation.
+                crate::auth::oidc_expiry(token).is_some_and(|at| at > chrono::Utc::now())
+            } else {
+                crate::auth::oidc_token_usable(token)
+            }
+        })
+        .ok_or_else(|| {
+            Error::Config(
+                "Reconnect to refresh the OIDC sign-in before running this command.".into(),
+            )
+        })?;
+    let expiry = crate::auth::oidc_expiry(&token);
+    auth.auth_provider = None;
+    auth.token_file = None;
+    auth.username = None;
+    auth.password = None;
+    auth.token = Some(token.into());
+    Ok(expiry)
+}
+
+impl CliFiles {
+    pub(crate) fn check_original_identity(auth: &AuthInfo) -> Result<()> {
+        check_method(auth)?;
+        let username = auth
+            .username
+            .as_ref()
+            .is_some_and(|value| !value.is_empty());
+        if incomplete_basic(auth)
+            || (auth.exec.is_some() && auth.auth_provider.is_some())
+            || ((has_bearer(auth) || username)
+                && (auth.exec.is_some() || auth.auth_provider.is_some()))
+        {
+            return Err(Error::Config(
+                "The original kubeconfig offers competing credentials. Choose one sign-in method before copying a command.".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn write(&mut self, config: &Kubeconfig) -> Result<tempfile::TempPath> {
+        let mut scratch = tempfile::Builder::new()
+            .prefix("context-")
+            .tempfile_in(self.directory()?)?;
+        serde_json::to_writer(&mut scratch, config)?;
+        Ok(scratch.into_temp_path())
+    }
+
+    pub(crate) fn process_target(
+        &mut self,
+        file: &Kubeconfig,
+        context: &str,
+        source: u64,
+        session: Option<&CloudSession>,
+        for_proxy: bool,
+    ) -> Result<ProcessTarget> {
+        let oidc = crate::client::watch::oidc(file, context);
+        let mut config = selected(file, context)?;
+        if let Some(session) = session {
+            session.apply(&mut config, context)?;
+        }
+        let oidc_expires_at = match config
+            .auth_infos
+            .first_mut()
+            .and_then(|u| u.auth_info.as_mut())
+        {
+            Some(auth) if session.is_some() => {
+                // Supported cloud logins always return a bearer, so no old token survives.
+                check_method(auth)?;
+                plugin_only(auth);
+                None
+            }
+            Some(auth) => process_credentials(auth, for_proxy)?,
+            None => None,
+        };
+        let file = self.write(&config)?;
+        let Self::Open { closing, .. } = self else {
+            return Err(Error::Config("Rubick is closing.".into()));
+        };
+        let kubeconfig = std::env::join_paths([file.as_os_str()]).map_err(|_| {
+            Error::Config("The temporary kubeconfig cannot be used as a single path.".into())
+        })?;
+        Ok(ProcessTarget {
+            closing: closing.clone(),
+            oidc,
+            cli: CliTarget {
+                context: context.to_owned(),
+                source,
+                kubeconfig,
+                aws_profile: session
+                    .filter(|s| s.target.provider == CloudLoginProvider::AwsSso)
+                    .and_then(|s| s.target.identity.clone()),
+                google_account: None,
+                azure_tenant: None,
+            },
+            file,
+            oidc_expires_at,
+        })
+    }
+}
+
 impl CloudSession {
-    // Some plugins cache by command-line flag, ignoring the CLI's environment.
-    // Give them just this context's exec stanza for the life of this session.
+    // A copied command outlives the click. Only this restricted export may be kept for a session.
     pub(super) fn pinned_file(
         &self,
         file: &Kubeconfig,
         context: &str,
         files: &mut CliFiles,
     ) -> Result<OsString> {
-        let directory = files.directory()?;
+        if let Some(auth) = crate::client::watch::user(file, context) {
+            check_method(auth)?;
+        }
+        files.directory()?;
         if let Some(path) = self.cli_config.get() {
             return Ok(path.as_os_str().to_owned());
         }
-        let (user, cluster) = crate::auth::interactive::resolve_context(file, context)?;
-        let mut selected = Kubeconfig {
-            api_version: Some("v1".into()),
-            kind: Some("Config".into()),
-            current_context: Some(context.to_owned()),
-            contexts: file
-                .contexts
-                .iter()
-                .filter(|c| c.name == context)
-                .take(1)
-                .cloned()
-                .collect(),
-            clusters: file
-                .clusters
-                .iter()
-                .filter(|c| c.name == cluster)
-                .take(1)
-                .cloned()
-                .collect(),
-            auth_infos: file
-                .auth_infos
-                .iter()
-                .filter(|a| a.name == user)
-                .take(1)
-                .cloned()
-                .collect(),
-            ..Default::default()
-        };
-        self.apply(&mut selected, context)?;
-        for entry in &mut selected.contexts {
-            entry.other.clear();
-            if let Some(ctx) = &mut entry.context {
-                ctx.other.clear();
-                ctx.extensions = None;
-            }
+        let mut config = selected(file, context)?;
+        self.apply(&mut config, context)?;
+        let cluster = config.clusters[0]
+            .cluster
+            .as_mut()
+            .ok_or_else(|| Error::NotConnected(context.into()))?;
+        cluster.extensions = None;
+        if cluster
+            .proxy_url
+            .as_deref()
+            .is_some_and(|url| url.contains('@'))
+        {
+            return Err(Error::Config(
+                "Cannot copy proxy credentials into a temporary kubeconfig.".into(),
+            ));
         }
-        for entry in &mut selected.clusters {
-            entry.other.clear();
-            if let Some(cluster) = &mut entry.cluster {
-                cluster.other.clear();
-                cluster.extensions = None;
-                if cluster
-                    .proxy_url
-                    .as_deref()
-                    .is_some_and(|url| url.contains('@'))
-                {
-                    return Err(Error::Config(
-                        "Cannot copy proxy credentials into a temporary kubeconfig.".into(),
-                    ));
-                }
-            }
-        }
-        let entry = selected
+        let auth = config
             .auth_infos
             .first_mut()
-            .ok_or_else(|| Error::Config("Missing cloud user".into()))?;
-        let mut auth = entry
-            .auth_info
-            .take()
+            .and_then(|entry| entry.auth_info.as_mut())
             .ok_or_else(|| Error::Config("Missing cloud user".into()))?;
         if let Some(exec) = &mut auth.exec {
             portable_exec(exec)?;
         }
-        entry.other.clear();
-        entry.auth_info = Some(AuthInfo {
-            exec: auth.exec,
-            impersonate: auth.impersonate,
-            impersonate_uid: auth.impersonate_uid,
-            impersonate_groups: auth.impersonate_groups,
-            impersonate_user_extra: auth.impersonate_user_extra,
-            ..Default::default()
-        });
-        let mut scratch = tempfile::Builder::new()
-            .prefix("context-")
-            .tempfile_in(directory)?;
-        serde_json::to_writer(&mut scratch, &selected)?;
-        let path = self.cli_config.get_or_init(|| scratch.into_temp_path());
+        plugin_only(auth);
+        let scratch = files.write(&config)?;
+        let path = self.cli_config.get_or_init(|| scratch);
         Ok(path.as_os_str().to_owned())
     }
 }
@@ -207,7 +453,7 @@ impl CloudSession {
 #[cfg(test)]
 mod tests {
     use super::super::{account_for, configured_login, tests::gke};
-    use crate::{client::K8sClientManager, config::AppConfig};
+    use crate::{client::K8sClientManager, config::AppConfig, error::Error};
     use kube::config::Kubeconfig;
     use std::path::PathBuf;
 
@@ -238,6 +484,442 @@ mod tests {
         (manager, original)
     }
 
+    /// The copied command opens the original. It must not skip the same
+    /// plugin the app and its private process snapshot would use.
+    #[tokio::test]
+    async fn copied_and_started_commands_cannot_disagree_on_competing_credentials() {
+        for other in [
+            "token: placeholder",
+            "tokenFile: session",
+            "username: example, password: placeholder",
+            "client-certificate: user.pem, client-key: user.key",
+            "auth-provider: {name: oidc, config: {id-token: placeholder}}",
+        ] {
+            let config = Kubeconfig::from_yaml(&format!(
+                "clusters: [{{name: c, cluster: {{server: 'https://test.invalid'}}}}]\n\
+                contexts: [{{name: prod, context: {{cluster: c, user: a}}}}]\n\
+                users: [{{name: a, user: {{exec: {{command: example}}, {other}}}}}]"
+            ))
+            .unwrap();
+            let (manager, _file) = loaded(&config).await;
+            assert!(matches!(
+                manager.cli_target("prod").await,
+                Err(Error::Config(_))
+            ));
+            let process = manager.process_target_for_login("prod", None).await;
+            if other.starts_with("auth-provider") {
+                let snapshot =
+                    Kubeconfig::read_from(&process.as_ref().unwrap().cli.kubeconfig).unwrap();
+                let auth = snapshot.auth_infos[0].auth_info.as_ref().unwrap();
+                assert_eq!(
+                    auth.exec.as_ref().unwrap().command.as_deref(),
+                    Some("example")
+                );
+                assert!(
+                    auth.token.is_none()
+                        && auth.token_file.is_none()
+                        && auth.auth_provider.is_none()
+                );
+            } else {
+                assert!(matches!(process, Err(Error::Config(_))));
+            }
+        }
+    }
+
+    /// A plugin may answer with a certificate while the direct client keeps its bearer.
+    #[test]
+    fn a_child_snapshot_never_drops_the_bearer_beside_an_exec_certificate() {
+        for inline in [false, true] {
+            let mut file = gke();
+            let auth = file.auth_infos[0].auth_info.as_mut().unwrap();
+            if inline {
+                auth.token = Some("fixture".into());
+            } else {
+                auth.token_file = Some("fixture.token".into());
+            }
+            assert!(super::process_credentials(auth, false).is_err());
+        }
+    }
+
+    /// Client-go may choose Basic with only a username, while kube requires a password too.
+    #[test]
+    fn a_child_snapshot_does_not_export_a_username_over_dynamic_credentials() {
+        for mut file in [gke(), oidc(chrono::Utc::now().timestamp() + 3600)] {
+            let auth = file.auth_infos[0].auth_info.as_mut().unwrap();
+            auth.username = Some("reader".into());
+            assert!(super::CliFiles::check_original_identity(auth).is_err());
+            super::process_credentials(auth, false).unwrap();
+            assert!(auth.username.is_none());
+            assert!(auth.exec.is_some() || auth.token.is_some());
+        }
+    }
+
+    /// kubectl sends Basic for a lone username. kube-client requires an actual password.
+    #[test]
+    fn a_child_snapshot_does_not_invent_basic_auth_without_a_password() {
+        let mut auth = kube::config::AuthInfo {
+            username: Some("reader".into()),
+            ..Default::default()
+        };
+        assert!(super::CliFiles::check_original_identity(&auth).is_err());
+        assert!(super::process_credentials(&mut auth, false).is_err());
+    }
+
+    /// kubectl cannot combine a bearer with the Basic method selected by kube-client.
+    #[test]
+    fn a_child_snapshot_rejects_competing_basic_and_bearer_credentials() {
+        let mut auth = kube::config::AuthInfo {
+            username: Some("reader".into()),
+            password: Some("fixture".into()),
+            token: Some("bearer-fixture".into()),
+            ..Default::default()
+        };
+        assert!(super::CliFiles::check_original_identity(&auth).is_err());
+        assert!(super::process_credentials(&mut auth, false).is_err());
+        auth.token = None;
+        super::CliFiles::check_original_identity(&auth).unwrap();
+        super::process_credentials(&mut auth, false).unwrap();
+        assert!(auth.username.is_some() && auth.password.is_some());
+    }
+
+    /// An incomplete Basic method must not replace the client certificate on a private command.
+    #[test]
+    fn a_child_snapshot_keeps_the_certificate_without_a_stray_username() {
+        let mut auth = kube::config::AuthInfo {
+            username: Some("reader".into()),
+            client_certificate: Some("client.crt".into()),
+            client_key: Some("client.key".into()),
+            ..Default::default()
+        };
+        assert!(super::CliFiles::check_original_identity(&auth).is_err());
+        super::process_credentials(&mut auth, false).unwrap();
+        assert!(auth.username.is_none());
+        assert!(auth.client_certificate.is_some() && auth.client_key.is_some());
+    }
+
+    /// A bearer remains usable for a private command if the incomplete Basic method is removed.
+    #[test]
+    fn a_child_snapshot_keeps_the_explicit_bearer_instead_of_an_incomplete_basic_method() {
+        for inline in [false, true] {
+            let mut auth = kube::config::AuthInfo {
+                username: Some("reader".into()),
+                token: inline.then(|| "bearer-fixture".into()),
+                token_file: (!inline).then(|| "token-fixture".into()),
+                ..Default::default()
+            };
+            assert!(super::CliFiles::check_original_identity(&auth).is_err());
+            super::process_credentials(&mut auth, false).unwrap();
+            assert!(auth.username.is_none());
+            assert_eq!(auth.token.is_some(), inline);
+            assert_eq!(auth.token_file.is_some(), !inline);
+        }
+    }
+
+    /// A browser-selected cloud plugin always issues a bearer, so the stale one can be removed.
+    #[tokio::test]
+    async fn a_child_snapshot_reconciles_the_verified_cloud_plugin_for_export_and_execution() {
+        for inline in [false, true] {
+            let mut file = gke();
+            let auth = file.auth_infos[0].auth_info.as_mut().unwrap();
+            auth.username = Some("reader".into());
+            auth.token = inline.then(|| "old-fixture".into());
+            auth.token_file = (!inline).then(|| "old-file".into());
+            let session = super::CloudSession::fixture(&file).await;
+            let (manager, _original) = loaded(&file).await;
+            let held = manager
+                .process_target_for_login("prod", Some(&session))
+                .await
+                .unwrap();
+            manager.use_cloud_session("prod", session);
+            let copied = manager.cli_target("prod").await.unwrap();
+            for path in [&held.cli.kubeconfig, &copied.kubeconfig] {
+                let selected = Kubeconfig::read_from(path).unwrap();
+                let auth = selected.auth_infos[0].auth_info.as_ref().unwrap();
+                assert!(
+                    auth.username.is_none() && auth.token.is_none() && auth.token_file.is_none()
+                );
+                assert!(auth.exec.is_some());
+            }
+        }
+    }
+
+    /// A pinned GKE account must not silently replace Basic or mutual TLS on export.
+    #[tokio::test]
+    async fn a_pinned_cloud_command_keeps_the_same_identity_checks_as_a_process() {
+        for basic in [true, false] {
+            let mut file = gke();
+            let auth = file.auth_infos[0].auth_info.as_mut().unwrap();
+            if basic {
+                auth.username = Some("viewer".into());
+                auth.password = Some("placeholder".into());
+            } else {
+                auth.client_certificate = Some("viewer.pem".into());
+                auth.client_key = Some("viewer.key".into());
+            }
+            let session = super::CloudSession::fixture(&file).await;
+            let (manager, _file) = loaded(&file).await;
+            assert!(matches!(
+                manager
+                    .process_target_for_login("prod", Some(&session))
+                    .await,
+                Err(Error::Config(_))
+            ));
+            manager.use_cloud_session("prod", session);
+            assert!(matches!(
+                manager.cli_target("prod").await,
+                Err(Error::Config(_))
+            ));
+        }
+    }
+
+    /// A merged kubeconfig must not expose another account or move the plugin's files.
+    #[tokio::test]
+    async fn a_process_snapshot_scopes_and_resolves_the_selected_entries() {
+        let file = Kubeconfig::from_yaml(
+            "clusters:
+- {name: shop, cluster: {server: 'https://shop.example.org', certificate-authority: ca.pem}}
+- {name: other, cluster: {server: 'https://other.example.org'}}
+contexts:
+- {name: other, context: {cluster: other, user: unrelated}}
+- {name: prod, context: {cluster: shop, user: reader, namespace: stock}}
+users:
+- {name: unrelated, user: {token: unrelated-fixture}}
+- name: reader
+  user:
+    exec: {command: ./tools/login, args: [get-token]}
+    as: viewer
+    as-groups: [audit]
+current-context: other",
+        )
+        .unwrap();
+        let (manager, original) = loaded(&file).await;
+        let target = manager
+            .process_target_for_login("prod", None)
+            .await
+            .unwrap();
+        let path = PathBuf::from(&target.cli.kubeconfig);
+        let selected = Kubeconfig::from_yaml(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(selected.contexts.len(), 1);
+        assert_eq!(selected.current_context.as_deref(), Some("prod"));
+        assert_eq!(
+            selected.contexts[0]
+                .context
+                .as_ref()
+                .unwrap()
+                .namespace
+                .as_deref(),
+            Some("stock")
+        );
+        assert_eq!(selected.clusters.len(), 1);
+        assert_eq!(selected.auth_infos.len(), 1);
+        let base = original.path().parent().unwrap().canonicalize().unwrap();
+        let cluster = selected.clusters[0].cluster.as_ref().unwrap();
+        assert_eq!(
+            PathBuf::from(cluster.certificate_authority.as_ref().unwrap()),
+            base.join("ca.pem")
+        );
+        let auth = selected.auth_infos[0].auth_info.as_ref().unwrap();
+        assert_eq!(auth.impersonate.as_deref(), Some("viewer"));
+        let command = auth.exec.as_ref().unwrap().command.as_ref().unwrap();
+        assert_eq!(PathBuf::from(command), base.join("tools/login"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for entry in [&*path, path.parent().unwrap()] {
+                assert_eq!(
+                    std::fs::metadata(entry).unwrap().permissions().mode() & 0o077,
+                    0
+                );
+            }
+        }
+        manager.shutdown_proxies().await;
+        assert!(!path.exists());
+        assert!(original.path().exists());
+    }
+
+    fn oidc(exp: i64) -> Kubeconfig {
+        use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+        let header = URL_SAFE_NO_PAD.encode(br#"{"alg":"RS256"}"#);
+        let payload = URL_SAFE_NO_PAD.encode(format!(r#"{{"exp":{exp}}}"#));
+        Kubeconfig::from_yaml(&format!(
+            "clusters: [{{name: c, cluster: {{server: 'https://shop.example.org'}}}}]
+contexts: [{{name: prod, context: {{cluster: c, user: reader}}}}]
+users:
+- name: reader
+  user:
+    auth-provider:
+      name: oidc
+      config:
+        id-token: {header}.{payload}.fixture
+        refresh-token: refresh-fixture
+        client-secret: client-fixture"
+        ))
+        .unwrap()
+    }
+
+    /// Only Rubick can rotate a refresh token and persist its replacement in the source.
+    #[tokio::test]
+    async fn a_process_snapshot_leaves_oidc_refresh_to_the_original_file() {
+        use secrecy::ExposeSecret;
+        let file = oidc(chrono::Utc::now().timestamp() + 3600);
+        let (manager, original) = loaded(&file).await;
+        let before = std::fs::read(original.path()).unwrap();
+        let target = manager
+            .process_target_for_login("prod", None)
+            .await
+            .unwrap();
+        assert!(target.oidc_expires_at.is_some());
+        let selected = Kubeconfig::read_from(&target.cli.kubeconfig).unwrap();
+        let user = selected.auth_infos[0].auth_info.as_ref().unwrap();
+        assert!(user.auth_provider.is_none());
+        let provider = file.auth_infos[0]
+            .auth_info
+            .as_ref()
+            .unwrap()
+            .auth_provider
+            .as_ref()
+            .unwrap();
+        assert!(
+            user.token.as_ref().unwrap().expose_secret() == provider.config["id-token"],
+            "the snapshot must send the issued bearer"
+        );
+        drop(target);
+        assert!(
+            std::fs::read(original.path()).unwrap() == before,
+            "packaging must not modify the source"
+        );
+    }
+
+    /// An OIDC bearer and transport client certificate authenticate different hops.
+    #[test]
+    fn a_process_snapshot_keeps_the_client_certificate_beside_oidc() {
+        use secrecy::ExposeSecret;
+        for inline in [false, true] {
+            let mut file = oidc(chrono::Utc::now().timestamp() + 3600);
+            let auth = file.auth_infos[0].auth_info.as_mut().unwrap();
+            if inline {
+                auth.client_certificate_data = Some("certificate-fixture".into());
+                auth.client_key_data = Some("key-fixture".into());
+            } else {
+                auth.client_certificate = Some("client.crt".into());
+                auth.client_key = Some("client.key".into());
+            }
+            auth.token_file = Some("different-token".into());
+            super::process_credentials(auth, false).unwrap().unwrap();
+            assert!(auth.token.is_some());
+            assert!(auth.auth_provider.is_none() && auth.token_file.is_none());
+            if inline {
+                assert_eq!(
+                    auth.client_certificate_data.as_deref(),
+                    Some("certificate-fixture")
+                );
+                assert!(auth
+                    .client_key_data
+                    .as_ref()
+                    .is_some_and(|k| k.expose_secret() == "key-fixture"));
+            } else {
+                assert_eq!(auth.client_certificate.as_deref(), Some("client.crt"));
+                assert_eq!(auth.client_key.as_deref(), Some("client.key"));
+            }
+        }
+    }
+
+    /// Client-go may skip an exec plugin when the file already supplies a TLS identity.
+    #[test]
+    fn a_process_snapshot_declines_a_certificate_that_would_supersede_the_plugin() {
+        let mut file = gke();
+        let auth = file.auth_infos[0].auth_info.as_mut().unwrap();
+        auth.client_certificate = Some("client.crt".into());
+        auth.client_key = Some("client.key".into());
+        assert!(super::process_credentials(auth, false).is_err());
+    }
+
+    /// kube-client can select Basic ahead of a prepared token. No child may guess which one won.
+    #[test]
+    fn a_process_snapshot_declines_competing_basic_and_dynamic_credentials() {
+        for mut file in [gke(), oidc(chrono::Utc::now().timestamp() + 3600)] {
+            let auth = file.auth_infos[0].auth_info.as_mut().unwrap();
+            auth.username = Some("reader".into());
+            auth.password = Some("password-fixture".into());
+            assert!(super::process_credentials(auth, false).is_err());
+        }
+    }
+
+    /// A stale bearer cannot be repaired by spending the original's refresh token elsewhere.
+    #[tokio::test]
+    async fn a_process_snapshot_refuses_an_expired_oidc_identity() {
+        let (manager, _original) = loaded(&oidc(1)).await;
+        assert!(manager
+            .process_target_for_login("prod", None)
+            .await
+            .is_err());
+    }
+
+    /// Each child owns its own file, including when a cloud profile already has an export.
+    #[tokio::test]
+    async fn a_process_snapshot_keeps_the_cloud_selection_until_the_child_finishes() {
+        let file = gke();
+        let session = super::CloudSession::fixture(&file).await;
+        let (manager, _original) = loaded(&file).await;
+        let first = manager
+            .process_target_for_login("prod", Some(&session))
+            .await
+            .unwrap();
+        let next = manager
+            .process_target_for_login("prod", Some(&session))
+            .await
+            .unwrap();
+        assert_ne!(first.cli.kubeconfig, next.cli.kubeconfig);
+        let path = PathBuf::from(&first.cli.kubeconfig);
+        let selected = Kubeconfig::read_from(&path).unwrap();
+        let exec = selected.auth_infos[0]
+            .auth_info
+            .as_ref()
+            .unwrap()
+            .exec
+            .as_ref()
+            .unwrap();
+        assert!(exec
+            .args
+            .as_ref()
+            .unwrap()
+            .windows(2)
+            .any(|p| p == ["--account", "ops@example.org"]));
+        drop(session);
+        assert!(path.exists());
+        drop(first);
+        assert!(!path.exists());
+        assert!(PathBuf::from(&next.cli.kubeconfig).exists());
+    }
+
+    /// A prepared command that has not started yet must not hold up or outlive shutdown.
+    #[tokio::test]
+    async fn a_child_snapshot_cannot_launch_after_shutdown() {
+        let (manager, _original) = loaded(&gke()).await;
+        let target = manager
+            .process_target_for_login("prod", None)
+            .await
+            .unwrap();
+        let path = target.file.to_path_buf();
+        assert!(path.exists());
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            manager.shutdown_proxies(),
+        )
+        .await
+        .unwrap();
+        assert!(!path.exists());
+        assert!(target.launch().is_err());
+    }
+
+    /// Only proxy startup verifies a known rotation and immediately probes the new bearer.
+    #[test]
+    fn a_child_snapshot_keeps_the_renewal_margin_for_helm() {
+        let mut file = oidc(chrono::Utc::now().timestamp() + 50);
+        let auth = file.auth_infos[0].auth_info.as_mut().unwrap();
+        assert!(super::process_credentials(auth, false).is_err());
+    }
+
     /// A proxy already has its file while the cluster has not yet answered /version.
     #[tokio::test]
     async fn a_cloud_binding_removes_the_pending_proxy_file_on_exit() {
@@ -252,7 +934,7 @@ mod tests {
                 .kubeconfig,
         );
         assert!(path.exists());
-        manager.shutdown_proxies();
+        manager.shutdown_proxies().await;
         assert!(!path.exists());
         let late = super::CloudSession::fixture(&file).await;
         assert!(manager
@@ -334,6 +1016,76 @@ mod tests {
         }
     }
 
+    /// Settings uses the real file's directory. A KUBECONFIG entry uses the link's.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_linked_cloud_kubeconfig_can_use_its_scoped_cli_copy() {
+        let mut file = gke();
+        file.clusters[0]
+            .cluster
+            .as_mut()
+            .unwrap()
+            .certificate_authority = Some("ca.pem".into());
+        let dir = tempfile::tempdir().unwrap();
+        let link = dir.path().join("config");
+        let (manager, original) = loaded(&file).await;
+        std::os::unix::fs::symlink(original.path(), &link).unwrap();
+        manager
+            .load_kubeconfig_from_path(link.clone())
+            .await
+            .unwrap();
+        let session =
+            super::CloudSession::fixture(&manager.kubeconfig_clone().await.unwrap()).await;
+        manager.use_cloud_session("prod", session);
+        let path = PathBuf::from(manager.cli_target("prod").await.unwrap().kubeconfig);
+        assert_ne!(path, original.path().canonicalize().unwrap());
+        let copy = Kubeconfig::read_from(&path).unwrap();
+        assert_eq!(
+            copy.clusters[0]
+                .cluster
+                .as_ref()
+                .unwrap()
+                .certificate_authority
+                .as_deref(),
+            original
+                .path()
+                .canonicalize()
+                .unwrap()
+                .parent()
+                .unwrap()
+                .join("ca.pem")
+                .to_str()
+        );
+        let mut loaded = crate::client::LoadedKubeconfig::default();
+        loaded
+            .load_selected(&crate::client::Lookup::new(
+                vec![],
+                Some(link.into_os_string()),
+            ))
+            .unwrap();
+        let file = loaded.checked().unwrap();
+        let session = super::CloudSession::fixture(file).await;
+        let mut files = super::CliFiles::default();
+        let exported = session.pinned_file(file, "prod", &mut files).unwrap();
+        let process = files
+            .process_target(file, "prod", 0, Some(&session), true)
+            .unwrap();
+        for config in [exported, process.cli.kubeconfig] {
+            let copy = Kubeconfig::read_from(config).unwrap();
+            assert_eq!(
+                copy.clusters[0]
+                    .cluster
+                    .as_ref()
+                    .unwrap()
+                    .certificate_authority
+                    .as_deref(),
+                dir.path().canonicalize().unwrap().join("ca.pem").to_str()
+            );
+        }
+        manager.shutdown_proxies().await;
+        assert!(!path.exists());
+    }
+
     /// macOS exits without running the destructors of managed Tauri state.
     #[tokio::test]
     async fn a_cloud_cli_removes_the_private_file_on_application_exit() {
@@ -343,7 +1095,7 @@ mod tests {
         manager.use_cloud_session("prod", session);
         let path = PathBuf::from(manager.cli_target("prod").await.unwrap().kubeconfig);
         assert!(path.exists());
-        manager.shutdown_proxies();
+        manager.shutdown_proxies().await;
         assert!(!path.exists());
     }
 

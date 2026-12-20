@@ -43,7 +43,10 @@ impl Streams {
     /// included.
     #[must_use]
     pub fn open(&self, id: String) -> Opened {
-        let cancel = CancellationToken::new();
+        self.open_with(id, CancellationToken::new())
+    }
+
+    pub(crate) fn open_with(&self, id: String, cancel: CancellationToken) -> Opened {
         let (subscribe_tx, subscribe_rx) = oneshot::channel();
         self.map.insert(
             id.clone(),
@@ -73,6 +76,24 @@ impl Streams {
             .get_mut(id)
             .and_then(|mut entry| entry.subscribe.take())
             .is_some_and(|gate| gate.send(()).is_ok())
+    }
+
+    /// A mutation can acknowledge the same live subscription twice, but never a dropped receiver.
+    #[must_use]
+    pub(crate) fn confirm_subscriber(&self, id: &str) -> bool {
+        let Some(mut entry) = self.map.get_mut(id) else {
+            return false;
+        };
+        if entry.cancel.is_cancelled() {
+            return false;
+        }
+        if let Some(gate) = entry.subscribe.take() {
+            if gate.send(()).is_err() {
+                entry.cancel.cancel();
+                return false;
+            }
+        }
+        true
     }
 
     /// Stop a stream. A no-op for one that has already gone.
@@ -148,13 +169,9 @@ impl Opened {
     /// After `timeout` the stream starts regardless; the listener may still
     /// be coming.
     pub async fn wait_for_subscriber(&mut self, timeout: Duration) -> bool {
-        let Some(subscribed) = self.subscribed.take() else {
-            return true;
-        };
         tokio::select! {
             biased;
-            () = self.cancel.cancelled() => false,
-            answer = subscribed => answer.is_ok(),
+            confirmed = self.confirmed() => confirmed,
             () = tokio::time::sleep(timeout) => {
                 tracing::warn!(
                     "Stream {} was not subscribed to within {}s; starting anyway",
@@ -163,6 +180,18 @@ impl Opened {
                 );
                 true
             }
+        }
+    }
+
+    /// A mutation needs an actual acknowledgement, even if a read would start on timeout.
+    pub(crate) async fn confirmed(&mut self) -> bool {
+        let Some(subscribed) = self.subscribed.take() else {
+            return true;
+        };
+        tokio::select! {
+            biased;
+            () = self.cancel.cancelled() => false,
+            answer = subscribed => answer.is_ok(),
         }
     }
 }

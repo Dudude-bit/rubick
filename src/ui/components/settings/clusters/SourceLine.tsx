@@ -1,14 +1,26 @@
 import * as React from "react";
 import { FileText, FolderOpen, X } from "lucide-react";
 
-import { Input } from "@/components/ui/input";
+import { Button } from "@/components/ui/button";
+import { Checkbox } from "@/components/ui/checkbox";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+  DialogTrigger,
+} from "@/components/ui/dialog";
+import { Textarea } from "@/components/ui/textarea";
 import { Unknown } from "@/components/ui/unknown";
-import type { KubeconfigSource } from "@/generated/types";
+import type { KubeconfigCandidate, KubeconfigSource } from "@/generated/types";
 import { useKubeconfigPath } from "@/hooks/useKubeconfigPath";
 import { useShownPath } from "@/lib/hide-paths";
 import { useSettingSearchMatch } from "../settings-search";
 import { cn } from "@/lib/utils";
 import { useT, type T } from "@/i18n/useT";
+import { useSettingsStore } from "@/stores/settingsStore";
 
 /**
  * The file every other line on this screen is downstream of, and how it
@@ -25,15 +37,32 @@ import { useT, type T } from "@/i18n/useT";
  * resolved value is the text; the field only appears when you ask for it.
  */
 export function SourceLine() {
-  const t = useT();
   const kubeconfig = useKubeconfigPath();
-  const [editing, setEditing] = React.useState(false);
-  const [typed, setTyped] = React.useState("");
+  const open = useSettingsStore((state) => state.open);
+  const selection = JSON.stringify([open, kubeconfig.paths]);
+  const t = useT();
+  const [editing, setEditing] = React.useState<{
+    selection: string;
+    typed: string | null;
+    browsing: boolean;
+    needsBrowse: boolean;
+  } | null>(null);
+  if (editing && editing.selection !== selection) setEditing(null);
+  const field = React.useRef<HTMLTextAreaElement>(null);
+  const trigger = React.useRef<HTMLButtonElement>(null);
+  const returnFocus = React.useRef(false);
+  const browsing = editing?.browsing;
+  React.useLayoutEffect(() => {
+    if (browsing === false) field.current?.select();
+    if (returnFocus.current) {
+      returnFocus.current = false;
+      trigger.current?.focus();
+    }
+  }, [browsing]);
 
   const source = kubeconfig.source;
-  const primary = source?.candidates[0];
   const contexts = source?.counts?.contexts;
-  const busy = kubeconfig.isPending;
+  const busy = !kubeconfig.canChange;
   const pinned = kubeconfig.paths;
   // Every file being read, however it got there. `$KUBECONFIG` can name
   // several and the app merges them exactly the same way — the reader
@@ -41,11 +70,33 @@ export function SourceLine() {
   // of the two knobs put it there. Only a pinned file can be un-pinned
   // here; the app cannot unset somebody's environment variable.
   const files = source?.candidates ?? [];
+  const canChoose =
+    !kubeconfig.sourceError &&
+    files.length > 1 &&
+    pinned.length === files.length &&
+    files.every(
+      (file, i) => file.origin === "override" && file.path === pinned[i]
+    );
+  const read = source?.counts
+    ? files.filter((file) => file.exists === true)
+    : [];
+  const primary = read[0] ?? files[0];
   const show = useShownPath();
+  const hint = React.useId();
+  const value =
+    editing?.typed ??
+    (editing?.needsBrowse ? "" : (kubeconfig.overridePath ?? ""));
 
-  const provenance = describeProvenance(source, t);
+  // The DOM changes CR and CRLF to LF, which can address a different file.
+  const checkText = (event: React.SyntheticEvent, text: string) => {
+    if (!editing || !text.includes("\r")) return;
+    event.preventDefault();
+    setEditing({ ...editing, needsBrowse: true });
+  };
+
+  const provenance = source ? describeProvenance(source, read.length, t) : "";
   const visible = useSettingSearchMatch(
-    primary?.path ?? "",
+    files.map((file) => show(file.path)),
     provenance,
     t("settings", "searchKubeconfigWords")
   );
@@ -56,53 +107,113 @@ export function SourceLine() {
    * rejection and nothing changes — and a path that took is undoable from
    * the toast `useKubeconfigPath` raises.
    */
-  const apply = (path: string) => {
-    const trimmed = path.trim();
-    setEditing(false);
-    setTyped("");
-    if (!trimmed || trimmed === (kubeconfig.overridePath ?? "")) return;
-    kubeconfig.setPath(trimmed);
+  const apply = () => {
+    const typed = editing?.typed;
+    setEditing(null);
+    if (typed && !editing?.needsBrowse && typed !== kubeconfig.overridePath)
+      kubeconfig.setPath(typed);
+  };
+
+  const fileIssue = (file: KubeconfigCandidate) => {
+    if (file.exists === true) return null;
+    if (file.exists === false)
+      return (
+        <span className="text-caption text-err">
+          {t("settings", "fileNotThere")}
+        </span>
+      );
+    return (
+      <span className="min-w-0 text-caption text-warn">
+        {t("settings", "fileNotChecked")}
+        {file.error && (
+          <span className="block whitespace-pre-wrap text-fg-mut">
+            {show(file.error)}
+          </span>
+        )}
+      </span>
+    );
   };
 
   return (
     <div
       className={cn(
-        "flex flex-wrap items-baseline gap-x-2 gap-y-1 border-b border-hair pb-3",
+        "flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-1 border-b border-hair pb-3 wrap-anywhere",
         !visible && "hidden"
       )}
       hidden={!visible}
     >
       <FileText className="size-3 self-center text-fg-fnt" aria-hidden />
       {editing ? (
-        <span className="flex flex-1 items-center gap-1.5">
-          <Input
+        <span
+          data-settings-editor=""
+          className="flex min-w-0 flex-1 items-center gap-1.5"
+          onBlur={(event) => {
+            if (
+              !(event.relatedTarget instanceof Node) ||
+              !event.currentTarget.contains(event.relatedTarget)
+            )
+              apply();
+          }}
+          onKeyDown={(event) => {
+            if (event.key !== "Escape") return;
+            event.stopPropagation();
+            returnFocus.current = true;
+            setEditing(null);
+          }}
+        >
+          <Textarea
+            ref={field}
             autoFocus
+            rows={1}
+            autoComplete="off"
+            autoCorrect="off"
+            autoCapitalize="off"
+            spellCheck={false}
             aria-label={t("settings", "kubeconfigFile")}
-            placeholder={show(primary?.path ?? "/path/to/kubeconfig")}
-            value={typed}
+            aria-describedby={editing.needsBrowse ? hint : undefined}
+            placeholder={
+              editing.needsBrowse
+                ? t("settings", "kubeconfigFile")
+                : show(primary?.path ?? "/path/to/kubeconfig")
+            }
+            value={editing.browsing ? show(value) : value}
             disabled={busy}
-            // Pre-filled with the path in force so it can be corrected,
-            // selected so it can be replaced. Typing after an unselected
-            // path silently concatenates two absolute paths.
-            onFocus={(event) => event.currentTarget.select()}
-            onChange={(event) => setTyped(event.target.value)}
-            onBlur={(event) => apply(event.target.value)}
+            onPaste={(event) =>
+              checkText(event, event.clipboardData.getData("text/plain"))
+            }
+            onDrop={(event) =>
+              checkText(event, event.dataTransfer.getData("text/plain"))
+            }
+            onFocus={() => {
+              if (editing.browsing) setEditing({ ...editing, browsing: false });
+            }}
+            onChange={(event) =>
+              setEditing({
+                ...editing,
+                typed: event.target.value,
+                needsBrowse: false,
+              })
+            }
             onKeyDown={(event) => {
-              if (event.key === "Enter") event.currentTarget.blur();
-              if (event.key === "Escape") {
-                event.stopPropagation();
-                setTyped("");
-                setEditing(false);
+              if (
+                event.key === "Enter" &&
+                !event.shiftKey &&
+                !event.nativeEvent.isComposing
+              ) {
+                event.preventDefault();
+                event.currentTarget.blur();
               }
             }}
-            className="h-6 font-mono text-caption"
+            className="field-sizing-content max-h-24 min-h-6 min-w-0 resize-none py-0.5 font-mono text-caption"
           />
           <button
             type="button"
             aria-label={t("settings", "browseKubeconfig")}
+            disabled={busy}
+            onFocus={() => setEditing({ ...editing, browsing: true })}
             onMouseDown={(event) => event.preventDefault()}
             onClick={() => {
-              setEditing(false);
+              setEditing(null);
               void kubeconfig.choose();
             }}
             className="flex-none rounded p-1 text-fg-fnt transition-colors hover:text-fg focus-visible:outline-hidden focus-visible:ring-1 focus-visible:ring-info"
@@ -112,21 +223,32 @@ export function SourceLine() {
         </span>
       ) : (
         <>
-          <span className="font-mono text-xs text-fg-mid">
-            {primary ? show(primary.path) : t("settings", "noKubeconfig")}
+          <span className="min-w-0 whitespace-pre-wrap font-mono text-xs text-fg-mid">
+            {primary
+              ? show(primary.path)
+              : source
+                ? t("settings", "noKubeconfig")
+                : kubeconfig.sourceError
+                  ? t("settings", "notRead")
+                  : t("settings", "readingFile")}
           </span>
           <span className="text-caption text-fg-fnt">
             {contexts != null && (
               <>· {t("count", "contexts", { n: contexts })} </>
             )}
-            · {provenance}
+            {provenance && <>· {provenance}</>}
           </span>
-          {primary && !primary.exists && (
-            <span className="text-caption text-err">
-              {t("settings", "fileNotThere")}
-            </span>
-          )}
-          <span className="ml-auto flex items-baseline gap-3 text-caption">
+          {primary && files.length === 1 && fileIssue(primary)}
+          <span className="ml-auto flex min-w-0 flex-wrap items-baseline gap-x-3 gap-y-1 text-caption">
+            {canChoose && (
+              <ChooseFiles
+                key={selection}
+                files={files}
+                issue={fileIssue}
+                busy={busy}
+                save={kubeconfig.setPaths}
+              />
+            )}
             {kubeconfig.overridePath && (
               <button
                 type="button"
@@ -140,66 +262,80 @@ export function SourceLine() {
             <button
               type="button"
               onClick={() => void kubeconfig.add()}
-              disabled={busy}
-              className="text-info hover:underline focus-visible:outline-hidden focus-visible:ring-1 focus-visible:ring-info"
+              disabled={busy || !kubeconfig.canAdd}
+              className="text-info hover:underline focus-visible:outline-hidden focus-visible:ring-1 focus-visible:ring-info disabled:pointer-events-none disabled:text-fg-fnt"
             >
               {t("settings", "addKubeconfigFile")}
             </button>
             <button
+              ref={trigger}
               type="button"
-              onClick={() => {
-                setTyped(kubeconfig.overridePath ?? "");
-                setEditing(true);
-              }}
-              className="text-info hover:underline focus-visible:outline-hidden focus-visible:ring-1 focus-visible:ring-info"
+              disabled={busy}
+              onClick={() =>
+                setEditing({
+                  selection,
+                  typed: null,
+                  browsing: false,
+                  needsBrowse: kubeconfig.overridePath?.includes("\r") ?? false,
+                })
+              }
+              className="text-info hover:underline focus-visible:outline-hidden focus-visible:ring-1 focus-visible:ring-info disabled:pointer-events-none disabled:text-fg-fnt"
             >
               {t("settings", "useAnotherFile")}
             </button>
           </span>
         </>
       )}
+      {editing?.needsBrowse && (
+        <span id={hint} role="status" className="w-full text-caption text-warn">
+          {t("settings", "kubeconfigCarriageReturn", {
+            browse: t("settings", "browseKubeconfig"),
+          })}
+        </span>
+      )}
       {(source?.error || kubeconfig.sourceError) && (
         <Unknown
-          className="w-full"
+          className="w-full min-w-0 whitespace-pre-wrap"
           question={t("settings", "kubeconfigUnreadable")}
-          error={
-            kubeconfig.sourceError ?? (source?.error ? show(source.error) : "")
-          }
+          error={kubeconfig.sourceError ?? source?.error}
           onRetry={() => kubeconfig.reload()}
         />
       )}
       {files.length > 1 && (
-        <ul className="mt-1 w-full space-y-0.5">
-          {files.map((file) => {
+        <ul className="mt-1 w-full min-w-0 space-y-0.5">
+          {files.map((file, index) => {
             const path = file.path;
-            const removable = pinned.includes(path);
+            const removable =
+              file.origin === "override" && pinned[index] === path;
             return (
               <li
-                key={path}
-                className="group flex items-baseline gap-2 rounded px-1 py-0.5 hover:bg-hover"
+                key={`${index}:${path}`}
+                className="group flex min-w-0 items-baseline gap-2 rounded px-1 py-0.5 hover:bg-hover"
               >
-                <span className="font-mono text-caption text-fg-mid">
-                  {show(path)}
-                </span>
-                <span className="text-caption text-fg-fnt">
-                  {file && file.contexts.length > 0
-                    ? t("count", "contextsFromFile", {
-                        n: file.contexts.length,
-                      })
-                    : t("settings", "everyContextClaimedElsewhere")}
-                </span>
-                {!file.exists && (
-                  <span className="text-caption text-err">
-                    {t("settings", "fileNotThere")}
+                <div className="flex min-w-0 flex-1 flex-wrap items-baseline gap-x-2">
+                  <span className="min-w-0 whitespace-pre-wrap font-mono text-caption text-fg-mid">
+                    {show(path)}
                   </span>
-                )}
+                  {fileIssue(file) ?? (
+                    <span className="text-caption text-fg-fnt">
+                      {source?.counts
+                        ? t("count", "contextsFromFile", {
+                            n: file.contexts.length,
+                          })
+                        : t("settings", "notRead")}
+                    </span>
+                  )}
+                </div>
                 {removable && (
                   <button
                     type="button"
                     aria-label={t("settings", "removeKubeconfigFile")}
-                    onClick={() => kubeconfig.remove(path)}
+                    onClick={() => kubeconfig.remove(path, index)}
                     disabled={busy}
-                    className="ml-auto rounded p-0.5 text-fg-fnt opacity-0 transition-opacity hover:text-err focus-visible:opacity-100 focus-visible:outline-hidden focus-visible:ring-1 focus-visible:ring-info group-hover:opacity-100"
+                    className={cn(
+                      "ml-auto shrink-0 rounded p-0.5 text-fg-fnt transition-opacity hover:text-err focus-visible:opacity-100 focus-visible:outline-hidden focus-visible:ring-1 focus-visible:ring-info group-hover:opacity-100",
+                      file.exists === true && "opacity-0"
+                    )}
                   >
                     <X className="size-3" />
                   </button>
@@ -207,12 +343,103 @@ export function SourceLine() {
               </li>
             );
           })}
-          <li className="px-1 pt-0.5 text-caption text-fg-fnt">
-            {t("settings", "mergedFirstWins")}
-          </li>
+          {read.length > 1 && (
+            <li className="px-1 pt-0.5 text-caption text-fg-fnt">
+              {t("settings", "mergedFirstWins")}
+            </li>
+          )}
         </ul>
       )}
     </div>
+  );
+}
+
+function ChooseFiles({
+  files,
+  issue,
+  busy,
+  save,
+}: {
+  files: KubeconfigCandidate[];
+  issue: (file: KubeconfigCandidate) => React.ReactNode;
+  busy: boolean;
+  save: (paths: string[]) => void;
+}) {
+  const t = useT();
+  const show = useShownPath();
+  const [checked, setChecked] = React.useState<boolean[] | null>(null);
+  const kept = files.filter((_, index) => checked?.[index]);
+  return (
+    <Dialog
+      open={checked !== null}
+      onOpenChange={(open) => {
+        if (!busy) setChecked(open ? files.map(() => true) : null);
+      }}
+    >
+      <DialogTrigger
+        disabled={busy}
+        className="text-info hover:underline focus-visible:outline-hidden focus-visible:ring-1 focus-visible:ring-info"
+      >
+        {t("settings", "chooseKubeconfigFiles")}
+      </DialogTrigger>
+      <DialogContent>
+        <DialogHeader>
+          <DialogTitle className="pr-5">
+            {t("settings", "chooseKubeconfigFiles")}
+          </DialogTitle>
+          <DialogDescription>
+            {t("settings", "chooseKubeconfigFilesHint")}
+          </DialogDescription>
+        </DialogHeader>
+        <div className="min-w-0 max-h-[45vh] overflow-y-auto scrollbar-lane">
+          {files.map((file, index) => (
+            <label
+              key={index}
+              className="flex cursor-pointer items-start gap-2 rounded p-1.5 hover:bg-hover"
+            >
+              <Checkbox
+                aria-label={show(file.path)}
+                checked={checked?.[index] ?? false}
+                disabled={busy}
+                className="mt-0.5"
+                onCheckedChange={(value) =>
+                  setChecked(
+                    (previous) =>
+                      previous?.map((keep, i) =>
+                        i === index ? value === true : keep
+                      ) ?? null
+                  )
+                }
+              />
+              <span className="min-w-0 wrap-anywhere">
+                <span className="block whitespace-pre-wrap font-mono text-xs">
+                  {show(file.path)}
+                </span>
+                {issue(file)}
+              </span>
+            </label>
+          ))}
+        </div>
+        <DialogFooter>
+          <Button
+            variant="outline"
+            disabled={busy}
+            onClick={() => setChecked(null)}
+          >
+            {t("action", "cancel")}
+          </Button>
+          <Button
+            pending={busy}
+            disabled={kept.length === files.length}
+            onClick={() => save(kept.map((file) => file.path))}
+          >
+            {kept.length
+              ? t("action", "apply")
+              : t("settings", "useDefaultLookup")}
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
   );
 }
 
@@ -224,15 +451,16 @@ export function SourceLine() {
  * variable is the only person who can say which of the four is wrong.
  */
 function describeProvenance(
-  source: KubeconfigSource | undefined,
+  source: KubeconfigSource,
+  read: number,
   t: T
 ): string {
-  if (!source || source.candidates.length === 0)
+  if (source.candidates.length === 0)
     return t("settings", "provenanceNothingFound");
   const origin = source.candidates[0].origin;
   if (origin === "override") return t("settings", "provenancePinned");
   if (origin === "env") {
-    const extra = source.candidates.length - 1;
+    const extra = read - 1;
     return extra > 0
       ? t("settings", "provenanceEnvMerged", { n: extra })
       : t("settings", "provenanceEnv");

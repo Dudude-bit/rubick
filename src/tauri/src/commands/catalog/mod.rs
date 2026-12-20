@@ -456,7 +456,7 @@ mod tests {
     /// Every list of a served kind waits for the catalogue: one wedged
     /// aggregated API kept Roles and `ServiceAccounts` blank for the minute
     /// the read deadline allows it.
-    #[tokio::test(flavor = "multi_thread")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn a_group_that_hangs_is_named_once_the_others_have_answered() {
         let (state, _) = connected(ServedIndex::default(), |path, _| match path {
             "/api" => (200, json!({ "kind": "APIVersions", "versions": ["v1"], "serverAddressByClientCIDRs": [] }).to_string()),
@@ -464,7 +464,8 @@ mod tests {
             "/apis" => (200, json!({ "kind": "APIGroupList", "groups": [group("ok.example.com"), group("hung.example.com")] }).to_string()),
             "/apis/ok.example.com/v1" => (200, resources("ok.example.com/v1", &[("widgets", "Widget")])),
             "/apis/hung.example.com/v1" => {
-                std::thread::sleep(Duration::from_secs(3));
+                // Stall the mock endpoint without stalling the client's timer.
+                tokio::task::block_in_place(|| std::thread::sleep(Duration::from_secs(3)));
                 (200, resources("hung.example.com/v1", &[("gizmos", "Gizmo")]))
             }
             _ => (404, "{}".to_string()),

@@ -6,7 +6,7 @@ import { withoutCredentials } from "@/lib/redact";
 import { failureOrigin } from "@/lib/command-origin";
 import { keptByName } from "@/lib/kept-by-name";
 import { useActivityPanelStore } from "@/stores/activityPanelStore";
-import { useClusterStore } from "@/stores/clusterStore";
+import { useClusterStore, waitForKubeconfig } from "@/stores/clusterStore";
 
 export type WriteOutcome = "refused" | "failed" | "unanswered";
 
@@ -22,6 +22,7 @@ export interface WriteRecord {
 const KEPT = 50;
 
 const recorded = new WeakSet<object>();
+const pending = new Map<string, WriteRecord[]>();
 let next = 0;
 
 interface WriteLogState {
@@ -31,17 +32,27 @@ interface WriteLogState {
 
 export const useWriteLog = create<WriteLogState>((set) => ({
   records: [],
-  clear: (context) =>
+  clear: (context) => {
+    if (context !== null) pending.delete(context);
     set((state) => ({
       records: state.records.filter((record) => record.context !== context),
-    })),
+    }));
+  },
 }));
 
-keptByName(() => {
-  useWriteLog.setState({ records: [] });
-  if (useActivityPanelStore.getState().unseen === "writes")
-    useActivityPanelStore.setState({ unseen: null, unseenContext: null });
-});
+keptByName(
+  (released) => {
+    for (const context of pending.keys())
+      if (released(context)) pending.delete(context);
+    useWriteLog.setState(({ records }) => ({
+      records: records.filter((row) => !released(row.context)),
+    }));
+    const { unseen, unseenContext } = useActivityPanelStore.getState();
+    if (unseen === "writes" && released(unseenContext))
+      useActivityPanelStore.setState({ unseen: null, unseenContext: null });
+  },
+  { unheld: true }
+);
 
 /**
  * A write that did not go through, kept after its toast is gone. The same
@@ -67,9 +78,38 @@ export function recordWriteFailure(title: string, error: unknown) {
         ? "refused"
         : "failed",
   };
-  useWriteLog.setState((state) => ({
-    records: [record, ...state.records].slice(0, KEPT),
-  }));
-  if (record.context === useClusterStore.getState().currentContext)
-    useActivityPanelStore.getState().markUnseen("writes", record.context);
+  const { context } = origin;
+  if (
+    !context ||
+    !useClusterStore.getState().checkingEntries.includes(context)
+  ) {
+    publish([record]);
+    return;
+  }
+
+  // An unconfirmed entry must not evict another cluster's last visible failure.
+  const earlier = pending.get(context);
+  if (earlier) {
+    earlier.unshift(record);
+    if (earlier.length > KEPT) earlier.pop();
+    return;
+  }
+  const batch = [record];
+  pending.set(context, batch);
+  void waitForKubeconfig(context).then(() => {
+    if (pending.get(context) !== batch) return;
+    pending.delete(context);
+    publish(batch);
+  });
+}
+
+function publish(batch: WriteRecord[]) {
+  const records = [...batch, ...useWriteLog.getState().records]
+    .sort((a, b) => b.id - a.id)
+    .slice(0, KEPT);
+  const latest = batch[0];
+  if (!records.includes(latest)) return;
+  useWriteLog.setState({ records });
+  if (latest.context === useClusterStore.getState().currentContext)
+    useActivityPanelStore.getState().markUnseen("writes", latest.context);
 }

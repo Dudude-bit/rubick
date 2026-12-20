@@ -9,6 +9,7 @@ mod command;
 mod env;
 mod path;
 
+pub(crate) use command::{confirmed_exit, ManagedChild};
 pub use command::{CommandOutput, ShellCommand, ShellError};
 #[cfg(unix)]
 pub use env::SHELL_ENV_TIMEOUT;

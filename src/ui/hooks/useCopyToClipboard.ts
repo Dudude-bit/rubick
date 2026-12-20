@@ -1,40 +1,34 @@
 import { useCallback } from "react";
-import { useToast } from "@/components/ui/use-toast";
+import { toast } from "@/components/ui/use-toast";
 import { useT } from "@/i18n/useT";
+import { writeClipboard } from "@/lib/clipboard";
 import { toastError } from "@/lib/toast-error";
 
-/**
- * Hook for copying text to clipboard with toast notification
- *
- * @returns A callback function that copies text to clipboard and shows a toast notification
- * @example
- * ```tsx
- * const copyToClipboard = useCopyToClipboard();
- * copyToClipboard("Hello World", "Text copied!");
- * ```
- */
-export function useCopyToClipboard() {
-  const { toast } = useToast();
+export function useCopyToClipboard(via: "browser" | "desktop" = "browser") {
   const t = useT();
 
   return useCallback(
     async (
-      text: string,
-      successMessage = t("action", "copiedToClipboard"),
+      text: string | (() => Promise<string>),
+      success: string | { title: string; description?: string } = t(
+        "action",
+        "copiedToClipboard"
+      ),
       onCopied?: () => void
     ) => {
       try {
-        await navigator.clipboard.writeText(text);
-        toast({
-          title: t("action", "copied"),
-          description: successMessage,
-        });
+        if (!(await writeClipboard(text, via))) return;
+        toast(
+          typeof success === "string"
+            ? { title: t("action", "copied"), description: success }
+            : success
+        );
       } catch (error) {
         toastError(t("action", "copyFailed"), error);
         return;
       }
       onCopied?.();
     },
-    [toast, t]
+    [via, t]
   );
 }

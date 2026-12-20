@@ -7,6 +7,7 @@
 pub struct Session {
     pub id: String,
     pub context: String,
+    pub(crate) released: tokio_util::sync::CancellationToken,
     pub connected_at: chrono::DateTime<chrono::Utc>,
     /// What the connect that made this session learned, handed back when
     /// the window returns to it without connecting again.

@@ -847,15 +847,29 @@ export const en = {
     uncordonNamed: "Uncordon {name}?",
     drainAnyway: "Drain anyway",
     stopDraining: "Stop draining",
+    previousDrain: "Previous connection · {context} · {name}",
+    inCluster: "{context} · {text}",
+    drainStartRefused: "The cluster refused the drain of {name} on {context}.",
+    drainStartFailed: "Could not start the drain of {name} on {context}.",
+    drainChecking: "Checking the connection before draining this node…",
+    checkingNodeConnection: "Checking the connection to this cluster…",
+    nodeChangeNotSent:
+      "No change sent. Check the cluster connection and try again.",
+    drainNoSession: "Reconnect to the cluster before draining this node.",
+    drainStopUnconfirmed:
+      "Could not confirm the stop. Try stopping this drain again.",
+    drainStopping: "Stop requested. Waiting for the final report…",
     drainRunning: "Drain running",
     drainEnded: "The drain of {name} ended",
-    reopenTheNodeToRead: "Open the node again to read what stayed.",
+    reopenTheNodeToRead: "Open {name} on {context} to read the drain report.",
     drainingAttempt: "Asking again, try {n}",
     nodeIsDrained: "The node is drained.",
     drainStopped: "The drain stopped.",
-    drainCancelled: "You stopped the drain.",
+    drainCancelled: "The drain was cancelled.",
+    drainStoppedByYou: "You stopped the drain.",
     drainFailed: "The drain broke.",
     drainRefused: "The cluster refused the drain.",
+    drainUnanswered: "The outcome of the drain is unknown.",
     evictUnmanagedPods: "Also move pods nothing would replace",
     evictPodsWithLocalData: "Also move pods holding local data",
     openTheNodeFirst: "Open the node first",
@@ -870,11 +884,19 @@ export const en = {
     restored: "Restored",
     contentRestoredFromHistory: "Content restored from history.",
     unsavedChanges: "Unsaved Changes",
+    yamlCheckingConnection:
+      "Checking whether this manifest still belongs to the current connection…",
+    discardYamlChanges: "Discard unsaved YAML changes?",
+    discardYamlBody:
+      "This draft is only in this window. Copy your edits before closing if you want to keep them.",
+    discardChanges: "Discard changes",
     viewYamlManifest: "View the YAML manifest",
     editYamlManifestHint:
       "Edit the YAML manifest and apply changes to the cluster",
+    yamlConnectionChanged:
+      "The connection changed. Copy your edits and reopen the manifest before applying them.",
     yamlFromAnotherCluster:
-      "Read from {cluster}, and the window is on another cluster now. Go back to {cluster} to apply it.",
+      "Read from {cluster}, and the window is on another cluster now. Copy your edits and reopen the manifest on {cluster}.",
     yamlCarriesWithheld:
       "Withheld: {keys}. The app never shows a private key, so the manifest holds a placeholder there, and applying would write the placeholder as the value. Remove what is withheld from the manifest to apply the rest: the preview shows whether the cluster keeps it.",
     yamlCopyWithheld:
@@ -973,7 +995,8 @@ export const en = {
     nodeUncordoned: "Node uncordoned",
     nodeUncordonedDetail: "Node {name} has been uncordoned.",
     nodeDrained: "Node drained",
-    nodeDrainedDetail: "Node {name} has been drained.",
+    previousDrainResult: "Earlier drain · {context} · {text}",
+    nodeDrainedDetail: "Node {name} has been drained on {context}.",
     cordonFailed: "Could not cordon {node}",
     uncordonFailed: "Could not uncordon {node}",
     viewLogs: "View Logs",
@@ -1088,6 +1111,14 @@ export const en = {
     openInPanel: "Open in side panel",
     copyQualifiedName: "Copy name with namespace",
     copyKubectlGet: "Copy kubectl get command",
+    copyCommand: "Copy command",
+    copyNeedsNamespace:
+      "Choose a namespace to copy the command for its access rules.",
+    cliExample: "Example only. The kubeconfig path is hidden.",
+    cliCopyExample:
+      "The example hides the kubeconfig path. Copy uses the full path.",
+    cliTargetChanged:
+      "The connection or its settings changed. Check the command and try again.",
     cannotCopyContext:
       "PowerShell 5.1 cannot pass this context name unchanged. Rename the context before copying the command.",
     learnMore: "Learn more",
@@ -1440,6 +1471,7 @@ export const en = {
     writeFailedLead: "It did not go through:",
     writeUnanswered: "The cluster did not answer",
     previousClusterWrite: "Previous cluster · {title}",
+    unconfirmedClusterWrite: "Cluster unconfirmed · {title}",
     writeUnansweredDetail:
       "No answer came back ({said}). The cluster may have done it all the same: check before doing it again.",
 
@@ -2057,7 +2089,7 @@ export const en = {
       "Nothing to report in {scope}: everything read was checked against {rules}.",
     rulesCount: { one: "{n} rule", other: "{n} rules" },
     nothingFoundPartly:
-      "Nothing found in what could be read. What was not read is listed above, and nothing is known about it.",
+      "Nothing found in what could be read. Some checks are incomplete.",
     nothingMatches: "No finding matches these filters.",
     reading: {
       one: "{n} pod with no workload Audit reads is still being read",
@@ -2093,7 +2125,10 @@ export const en = {
     fix: "How to fix",
     copyFix: "Copy",
     patchOnceReplaced:
-      "Run the line below only once the replace above has written back every object without an error; where it failed on one, run the replace again first.",
+      "Apply the status patch only after get and replace succeed for every object. If either fails, fix the error and rerun the entire pipeline.",
+    updateChart: "Update the chart templates",
+    copyYaml: "Copy YAML",
+    copyStatusPatch: "Copy status patch",
     cliFilesUnread:
       "Which kubeconfig files hold this cluster could not be told, so the command says FILES: {why}",
     objectsOf: {
@@ -3712,6 +3747,10 @@ export const en = {
     saysDrainCancelled: "{name} drain cancelled",
     saysDrainFailed: "{name} drain broke",
     saysDrainRefused: "{name} drain refused by the cluster",
+    saysDrainUnanswered:
+      "{name} drain outcome unknown. Check the node before draining again.",
+    saysDrainCancelledUnanswered:
+      "{name} drain cancelled. Check the node before draining again.",
     saysRenewed: "{name} certificate renewed",
     saysIssuanceFailed: "{name} certificate issuance failed",
     saysForwardDied: "Forward to {name} died",
@@ -5592,6 +5631,7 @@ export const en = {
     refusalNothingWouldReplaceIt: "Nothing would replace it",
     refusalHoldsLocalData: "Holds local data",
     refusalOther: "Refused",
+    refusalUnanswered: "No reply to the eviction request",
     nameMissingParens: "{name} (missing)",
     noClusterSelected: "No cluster selected",
     criticalNoticeTitle: "Critical infrastructure",
@@ -5921,7 +5961,6 @@ export const en = {
     wasRead: "Read",
     originOverride: "pinned in Settings",
     originEnv: "from $KUBECONFIG",
-    originUnset: "$KUBECONFIG unset",
     connectingTo: "Connecting to {context}…",
     authPrompt:
       "Your cluster is asking who you are. This can open a browser window.",
@@ -6058,8 +6097,7 @@ export const en = {
     provenanceNothingFound: "nothing was found",
     provenancePinned: "pinned here, in this app",
     provenanceEnv: "named by $KUBECONFIG",
-    provenanceDefault:
-      "found by the default lookup, since $KUBECONFIG is unset",
+    provenanceDefault: "default lookup",
     notOnPathSearched: {
       one: "Not on PATH: {n} location searched, including the app's own.",
       other: "Not on PATH: {n} locations searched, including the app's own.",
@@ -6380,17 +6418,23 @@ export const en = {
     searchFiltersList: "{n} in all; search filters this list",
     kubeconfigFile: "Kubeconfig file",
     browseKubeconfig: "Browse for a kubeconfig file",
+    kubeconfigCarriageReturn:
+      "The name contains a carriage return. Use “{browse}” to keep the exact file name.",
     noKubeconfig: "no kubeconfig",
     fileNotThere: "this file is not there",
+    fileNotChecked: "could not check this file",
     useDefaultLookup: "Use the default lookup",
     useAnotherFile: "Use another file",
     kubeconfigFilesTitle: "Kubeconfig files",
     addKubeconfigFile: "Add a file",
     removeKubeconfigFile: "Stop reading this file",
+    chooseKubeconfigFiles: "Choose files to keep",
+    chooseKubeconfigFilesHint:
+      "Rubick will read only the checked files, in this order. The files on disk stay as they are.",
+    kubeconfigPinsChanged:
+      "The list of kubeconfig files changed. Check the new list before saving.",
     mergedFirstWins:
       "merged in this order: the first file to name a context keeps it",
-    everyContextClaimedElsewhere:
-      "every context here is also in a file above, which keeps them",
     manageToolPaths: "manage tool paths",
     helmOnlyForHelmPage:
       "Helm is only needed for the Helm page; nothing here uses it.",
@@ -7341,10 +7385,17 @@ export const en = {
       "Whatever their emptyDir holds does not survive the move.",
     waitingOnTheseExplained:
       "These move on their own as soon as the cluster allows it. Leaving the window does not stop the drain.",
+    drainFirstReportMissing:
+      "No progress report arrived. The drain may already have finished.",
     drainReportsMissed:
       "Some of this drain's reports were lost on the way to this window, so it may already have finished. What is shown is the last one that arrived.",
     drainEndingMissed:
       "This drain is over, and the report of how it ended was lost on the way to this window. What is shown is the last one that arrived.",
+    drainReportMissing:
+      "No drain report arrived. The outcome is unknown. Check the node before draining again.",
+    drainNotStarted: "The drain was cancelled before it started.",
+    drainCheckNode:
+      "A request already sent may still take effect. Check the node before draining again.",
     stoppedExplained:
       "Nothing here changes by waiting. Each one needs an answer only you can give.",
     notNowExplained:
@@ -8396,7 +8447,7 @@ export const en = {
       "The file above parsed, and it has nothing to connect to. Either it is not the kubeconfig you meant or its contexts were never written. Point the app at another file to check.",
     configWillNotParse: "The config file could not be read",
     configWillNotParseSub:
-      "It is on disk, but it is not valid YAML; the error below names where reading stopped. Nothing can connect until it parses.",
+      "Check the error below, then reload the configuration or choose a different file.",
     configHasNoClusters: "The config file has no clusters in it",
     configHasNoClustersSub:
       "It was read, but it lists no context to connect with.",
@@ -9681,9 +9732,13 @@ export const en = {
     typeFilterLeavesRest: "the type filter leaves the rest out",
     latestKept: "of the latest {n}",
     inThoseStories: "in those stories",
-    podsStayedOnTheNode: {
-      one: "One pod stayed on the node.",
-      other: "{n} pods stayed on the node.",
+    podsRefusedOrSkipped: {
+      one: "Eviction was refused or skipped for one pod.",
+      other: "Eviction was refused or skipped for {n} pods.",
+    },
+    unansweredEvictions: {
+      one: "No answer for one eviction request.",
+      other: "No answer for {n} eviction requests.",
     },
     waitingOnPods: {
       one: "Waiting on one pod.",

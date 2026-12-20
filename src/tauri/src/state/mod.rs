@@ -124,7 +124,7 @@ pub struct AppState {
     pub client_manager: Arc<K8sClientManager>,
 
     /// Active sessions by context
-    pub sessions: DashMap<String, Session>,
+    pub sessions: Arc<DashMap<String, Session>>,
 
     /// Current active context
     pub current_context: Arc<RwLock<Option<String>>>,
@@ -181,7 +181,7 @@ pub struct AppState {
     /// Held while a context's session is made, brought back or torn down,
     /// so a release cannot tear down the context a focus has just made
     /// current, and a superseded connect cannot land after the newer one.
-    pub cluster_lifecycle: parking_lot::Mutex<()>,
+    pub cluster_lifecycle: Arc<parking_lot::Mutex<()>>,
 
     /// Active debug operations (ephemeral container/debug pod creation)
     pub debug_operations: DashMap<String, crate::commands::debug::DebugOperation>,
@@ -211,7 +211,11 @@ impl AppState {
     pub fn new() -> Result<Self> {
         // Never `?` on config here: a broken file must not fail `setup` and
         // leave Tauri with no window. `load_or_recover` moves it aside instead.
+        #[cfg(not(test))]
         let config = AppConfig::load_or_recover();
+        // A unit test must never recover or change the reader's own file.
+        #[cfg(test)]
+        let config = AppConfig::default();
         let (event_tx, _) = broadcast::channel(1000);
         // A unit test's state keeps nothing in the reader's own folder.
         let timeline_root = if cfg!(test) {
@@ -247,7 +251,7 @@ impl AppState {
             drain_manager,
             neighbourhoods: crate::commands::connections::Snapshots::default(),
             renew_manager,
-            sessions: DashMap::new(),
+            sessions: Arc::new(DashMap::new()),
             current_context: Arc::new(RwLock::new(None)),
             terminal_manager: Arc::new(TerminalManager::new(event_tx.clone())),
             watch_manager: Arc::new(crate::watch::WatchManager::new(event_tx.clone())),
@@ -259,7 +263,7 @@ impl AppState {
             event_tx,
             auth_sessions: DashMap::new(),
             connect_generation: AtomicU64::new(0),
-            cluster_lifecycle: parking_lot::Mutex::new(()),
+            cluster_lifecycle: Arc::new(parking_lot::Mutex::new(())),
             debug_operations: DashMap::new(),
             perf: Arc::new(perf::PerfCounters::default()),
             overview_cache,
@@ -545,16 +549,21 @@ impl AppState {
         let session = Session {
             id: Uuid::new_v4().to_string(),
             context: info.context.clone(),
+            released: tokio_util::sync::CancellationToken::new(),
             connected_at: chrono::Utc::now(),
             info: info.clone(),
         };
-        self.sessions.insert(info.context.clone(), session.clone());
+        if let Some(previous) = self.sessions.insert(info.context.clone(), session.clone()) {
+            previous.released.cancel();
+        }
         session
     }
 
     /// Remove a session
     pub fn remove_session(&self, context: &str) {
-        self.sessions.remove(context);
+        if let Some((_, session)) = self.sessions.remove(context) {
+            session.released.cancel();
+        }
     }
 }
 
@@ -603,6 +612,7 @@ mod tests {
 
         let session = state.create_session(&crate::client::ClusterInfo {
             context: "test-context".to_string(),
+            session_id: None,
             server_version: "1.31".to_string(),
             platform: "linux/amd64".to_string(),
             git_version: "v1.31.0".to_string(),

@@ -14,7 +14,14 @@ export function inFlightOnce<T>(read: () => Promise<T>): () => Promise<T> {
   const held = new Map<string | null, Promise<T>>();
   // A kubeconfig change can put another cluster behind a name: a read
   // going for the one before is not that cluster's answer.
-  keptByName(() => held.clear());
+  keptByName(
+    (released) => {
+      for (const context of held.keys()) {
+        if (released(context)) held.delete(context);
+      }
+    },
+    { unheld: true }
+  );
   return () => {
     const context = useClusterStore.getState().currentContext;
     const going = held.get(context);

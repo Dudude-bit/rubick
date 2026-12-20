@@ -16,6 +16,7 @@ import { useClusterStore } from "@/stores/clusterStore";
 import { useYamlEditorStore } from "./yamlEditorStore";
 
 beforeEach(() => {
+  useClusterStore.setState({ currentContext: "test", isConnected: true });
   useYamlEditorStore.setState({ editedContent: "" });
 });
 
@@ -86,6 +87,55 @@ describe("a manifest still being read when the window moves", () => {
 });
 
 describe("a manifest open when the kubeconfig files change", () => {
+  /** A replacement client cannot own a draft read on its predecessor. */
+  it("keeps the original and the edited text until an explicit close, even if another open arrives", async () => {
+    const editor = useYamlEditorStore.getState;
+    const resourceKey = {
+      kind: "ConfigMap",
+      name: "shop",
+      namespace: "default",
+    };
+    useClusterStore.setState({ currentContext: "prod" });
+    await editor().openEditor({
+      title: "shop",
+      resourceKey,
+      fetchYaml: async () => "original",
+    });
+    editor().setEditedContent("unfinished\n");
+    const replacement = vi.fn(async () => "new client");
+    try {
+      namesRebound();
+      expect.soft(editor()).toMatchObject({
+        open: true,
+        originalContent: "original",
+        editedContent: "unfinished\n",
+        openedOn: "prod",
+        openedConnection: null,
+      });
+      await editor().openEditor({
+        title: "next",
+        resourceKey,
+        fetchYaml: replacement,
+      });
+      expect.soft(replacement).not.toHaveBeenCalled();
+      expect.soft(editor().editedContent).toBe("unfinished\n");
+      editor().closeEditor();
+      expect(editor()).toMatchObject({
+        open: false,
+        editedContent: "",
+        originalContent: "",
+      });
+      await editor().openEditor({
+        title: "next",
+        resourceKey,
+        fetchYaml: replacement,
+      });
+      expect(editor().editedContent).toBe("new client");
+    } finally {
+      editor().closeEditor();
+    }
+  });
+
   /**
    * Apply goes to the window's cluster, and the editor lets it through while
    * the name it opened on is the name on screen. After the files change that
@@ -203,6 +253,17 @@ describe("a manifest read that answers after its editor is gone", () => {
     }
   });
 
+  /** A context switch can precede its connection attempt. */
+  it("never fetches a manifest after the active context moved during its history read", async () => {
+    useClusterStore.setState({ currentContext: "staging" });
+    const fetch = vi.fn(async () => "another cluster");
+    const loading = openOn("api", fetch);
+    useClusterStore.setState({ currentContext: "prod" });
+    await loading;
+    expect(fetch).not.toHaveBeenCalled();
+    expect(useYamlEditorStore.getState().open).toBe(false);
+  });
+
   /**
    * The guard against another cluster's manifest closed the store, and the
    * store is whatever editor is open by then: a slow read from the cluster
@@ -275,6 +336,62 @@ describe("the history of an object's edits", () => {
       fetchYaml: async () => "kind: Deployment\n",
     });
   };
+
+  /** An unread history must not fall back to the last client that had this name. */
+  it("reports a failed history read without offering a cached revision", async () => {
+    const editor = useYamlEditorStore.getState;
+    vi.mocked(commands.getYamlHistory)
+      .mockResolvedValueOnce([{ timestamp: 7, content: "previous" }])
+      .mockRejectedValueOnce(new Error("history unavailable"));
+    vi.mocked(toast).mockClear();
+    try {
+      await openOn("prod");
+      expect(editor().getResourceHistory()).toHaveLength(1);
+      editor().closeEditor();
+      await openOn("prod");
+      expect(toast).toHaveBeenCalledWith(
+        expect.objectContaining({ description: "history unavailable" })
+      );
+      expect(editor().getResourceHistory()).toEqual([]);
+      expect(editor().editedContent).toBe("kind: Deployment\n");
+    } finally {
+      editor().closeEditor();
+    }
+  });
+
+  /** A delayed manifest must never overwrite a history selection that claimed success. */
+  it("blocks restoration until the manifest arrives, even if the history was already read", async () => {
+    const editor = useYamlEditorStore.getState;
+    vi.mocked(commands.getYamlHistory).mockResolvedValueOnce([
+      { timestamp: 7, content: "earlier" },
+    ]);
+    useClusterStore.setState({ currentContext: "prod" });
+    let finish!: (value: string) => void;
+    const waiting = new Promise<string>((resolve) => {
+      finish = resolve;
+    });
+    const fetch = vi.fn(() => waiting);
+    const load = editor().openEditor({
+      title: "web",
+      resourceKey: web,
+      fetchYaml: fetch,
+    });
+    try {
+      await vi.waitFor(() => expect(fetch).toHaveBeenCalledOnce());
+      expect.soft(editor().getResourceHistory()).toEqual([]);
+      editor().restoreFromHistory(7);
+      expect.soft(editor().editedContent).toBe("");
+      finish("current");
+      await load;
+      editor().restoreFromHistory(7);
+      expect(editor().editedContent).toBe("earlier");
+      expect(editor().originalContent).toBe("current");
+    } finally {
+      finish("current");
+      await load;
+      editor().closeEditor();
+    }
+  });
 
   /**
    * The history was filed by kind, namespace and name alone, so the edits of

@@ -21,6 +21,7 @@ vi.mock("@/lib/commands", () => ({
     saveClusterPreferences: vi.fn(async () => undefined),
     listContexts: vi.fn(async () => [{ name: "dev" }, { name: "prod" }]),
     getCurrentContext: vi.fn(async () => "dev"),
+    getYamlHistory: vi.fn(async () => []),
     getClusterPreferences: vi.fn(async () => ({
       lastContext: "prod",
       namespaces: {},
@@ -30,18 +31,23 @@ vi.mock("@/lib/commands", () => ({
 }));
 
 import { commands } from "@/lib/commands";
+import { useYamlEditorStore } from "./yamlEditorStore";
 import {
   credentialsExpired,
   credentialsRestored,
   readExpiredCredentials,
 } from "@/lib/credentials";
-import { keptByName } from "@/lib/kept-by-name";
+import { keptByName, namesRebound } from "@/lib/kept-by-name";
+import { inFlightOnce } from "@/lib/in-flight";
+import { recordWriteFailure, useWriteLog } from "./writeLogStore";
+import { commandOrigin, fromCommand } from "@/lib/command-origin";
 import { SCOPE_LIMIT } from "@/lib/namespace-scope";
 import { currentConnection } from "@/lib/refusals";
 import type { ClusterInfo, ContextInfo } from "@/generated/types";
 import {
   hasSession,
   scopeFor,
+  subscribeToReleases,
   useClusterStore,
   wayBackTo,
 } from "./clusterStore";
@@ -59,6 +65,99 @@ beforeEach(() => {
     currentContext: "prod-eu",
     currentNamespace: "",
     namespaceScope: [],
+  });
+});
+
+describe("a confirmed release of inactive sessions", () => {
+  /** An early disconnect or a late release answer must not move a live drain to a past session. */
+  it("only notifies owners of the latest successful release and keeps held sessions", async () => {
+    const seen: string[][] = [];
+    const off = subscribeToReleases((live) => seen.push([...live]));
+    const earlier = gate();
+    const release = vi.mocked(commands.releaseClusters);
+    try {
+      release.mockImplementationOnce(async () => {
+        await earlier.promise;
+        return [];
+      });
+      const delayed = state().release();
+      release.mockRejectedValueOnce(new Error("cannot check"));
+      await state().release();
+      expect(seen).toEqual([]);
+      release.mockResolvedValueOnce(["held"]);
+      await state().release();
+      earlier.open();
+      await delayed;
+      expect(seen).toEqual([["held"]]);
+      release.mockResolvedValueOnce([]);
+      await state().release();
+      expect(seen).toEqual([["held"], []]);
+    } finally {
+      earlier.open();
+      off();
+    }
+  });
+});
+
+describe("a connection that lands before the file notice", () => {
+  /** A delayed file check now finds the replacement already current and has nothing left to release. */
+  it.each([false, true])(
+    "retires the original writes and reads before the new client can use the name, missed notice %s",
+    async (missed) => {
+      const context = missed ? "late-recheck" : "late-notice";
+      const connect = async (session_id: string) => {
+        vi.mocked(commands.connectCluster).mockResolvedValueOnce({
+          context,
+          session_id,
+        } as ClusterInfo);
+        await state().connect(context);
+      };
+      useWriteLog.setState({ records: [] });
+      await connect("first");
+      const old = commandOrigin();
+      const pending = gate();
+      let count = 0;
+      const read = inFlightOnce(async () => {
+        const request = ++count;
+        await pending.promise;
+        return request;
+      });
+      const first = read();
+      recordWriteFailure("first", new Error("first failed"));
+      expect(useWriteLog.getState().records.map((r) => r.title)).toEqual([
+        "first",
+      ]);
+      await state().disconnect();
+      await connect("replacement");
+      recordWriteFailure("replacement", new Error("new failure"));
+      recordWriteFailure("late", fromCommand(new Error("late refusal"), old));
+      const second = read();
+      namesRebound({ names: [context], checking: true, missed });
+      await state().entriesChanged([]);
+      expect.soft(read()).toBe(second);
+      expect
+        .soft(useWriteLog.getState().records.map((r) => r.title))
+        .toEqual(["replacement"]);
+      pending.open();
+      expect(await Promise.all([first, second])).toEqual([1, 2]);
+      useWriteLog.setState({ records: [] });
+    }
+  );
+
+  /** Focusing a live tab is not a reconnect. */
+  it("keeps a write with the session when a second tab returns to it", async () => {
+    const context = "return-to-tab";
+    const info = { context, session_id: "same" } as ClusterInfo;
+    vi.mocked(commands.connectCluster).mockResolvedValueOnce(info);
+    await state().connect(context);
+    recordWriteFailure("held write", new Error("refused"));
+    await state().connect("other");
+    useClusterStore.setState({ live: [context, "other"] });
+    vi.mocked(commands.focusCluster).mockResolvedValueOnce(info);
+    await state().connect(context);
+    expect(state().sessionId).toBe("same");
+    expect(useWriteLog.getState().records[0]?.title).toBe("held write");
+    useWriteLog.setState({ records: [] });
   });
 });
 
@@ -218,7 +317,7 @@ describe("moving between clusters", () => {
         await changed;
         expect(connected).toBe(false);
       }
-      expect(commands.disconnectCluster).toHaveBeenCalledWith("prod");
+      expect(commands.disconnectCluster).not.toHaveBeenCalledWith("prod");
       expect(commands.connectCluster).toHaveBeenCalledExactlyOnceWith("prod");
       expect(commands.cloudLogin).toHaveBeenCalledOnce();
       expect(saveClusterPreferences).toHaveBeenCalledOnce();
@@ -438,7 +537,7 @@ describe("a kubeconfig entry that changed on disk", () => {
 
     await state().entriesChanged(["dev"]);
     expect(connect).not.toHaveBeenCalled();
-    expect(disconnect.mock.calls.map(([name]) => name)).toEqual(["dev"]);
+    expect(disconnect).not.toHaveBeenCalled();
     expect(state().wayBack).toBeNull();
     expect(state().live).toEqual(["prod"]);
 
@@ -474,7 +573,7 @@ describe("a context added to the kubeconfig", () => {
 
 describe("a changed kubeconfig entry while the reader moves", () => {
   /**
-   * The held cluster's disconnect takes a moment, and the reader connects
+   * Reading the changed contexts takes a moment, and the reader connects
    * to another meanwhile. Fails if the window is then sent back to the
    * cluster it showed when the file changed, or the one the reader went to
    * is disconnected as a held one.
@@ -487,9 +586,9 @@ describe("a changed kubeconfig entry while the reader moves", () => {
     await vi.waitFor(() => expect(state().live).toEqual(["prod", "dev"]));
     connect.mockClear();
     disconnect.mockClear();
-    disconnect.mockImplementationOnce(async () => {
+    vi.mocked(commands.listContexts).mockImplementationOnce(async () => {
       await state().connect("stage");
-      return undefined;
+      return [{ name: "stage" }, { name: "prod" }] as ContextInfo[];
     });
 
     await state().entriesChanged(["prod", "dev"]);
@@ -500,7 +599,7 @@ describe("a changed kubeconfig entry while the reader moves", () => {
 
   /**
    * Every held entry changed, and the reader picks the second held one
-   * while the first is still being let go. Fails if that switch focuses the
+   * while the new list is still being read. Fails if that switch focuses the
    * client the old entry built, which then is skipped as the reader's own
    * and kept: the window goes on reading the cluster that is gone.
    */
@@ -520,15 +619,15 @@ describe("a changed kubeconfig entry while the reader moves", () => {
     connect.mockClear();
     focus.mockClear();
     disconnect.mockClear();
-    disconnect.mockImplementationOnce(async () => {
+    vi.mocked(commands.listContexts).mockImplementationOnce(async () => {
       await state().connect("stage");
-      return undefined;
+      return [{ name: "stage" }, { name: "prod" }] as ContextInfo[];
     });
 
     await state().entriesChanged(["prod", "dev", "stage"]);
     expect(focus).not.toHaveBeenCalledWith("stage");
     expect(connect.mock.calls.map(([name]) => name)).toEqual(["stage"]);
-    expect(disconnect.mock.calls.map(([name]) => name)).toEqual(["dev"]);
+    expect(disconnect).not.toHaveBeenCalled();
     expect(state().currentContext).toBe("stage");
     vi.mocked(commands.releaseClusters).mockResolvedValue([]);
   });
@@ -923,6 +1022,27 @@ describe("switching clusters keeps the one left until the new one lands", () => 
     );
     vi.mocked(commands.releaseClusters).mockImplementation(async () => []);
     vi.mocked(commands.connectionAttempt).mockImplementation(async () => null);
+  });
+
+  /** A drain authorized before a switch must not inherit another login to a namesake cluster. */
+  it("binds the window to the landed session on both connect and focus, and clears it during a switch", async () => {
+    vi.mocked(commands.connectCluster).mockResolvedValueOnce({
+      context: "ops",
+      session_id: "ops-session",
+    } as ClusterInfo);
+    await state().connect("ops");
+    expect.soft(state().sessionId).toBe("ops-session");
+    useClusterStore.setState({ live: ["ops", "acme-staging"] });
+    vi.mocked(commands.focusCluster).mockResolvedValueOnce({
+      context: "acme-staging",
+      session_id: "staging-session",
+    } as ClusterInfo);
+    const focusing = state().connect("acme-staging");
+    expect.soft(state().sessionId).toBeNull();
+    await focusing;
+    expect.soft(state().sessionId).toBe("staging-session");
+    await state().disconnect();
+    expect(state().sessionId).toBeNull();
   });
 
   /**
@@ -1344,6 +1464,7 @@ describe("clusters named like what every object has", () => {
       savedScopes: named(),
       namespaceScope: [],
       contextsKnown: false,
+      connectionAttemptId: 0,
       currentContext: null,
       lastContext: null,
     });
@@ -1381,13 +1502,6 @@ describe("sessions made from a kubeconfig entry that has since changed", () => {
     for (const name of ["dev", "stage", "prod"]) await state().connect(name);
     await settle();
     letGo = gate();
-    const plain = vi.mocked(commands.disconnectCluster).getMockImplementation();
-    vi.mocked(commands.disconnectCluster).mockImplementation(
-      async (context) => {
-        if (context === "dev") await letGo.promise;
-        return plain?.(context);
-      }
-    );
     vi.clearAllMocks();
   });
 
@@ -1402,6 +1516,67 @@ describe("sessions made from a kubeconfig entry that has since changed", () => {
     );
     vi.mocked(commands.releaseClusters).mockImplementation(async () => []);
     vi.mocked(commands.connectionAttempt).mockImplementation(async () => null);
+  });
+
+  function changedWhileReading() {
+    backend.live.delete("dev");
+    backend.live.delete("stage");
+    vi.mocked(commands.listContexts).mockReturnValueOnce(
+      letGo.promise.then(() => [{ name: "prod" } as ContextInfo])
+    );
+    return state().entriesChanged(["dev", "stage"]);
+  }
+
+  /** A real reconnect must preserve a dirty buffer without transferring it to the new client. */
+  it("keeps edits detached across a replacement but leaves an unrelated draft usable", async () => {
+    const editor = useYamlEditorStore.getState;
+    await editor().openEditor({
+      title: "shop",
+      resourceKey: { kind: "ConfigMap", name: "shop", namespace: "default" },
+      fetchYaml: async () => "original",
+    });
+    const connection = editor().openedConnection;
+    editor().setEditedContent("unsaved");
+    try {
+      await state().entriesChanged(["dev"]);
+      expect.soft(editor()).toMatchObject({
+        open: true,
+        editedContent: "unsaved",
+        openedConnection: connection,
+      });
+      await state().entriesChanged(["prod"]);
+      expect(editor()).toMatchObject({
+        open: true,
+        editedContent: "unsaved",
+        openedConnection: null,
+      });
+      expect(state().currentContext).toBe("prod");
+    } finally {
+      editor().closeEditor();
+    }
+  });
+
+  /** A reader can open an editor after the notice, while the stale-session check waits. */
+  it("drops a manifest read in the gap before switching to the replacement cluster", async () => {
+    const editor = useYamlEditorStore.getState;
+    const reread = gate();
+    vi.mocked(commands.listContexts).mockReturnValueOnce(
+      reread.promise.then(() => [{ name: "prod" } as ContextInfo])
+    );
+    await editor().openEditor({
+      title: "shop",
+      resourceKey: { kind: "ConfigMap", name: "shop", namespace: "default" },
+      fetchYaml: async () => "old cluster",
+    });
+    expect(editor().originalContent).toBe("old cluster");
+    const moved = state().entriesChanged(["prod"]);
+    const open = editor().open;
+    reread.open();
+    await moved;
+    expect(open).toBe(false);
+    expect(editor().editedContent).toBe("");
+    expect(state().isConnected).toBe(true);
+    expect(state().currentContext).toBe("prod");
   });
 
   /** Going away and back during the read must not focus the cluster the file replaced. */
@@ -1428,26 +1603,29 @@ describe("sessions made from a kubeconfig entry that has since changed", () => {
   });
 
   /**
-   * A release answered while dev was being let go, naming stage's old
-   * session; a switch to stage then focused the client the old entry built,
-   * and the loop skipped it as the reader's own. Fails if a release puts a
-   * session from before the change back where a switch would focus it.
+   * A delayed release can still name the old session while the new
+   * list is being read. A switch must not focus that client.
    */
   it("connects afresh a changed cluster a release named while others were let go", async () => {
-    const changing = state().entriesChanged(["dev", "stage"]);
+    const changing = changedWhileReading();
     await settle();
+    vi.mocked(commands.releaseClusters).mockResolvedValueOnce([
+      "prod",
+      "dev",
+      "stage",
+    ]);
     await state().release();
     await state().connect("stage");
     expect(commands.focusCluster).not.toHaveBeenCalledWith("stage");
     expect(commands.connectCluster).toHaveBeenCalledWith("stage");
     letGo.open();
     await changing;
-    expect(vi.mocked(commands.disconnectCluster).mock.calls).toEqual([["dev"]]);
+    expect(commands.disconnectCluster).not.toHaveBeenCalled();
   });
 
   /**
    * A release asked while stage still held its old session answered after
-   * the loop had let it go: stage read "live" in the cluster list and
+   * the watcher had let it go: stage read "live" in the cluster list and
    * Settings with nothing behind it. Fails if an answer asked before a
    * session was let go puts it back.
    */
@@ -1459,9 +1637,9 @@ describe("sessions made from a kubeconfig entry that has since changed", () => {
       await answered.promise;
       return said;
     });
-    const changing = state().entriesChanged(["dev", "stage"]);
-    await settle();
     const releasing = state().release();
+    await settle();
+    const changing = changedWhileReading();
     await settle();
     letGo.open();
     await changing;
@@ -1471,18 +1649,18 @@ describe("sessions made from a kubeconfig entry that has since changed", () => {
   });
 
   /**
-   * The reader connected stage afresh while dev was being let go, then went
-   * to qa with stage's tab still open. Fails if the loop disconnects the new
+   * The reader connected stage afresh during the re-read, then went
+   * to qa with stage's tab still open. Fails if the watcher disconnects the new
    * session by the name it listed before.
    */
   it("keeps a session connected afresh after the change, once the reader moves on", async () => {
-    const changing = state().entriesChanged(["dev", "stage"]);
+    const changing = changedWhileReading();
     await settle();
     await state().connect("stage");
     await state().connect("qa");
     letGo.open();
     await changing;
-    expect(vi.mocked(commands.disconnectCluster).mock.calls).toEqual([["dev"]]);
+    expect(commands.disconnectCluster).not.toHaveBeenCalled();
     expect(backend.live.has("stage")).toBe(true);
   });
 });

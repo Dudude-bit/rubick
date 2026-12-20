@@ -19,7 +19,7 @@
 
 import { useState } from "react";
 import { Link } from "@tanstack/react-router";
-import { Lock } from "lucide-react";
+import { DrainLive } from "@/components/DrainLive";
 
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -31,19 +31,12 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import type { DrainOptions } from "@/generated/types";
-import type {
-  DrainOutcome,
-  DrainReport,
-  DrainRefusal,
-  DrainState,
-  RefusedPod,
-} from "@/stores/drainStore";
+import type { DrainState } from "@/stores/drainStore";
 import { useConnections } from "@/hooks/useConnections";
 import { useCriticalGate } from "@/hooks/useCriticalGate";
 import { budgetRule, drainBlockers } from "@/lib/governance";
 import { objectLink } from "@/lib/links";
 import { ResourceType } from "@/lib/resource-registry";
-import type { en } from "@/i18n/catalogue";
 import type { T } from "@/i18n/useT";
 import { useT } from "@/i18n/useT";
 
@@ -53,44 +46,14 @@ export type DrainChoices = Omit<DrainOptions, "ignoreDaemonsets"> & {
   tellMeWhen?: boolean;
 };
 
-const REFUSAL_LABEL: Record<DrainRefusal, keyof typeof en.cluster> = {
-  notNow: "refusalNotNow",
-  nothingWouldReplaceIt: "refusalNothingWouldReplaceIt",
-  holdsLocalData: "refusalHoldsLocalData",
-  other: "refusalOther",
-};
-
-/**
- * Total over the four outcomes, with no fallback on purpose.
- *
- * `drained` normally never reaches this view — the list closes the dialog and
- * says so in a toast. It is still named here: a partial map needs a default,
- * and a default is how a new outcome silently wears an old one's label.
- *
- * `failed` here is not the `failed` phase. That one is the command being
- * refused before any drain existed; this one is a drain that was running and
- * broke, so it arrives with a report of what it had already moved.
- */
-const OUTCOME_LABEL: Record<DrainOutcome, keyof typeof en.action> = {
-  drained: "nodeIsDrained",
-  stopped: "drainStopped",
-  cancelled: "drainCancelled",
-  failed: "drainFailed",
-  refused: "drainRefused",
-};
-
-/** Split for the two lists: one is waiting, the other is not going to move. */
-const waiting = (pods: RefusedPod[]) =>
-  pods.filter((pod) => pod.refusal === "notNow");
-const staying = (pods: RefusedPod[]) =>
-  pods.filter((pod) => pod.refusal !== "notNow");
-
 export function DrainDialog({
   node,
   state,
   onOpenChange,
   onConfirm,
   onCancelDrain,
+  blocked,
+  previous,
   onItsPage = false,
 }: {
   /** The node to drain, or `null` for a closed dialog. */
@@ -101,6 +64,8 @@ export function DrainDialog({
   onOpenChange: (open: boolean) => void;
   onConfirm: (node: string, choices: DrainChoices) => void;
   onCancelDrain: () => void;
+  blocked?: string;
+  previous?: string;
 }) {
   const t = useT();
 
@@ -111,9 +76,12 @@ export function DrainDialog({
     <Dialog open={!!node} onOpenChange={onOpenChange}>
       <DialogContent>
         <DialogHeader>
-          <DialogTitle>
+          <DialogTitle className="pr-6 wrap-anywhere">
             {t("action", "drainNamed", { name: node ?? "" })}
           </DialogTitle>
+          {previous && (
+            <p className="text-xs text-warn wrap-anywhere">{previous}</p>
+          )}
         </DialogHeader>
         {state.phase === "idle" ? (
           // Keyed by node so each one starts from a clean pair of opt-ins.
@@ -123,6 +91,7 @@ export function DrainDialog({
             key={node ?? ""}
             node={node}
             onItsPage={onItsPage}
+            blocked={blocked}
             t={t}
             onCancel={() => onOpenChange(false)}
             onConfirm={onConfirm}
@@ -144,12 +113,14 @@ export function DrainDialog({
 function DrainConfirm({
   node,
   onItsPage,
+  blocked,
   t,
   onCancel,
   onConfirm,
 }: {
   node: string | null;
   onItsPage: boolean;
+  blocked?: string;
   t: T;
   onCancel: () => void;
   onConfirm: (node: string, choices: DrainChoices) => void;
@@ -170,7 +141,7 @@ function DrainConfirm({
     ResourceType.Node,
     node ?? undefined,
     null,
-    !!node
+    !!node && !blocked
   );
   const { blockers, unknown, unread } = drainBlockers(query, t);
 
@@ -179,11 +150,14 @@ function DrainConfirm({
       {gate.notice}
       <div className="flex flex-col gap-1.5">
         <p className="text-xs text-fg-mut">{t("empty", "drainExplained")}</p>
-        {query.isPending && node && (
-          <p className="text-caption text-fg-fnt">
-            {t("empty", "readingWhatRefusesToMove")}
-          </p>
-        )}
+        {query.isPending &&
+          query.fetchStatus === "fetching" &&
+          node &&
+          !blocked && (
+            <p className="text-caption text-fg-fnt">
+              {t("empty", "readingWhatRefusesToMove")}
+            </p>
+          )}
         {unread !== null && (
           <p className="pt-1 text-xs text-warn">
             {t("empty", "budgetsUnread", { why: unread })}
@@ -270,13 +244,18 @@ function DrainConfirm({
         )}
       </div>
       {gate.input}
+      {blocked && (
+        <p role="status" className="text-xs text-warn">
+          {blocked}
+        </p>
+      )}
       <DialogFooter>
         <Button variant="outline" onClick={onCancel} data-autofocus>
           {t("action", "cancel")}
         </Button>
         <Button
           variant="destructive"
-          disabled={gate.blocked}
+          disabled={gate.blocked || !!blocked}
           onClick={() => node && onConfirm(node, choices)}
         >
           {blockers.length > 0 || unread !== null
@@ -284,193 +263,6 @@ function DrainConfirm({
             : t("action", "drain")}
         </Button>
       </DialogFooter>
-    </>
-  );
-}
-
-/** A drain the cluster said no to is a lock in amber, not a red break. */
-function DrainEnd({ refused, t }: { refused: boolean; t: T }) {
-  return refused ? (
-    <p className="inline-flex items-center gap-1.5 text-xs font-medium text-warn">
-      <Lock className="h-3 w-3 flex-none" aria-hidden="true" />
-      {t("action", "drainRefused")}
-    </p>
-  ) : (
-    <p className="text-xs font-medium text-bad">{t("action", "drainFailed")}</p>
-  );
-}
-
-/** The drain while it runs, and where it ended. */
-function DrainLive({
-  state,
-  t,
-  onStop,
-  onClose,
-}: {
-  state: DrainState;
-  t: T;
-  onStop: () => void;
-  onClose: () => void;
-}) {
-  if (state.phase === "idle") return null;
-
-  if (state.phase === "failed") {
-    return (
-      <>
-        <div className="flex flex-col gap-1.5">
-          <DrainEnd refused={state.refused} t={t} />
-          <p className="text-caption text-fg-fnt">{state.message}</p>
-        </div>
-        <DialogFooter>
-          <Button variant="outline" onClick={onClose}>
-            {t("action", "close")}
-          </Button>
-        </DialogFooter>
-      </>
-    );
-  }
-
-  if (state.phase === "starting") {
-    return (
-      <>
-        <p className="text-xs text-fg-mut">
-          {t("empty", "readingWhatRefusesToMove")}
-        </p>
-        <DialogFooter>
-          <Button variant="outline" onClick={onStop}>
-            {t("action", "stopDraining")}
-          </Button>
-        </DialogFooter>
-      </>
-    );
-  }
-
-  const running = state.phase === "running";
-  const report = state.report;
-  const held = waiting(report.refused);
-  const stuck = staying(report.refused);
-
-  return (
-    <>
-      <div className="flex flex-col gap-1.5">
-        {running ? (
-          <>
-            <p className="text-xs text-fg-mut">
-              {t("count", "podsMovedOff", { n: report.evicted })}{" "}
-              {held.length > 0 &&
-                t("count", "waitingOnPods", { n: held.length })}
-            </p>
-            {report.leaving > 0 && (
-              <p className="text-caption text-fg-fnt">
-                {t("count", "podsStillLeaving", { n: report.leaving })}
-              </p>
-            )}
-            {state.attempt > 1 && (
-              <p className="text-caption text-fg-fnt">
-                {t("action", "drainingAttempt", { n: state.attempt })}
-              </p>
-            )}
-            {state.missed && (
-              <p className="text-caption text-warn">
-                {t("empty", "drainReportsMissed")}
-              </p>
-            )}
-          </>
-        ) : state.outcome === "refused" ? (
-          <DrainEnd refused t={t} />
-        ) : (
-          <p className="text-xs font-medium text-fg-mid">
-            {state.outcome
-              ? t("action", OUTCOME_LABEL[state.outcome])
-              : t("empty", "drainEndingMissed")}
-          </p>
-        )}
-
-        {!running && (
-          <p className="text-xs text-fg-mut">
-            {t("count", "podsMovedOff", { n: report.evicted })}{" "}
-            {report.refused.length > 0 &&
-              t("count", "podsStayedOnTheNode", { n: report.refused.length })}
-          </p>
-        )}
-
-        <PodLines pods={held} t={t} />
-        {held.length > 0 && (
-          <p className="text-caption text-fg-fnt">
-            {t("empty", "notNowExplained")}
-          </p>
-        )}
-        {running && held.length > 0 && (
-          <p className="text-caption text-fg-fnt">
-            {t("empty", "waitingOnTheseExplained")}
-          </p>
-        )}
-
-        <PodLines pods={stuck} t={t} />
-        {stuck.length > 0 && !running && (
-          <p className="text-caption text-fg-fnt">
-            {t("empty", "stoppedExplained")}
-          </p>
-        )}
-
-        <Counts report={report} t={t} />
-        {!running && state.message && (
-          <p className="text-caption text-fg-fnt">{state.message}</p>
-        )}
-      </div>
-      <DialogFooter>
-        {running ? (
-          <Button variant="outline" onClick={onStop}>
-            {t("action", "stopDraining")}
-          </Button>
-        ) : (
-          <Button variant="outline" onClick={onClose}>
-            {t("action", "close")}
-          </Button>
-        )}
-      </DialogFooter>
-    </>
-  );
-}
-
-function PodLines({ pods, t }: { pods: RefusedPod[]; t: T }) {
-  if (pods.length === 0) return null;
-  return (
-    <div className="flex flex-col gap-1 pt-1">
-      {pods.map((pod) => (
-        <p
-          key={`${pod.namespace}/${pod.name}`}
-          className="text-caption text-fg-fnt"
-        >
-          <span className="font-mono text-fg-mid">
-            {pod.namespace}/{pod.name}
-          </span>
-          : {pod.message ?? t("cluster", REFUSAL_LABEL[pod.refusal])}
-        </p>
-      ))}
-    </div>
-  );
-}
-
-/** The rest of what was on the node, so the counts add up to what was there. */
-function Counts({ report, t }: { report: DrainReport; t: T }) {
-  return (
-    <>
-      {report.daemonsetPodsLeft > 0 && (
-        <p className="text-caption text-fg-fnt">
-          {t("count", "daemonsetPodsStay", { n: report.daemonsetPodsLeft })}
-        </p>
-      )}
-      {report.staticPodsLeft > 0 && (
-        <p className="text-caption text-fg-fnt">
-          {t("count", "staticPodsStay", { n: report.staticPodsLeft })}
-        </p>
-      )}
-      {report.alreadyGone > 0 && (
-        <p className="text-caption text-fg-fnt">
-          {t("count", "podsHadAlreadyLeft", { n: report.alreadyGone })}
-        </p>
-      )}
     </>
   );
 }

@@ -48,8 +48,7 @@ const BACKOFF: [Duration; 4] = [
     Duration::from_secs(15),
 ];
 
-/// How long to hold the first event for the frontend's listener before
-/// going ahead without it.
+/// A lost start reply leaves the listener without an id to stop the drain.
 const SUBSCRIBE_GATE_TIMEOUT: Duration = Duration::from_secs(5);
 
 // --- what the caller asks for -------------------------------------------
@@ -108,6 +107,8 @@ pub enum DrainRefusal {
     /// Terminal, like the one above, and answered by
     /// `evict_pods_with_emptydir`.
     HoldsLocalData,
+    /// There was no conclusive response. Never send a second eviction for this UID.
+    Unanswered,
     /// Anything else. `message` carries the API's own words, which is all
     /// there is when this app has no name for the failure.
     Other,
@@ -124,20 +125,18 @@ impl DrainRefusal {
     }
 }
 
-/// One pod the drain has not moved, and why.
+/// One pod without a confirmed eviction, and why.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RefusedPod {
     pub namespace: String,
     pub name: String,
     pub refusal: DrainRefusal,
-    /// Set only for `Other`, and quoted rather than composed.
+    /// The original message for `Other` or `Unanswered`, when available.
     pub message: Option<String>,
 }
 
 impl RefusedPod {
-    /// The three refusals this app has a name for. `Other` is built by hand,
-    /// because it is the only one that carries words.
     fn new(namespace: String, name: String, refusal: DrainRefusal) -> Self {
         Self {
             namespace,
@@ -154,10 +153,11 @@ impl RefusedPod {
 /// waiting on one is neither a success nor a failure, and refusals joined
 /// into a single error string would put English where the catalogue cannot
 /// reach it, and leave the dialog a blob to print instead of a list to walk.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DrainReport {
-    /// Pods this drain evicted, across every attempt.
+    pub cordon_unanswered: bool,
+    /// Evictions accepted across all attempts, including those still leaving.
     pub evicted: u32,
     /// Pods that had already left when their turn came. Neither evicted by
     /// this drain nor refused by anything — kept apart from both so that
@@ -175,7 +175,7 @@ pub struct DrainReport {
     /// because they stay for a different reason and no option moves them:
     /// they are the node's own, not the cluster's.
     pub static_pods_left: u32,
-    /// Everything still on the node at the last look.
+    /// Refusals, skips and unanswered evictions, distinguished per pod.
     pub refused: Vec<RefusedPod>,
 }
 
@@ -190,9 +190,10 @@ pub enum DrainOutcome {
     /// from `Drained` because the node is not empty, and from `Cancelled`
     /// because nobody stopped it.
     Stopped,
-    /// The operator stopped it. Whatever had already been evicted stays
-    /// evicted; an eviction is not a transaction.
+    /// The operator stopped it or the connection closed. Accepted evictions stand.
     Cancelled,
+    /// A cordon or eviction may have taken effect.
+    Unanswered,
     /// The drain itself broke — the node could not be listed, say. Not a
     /// pod refusing, which is `refused`.
     Failed,
@@ -277,7 +278,7 @@ enum Evicted {
     Yes,
     /// It had already left. Not this drain's doing, and not a refusal either.
     AlreadyGone,
-    /// It is still on the node, with the API's message where there is one and
+    /// No confirmed eviction, with the API's message where there is one and
     /// the server's `retry_after_seconds` where a throttle gave one. There is
     /// deliberately no fourth arm that reaches for `DELETE` instead.
     No(DrainRefusal, Option<String>, Option<Duration>),
@@ -285,7 +286,7 @@ enum Evicted {
 
 /// Read one failed eviction.
 ///
-/// Every arm leaves the pod where it is. Falling back to a direct `DELETE`
+/// A lost answer is not a refusal. Falling back to a direct `DELETE`
 /// would be reaching for the one call that does not consult a
 /// `PodDisruptionBudget`.
 fn outcome_of(err: kube::Error) -> Evicted {
@@ -297,8 +298,14 @@ fn outcome_of(err: kube::Error) -> Evicted {
         }
     }
 
-    let message = crate::state::readable_cause(&Error::KubeApi(err));
-    Evicted::No(DrainRefusal::Other, Some(message), None)
+    let error = Error::KubeApi(err);
+    let message = crate::state::readable_cause(&error);
+    let refusal = if error.is_unanswered() {
+        DrainRefusal::Unanswered
+    } else {
+        DrainRefusal::Other
+    };
+    Evicted::No(refusal, Some(message), None)
 }
 
 /// The server's `Retry-After` for a 429, where it gave one.
@@ -338,6 +345,11 @@ impl DrainManager {
         self.streams.len()
     }
 
+    #[must_use]
+    pub fn is_active(&self, id: &str) -> bool {
+        self.streams.contains(id)
+    }
+
     /// Release the gate once the frontend's listener is installed.
     ///
     /// # Errors
@@ -345,10 +357,10 @@ impl DrainManager {
     /// Unknown ids error, which keeps a caller from poking at drains it does
     /// not own. Idempotent for one it does.
     pub fn mark_subscribed(&self, drain_id: &str) -> Result<()> {
-        if self.streams.subscribed(drain_id) || self.streams.contains(drain_id) {
+        if self.streams.confirm_subscriber(drain_id) {
             Ok(())
         } else {
-            Err(Error::Internal(format!("Drain {drain_id} not found")))
+            Err(Error::not_found("Drain", drain_id, ""))
         }
     }
 
@@ -366,10 +378,8 @@ impl DrainManager {
     /// because another started would be the tool making a cluster-wide
     /// decision on its own.
     ///
-    /// `renewed` is asked before every pass for the context's client as it
-    /// is now: a credential renewal replaces it, and the one a drain started
-    /// with carries a token that expires under a long wait. `None` once the
-    /// window has let the context go, and the drain goes on with what it has.
+    /// For an explicitly supplied client, `renewed` may supply its replacement.
+    /// The desktop command uses `start_bound` to follow its session instead.
     #[must_use]
     pub fn start(
         &self,
@@ -378,38 +388,46 @@ impl DrainManager {
         node: String,
         options: DrainOptions,
     ) -> DrainHandle {
+        let last = parking_lot::Mutex::new(client);
+        self.start_bound(
+            move || {
+                let renewed = renewed();
+                let mut held = last.lock();
+                if let Some(client) = renewed {
+                    *held = client;
+                }
+                Some(held.clone())
+            },
+            CancellationToken::new(),
+            node,
+            options,
+        )
+    }
+
+    pub(crate) fn start_bound(
+        &self,
+        current: impl Fn() -> Option<Client> + Send + Sync + 'static,
+        cancel: CancellationToken,
+        node: String,
+        options: DrainOptions,
+    ) -> DrainHandle {
         let drain_id = generate_id("drain");
-        let mut opened = self.streams.open(drain_id.clone());
+        let mut opened = self.streams.open_with(drain_id.clone(), cancel);
         let event_tx = self.event_tx.clone();
         let id = drain_id.clone();
 
         tokio::spawn(async move {
-            // Cancel first, as every stream's gate checks it.
-            if !opened.wait_for_subscriber(SUBSCRIBE_GATE_TIMEOUT).await {
-                // Not a bare `return`. Every drain owes exactly one terminal
-                // event: a caller that pressed Stop while the gate was still
-                // held would otherwise wait on an answer that never comes,
-                // and its dialog would sit on "starting" for good.
-                finish(
-                    &event_tx,
-                    &id,
-                    &node,
-                    DrainOutcome::Cancelled,
-                    &DrainReport {
-                        evicted: 0,
-                        already_gone: 0,
-                        leaving: 0,
-                        daemonset_pods_left: 0,
-                        static_pods_left: 0,
-                        refused: Vec::new(),
-                    },
-                    None,
-                );
-                return;
-            }
-            let (cancel, _held) = opened.split();
-
-            run(&event_tx, &id, client, &renewed, &node, options, &cancel).await;
+            let (outcome, report, message) = if matches!(
+                tokio::time::timeout(SUBSCRIBE_GATE_TIMEOUT, opened.confirmed()).await,
+                Ok(true)
+            ) {
+                run(&event_tx, &id, &current, &node, options, &opened.cancel).await
+            } else {
+                (DrainOutcome::Cancelled, DrainReport::default(), None)
+            };
+            // A bridge that loses the final event may immediately ask whether the drain is active.
+            drop(opened);
+            finish(&event_tx, &id, &node, outcome, report, message);
         });
 
         DrainHandle { drain_id }
@@ -528,48 +546,61 @@ struct Progress {
     already_gone: u32,
 }
 
+type CurrentClient = dyn Fn() -> Option<Client> + Send + Sync;
+
+async fn request<T>(
+    current: &CurrentClient,
+    cancel: &CancellationToken,
+    send: impl AsyncFnOnce(&Client) -> T,
+) -> Option<T> {
+    let client = current()?;
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => None,
+        result = send(&client) => Some(result),
+    }
+}
+
 /// Cordon, survey, then ask until the node is actually empty of the set.
 async fn run(
     event_tx: &broadcast::Sender<AppEvent>,
     drain_id: &str,
-    mut client: Client,
-    renewed: &(dyn Fn() -> Option<Client> + Send + Sync),
+    current: &CurrentClient,
     node: &str,
     options: DrainOptions,
     cancel: &CancellationToken,
-) {
-    let empty = DrainReport {
-        evicted: 0,
-        already_gone: 0,
-        leaving: 0,
-        daemonset_pods_left: 0,
-        static_pods_left: 0,
-        refused: Vec::new(),
-    };
-
-    macro_rules! bail {
-        ($outcome:expr, $report:expr, $message:expr) => {{
-            finish(event_tx, drain_id, node, $outcome, $report, $message);
-            return;
-        }};
-    }
+) -> (DrainOutcome, DrainReport, Option<String>) {
+    let mut empty = DrainReport::default();
 
     // Cordoning belongs to the drain, not to whoever starts one: a caller
     // that skipped it would leave the drain evicting pods onto a node still
     // accepting them, forever.
-    let cordoned = tokio::select! {
-        result = cordon(&client, node) => result,
-        () = cancel.cancelled() => bail!(DrainOutcome::Cancelled, &empty, None),
+    let mut sent = false;
+    let Some(cordoned) = request(current, cancel, async |client| {
+        sent = true;
+        cordon(client, node).await
+    })
+    .await
+    else {
+        empty.cordon_unanswered = sent;
+        return (DrainOutcome::Cancelled, empty, None);
     };
     if let Err(err) = cordoned {
         let message = crate::state::readable_cause(&err);
         tracing::warn!("Drain {drain_id} could not cordon {node}: {message}");
-        bail!(stopped_by(&err), &empty, Some(message));
+        if err.is_unanswered() {
+            empty.cordon_unanswered = true;
+            return (DrainOutcome::Unanswered, empty, Some(message));
+        }
+        return (stopped_by(&err), empty, Some(message));
     }
 
-    let surveyed = tokio::select! {
-        result = survey(&client, node, options) => result,
-        () = cancel.cancelled() => bail!(DrainOutcome::Cancelled, &empty, None),
+    let Some(surveyed) = request(current, cancel, async |client| {
+        survey(client, node, options).await
+    })
+    .await
+    else {
+        return (DrainOutcome::Cancelled, empty, None);
     };
     let Survey {
         targets,
@@ -582,7 +613,7 @@ async fn run(
         Err(err) => {
             let message = crate::state::readable_cause(&err);
             tracing::warn!("Drain {drain_id} could not read {node}: {message}");
-            bail!(stopped_by(&err), &empty, Some(message));
+            return (stopped_by(&err), empty, Some(message));
         }
     };
 
@@ -593,48 +624,68 @@ async fn run(
         already_gone: 0,
     };
 
-    for attempt in 1u32.. {
+    let mut attempt = 0u32;
+    loop {
+        attempt = attempt.saturating_add(1);
         // The survey already listed for attempt 1. Later attempts look again
         // — for departures only, never for new work.
         if attempt > 1 {
-            if let Some(current) = renewed() {
-                client = current;
-            }
-            let seen = tokio::select! {
-                result = present_on(&client, node) => result,
-                () = cancel.cancelled() => {
-                    let report = assemble(&progress, daemonset_pods_left, static_pods_left, &terminal);
-                    bail!(DrainOutcome::Cancelled, &report, None);
-                }
+            let Some(seen) = request(current, cancel, async |client| {
+                present_on(client, node).await
+            })
+            .await
+            else {
+                let report = assemble(&progress, daemonset_pods_left, static_pods_left, &terminal);
+                return (DrainOutcome::Cancelled, report, None);
             };
             match seen {
-                Ok(seen) => present = seen,
+                Ok(seen) => {
+                    present = seen;
+                    progress.waiting.retain(|target| {
+                        let here = present.contains(&target.uid);
+                        if !here {
+                            progress.already_gone += 1;
+                        }
+                        here
+                    });
+                }
                 Err(err) => {
                     let message = crate::state::readable_cause(&err);
                     let report =
                         assemble(&progress, daemonset_pods_left, static_pods_left, &terminal);
-                    bail!(stopped_by(&err), &report, Some(message));
+                    return (stopped_by(&err), report, Some(message));
                 }
             }
         }
 
         progress.leaving.retain(|t| present.contains(&t.uid));
 
-        let mut still_waiting = Vec::new();
         let mut retry_hint: Option<Duration> = None;
-        for target in std::mem::take(&mut progress.waiting) {
-            if !present.contains(&target.uid) {
-                progress.already_gone += 1;
-                continue;
-            }
-
-            let outcome = tokio::select! {
-                result = evict(&client, &target) => result,
-                () = cancel.cancelled() => {
-                    progress.waiting = still_waiting;
-                    let report = assemble(&progress, daemonset_pods_left, static_pods_left, &terminal);
-                    bail!(DrainOutcome::Cancelled, &report, None);
+        let mut remaining = std::mem::take(&mut progress.waiting).into_iter();
+        while let Some(target) = remaining.next() {
+            let mut sent = false;
+            let Some(outcome) = request(current, cancel, async |client| {
+                sent = true;
+                evict(client, &target).await
+            })
+            .await
+            else {
+                // A previous 429 still stands until we ask again. An in-flight
+                // request could have succeeded even if we never saw its answer.
+                if sent {
+                    terminal.push(RefusedPod::new(
+                        target.namespace,
+                        target.name,
+                        DrainRefusal::Unanswered,
+                    ));
+                } else if attempt > 1 {
+                    progress.waiting.push(target);
                 }
+                if attempt > 1 {
+                    progress.waiting.extend(remaining);
+                }
+                let report = assemble(&progress, daemonset_pods_left, static_pods_left, &terminal);
+                return (DrainOutcome::Cancelled, report, None);
             };
 
             match outcome {
@@ -653,7 +704,7 @@ async fn run(
                     if let Some(after) = retry {
                         retry_hint = Some(retry_hint.map_or(after, |held| held.max(after)));
                     }
-                    still_waiting.push(target);
+                    progress.waiting.push(target);
                 }
                 Evicted::No(refusal, message, _) => terminal.push(RefusedPod {
                     namespace: target.namespace,
@@ -663,8 +714,6 @@ async fn run(
                 }),
             }
         }
-        progress.waiting = still_waiting;
-
         let report = assemble(&progress, daemonset_pods_left, static_pods_left, &terminal);
         let _ = event_tx.send(AppEvent::DrainProgress {
             drain_id: drain_id.to_string(),
@@ -681,7 +730,7 @@ async fn run(
             } else {
                 DrainOutcome::Stopped
             };
-            bail!(outcome, &report, None);
+            return (outcome, report, None);
         }
 
         // Honour the server's `Retry-After` where a throttled eviction gave
@@ -692,7 +741,7 @@ async fn run(
         );
         tokio::select! {
             () = tokio::time::sleep(wait) => {}
-            () = cancel.cancelled() => bail!(DrainOutcome::Cancelled, &report, None),
+            () = cancel.cancelled() => return (DrainOutcome::Cancelled, report, None),
         }
     }
 }
@@ -770,6 +819,7 @@ fn assemble(
         )
     }));
     DrainReport {
+        cordon_unanswered: false,
         evicted: progress.evicted,
         already_gone: progress.already_gone,
         leaving: u32::try_from(progress.leaving.len()).unwrap_or(u32::MAX),
@@ -784,14 +834,24 @@ fn finish(
     drain_id: &str,
     node: &str,
     outcome: DrainOutcome,
-    report: &DrainReport,
+    report: DrainReport,
     message: Option<String>,
 ) {
+    let outcome = if outcome != DrainOutcome::Cancelled
+        && report
+            .refused
+            .iter()
+            .any(|pod| pod.refusal == DrainRefusal::Unanswered)
+    {
+        DrainOutcome::Unanswered
+    } else {
+        outcome
+    };
     let _ = event_tx.send(AppEvent::DrainFinished {
         drain_id: drain_id.to_string(),
         node: node.to_string(),
         outcome,
-        report: report.clone(),
+        report,
         message,
     });
 }
@@ -926,6 +986,341 @@ mod tests {
     fn manager() -> (DrainManager, broadcast::Receiver<AppEvent>) {
         let (event_tx, rx) = broadcast::channel(64);
         (DrainManager::new(event_tx), rx)
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Interruption {
+        DuringCordon,
+        FirstEviction,
+        BeforeRetry,
+        DuringRetry,
+        DuringList,
+        RefusedList,
+    }
+
+    async fn interrupted_report(stop: Interruption) -> DrainReport {
+        use http::{Request, Response};
+        use kube::client::Body;
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
+
+        let cancel = CancellationToken::new();
+        let interrupt = cancel.clone();
+        let held = Arc::new(AtomicBool::new(true));
+        let session = held.clone();
+        let mut pass = 0;
+        let service = tower::service_fn(move |request: Request<Body>| {
+            let path = request.uri().path();
+            if path == "/api/v1/pods" {
+                pass += 1;
+            }
+            let reply = match path {
+                "/api/v1/nodes/node-a" if stop == Interruption::DuringCordon => None,
+                "/api/v1/nodes/node-a" => {
+                    Some((200, serde_json::json!({"metadata":{"name":"node-a"}})))
+                }
+                "/api/v1/pods" if pass == 2 && stop == Interruption::DuringList => None,
+                "/api/v1/pods" if pass == 2 && stop == Interruption::RefusedList => Some((
+                    403,
+                    serde_json::json!({"kind":"Status","status":"Failure","reason":"Forbidden","code":403,"message":"refused"}),
+                )),
+                "/api/v1/pods" => {
+                    let items = ["leaving", "a", "b", "c", "d", "gone"]
+                        .into_iter()
+                        .filter(|name| pass == 1 || *name != "gone")
+                        .map(|name| {
+                            let mut item = pod(vec![owner("ReplicaSet")], vec![]);
+                            item.metadata.name = Some(name.into());
+                            item.metadata.uid = Some(
+                                if name == "d" && pass > 1 {
+                                    "replacement"
+                                } else {
+                                    name
+                                }
+                                .into(),
+                            );
+                            item
+                        })
+                        .collect::<Vec<_>>();
+                    Some((
+                        200,
+                        serde_json::json!({"kind":"PodList","apiVersion":"v1","metadata":{},"items":items}),
+                    ))
+                }
+                "/api/v1/namespaces/n/pods/leaving/eviction"
+                | "/api/v1/namespaces/n/pods/gone/eviction" => {
+                    Some((201, serde_json::json!({"kind":"Status","status":"Success"})))
+                }
+                "/api/v1/namespaces/n/pods/b/eviction"
+                    if matches!(
+                        (pass, stop),
+                        (1, Interruption::FirstEviction) | (2, Interruption::DuringRetry)
+                    ) =>
+                {
+                    None
+                }
+                path if path.ends_with("/eviction") => {
+                    if pass == 2
+                        && stop == Interruption::BeforeRetry
+                        && path.ends_with("/a/eviction")
+                    {
+                        session.store(false, Ordering::SeqCst);
+                    }
+                    Some((
+                        429,
+                        serde_json::json!({"kind":"Status","status":"Failure","reason":"TooManyRequests","code":429,"message":"retry later"}),
+                    ))
+                }
+                _ => panic!("unexpected drain request: {path}"),
+            };
+            let interrupt = interrupt.clone();
+            async move {
+                let Some((code, body)) = reply else {
+                    interrupt.cancel();
+                    return std::future::pending().await;
+                };
+                Ok::<_, std::convert::Infallible>(
+                    Response::builder()
+                        .status(code)
+                        .body(Body::from(body.to_string().into_bytes()))
+                        .unwrap(),
+                )
+            }
+        });
+        let client = Client::new(service, "n");
+        let current = move || held.load(Ordering::SeqCst).then(|| client.clone());
+        let (manager, mut events) = manager();
+        let handle = manager.start_bound(current, cancel, "node-a".into(), safe());
+        manager.mark_subscribed(&handle.drain_id).unwrap();
+        let report = tokio::time::timeout(Duration::from_secs(8), async {
+            loop {
+                if let AppEvent::DrainFinished {
+                    outcome, report, ..
+                } = events.recv().await.unwrap()
+                {
+                    assert_eq!(
+                        outcome,
+                        if stop == Interruption::RefusedList {
+                            DrainOutcome::Refused
+                        } else {
+                            DrainOutcome::Cancelled
+                        }
+                    );
+                    return report;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert!(events.try_recv().is_err());
+        let interrupted = matches!(
+            stop,
+            Interruption::FirstEviction | Interruption::DuringRetry
+        );
+        assert_eq!(
+            report
+                .refused
+                .iter()
+                .filter(|p| p.refusal == DrainRefusal::Unanswered)
+                .map(|p| (&*p.namespace, &*p.name))
+                .collect::<Vec<_>>(),
+            if interrupted {
+                vec![("n", "b")]
+            } else {
+                Vec::new()
+            }
+        );
+        assert!(report
+            .refused
+            .iter()
+            .all(|p| matches!(p.refusal, DrainRefusal::NotNow | DrainRefusal::Unanswered)));
+        report
+    }
+
+    fn refused_names(report: &DrainReport) -> Vec<&str> {
+        report.refused.iter().map(|p| p.name.as_str()).collect()
+    }
+
+    fn retry_names(report: &DrainReport) -> Vec<&str> {
+        report
+            .refused
+            .iter()
+            .filter(|p| p.refusal == DrainRefusal::NotNow)
+            .map(|p| p.name.as_str())
+            .collect()
+    }
+
+    /// Cancellation during a PATCH cannot retract it. A later list is only a read.
+    #[tokio::test]
+    async fn a_cancelled_drain_reports_only_the_cordon_that_still_had_no_reply() {
+        for (stop, unknown) in [
+            (Interruption::DuringCordon, true),
+            (Interruption::DuringList, false),
+        ] {
+            let report = interrupted_report(stop).await;
+            assert_eq!(
+                serde_json::to_value(report).unwrap()["cordonUnanswered"],
+                unknown
+            );
+        }
+    }
+
+    /// An expired receiver can leave a handle in the table until its task unwinds.
+    #[tokio::test]
+    async fn a_drain_only_acknowledges_an_open_or_previously_confirmed_gate() {
+        let (manager, _rx) = manager();
+        let mut missed = manager.streams.open("expired".into());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(5), missed.confirmed())
+                .await
+                .is_err()
+        );
+        assert!(manager.mark_subscribed("expired").is_err());
+        assert!(manager.mark_subscribed("expired").is_err());
+        let mut present = manager.streams.open("active".into());
+        manager.mark_subscribed("active").unwrap();
+        assert!(present.confirmed().await);
+        manager.mark_subscribed("active").unwrap();
+        present.cancel.cancel();
+        assert!(manager.mark_subscribed("active").is_err());
+    }
+
+    /// Inspect the table at the instant a waiting bridge is notified, even if it then loses the event.
+    #[tokio::test]
+    async fn a_drain_is_already_inactive_when_its_terminal_event_wakes_the_bridge() {
+        use std::{
+            sync::Arc,
+            task::{Context, Wake, Waker},
+        };
+        struct Check {
+            manager: Arc<DrainManager>,
+            id: String,
+            answered: tokio::sync::mpsc::UnboundedSender<bool>,
+        }
+        impl Wake for Check {
+            fn wake(self: Arc<Self>) {
+                let _ = self.answered.send(self.manager.is_active(&self.id));
+            }
+        }
+        for subscribed in [false, true] {
+            let (manager, mut events) = manager();
+            let manager = Arc::new(manager);
+            let cancel = CancellationToken::new();
+            let handle = manager.start_bound(|| None, cancel.clone(), "node".into(), safe());
+            let (answered, mut seen) = tokio::sync::mpsc::unbounded_channel();
+            let waker = Waker::from(Arc::new(Check {
+                manager: manager.clone(),
+                id: handle.drain_id.clone(),
+                answered,
+            }));
+            let mut first = Box::pin(events.recv());
+            assert!(
+                std::future::Future::poll(first.as_mut(), &mut Context::from_waker(&waker))
+                    .is_pending()
+            );
+            if subscribed {
+                manager.mark_subscribed(&handle.drain_id).unwrap();
+            } else {
+                cancel.cancel();
+            }
+            assert_eq!(
+                tokio::time::timeout(Duration::from_secs(3), seen.recv())
+                    .await
+                    .unwrap(),
+                Some(false)
+            );
+            assert!(matches!(
+                first.await.unwrap(),
+                AppEvent::DrainFinished {
+                    outcome: DrainOutcome::Cancelled,
+                    ..
+                }
+            ));
+            assert!(events.try_recv().is_err());
+        }
+    }
+
+    /// An explicit replacement outlives the notification that supplied it.
+    #[tokio::test]
+    async fn a_drain_keeps_the_last_supplied_client_between_renewals() {
+        use crate::client::served::test_server::{answering, failure};
+        let (client, calls) = answering(|path, _| match path {
+            "/api/v1/nodes/node-a" => (200, r#"{"metadata":{"name":"node-a"}}"#.into()),
+            "/api/v1/pods" => (
+                200,
+                r#"{"kind":"PodList","apiVersion":"v1","items":[]}"#.into(),
+            ),
+            _ => failure(404, "NotFound"),
+        })
+        .await;
+        let supplied = parking_lot::Mutex::new(Some(client));
+        let (manager, mut rx) = manager();
+        let handle = manager.start(
+            nowhere(),
+            move || supplied.lock().take(),
+            "node-a".into(),
+            safe(),
+        );
+        manager.mark_subscribed(&handle.drain_id).unwrap();
+        let answer = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let AppEvent::DrainFinished { outcome, .. } = rx.recv().await.unwrap() {
+                    return outcome;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(answer, DrainOutcome::Drained);
+        assert_eq!(calls.lock().unwrap().get("/api/v1/pods"), Some(&1));
+    }
+
+    /// B's retry was sent, C's previous 429 still stands and D now names a different pod.
+    #[tokio::test]
+    async fn an_interrupted_drain_keeps_only_the_confirmed_retry_tail() {
+        let report = interrupted_report(Interruption::DuringRetry).await;
+        assert_eq!(retry_names(&report), ["a", "c"]);
+        assert_eq!(
+            (report.evicted, report.leaving, report.already_gone),
+            (2, 1, 1)
+        );
+    }
+
+    /// Loss of the session before sending B leaves B's prior refusal intact as well.
+    #[tokio::test]
+    async fn an_interrupted_drain_keeps_a_refusal_until_the_next_request_is_sent() {
+        let report = interrupted_report(Interruption::BeforeRetry).await;
+        assert_eq!(retry_names(&report), ["a", "b", "c"]);
+        assert_eq!(
+            (report.evicted, report.leaving, report.already_gone),
+            (2, 1, 1)
+        );
+    }
+
+    /// On the first attempt neither an unanswered request nor any unasked pod has a refusal.
+    #[tokio::test]
+    async fn an_interrupted_drain_never_invents_a_first_refusal() {
+        let report = interrupted_report(Interruption::FirstEviction).await;
+        assert_eq!(retry_names(&report), ["a"]);
+        assert_eq!(
+            (report.evicted, report.leaving, report.already_gone),
+            (1, 1, 0)
+        );
+    }
+
+    /// A cancelled or forbidden list does not prove that any of the original pods left.
+    #[tokio::test]
+    async fn an_interrupted_drain_keeps_the_last_confirmed_counts_on_a_missing_list() {
+        for stop in [Interruption::DuringList, Interruption::RefusedList] {
+            let report = interrupted_report(stop).await;
+            assert_eq!(retry_names(&report), ["a", "b", "c", "d"]);
+            assert_eq!(
+                (report.evicted, report.leaving, report.already_gone),
+                (2, 2, 0)
+            );
+        }
     }
 
     // --- which pods are in the set ------------------------------------------
@@ -1102,17 +1497,17 @@ mod tests {
     /// Not every failure is an API rejection — a dropped connection has no
     /// HTTP code at all, and must not fall through to anything destructive.
     #[test]
-    fn a_transport_failure_also_leaves_the_pod() {
+    fn a_lost_eviction_reply_is_neither_a_refusal_nor_permission_to_retry() {
         assert!(matches!(
             outcome_of(kube::Error::LinesCodecMaxLineLengthExceeded),
-            Evicted::No(DrainRefusal::Other, Some(_), _)
+            Evicted::No(DrainRefusal::Unanswered, Some(_), None)
         ));
     }
 
     // --- what the loop does with a refusal ----------------------------------
 
     /// The whole reason this waits. Only a 429 can answer differently later;
-    /// the other three need the operator, and asking the cluster again would
+    /// the others need the operator, and asking the cluster again would
     /// be an endless loop over a question it cannot answer.
     #[test]
     fn only_the_refusal_that_can_change_is_worth_waiting_on() {
@@ -1194,7 +1589,7 @@ mod tests {
         .await
         .expect("a drain that cannot connect has to finish, not hang");
 
-        assert_eq!(finished.0, DrainOutcome::Failed);
+        assert_eq!(finished.0, DrainOutcome::Unanswered);
         assert!(
             finished.1.is_some(),
             "a failure has to carry what broke, or the dialog has nothing to show"
@@ -1301,6 +1696,81 @@ mod tests {
         .await
         .expect("a refused drain has to finish");
         assert_eq!(outcome, DrainOutcome::Refused);
+    }
+
+    /// A second request after a 429 may have succeeded even though the proxy answered 503.
+    #[tokio::test]
+    async fn a_retry_that_got_no_answer_is_distinct_from_a_refused_eviction() {
+        use http::{Request, Response};
+        use kube::client::Body;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        for (code, outcome, refusal) in
+            [(503, "unanswered", "unanswered"), (403, "stopped", "other")]
+        {
+            let calls = std::sync::Arc::new(AtomicUsize::new(0));
+            let requests = calls.clone();
+            let service = tower::service_fn(move |request: Request<Body>| {
+                let (status, body) = match request.uri().path() {
+                    "/api/v1/nodes/node-a" => {
+                        (200, serde_json::json!({"metadata":{"name":"node-a"}}))
+                    }
+                    "/api/v1/pods" => {
+                        let mut item = pod(vec![owner("ReplicaSet")], vec![]);
+                        item.metadata.name = Some("p".into());
+                        item.metadata.uid = Some("p-1".into());
+                        (
+                            200,
+                            serde_json::json!({"kind":"PodList","apiVersion":"v1","metadata":{},"items":[item]}),
+                        )
+                    }
+                    "/api/v1/namespaces/n/pods/p/eviction" => {
+                        let status = if requests.fetch_add(1, Ordering::SeqCst) == 0 {
+                            429
+                        } else {
+                            code
+                        };
+                        (
+                            status,
+                            serde_json::json!({"kind":"Status","status":"Failure","reason":"Rejected","code":status,"message":"eviction reply"}),
+                        )
+                    }
+                    other => panic!("unexpected drain request: {other}"),
+                };
+                async move {
+                    Ok::<_, std::convert::Infallible>(
+                        Response::builder()
+                            .status(status)
+                            .body(Body::from(body.to_string().into_bytes()))
+                            .unwrap(),
+                    )
+                }
+            });
+            let client = Client::new(service, "n");
+            let (manager, mut rx) = manager();
+            let handle = manager.start(client, || None, "node-a".into(), safe());
+            manager.mark_subscribed(&handle.drain_id).unwrap();
+            let (end, report) = tokio::time::timeout(Duration::from_secs(8), async {
+                loop {
+                    if let AppEvent::DrainFinished {
+                        outcome, report, ..
+                    } = rx.recv().await.unwrap()
+                    {
+                        break (outcome, report);
+                    }
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(calls.load(Ordering::SeqCst), 2);
+            assert_eq!(report.evicted, 0);
+            assert_eq!(refused_names(&report), ["p"]);
+            assert!(report.refused[0].message.is_some());
+            assert_eq!(serde_json::to_value(end).unwrap(), outcome);
+            assert_eq!(
+                serde_json::to_value(report.refused[0].refusal).unwrap(),
+                refusal
+            );
+        }
     }
 
     /// A drain waiting on a pod to leave outlives the token it started with.

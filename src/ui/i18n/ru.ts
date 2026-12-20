@@ -824,15 +824,31 @@ export const ru: Catalogue = {
     uncordonNamed: "Разрешить планирование на {name}?",
     drainAnyway: "Всё равно освободить",
     stopDraining: "Остановить",
+    previousDrain: "Прежнее подключение · {context} · {name}",
+    inCluster: "{context} · {text}",
+    drainStartRefused: "Кластер {context} отказал в освобождении узла {name}.",
+    drainStartFailed:
+      "Не удалось начать освобождение узла {name} в кластере {context}.",
+    drainChecking: "Проверяем подключение перед освобождением узла…",
+    checkingNodeConnection: "Проверяем подключение к кластеру…",
+    nodeChangeNotSent:
+      "Команда не отправлена. Проверьте подключение к кластеру и повторите попытку.",
+    drainNoSession: "Чтобы освободить узел, подключитесь к кластеру заново.",
+    drainStopUnconfirmed:
+      "Не удалось подтвердить остановку. Попробуйте остановить освобождение узла ещё раз.",
+    drainStopping: "Запросили остановку. Ждём итоговый отчёт…",
     drainRunning: "Узел освобождается",
     drainEnded: "Освобождение {name} закончилось",
-    reopenTheNodeToRead: "Откройте узел снова, чтобы прочитать, что осталось.",
+    reopenTheNodeToRead:
+      "Откройте узел {name} в кластере {context}, чтобы прочитать отчёт об освобождении.",
     drainingAttempt: "Спрашиваем снова, попытка {n}",
     nodeIsDrained: "Узел освобождён.",
     drainStopped: "Освобождение остановилось.",
-    drainCancelled: "Вы остановили освобождение.",
+    drainCancelled: "Освобождение узла отменено.",
+    drainStoppedByYou: "Вы остановили освобождение.",
     drainFailed: "Освобождение сломалось.",
     drainRefused: "Кластер отказал в освобождении.",
+    drainUnanswered: "Результат освобождения узла неизвестен.",
     evictUnmanagedPods: "Двигать и поды, которые никто не пересоздаст",
     evictPodsWithLocalData: "Двигать и поды с локальными данными",
     openTheNodeFirst: "Сначала открыть узел",
@@ -847,11 +863,19 @@ export const ru: Catalogue = {
     restored: "Восстановлено",
     contentRestoredFromHistory: "Содержимое восстановлено из истории.",
     unsavedChanges: "Несохранённые изменения",
+    yamlCheckingConnection:
+      "Проверяем, относится ли манифест к текущему подключению…",
+    discardYamlChanges: "Удалить несохранённые изменения YAML?",
+    discardYamlBody:
+      "Черновик хранится только в этом окне. Чтобы сохранить правки, скопируйте их перед закрытием.",
+    discardChanges: "Удалить изменения",
     viewYamlManifest: "Просмотр YAML-манифеста",
     editYamlManifestHint:
       "Отредактируйте YAML-манифест и примените изменения к кластеру",
+    yamlConnectionChanged:
+      "Подключение изменилось. Скопируйте правки и заново откройте манифест перед применением.",
     yamlFromAnotherCluster:
-      "Прочитан из {cluster}, а окно теперь на другом кластере. Чтобы применить его, вернитесь в {cluster}.",
+      "Манифест прочитан из {cluster}. Сейчас открыт другой кластер. Скопируйте правки и заново откройте манифест в {cluster}.",
     yamlCarriesWithheld:
       "Скрыто: {keys}. Приложение не показывает закрытые ключи, поэтому в манифесте на их месте заглушка, и применение записало бы её как значение. Уберите скрытое из манифеста, чтобы применить остальное: предпросмотр покажет, сохранит ли его кластер.",
     yamlCopyWithheld:
@@ -968,8 +992,8 @@ export const ru: Catalogue = {
     nodeUncordoned: "Узел открыт для планирования",
     nodeUncordonedDetail: "На узел {name} снова можно назначать поды.",
     nodeDrained: "Узел освобождён",
-    nodeDrainedDetail:
-      "С узла {name} вытеснены все поды, которые можно перенести.",
+    previousDrainResult: "Предыдущее освобождение · {context} · {text}",
+    nodeDrainedDetail: "Узел {name} в кластере {context} освобождён.",
     cordonFailed: "Не удалось закрыть {node} для планирования",
     uncordonFailed: "Не удалось открыть {node} для планирования",
     viewLogs: "Открыть логи",
@@ -1085,6 +1109,14 @@ export const ru: Catalogue = {
     openInPanel: "Открыть в боковой панели",
     copyQualifiedName: "Копировать имя с пространством имён",
     copyKubectlGet: "Копировать команду kubectl get",
+    copyCommand: "Копировать команду",
+    copyNeedsNamespace:
+      "Выберите пространство имён, чтобы скопировать команду проверки прав в нём.",
+    cliExample: "Это пример. Путь к kubeconfig скрыт.",
+    cliCopyExample:
+      "В примере путь к kubeconfig скрыт. Кнопка копирует команду с полным путём.",
+    cliTargetChanged:
+      "Подключение или его настройки изменились. Проверьте команду и повторите попытку.",
     cannotCopyContext:
       "PowerShell 5.1 искажает это имя контекста. Переименуйте контекст перед копированием команды.",
     learnMore: "Подробнее",
@@ -1449,6 +1481,7 @@ export const ru: Catalogue = {
     writeFailedLead: "Не получилось:",
     writeUnanswered: "Кластер не ответил",
     previousClusterWrite: "Прежний кластер · {title}",
+    unconfirmedClusterWrite: "Кластер не подтверждён · {title}",
     writeUnansweredDetail:
       "Ответ не пришёл ({said}). Возможно, кластер всё равно это выполнил: проверьте, прежде чем повторять.",
     custom: "Указать вручную",
@@ -2114,7 +2147,7 @@ export const ru: Catalogue = {
       other: "{n} правилам",
     },
     nothingFoundPartly:
-      "В том, что удалось прочитать, ничего не найдено. Что не прочитано, перечислено выше, и о нём ничего не известно.",
+      "В прочитанных данных проблем не найдено. Часть проверок не завершена.",
     nothingMatches: "Под эти фильтры не подходит ни одна находка.",
     reading: {
       one: "{n} под без нагрузки, которую читает Аудит, ещё читается",
@@ -2159,7 +2192,10 @@ export const ru: Catalogue = {
     fix: "Как исправить",
     copyFix: "Скопировать",
     patchOnceReplaced:
-      "Запускайте строку ниже, только когда replace выше записал все объекты без ошибок; если на каком-то объекте он не прошёл, сначала запустите replace ещё раз.",
+      "Меняйте статус, только если get и replace успешно отработали для всех объектов. При ошибке устраните причину и повторите весь конвейер.",
+    updateChart: "Обновите шаблоны чарта",
+    copyYaml: "Скопировать YAML",
+    copyStatusPatch: "Скопировать патч статуса",
     cliFilesUnread:
       "Не удалось узнать, в каких файлах kubeconfig этот кластер, поэтому в команде стоит FILES: {why}",
     objectsOf: {
@@ -3951,6 +3987,10 @@ export const ru: Catalogue = {
     saysDrainCancelled: "{name}: освобождение отменено",
     saysDrainFailed: "{name}: освобождение не удалось",
     saysDrainRefused: "{name}: кластер отказал в освобождении",
+    saysDrainUnanswered:
+      "Результат освобождения узла {name} неизвестен. Перед повторной попыткой проверьте состояние узла.",
+    saysDrainCancelledUnanswered:
+      "Освобождение узла {name} отменено. Перед повторной попыткой проверьте состояние узла.",
     saysRenewed: "{name}: сертификат обновлён",
     saysIssuanceFailed: "{name}: выпуск сертификата не удался",
     saysForwardDied: "Проброс к {name} оборвался",
@@ -6240,6 +6280,7 @@ export const ru: Catalogue = {
     refusalNothingWouldReplaceIt: "Некому пересоздать",
     refusalHoldsLocalData: "Держит локальные данные",
     refusalOther: "Отказано",
+    refusalUnanswered: "Нет ответа на запрос о выселении",
     nameMissingParens: "{name} (отсутствует)",
     noClusterSelected: "Кластер не выбран",
     criticalNoticeTitle: "Критическая инфраструктура",
@@ -6593,7 +6634,6 @@ export const ru: Catalogue = {
     wasRead: "Прочитан",
     originOverride: "закреплён в настройках",
     originEnv: "из $KUBECONFIG",
-    originUnset: "$KUBECONFIG не задан",
     connectingTo: "Подключение к {context}…",
     authPrompt: "Кластер спрашивает, кто вы. Может открыться окно браузера.",
     waitingForApiServer: "Ждём ответа от API-сервера кластера.",
@@ -6744,7 +6784,7 @@ export const ru: Catalogue = {
     provenanceNothingFound: "ничего не найдено",
     provenancePinned: "закреплён здесь, в этом приложении",
     provenanceEnv: "указан в $KUBECONFIG",
-    provenanceDefault: "найден обычным поиском, поскольку $KUBECONFIG не задан",
+    provenanceDefault: "поиск по умолчанию",
     notOnPathSearched: {
       one: "Нет в PATH: проверено {n} место, включая собственное для приложения.",
       few: "Нет в PATH: проверено {n} места, включая собственное для приложения.",
@@ -7090,17 +7130,23 @@ export const ru: Catalogue = {
     searchFiltersList: "всего {n}; поиск фильтрует этот список",
     kubeconfigFile: "Файл kubeconfig",
     browseKubeconfig: "Выбрать файл kubeconfig",
+    kubeconfigCarriageReturn:
+      "В имени файла есть символ возврата каретки. Нажмите «{browse}», чтобы сохранить точное имя.",
     noKubeconfig: "kubeconfig не найден",
     fileNotThere: "этого файла нет",
+    fileNotChecked: "не удалось проверить файл",
     useDefaultLookup: "Искать по умолчанию",
     useAnotherFile: "Указать другой файл",
     kubeconfigFilesTitle: "Файлы kubeconfig",
     addKubeconfigFile: "Добавить файл",
     removeKubeconfigFile: "Перестать читать этот файл",
+    chooseKubeconfigFiles: "Выбрать файлы",
+    chooseKubeconfigFilesHint:
+      "Rubick будет читать только отмеченные файлы в указанном порядке. Сами файлы на диске останутся без изменений.",
+    kubeconfigPinsChanged:
+      "Список файлов kubeconfig изменился. Перед сохранением проверьте новый список.",
     mergedFirstWins:
       "объединяются в этом порядке: контекст остаётся за первым файлом, который его назвал",
-    everyContextClaimedElsewhere:
-      "все контексты отсюда есть и в файле выше, они остаются за ним",
     manageToolPaths: "настроить пути к утилитам",
     helmOnlyForHelmPage:
       "Helm нужен только для страницы Helm; здесь он ни на что не влияет.",
@@ -7275,7 +7321,7 @@ export const ru: Catalogue = {
   myAccess: {
     title: "Что вам разрешено",
     description:
-      "Правила, которые кластер считает действующими для вас, включая ClusterRoleBinding. Тот же список печатает {command}.",
+      "Правила, которые кластер считает действующими для вас, включая ClusterRoleBinding. В терминале {command} покажет тот же список.",
     perNamespace:
       "Права выдаются по пространствам имён, поэтому одного ответа для всех нет. Выберите пространство имён, и страница ответит для него.",
     couldNotAsk:
@@ -8113,10 +8159,17 @@ export const ru: Catalogue = {
       "То, что лежит в их emptyDir, переезда не переживёт.",
     waitingOnTheseExplained:
       "Они уедут сами, как только кластер позволит. Если закрыть окно, освобождение не прервётся.",
+    drainFirstReportMissing:
+      "Нет ни одного отчёта о ходе освобождения. Возможно, оно уже закончилось.",
     drainReportsMissed:
       "Часть сообщений этого освобождения потерялась по дороге в окно, так что оно, возможно, уже закончилось. Здесь показано последнее, что дошло.",
     drainEndingMissed:
       "Освобождение закончилось, а сообщение о том, чем именно, потерялось по дороге в окно. Здесь показано последнее, что дошло.",
+    drainReportMissing:
+      "Отчёт об освобождении не пришёл. Результат неизвестен. Перед повторной попыткой проверьте состояние узла.",
+    drainNotStarted: "Освобождение отменено до запуска.",
+    drainCheckNode:
+      "Кластер ещё может выполнить отправленный запрос. Перед повторной попыткой проверьте состояние узла.",
     stoppedExplained:
       "Здесь ожидание ничего не изменит: на каждого нужен ответ, который можете дать только вы.",
     notNowExplained:
@@ -9213,7 +9266,7 @@ export const ru: Catalogue = {
       "Файл выше разобран, и подключаться в нём не к чему. Либо это не тот kubeconfig, который вы имели в виду, либо контексты в него так и не записали. Укажите приложению другой файл, чтобы проверить.",
     configWillNotParse: "Файл конфигурации не удалось прочитать",
     configWillNotParseSub:
-      "Файл на диске есть, но YAML в нём невалидный; ошибка ниже указывает, где чтение остановилось. Пока он не разбирается, подключиться не к чему.",
+      "Посмотрите ошибку ниже, затем перечитайте конфигурацию или выберите другой файл.",
     configHasNoClusters: "В файле конфигурации нет кластеров",
     configHasNoClustersSub:
       "Файл прочитан, но в нём нет контекста для подключения.",
@@ -10979,11 +11032,17 @@ export const ru: Catalogue = {
     typeFilterLeavesRest: "фильтр по типу не показывает остальные события",
     latestKept: "из последних {n}",
     inThoseStories: "в этих историях",
-    podsStayedOnTheNode: {
-      one: "На узле остался {n} под.",
-      few: "На узле осталось {n} пода.",
-      many: "На узле осталось {n} подов.",
-      other: "На узле осталось {n} пода.",
+    podsRefusedOrSkipped: {
+      one: "Для {n} пода выселение отклонено или пропущено.",
+      few: "Для {n} подов выселение отклонено или пропущено.",
+      many: "Для {n} подов выселение отклонено или пропущено.",
+      other: "Для {n} пода выселение отклонено или пропущено.",
+    },
+    unansweredEvictions: {
+      one: "Нет ответа на {n} запрос о выселении.",
+      few: "Нет ответа на {n} запроса о выселении.",
+      many: "Нет ответа на {n} запросов о выселении.",
+      other: "Нет ответа на {n} запроса о выселении.",
     },
     waitingOnPods: {
       one: "Ждём {n} под.",

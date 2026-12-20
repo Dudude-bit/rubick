@@ -20,7 +20,7 @@ import { commands } from "@/lib/commands";
 import { queryKeys } from "@/lib/query-keys";
 import { openNamespacePicker } from "@/lib/read-deadline";
 import { useClusterStore } from "@/stores/clusterStore";
-import { cliLine, useCliTarget, word } from "@/lib/kubectl";
+import { cannotCopyContext, cliLine, useCliCopy, word } from "@/lib/kubectl";
 
 /**
  * "What can I do here", answered by the cluster for the signed-in user, one
@@ -29,28 +29,60 @@ import { cliLine, useCliTarget, word } from "@/lib/kubectl";
  */
 export function MyAccess() {
   const t = useT();
-  const cli = useCliTarget();
+  const { cli, shown, copyCommand } = useCliCopy();
   const { scope } = useNamespaceScope();
   const [picked, setPicked] = useState<string | null>(null);
   const namespace =
     picked && scope.includes(picked) ? picked : (scope[0] ?? null);
+  const args = `auth can-i --list${namespace ? ` -n ${word(namespace)}` : ""}`;
+  const unsupported = cannotCopyContext(cli);
 
   return (
-    <div className="flex max-w-4xl flex-col gap-[18px]">
+    <div className="flex min-w-0 max-w-4xl flex-col gap-[18px]">
       <SectionHeader
         title={t("myAccess", "title")}
-        description={parts(t("myAccess", "description"), {
-          command: (
-            <span className="whitespace-nowrap font-mono">
-              {cliLine(
-                "kubectl",
-                cli,
-                `auth can-i --list${namespace ? ` -n ${word(namespace)}` : ""}`
-              )}
-            </span>
-          ),
-        })}
+        actions={
+          <Button
+            variant="outline"
+            size="sm"
+            disabled={!namespace || !cli.files || unsupported}
+            onClick={() => void copyCommand(cliLine("kubectl", cli, args))}
+          >
+            {t("action", "copyCommand")}
+          </Button>
+        }
+        description={
+          namespace
+            ? parts(t("myAccess", "description"), {
+                command: (
+                  <span className="inline-block max-w-full align-bottom font-mono whitespace-pre-wrap wrap-anywhere">
+                    {cliLine("kubectl", shown, args)}
+                  </span>
+                ),
+              })
+            : t("action", "copyNeedsNamespace")
+        }
       />
+      {namespace && shown.pathHidden && (
+        <p className="text-caption text-fg-mut">
+          {!unsupported
+            ? t("action", "cliCopyExample")
+            : t("action", "cliExample")}
+        </p>
+      )}
+      {namespace && unsupported && (
+        <p className="text-caption text-warn">
+          {t("action", "cannotCopyContext")}
+        </p>
+      )}
+      {namespace && cli.why && (
+        <p className="text-caption whitespace-pre-wrap wrap-anywhere text-warn">
+          {t("audit", "cliFilesUnread", { why: cli.why })}{" "}
+          <Button variant="ghost" size="sm" onClick={cli.retry}>
+            {t("action", "askAgain")}
+          </Button>
+        </p>
+      )}
       {scope.length > 1 && (
         <SegmentedControl
           label={t("cluster", "namespaces")}

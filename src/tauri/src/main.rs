@@ -217,6 +217,7 @@ fn main() {
             commands::cluster::credential_renewal,
             commands::cluster::get_kubeconfig_source,
             commands::cluster::cli_kubeconfig,
+            commands::cluster::kubeconfig_reconnects,
             commands::access::check_list_access,
             commands::access::check_access,
             commands::access::check_namespace_access,
@@ -360,6 +361,7 @@ fn main() {
             commands::nodes::uncordon_node,
             commands::nodes::start_node_drain,
             commands::nodes::node_drain_subscribed,
+            commands::nodes::node_drain_active,
             commands::nodes::cancel_node_drain,
             // Event commands
             commands::events::list_events,
@@ -460,7 +462,6 @@ fn main() {
             commands::settings::get_cli_paths,
             commands::settings::save_cli_paths,
             // Kubeconfig override
-            commands::settings::get_kubeconfig_path,
             commands::settings::set_kubeconfig_path,
             commands::settings::set_kubeconfig_paths,
             commands::settings::get_kubeconfig_paths,
@@ -993,13 +994,12 @@ mod tests {
     /// recording read while the cluster reads among them took the time.
     #[test]
     fn every_list_and_get_command_that_reads_the_cluster_is_timed() {
-        const NOT_THE_CLUSTER: [&str; 25] = [
+        const NOT_THE_CLUSTER: [&str; 24] = [
             "get_app_info",
             "get_cli_paths",
             "get_cluster_preferences",
             "get_context_binding",
             "get_current_context",
-            "get_kubeconfig_path",
             "get_kubeconfig_paths",
             "get_kubeconfig_source",
             "get_loki_connection",
@@ -1082,7 +1082,7 @@ mod tests {
     /// touch only memory, or if one of these names a way to the disk.
     #[test]
     fn a_command_on_the_window_thread_touches_only_memory() {
-        const ON_THE_WINDOW_THREAD: [&str; 31] = [
+        const ON_THE_WINDOW_THREAD: [&str; 32] = [
             "cancel_auth_session",
             "cancel_node_drain",
             "cancel_resource_search",
@@ -1099,6 +1099,7 @@ mod tests {
             "list_port_forwards",
             "list_terminal_sessions",
             "log_stream_subscribed",
+            "node_drain_active",
             "node_drain_subscribed",
             "pod_rows_subscribed",
             "port_forward_subscribed",

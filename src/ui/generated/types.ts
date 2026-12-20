@@ -347,6 +347,7 @@ export interface FileEntry {
 }
 
 export interface DrainReport {
+  cordonUnanswered: boolean;
   evicted: number;
   alreadyGone: number;
   leaving: number;
@@ -459,9 +460,15 @@ export interface KubeconfigCounts {
 
 export interface KubeconfigCandidate {
   path: string;
-  exists: boolean;
+  exists: boolean | null;
+  error: string | null;
   origin: string;
   contexts: string[];
+}
+
+export interface KubeconfigRecheck {
+  stale: string[];
+  revision: number;
 }
 
 export interface CliKubeconfig {
@@ -480,6 +487,7 @@ export interface ConnectAttempt {
 
 export interface ClusterInfo {
   context: string;
+  session_id: string | null;
   server_version: string;
   platform: string;
   git_version: string;
@@ -3258,7 +3266,7 @@ export type AppEvent =
       why: AuthOutcome | null;
     }
   | { channel: "credentials-renewed"; context: string }
-  | { channel: "kubeconfig-changed"; changed: string[] }
+  | { channel: "kubeconfig-changed"; changed: string[]; revision: number }
   | {
       channel: "auth-terminal-session-created";
       auth_session_id: string;
@@ -3736,6 +3744,7 @@ export type DrainOutcome =
   | "drained"
   | "stopped"
   | "cancelled"
+  | "unanswered"
   | "failed"
   | "refused";
 
@@ -3743,6 +3752,7 @@ export type DrainRefusal =
   | "notNow"
   | "nothingWouldReplaceIt"
   | "holdsLocalData"
+  | "unanswered"
   | "other";
 
 export type AuthOutcome =

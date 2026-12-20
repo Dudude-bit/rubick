@@ -29,8 +29,10 @@ impl WayOut {
     }
 
     pub async fn take(&self) {
-        self.clients.shutdown_proxies();
-        self.terminals.close_all(SHELLS_WITHIN).await;
+        tokio::join!(
+            self.clients.shutdown_proxies(),
+            self.terminals.close_all(SHELLS_WITHIN)
+        );
     }
 }
 

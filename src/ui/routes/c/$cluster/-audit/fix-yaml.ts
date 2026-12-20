@@ -1,6 +1,4 @@
 import type { AuditFinding, RuleId, Subject, What } from "@/generated/types";
-import { translate } from "@/i18n";
-import type { T } from "@/i18n/useT";
 import { cliLine, cliPipe, type CliTarget } from "@/lib/kubectl";
 
 /**
@@ -161,9 +159,8 @@ export function fixYaml(
   kind: string,
   finding?: AuditFinding,
   subject?: Subject,
-  cli: CliTarget = { context: null, files: null },
-  t: T = (section, key, values) => translate("en", section, key, values)
-): string {
+  cli: CliTarget = { context: null, files: null }
+): string | { command: string; patch?: string; chart?: string } {
   const pod = (body: string) => underPodSpec(kind, body);
   const kubectl = (args: string) => cliLine("kubectl", cli, args);
   const volume =
@@ -177,9 +174,11 @@ export function fixYaml(
     atContainer(finding) &&
     containersOf(finding).some((seat) => seat.list === "ephemeralContainers")
   )
-    return kubectl(
-      `delete pod ${subject?.name ?? "POD"} --namespace ${subject?.namespace ?? "NAMESPACE"}`
-    );
+    return {
+      command: kubectl(
+        `delete pod ${subject?.name ?? "POD"} --namespace ${subject?.namespace ?? "NAMESPACE"}`
+      ),
+    };
   switch (rule) {
     case "pss-host-process":
       return pod("securityContext:\n  windowsOptions:\n    hostProcess: false");
@@ -329,12 +328,12 @@ export function fixYaml(
     case "removed-api-in-helm-release": {
       const gone =
         !finding || finding.what.some((w) => w.says === "stored" && !w.served);
-      const map = gone
-        ? [
-            `helm plugin install https://github.com/helm/helm-mapkubeapis\n${cliLine("helm", cli, `mapkubeapis ${subject?.name ?? "RELEASE"} --namespace ${subject?.namespace ?? "NAMESPACE"}`)}`,
-          ]
-        : [];
-      return [...map, ...replaced(finding, kind)].join("\n---\n");
+      const chart = replaced(finding, kind).join("\n---\n");
+      if (!gone) return chart;
+      return {
+        command: `helm plugin install https://github.com/helm/helm-mapkubeapis\n${cliLine("helm", cli, `mapkubeapis ${subject?.name ?? "RELEASE"} --namespace ${subject?.namespace ?? "NAMESPACE"}`)}`,
+        chart: chart || undefined,
+      };
     }
     case "deprecated-api-writer":
       return (
@@ -349,16 +348,17 @@ export function fixYaml(
       );
       if (held) {
         const crd = subject?.name ?? "CRD";
-        // A YAML patch has no double quotes, which Windows PowerShell 5.1
-        // strips from an argument it hands to a program. The patch is handed
-        // out commented, in either shell: a replace that fails on one object
-        // leaves it stored at the old version, and kubectl replace exits 0
-        // on the nothing a failed get pipes it, so no exit code can hold the
-        // patch back until every object was written back.
-        return `${cliPipe(cli, [
-          ["kubectl", `get ${crd} --all-namespaces -o json`],
-          ["kubectl", "replace -f -"],
-        ])}\n# ${t("audit", "patchOnceReplaced")}\n# ${kubectl(`patch customresourcedefinitions ${crd} --subresource=status --type=merge -p 'status: {storedVersions: [${storage}]}'`)}`;
+        // A failed get can still leave replace exiting zero. Never paste the
+        // status change with the rewrite. PowerShell 5.1 strips JSON quotes.
+        return {
+          command: cliPipe(cli, [
+            ["kubectl", `get ${crd} --all-namespaces -o json`],
+            ["kubectl", "replace -f -"],
+          ]),
+          patch: kubectl(
+            `patch customresourcedefinitions ${crd} --subresource=status --type=merge -p 'status: {storedVersions: [!!str ${storage}]}'`
+          ),
+        };
       }
       const current =
         at?.current.find((v) => v === at.storage) ?? at?.current[0] ?? storage;
@@ -388,7 +388,7 @@ export function fixYaml(
         .split("/")
         .slice(0, -1)
         .join("/");
-      return kubectl(`api-resources --api-group=${group}`);
+      return { command: kubectl(`api-resources --api-group=${group}`) };
     }
   }
 }

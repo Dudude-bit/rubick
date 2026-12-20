@@ -642,13 +642,22 @@ export const useScopeTabStore = create<ScopeTabState>()(
   )
 );
 
-keptByName(() => {
-  useScopeTabStore.setState(({ tabs }) => ({
-    tabs: tabs.map((tab) =>
-      tab.searches ? { ...tab, searches: undefined } : tab
-    ),
-  }));
-});
+keptByName(
+  (released) => {
+    useScopeTabStore.setState(({ tabs }) => ({
+      tabs: tabs.map((tab) => {
+        if (!tab.searches) return tab;
+        const searches = tab.searches.filter(
+          ({ path }) => !released(clusterOf(path))
+        );
+        return searches.length === tab.searches.length
+          ? tab
+          : { ...tab, searches: searches.length ? searches : undefined };
+      }),
+    }));
+  },
+  { unheld: true }
+);
 
 /**
  * Back as a page's own control means it: in the tab, not in the window. The

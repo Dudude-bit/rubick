@@ -11,10 +11,9 @@ import type {
   What,
 } from "@/generated/types";
 import { Button } from "@/components/ui/button";
-import { useCopyToClipboard } from "@/hooks/useCopyToClipboard";
 import { parts } from "@/i18n/parts";
 import { useT } from "@/i18n/useT";
-import { cannotCopyContext, useCliTarget } from "@/lib/kubectl";
+import { cannotCopyContext, useCliCopy } from "@/lib/kubectl";
 import { cn } from "@/lib/utils";
 import { fixYaml } from "./fix-yaml";
 import {
@@ -82,13 +81,46 @@ export function RuleExplained({
   subject?: Subject;
 }) {
   const t = useT();
-  const copy = useCopyToClipboard();
-  const cli = useCliTarget();
-  const yaml = fixYaml(rule, kind, finding, subject, cli, t);
-  const command = yaml.includes("KUBECONFIG");
+  const { cli, shown, copy, copyCommand } = useCliCopy();
+  const fix = fixYaml(rule, kind, finding, subject, shown);
+  const command = typeof fix !== "string";
   const unsupportedContext = command && cannotCopyContext(cli);
+  const copyStep = (text: string, part?: "command" | "patch") => {
+    if (!part) return copy(text);
+    const full = fixYaml(rule, kind, finding, subject, cli);
+    if (typeof full !== "string" && full[part]) return copyCommand(full[part]);
+  };
+  const step = (
+    text: string,
+    instruction: string,
+    label: string,
+    part?: "command" | "patch"
+  ) => (
+    <>
+      <div className="mb-0.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-caption text-fg-mut">
+        <span className="font-medium">{instruction}</span>
+        <Button
+          variant="ghost"
+          size="sm"
+          className="h-auto shrink-0 px-1.5 py-1 text-caption"
+          disabled={!!part && (!cli.files || unsupportedContext)}
+          onClick={() => void copyStep(text, part)}
+        >
+          {label}
+        </Button>
+      </div>
+      <pre
+        className={cn(
+          "max-w-full overflow-x-auto rounded border border-hair bg-raise p-2 font-mono text-caption text-fg",
+          part && "whitespace-pre-wrap wrap-anywhere"
+        )}
+      >
+        {text}
+      </pre>
+    </>
+  );
   return (
-    <div className="flex flex-col gap-2 text-xs">
+    <div className="flex min-w-0 flex-col gap-2 text-xs">
       <div>
         <div className="mb-0.5 text-caption font-medium text-fg-mut">
           {t("audit", "why")}
@@ -96,28 +128,41 @@ export function RuleExplained({
         <p className="text-fg">{ruleWhy(rule, t)}</p>
       </div>
       <div>
-        <div className="mb-0.5 flex items-center gap-2 text-caption font-medium text-fg-mut">
-          {t("audit", "fix")}
-          <Button
-            variant="ghost"
-            size="sm"
-            className="h-5 px-1.5 text-caption"
-            disabled={command && (!cli.files || unsupportedContext)}
-            onClick={() => void copy(yaml)}
-          >
-            {t("audit", "copyFix")}
-          </Button>
-        </div>
-        <pre className="overflow-x-auto rounded border border-hair bg-raise p-2 font-mono text-caption text-fg">
-          {yaml}
-        </pre>
+        {command && shown.pathHidden && (
+          <p className="mb-1 text-caption text-fg-mut">
+            {unsupportedContext
+              ? t("action", "cliExample")
+              : t("action", "cliCopyExample")}
+          </p>
+        )}
+        {step(
+          command ? fix.command : fix,
+          t("audit", "fix"),
+          t("audit", "copyFix"),
+          command ? "command" : undefined
+        )}
+        {command && fix.patch && (
+          <div className="mt-2">
+            {step(
+              fix.patch,
+              t("audit", "patchOnceReplaced"),
+              t("audit", "copyStatusPatch"),
+              "patch"
+            )}
+          </div>
+        )}
+        {command && fix.chart && (
+          <div className="mt-2">
+            {step(fix.chart, t("audit", "updateChart"), t("audit", "copyYaml"))}
+          </div>
+        )}
         {unsupportedContext && (
           <p className="mt-1 text-caption text-warn">
             {t("action", "cannotCopyContext")}
           </p>
         )}
         {cli.why && command && (
-          <p className="mt-1 text-caption text-warn">
+          <p className="mt-1 text-caption whitespace-pre-wrap wrap-anywhere text-warn">
             {t("audit", "cliFilesUnread", { why: cli.why })}{" "}
             <Button
               variant="ghost"
@@ -142,7 +187,7 @@ export function RuleHeading({
   children,
 }: {
   rule: RuleId;
-  severity: AuditSeverity;
+  severity: AuditSeverity | null;
   /** Off under a heading that already names the rule. */
   showTitle?: boolean;
   children?: ReactNode;
@@ -151,7 +196,14 @@ export function RuleHeading({
   const meta = RULE_META[rule];
   return (
     <span className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5">
-      <SeverityBadge severity={severity} />
+      {severity ? (
+        <SeverityBadge severity={severity} />
+      ) : (
+        <EyeOff
+          className="size-3 text-fg-fnt"
+          aria-label={t("audit", "notCheckedHere")}
+        />
+      )}
       {showTitle && (
         <span className="font-medium text-fg">{ruleTitle(rule, t)}</span>
       )}

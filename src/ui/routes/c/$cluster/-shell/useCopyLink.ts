@@ -1,7 +1,5 @@
 import { useEffect } from "react";
-import { copyText } from "@/lib/host";
-
-import { toast } from "@/components/ui/use-toast";
+import { useCopyToClipboard } from "@/hooks/useCopyToClipboard";
 import { useLocationHref } from "@/hooks/useLocationHref";
 import { buildDeepLink } from "@/lib/deep-link";
 import { clusterOf } from "@/lib/links";
@@ -48,7 +46,12 @@ export function isCopyLinkKey(event: KeyboardEvent): boolean {
     (event.metaKey || event.ctrlKey) &&
     event.shiftKey &&
     !event.altKey &&
-    event.key.toLowerCase() === "c"
+    !event.defaultPrevented &&
+    !event.isComposing &&
+    (event.key.toLowerCase() === "c" ||
+      (event.code === "KeyC" &&
+        /^\p{L}$/u.test(event.key) &&
+        !/^[a-z]$/i.test(event.key)))
   );
 }
 
@@ -60,6 +63,7 @@ export function isCopyLinkKey(event: KeyboardEvent): boolean {
 export function useCopyLink(): void {
   const href = useLocationHref();
   const t = useT();
+  const copy = useCopyToClipboard("desktop");
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
@@ -67,14 +71,9 @@ export function useCopyLink(): void {
       if (clusterOf(href) === null) return;
       event.preventDefault();
       const link = buildDeepLink(href);
-      void copyText(link).then(() =>
-        toast({
-          title: t("cluster", "linkCopied"),
-          description: link,
-        })
-      );
+      void copy(link, { title: t("cluster", "linkCopied"), description: link });
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [href, t]);
+  }, [copy, href, t]);
 }

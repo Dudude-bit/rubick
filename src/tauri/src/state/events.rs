@@ -391,7 +391,7 @@ pub enum AppEvent {
     CredentialsRenewed { context: String },
     /// The kubeconfig changed on disk, and these contexts' entries with it:
     /// a server, a CA or credentials. Another cluster may be behind a name.
-    KubeconfigChanged { changed: Vec<String> },
+    KubeconfigChanged { changed: Vec<String>, revision: u64 },
     /// Auth terminal session created (for interactive exec auth)
     AuthTerminalSessionCreated {
         auth_session_id: String,
@@ -593,6 +593,7 @@ mod tests {
 
     fn report() -> crate::drain::DrainReport {
         crate::drain::DrainReport {
+            cordon_unanswered: false,
             evicted: 1,
             already_gone: 0,
             leaving: 0,
@@ -793,6 +794,7 @@ mod tests {
             },
             AppEvent::KubeconfigChanged {
                 changed: vec!["kind-rubick".into()],
+                revision: 1,
             },
         ]
     }

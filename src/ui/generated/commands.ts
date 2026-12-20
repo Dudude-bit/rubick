@@ -88,6 +88,7 @@ import type {
   JobDetailInfo,
   JobInfo,
   Kept,
+  KubeconfigRecheck,
   KubeconfigSource,
   LatestEvents,
   Lineage,
@@ -446,24 +447,26 @@ export async function saveCliPaths(cliPaths: CliPathsConfig): Promise<void> {
   return invoke<void>("save_cli_paths", { cliPaths });
 }
 
-export async function getKubeconfigPath(): Promise<string | null> {
-  return invoke<string | null>("get_kubeconfig_path");
-}
-
 export async function getKubeconfigPaths(): Promise<string[]> {
   return invoke<string[]>("get_kubeconfig_paths");
 }
 
-export async function setKubeconfigPath(path: string): Promise<void> {
-  return invoke<void>("set_kubeconfig_path", { path });
+export async function setKubeconfigPath(
+  path: string,
+  expected: string[]
+): Promise<void> {
+  return invoke<void>("set_kubeconfig_path", { path, expected });
 }
 
-export async function setKubeconfigPaths(paths: string[]): Promise<void> {
-  return invoke<void>("set_kubeconfig_paths", { paths });
+export async function setKubeconfigPaths(
+  paths: string[],
+  expected: string[]
+): Promise<void> {
+  return invoke<void>("set_kubeconfig_paths", { paths, expected });
 }
 
-export async function clearKubeconfigPath(): Promise<void> {
-  return invoke<void>("clear_kubeconfig_path");
+export async function clearKubeconfigPath(expected: string[]): Promise<void> {
+  return invoke<void>("clear_kubeconfig_path", { expected });
 }
 
 export async function getAppInfo(): Promise<AppInfo> {
@@ -1642,24 +1645,42 @@ export async function getNode(name: string): Promise<NodeInfo> {
   return invoke<NodeInfo>("get_node", { name });
 }
 
-export async function cordonNode(name: string): Promise<void> {
-  return invoke<void>("cordon_node", { name });
+export async function cordonNode(
+  context: string,
+  name: string,
+  sessionId: string
+): Promise<void> {
+  return invoke<void>("cordon_node", { context, name, sessionId });
 }
 
-export async function uncordonNode(name: string): Promise<void> {
-  return invoke<void>("uncordon_node", { name });
+export async function uncordonNode(
+  context: string,
+  name: string,
+  sessionId: string
+): Promise<void> {
+  return invoke<void>("uncordon_node", { context, name, sessionId });
 }
 
 export async function startNodeDrain(
   context: string,
   name: string,
-  options: DrainOptions
+  options: DrainOptions,
+  sessionId: string
 ): Promise<DrainHandle> {
-  return invoke<DrainHandle>("start_node_drain", { context, name, options });
+  return invoke<DrainHandle>("start_node_drain", {
+    context,
+    name,
+    options,
+    sessionId,
+  });
 }
 
 export async function nodeDrainSubscribed(drainId: string): Promise<void> {
   return invoke<void>("node_drain_subscribed", { drainId });
+}
+
+export async function nodeDrainActive(drainId: string): Promise<boolean> {
+  return invoke<boolean>("node_drain_active", { drainId });
 }
 
 export async function cancelNodeDrain(drainId: string): Promise<void> {
@@ -2125,6 +2146,12 @@ export async function getClusterInfo(context: string): Promise<ClusterInfo> {
 
 export async function cliKubeconfig(context: string): Promise<CliKubeconfig> {
   return invoke<CliKubeconfig>("cli_kubeconfig", { context });
+}
+
+export async function kubeconfigReconnects(
+  changed: string[]
+): Promise<KubeconfigRecheck> {
+  return invoke<KubeconfigRecheck>("kubeconfig_reconnects", { changed });
 }
 
 export async function getKubeconfigSource(): Promise<KubeconfigSource> {

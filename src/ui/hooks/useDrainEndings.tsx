@@ -1,15 +1,51 @@
 import { useEffect } from "react";
-import { useQueryClient } from "@tanstack/react-query";
+import { useQueryClient, type QueryClient } from "@tanstack/react-query";
 
 import { useToast } from "@/components/ui/use-toast";
+import { entryOf } from "@/lib/named";
 import { useT } from "@/i18n/useT";
 import { queryKeys } from "@/lib/query-keys";
 import { ResourceType } from "@/lib/resource-registry";
+import { drainVerdict } from "@/lib/tell-me-when";
+import { useWindowActivity } from "@/lib/window-activity";
+import { SAYS_KEY } from "@/hooks/useTellMeWhen";
+import { useClusterStore, waitForKubeconfig } from "@/stores/clusterStore";
 import {
+  canStartDrain,
   forgetDrain,
+  isCurrentDrainSession,
   onDrainFinished,
   useDrainStore,
 } from "@/stores/drainStore";
+
+export function refreshNodes(
+  client: QueryClient,
+  context: string,
+  sessionId: string
+): void {
+  const views = [
+    queryKeys.resources(ResourceType.Node, null),
+    queryKeys.details(ResourceType.Node),
+  ];
+  const refresh = () => {
+    if (!canStartDrain(context, sessionId)) return;
+    const visible = useWindowActivity.getState().visible;
+    for (const queryKey of views)
+      void client.invalidateQueries(
+        visible ? { queryKey } : { queryKey, refetchType: "none" }
+      );
+  };
+  if (!useClusterStore.getState().checkingEntries.includes(context))
+    return refresh();
+  // Open views can still read the bound client while the file remains unreadable.
+  if (
+    isCurrentDrainSession(context, sessionId) &&
+    useWindowActivity.getState().visible
+  )
+    for (const queryKey of views)
+      void client.refetchQueries({ queryKey, type: "active" });
+  void waitForKubeconfig(context).then(refresh);
+}
 
 /**
  * Says how every drain ended, wherever the reader is by then.
@@ -26,30 +62,79 @@ export function useDrainEndings() {
   useEffect(
     () =>
       onDrainFinished((result) => {
-        void queryClient.invalidateQueries({
-          queryKey: queryKeys.resources(ResourceType.Node, null),
-        });
-        void queryClient.invalidateQueries({
-          queryKey: queryKeys.details(ResourceType.Node),
-        });
-        // A node that emptied has nothing left to read. Every other ending
-        // left a list of pods and a reason each, which is not a story a
-        // toast can hold: it stays for the dialog, and the toast only says
-        // so when nobody is looking at that dialog.
+        const { detached, shown, readingPrevious } = useDrainStore.getState();
+        const where = { name: result.node, context: result.context };
+        if (result.phase === "failed") {
+          if (shown !== result.key && readingPrevious !== result.key)
+            toast({
+              title: t(
+                "action",
+                result.refused ? "drainStartRefused" : "drainStartFailed",
+                where
+              ),
+              description: result.message,
+              variant: result.refused ? "default" : "destructive",
+            });
+          return;
+        }
+        if (result.key !== null && entryOf(detached, result.key) !== undefined)
+          return;
+        if (!result.neverStarted)
+          refreshNodes(queryClient, result.context, result.sessionId);
+        const active = useClusterStore.getState();
+        const verdict =
+          result.outcome &&
+          result.report &&
+          drainVerdict(result.outcome, result.report, result.message);
+        if (
+          result.key === null ||
+          (verdict &&
+            (!active.isConnected ||
+              active.checkingEntries.includes(result.context) ||
+              verdict.says === "drainUnanswered" ||
+              verdict.says === "drainCancelledUnanswered"))
+        ) {
+          if (verdict && (result.key === null || shown !== result.key))
+            toast({
+              title: t(
+                "action",
+                result.key === null ? "previousDrainResult" : "inCluster",
+                {
+                  context: result.context,
+                  text: t("tell", SAYS_KEY[verdict.says], {
+                    name: result.node,
+                  }),
+                }
+              ),
+              description: verdict.detail ?? undefined,
+            });
+          return;
+        }
         if (result.outcome === "drained") {
           forgetDrain(result.key);
           toast({
             title: t("action", "nodeDrained"),
-            description: t("action", "nodeDrainedDetail", {
-              name: result.node,
-            }),
+            description: t("action", "nodeDrainedDetail", where),
           });
           return;
         }
-        if (useDrainStore.getState().shown !== result.key) {
+        if (shown !== result.key) {
           toast({
             title: t("action", "drainEnded", { name: result.node }),
-            description: t("action", "reopenTheNodeToRead"),
+            description:
+              result.neverStarted || result.outcome === null
+                ? t("action", "inCluster", {
+                    context: result.context,
+                    text: t(
+                      "empty",
+                      result.neverStarted
+                        ? "drainNotStarted"
+                        : result.report
+                          ? "drainEndingMissed"
+                          : "drainReportMissing"
+                    ),
+                  })
+                : t("action", "reopenTheNodeToRead", where),
           });
         }
       }),

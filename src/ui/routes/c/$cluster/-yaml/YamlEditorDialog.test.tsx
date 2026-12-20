@@ -23,7 +23,7 @@ import {
 import { act, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 
-import { renderWithRouter } from "@/test/render";
+import { renderWithRouter, testQueryClient } from "@/test/render";
 import { useYamlEditorStore } from "@/stores/yamlEditorStore";
 import { useClusterIdentityStore } from "@/stores/clusterIdentityStore";
 import { marcoReview } from "@/test/marco";
@@ -31,8 +31,26 @@ import { WITHHELD_MARKER } from "@/lib/withheld";
 import { credentialsRestored, readExpiredCredentials } from "@/lib/credentials";
 import { entryOf } from "@/lib/named";
 import { namesRebound } from "@/lib/kept-by-name";
-import { useWriteLog } from "@/stores/writeLogStore";
+import { recordWriteFailure, useWriteLog } from "@/stores/writeLogStore";
+import { useWatchForKubeconfig } from "@/hooks/useWatchForKubeconfig";
 
+type Notice = (event: {
+  payload: { changed: string[]; revision: number };
+}) => void;
+const notices = new Set<Notice>();
+const lagListeners = new Set<(missed: number, wait: number) => void>();
+const reconnects = vi.fn();
+vi.mock("@/lib/events", async (original) => ({
+  ...(await original<typeof import("@/lib/events")>()),
+  listenBridgeLag: async (handler: (missed: number, wait: number) => void) => {
+    lagListeners.add(handler);
+    return () => lagListeners.delete(handler);
+  },
+  listenEvent: async (channel: string, handler: Notice) => {
+    if (channel === "kubeconfig-changed") notices.add(handler);
+    return () => notices.delete(handler);
+  },
+}));
 const detectInClusterExtensions = vi.fn();
 const listCustomResources = vi.fn();
 const applyManifest = vi.fn();
@@ -40,6 +58,7 @@ const dryRunManifest = vi.fn();
 const checkAccess = vi.fn();
 const toast = vi.fn();
 const validateManifest = vi.fn();
+const getYamlHistory = vi.fn();
 const addYamlHistoryEntry = vi.fn(async (..._: unknown[]) => {});
 /** The neighbourhood the dialog asks about, per test. */
 let connections: () => {
@@ -54,6 +73,10 @@ let connections: () => {
 
 vi.mock("@/lib/commands", () => ({
   commands: {
+    kubeconfigReconnects: (names: string[]) => reconnects(names),
+    listContexts: async () => [{ name: "test" }],
+    getCurrentContext: async () => "test",
+    getClusterPreferences: async () => ({ lastContext: null }),
     detectInClusterExtensions: () => detectInClusterExtensions(),
     detectGatewayApi: async () => ({
       installed: false,
@@ -68,7 +91,7 @@ vi.mock("@/lib/commands", () => ({
     dryRunManifest: (...args: unknown[]) => dryRunManifest(...args),
     checkAccess: (...args: unknown[]) => checkAccess(...args),
     getResourceConnections: async () => connections(),
-    getYamlHistory: async () => [],
+    getYamlHistory: () => getYamlHistory(),
     addYamlHistoryEntry: (...args: unknown[]) => addYamlHistoryEntry(...args),
     validateManifest: (...args: unknown[]) => validateManifest(...args),
   },
@@ -147,8 +170,13 @@ async function confirming(name: RegExp = /^Apply$/) {
   return button;
 }
 
-async function openWith(yamlText: string) {
-  await renderWithRouter(<YamlEditorDialog />, {
+function WatchedEditor() {
+  useWatchForKubeconfig();
+  return <YamlEditorDialog />;
+}
+
+async function openWith(yamlText: string, watch = false) {
+  await renderWithRouter(watch ? <WatchedEditor /> : <YamlEditorDialog />, {
     at: "/c/test",
     route: "/c/$cluster",
   });
@@ -166,9 +194,11 @@ async function openWith(yamlText: string) {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  toast.mockReturnValue({ id: "notice", update: vi.fn() });
   useWriteLog.setState({ records: [] });
   connections = () => ({ object: null, edges: [], notLookedAt: [] });
   useYamlEditorStore.getState().closeEditor();
+  getYamlHistory.mockResolvedValue([]);
   applyManifest.mockResolvedValue({
     documents: [{ id: "deployment/shop api", outcome: { says: "applied" } }],
   });
@@ -194,6 +224,104 @@ const { useClusterStore } = await import("@/stores/clusterStore");
 // exercise what detection hands out, so the gate is opened for them.
 beforeEach(() => {
   useClusterStore.setState({ isConnected: true, currentContext: "test" });
+});
+
+describe("restoring from YAML history", () => {
+  const previous = {
+    label: "Before scaling",
+    timestamp: 7,
+    content: PLAIN.replace("replicas: 2", "replicas: 7"),
+  };
+  const history = () => screen.queryByRole("button", { name: /History/ });
+
+  /** Dismissing a toast must not make an unread history look like a successful empty read. */
+  it("keeps the history error in the editor until the next successful read", async () => {
+    getYamlHistory.mockRejectedValueOnce(new Error("history unavailable"));
+    await openWith(PLAIN);
+    toast.mockClear();
+    const editor = useYamlEditorStore.getState;
+    expect
+      .soft(screen.queryByText(/Could not read the edit history/))
+      .not.toBeNull();
+    expect.soft(editor().historyUnread).toBe(true);
+    expect(history()).toBeNull();
+    act(() => editor().closeEditor());
+    await act(() =>
+      editor().openEditor({
+        title: "Edit Deployment: api",
+        resourceKey: { kind: "Deployment", name: "api", namespace: "shop" },
+        fetchYaml: async () => PLAIN,
+      })
+    );
+    expect(editor().historyUnread).toBe(false);
+    expect(screen.queryByText(/Could not read the edit history/)).toBeNull();
+    expect(history()).toBeNull();
+  });
+
+  /** An early restore was reported as successful and then overwritten by the pending read. */
+  it("offers history only after loading the manifest and keeps the selected revision", async () => {
+    getYamlHistory.mockResolvedValueOnce([previous]);
+    const user = userEvent.setup();
+    const editor = useYamlEditorStore.getState;
+    await renderWithRouter(<YamlEditorDialog />, {
+      at: "/c/test",
+      route: "/c/$cluster",
+    });
+    let finish!: (value: string) => void;
+    const reply = new Promise<string>((resolve) => {
+      finish = resolve;
+    });
+    const fetchYaml = vi.fn(() => reply);
+    let loaded!: Promise<void>;
+    await act(async () => {
+      loaded = editor().openEditor({
+        title: "Edit Deployment: api",
+        resourceKey: { kind: "Deployment", name: "api", namespace: "shop" },
+        fetchYaml,
+      });
+    });
+    try {
+      expect(fetchYaml).toHaveBeenCalledOnce();
+      expect(screen.getByRole("button", { name: /Validate/ })).toBeDisabled();
+      expect.soft(history()).toBeNull();
+    } finally {
+      await act(async () => {
+        finish(PLAIN);
+        await loaded;
+      });
+    }
+    await user.click(await screen.findByRole("button", { name: /History/ }));
+    await user.click(
+      await screen.findByRole("menuitem", { name: /Before scaling/ })
+    );
+    expect(await screen.findByText(/replicas: 7/)).toBeVisible();
+    expect(editor().originalContent).toBe(PLAIN);
+    expect(editor().editedContent).toBe(previous.content);
+    expect(toast).toHaveBeenCalledWith(
+      expect.objectContaining({ title: "Restored" })
+    );
+  });
+
+  /** The menu may still be mounted when its connection is withdrawn. */
+  it("ignores an old menu click and hides history when the draft loses its connection", async () => {
+    getYamlHistory.mockResolvedValueOnce([previous]);
+    const user = await openWith(PLAIN);
+    const editor = useYamlEditorStore.getState;
+    const draft = editor().editedContent;
+    await user.click(await screen.findByRole("button", { name: /History/ }));
+    const item = await screen.findByRole("menuitem", {
+      name: /Before scaling/,
+    });
+    act(() => {
+      namesRebound();
+      item.click();
+    });
+    expect.soft(history()).toBeNull();
+    expect.soft(editor().editedContent).toBe(draft);
+    expect(toast).not.toHaveBeenCalledWith(
+      expect.objectContaining({ title: "Restored" })
+    );
+  });
 });
 
 describe("applying an edited manifest", () => {
@@ -624,21 +752,494 @@ describe("an answer that comes back after its editor is gone", () => {
   };
 
   /** Sends `command` from the editor on the Deployment and holds its answer. */
-  async function pending(command: typeof applyManifest, confirm: boolean) {
+  async function pending(
+    command: typeof applyManifest,
+    confirm: boolean,
+    watch = false
+  ) {
     let answer: (value: unknown) => void = () => {};
+    let fail!: (error: Error) => void;
     command.mockReturnValueOnce(
-      new Promise((resolve) => {
+      new Promise((resolve, reject) => {
         answer = resolve;
+        fail = reject;
       })
     );
-    const user = await openWith(PLAIN);
+    const user = await openWith(PLAIN, watch);
     await user.click(
       screen.getByRole("button", { name: confirm ? /^Apply$/ : /Validate/ })
     );
     if (confirm) await user.click(await confirming());
     await waitFor(() => expect(command).toHaveBeenCalledTimes(1));
-    return { user, answer: (value: unknown) => act(async () => answer(value)) };
+    return {
+      user,
+      answer: (value: unknown) => act(async () => answer(value)),
+      fail: (error: Error) => act(async () => fail(error)),
+    };
   }
+
+  /** A missed notice rechecks all live clients. Only a confirmed replacement can retire an in-flight write. */
+  it.each(["during", "after", "unrelated"] as const)(
+    "keeps the write and its history when a recheck leaves the client unchanged, reply %s",
+    async (when) => {
+      useClusterStore.setState({ checkingEntries: [], kubeconfigRevision: 0 });
+      const { answer } = await pending(applyManifest, true, true);
+      const update = vi.fn();
+      toast.mockReturnValueOnce({ id: "original", update });
+      const editor = useYamlEditorStore.getState;
+      const connection = editor().openedConnection;
+      let finish!: () => void;
+      const revision = when === "unrelated" ? 1 : 2;
+      reconnects.mockReturnValueOnce(
+        new Promise((resolve) => {
+          finish = () => resolve({ stale: ["dev"], revision });
+        })
+      );
+      try {
+        act(() => {
+          for (const handler of notices)
+            handler({ payload: { changed: ["dev"], revision } });
+        });
+        await waitFor(() => expect(reconnects).toHaveBeenCalledOnce());
+        expect.soft(editor().openedConnection).toBe(connection);
+        expect.soft(editor().isApplying).toBe(true);
+        if (when === "during") await answer(APPLIED);
+      } finally {
+        await act(async () => finish());
+      }
+      if (when !== "during") await answer(APPLIED);
+      await waitFor(() => expect(editor().isApplying).toBe(false));
+      expect.soft(editor().openedConnection).toBe(connection);
+      expect.soft(editor().appliedContent).toBe(EDITED);
+      expect.soft(screen.queryByText("Unsaved Changes")).toBeNull();
+      expect
+        .soft(screen.getByRole("button", { name: /Validate/ }))
+        .toBeEnabled();
+      expect
+        .soft(addYamlHistoryEntry)
+        .toHaveBeenCalledExactlyOnceWith(
+          "test:Deployment:shop:api",
+          expect.objectContaining({ content: EDITED })
+        );
+      if (when === "during") {
+        expect(toast).toHaveBeenCalledWith(
+          expect.objectContaining({
+            title: "Cluster unconfirmed · Apply succeeded",
+          })
+        );
+        expect(update).toHaveBeenCalledExactlyOnceWith({
+          id: "original",
+          title: "Apply succeeded",
+        });
+      } else {
+        expect(toast).toHaveBeenCalledWith(
+          expect.objectContaining({ title: "Apply succeeded" })
+        );
+      }
+      expect(screen.getByTestId("yaml-result")).toHaveAttribute(
+        "data-verdict",
+        "ok"
+      );
+    }
+  );
+
+  /** A broken file can take hours to repair. Only a new write and the history update must wait. */
+  it.each(["applied", "rejected", "unanswered"] as const)(
+    "shows the %s Apply result during a check that has not answered",
+    async (outcome) => {
+      const { answer, fail } = await pending(applyManifest, true);
+      act(() => {
+        useClusterStore.setState({ checkingEntries: ["test"] });
+        namesRebound({ names: ["test"], checking: true });
+      });
+      try {
+        if (outcome === "rejected") await fail(new Error("command refused"));
+        else
+          await answer(
+            outcome === "applied"
+              ? APPLIED
+              : {
+                  documents: [
+                    {
+                      id: "deployment/shop api",
+                      outcome: { says: "unanswered", said: "timeout" },
+                    },
+                  ],
+                }
+          );
+        const editor = useYamlEditorStore.getState();
+        expect.soft(editor.isApplying).toBe(false);
+        expect
+          .soft(editor.applyResult?.verdict)
+          .toBe(
+            outcome === "applied"
+              ? "ok"
+              : outcome === "rejected"
+                ? "failed"
+                : "unanswered"
+          );
+        expect
+          .soft(editor.appliedContent === EDITED)
+          .toBe(outcome === "applied");
+        expect(addYamlHistoryEntry).not.toHaveBeenCalled();
+        expect(screen.getByRole("button", { name: /^Apply$/ })).toHaveAttribute(
+          "aria-disabled",
+          "true"
+        );
+        expect(screen.getByTestId("yaml-result")).toHaveTextContent(
+          outcome === "rejected"
+            ? "command refused"
+            : outcome === "applied"
+              ? "api"
+              : "timeout"
+        );
+      } finally {
+        await act(async () =>
+          useClusterStore.setState({ checkingEntries: [] })
+        );
+      }
+      expect(addYamlHistoryEntry).toHaveBeenCalledTimes(
+        outcome === "applied" ? 1 : 0
+      );
+    }
+  );
+
+  /** A closed toast can never be corrected by a later kubeconfig answer. */
+  it.each(["applied", "rejected", "unanswered"] as const)(
+    "qualifies the %s notice before confirmation and corrects it for the original client",
+    async (result) => {
+      const { answer, fail } = await pending(applyManifest, true);
+      const update = vi.fn();
+      toast.mockReturnValueOnce({ id: "pending", update });
+      act(() => useClusterStore.setState({ checkingEntries: ["test"] }));
+      try {
+        if (result === "applied") await answer(APPLIED);
+        else if (result === "rejected")
+          await fail(new Error("command refused"));
+        else
+          await fail(
+            Object.assign(new Error("deadline"), { code: "NO_ANSWER" })
+          );
+        expect(toast).toHaveBeenCalledOnce();
+        expect
+          .soft(toast.mock.calls[0][0].title)
+          .toMatch(/^Cluster unconfirmed · /);
+        expect(update).not.toHaveBeenCalled();
+      } finally {
+        await act(async () =>
+          useClusterStore.setState({ checkingEntries: [] })
+        );
+      }
+      expect(toast).toHaveBeenCalledOnce();
+      expect(update).toHaveBeenCalledExactlyOnceWith({
+        id: "pending",
+        title: toast.mock.calls[0][0].title.replace(
+          /^Cluster unconfirmed · /,
+          ""
+        ),
+      });
+    }
+  );
+
+  /** A provisional failure cannot push another cluster's oldest record out of the bounded log. */
+  it.each(["refused", "rejected", "unanswered"] as const)(
+    "keeps all 50 other writes through the %s reply from a client that gets replaced",
+    async (result) => {
+      useClusterStore.setState({ currentContext: "dev" });
+      for (let n = 0; n < 50; n++)
+        recordWriteFailure("Apply", new Error("dev-" + n));
+      const prior = useWriteLog.getState().records;
+      expect(prior.at(-1)?.said).toBe("dev-0");
+      useClusterStore.setState({ currentContext: "test" });
+      const { answer, fail } = await pending(applyManifest, true);
+      act(() => useClusterStore.setState({ checkingEntries: ["test"] }));
+      try {
+        if (result === "rejected") await fail(new Error("command refused"));
+        else
+          await answer({
+            documents: [
+              {
+                id: "deployment/shop api",
+                outcome: {
+                  says: result,
+                  code: "PERMISSION_DENIED",
+                  said: "not verified",
+                },
+              },
+            ],
+          });
+        expect.soft(useWriteLog.getState().records.at(-1)?.said).toBe("dev-0");
+        expect.soft(useWriteLog.getState().records[0].context).toBe("dev");
+      } finally {
+        await act(async () => {
+          namesRebound({ names: ["test"], checking: false });
+          useClusterStore.setState({ checkingEntries: [] });
+        });
+      }
+      expect(useWriteLog.getState().records).toEqual(prior);
+    }
+  );
+
+  /** A later write stays newer than the pending record. Clearing the log discards both. */
+  it.each([false, true])(
+    "orders an earlier failure when its owner is confirmed, cleared %s",
+    async (clear) => {
+      const { fail } = await pending(applyManifest, true);
+      act(() => useClusterStore.setState({ checkingEntries: ["test"] }));
+      try {
+        await fail(new Error("old"));
+        expect.soft(useWriteLog.getState().records).toHaveLength(0);
+        if (clear) act(() => useWriteLog.getState().clear("test"));
+        act(() => {
+          useClusterStore.setState({ currentContext: "dev" });
+          recordWriteFailure("Edit", new Error("new"));
+        });
+      } finally {
+        await act(async () =>
+          useClusterStore.setState({ checkingEntries: [] })
+        );
+      }
+      expect(
+        useWriteLog.getState().records.map((r) => [r.context, r.said])
+      ).toEqual(
+        clear
+          ? [["dev", "new"]]
+          : [
+              ["dev", "new"],
+              ["test", "old"],
+            ]
+      );
+    }
+  );
+
+  /** An expired second document is a response, so the IPC rejection handler never sees it. */
+  it.each(["current", "replaced", "reconnected", "away"] as const)(
+    "signals expiry during a file check only for its client, now %s",
+    async (owner) => {
+      credentialsRestored();
+      const { answer } = await pending(applyManifest, true);
+      act(() => {
+        useClusterStore.setState({ checkingEntries: ["test"] });
+        if (owner === "replaced")
+          namesRebound({ names: ["test"], checking: false });
+        if (owner === "reconnected")
+          useClusterStore.setState((s) => ({
+            connectionAttemptId: s.connectionAttemptId + 1,
+          }));
+        if (owner === "away")
+          useClusterStore.setState({ currentContext: "dev" });
+      });
+      try {
+        await answer({
+          documents: [
+            { id: "configmap/shop already", outcome: { says: "applied" } },
+            {
+              id: "deployment/shop api",
+              outcome: {
+                says: "refused",
+                code: "CREDENTIALS_EXPIRED",
+                said: "expired during Apply",
+              },
+            },
+          ],
+        });
+        expect
+          .soft(readExpiredCredentials()?.reason)
+          .toBe(owner === "current" ? "expired during Apply" : undefined);
+        expect.soft(useWriteLog.getState().records).toHaveLength(0);
+        act(() => namesRebound({ names: ["dev"], checking: false }));
+        expect
+          .soft(readExpiredCredentials()?.reason)
+          .toBe(owner === "current" ? "expired during Apply" : undefined);
+        act(() => namesRebound({ names: ["test"], checking: false }));
+        expect(readExpiredCredentials()).toBeNull();
+      } finally {
+        await act(async () =>
+          useClusterStore.setState({ checkingEntries: [] })
+        );
+        credentialsRestored();
+      }
+    }
+  );
+
+  /** A write that returned during a recheck cannot be filed under the replacement's name. */
+  it("keeps an answer received during a recheck out of a replacement's history", async () => {
+    const { answer } = await pending(applyManifest, true);
+    const update = vi.fn();
+    toast.mockReturnValueOnce({ id: "original", update });
+    act(() => {
+      useClusterStore.setState({ checkingEntries: ["test"] });
+      namesRebound({ names: ["test"], checking: true });
+    });
+    try {
+      await answer(APPLIED);
+      expect(addYamlHistoryEntry).not.toHaveBeenCalled();
+    } finally {
+      await act(async () => {
+        namesRebound({ names: ["test"], checking: false });
+        useClusterStore.setState({ checkingEntries: [] });
+      });
+    }
+    expect(addYamlHistoryEntry).not.toHaveBeenCalled();
+    expect(update).toHaveBeenCalledWith({
+      id: "original",
+      title: expect.stringContaining("Previous cluster"),
+    });
+    expect(useYamlEditorStore.getState().openedConnection).toBeNull();
+  });
+
+  /** Losing the origin of a pending write also erases its unanswered document from Activity. */
+  it("keeps an unanswered write in the original client's log through an unrelated change", async () => {
+    const { answer } = await pending(applyManifest, true);
+    act(() => {
+      namesRebound({ names: ["test", "dev"], checking: true });
+      namesRebound({ names: ["dev"], checking: false });
+    });
+    await answer({
+      documents: [
+        {
+          id: "deployment/shop api",
+          outcome: {
+            says: "unanswered",
+            code: "NO_ANSWER",
+            said: "admission timed out",
+          },
+        },
+      ],
+    });
+    expect(await screen.findByTestId("yaml-result")).toHaveAttribute(
+      "data-verdict",
+      "unanswered"
+    );
+    act(() => namesRebound({ names: ["dev"], checking: false }));
+    expect(useWriteLog.getState().records).toMatchObject([
+      { context: "test", outcome: "unanswered", said: "admission timed out" },
+    ]);
+    act(() => namesRebound({ names: ["test"], checking: false }));
+    expect(useWriteLog.getState().records).toHaveLength(0);
+  });
+
+  /** A delayed validation describes only the submitted buffer, even if the opening is unchanged. */
+  it.each(["success", "refusal", "error"])(
+    "ignores an earlier validation %s and enables a check of the new text",
+    async (outcome) => {
+      const { user, answer, fail } = await pending(validateManifest, false);
+      const draft = EDITED + "invalid: [\n";
+      act(() => useYamlEditorStore.getState().setEditedContent(draft));
+      const validate = screen.getByRole("button", { name: /Validate/ });
+      expect(validate).toBeDisabled();
+      if (outcome === "error") await fail(new Error("old error"));
+      else
+        await answer({
+          success: outcome === "success",
+          stdout: "old answer",
+          stderr: "",
+          exit_code: 0,
+        });
+      await waitFor(() => expect(validate).toBeEnabled());
+      expect.soft(screen.queryByTestId("yaml-result")).toBeNull();
+      expect.soft(toast).not.toHaveBeenCalled();
+      validateManifest.mockResolvedValueOnce({
+        success: false,
+        stdout: "",
+        stderr: "new error",
+        exit_code: 1,
+      });
+      await user.click(validate);
+      expect(validateManifest).toHaveBeenLastCalledWith(draft, "shop");
+      expect(await screen.findByText("new error")).toBeVisible();
+    }
+  );
+
+  /** Validation and Apply share one result area, but a saved buffer stays saved. */
+  it("clears the previous result on each new action without forgetting the saved text", async () => {
+    const { user, answer } = await pending(applyManifest, true);
+    await answer(APPLIED);
+    expect(await screen.findByTestId("yaml-result")).toHaveAttribute(
+      "data-verdict",
+      "ok"
+    );
+    let validate!: () => void;
+    validateManifest.mockReturnValueOnce(
+      new Promise((resolve) => {
+        validate = () =>
+          resolve({
+            success: false,
+            stderr: "current refusal",
+            stdout: "",
+            exit_code: 1,
+          });
+      })
+    );
+    await user.click(screen.getByRole("button", { name: /Validate/ }));
+    expect.soft(screen.queryByTestId("yaml-result")).toBeNull();
+    await act(async () => validate());
+    expect
+      .soft(screen.getByTestId("yaml-result"))
+      .toHaveTextContent("current refusal");
+    expect(screen.queryByText("Unsaved Changes")).toBeNull();
+    let apply!: () => void;
+    applyManifest.mockReturnValueOnce(
+      new Promise((resolve) => {
+        apply = () => resolve(APPLIED);
+      })
+    );
+    await user.click(screen.getByRole("button", { name: /^Apply$/ }));
+    await user.click(await confirming());
+    try {
+      expect(screen.queryByTestId("yaml-result")).toBeNull();
+    } finally {
+      await act(async () => apply());
+    }
+    expect(await screen.findByTestId("yaml-result")).toHaveAttribute(
+      "data-verdict",
+      "ok"
+    );
+    expect(screen.queryByText("Unsaved Changes")).toBeNull();
+  });
+
+  /** A tab switch can retire a request without closing its editor. */
+  it("drops the previous client's validation while releasing its busy state", async () => {
+    const { answer } = await pending(validateManifest, false);
+    act(() =>
+      useClusterStore.setState((state) => ({
+        connectionAttemptId: state.connectionAttemptId + 1,
+      }))
+    );
+    await answer({
+      success: true,
+      stdout: "old answer",
+      stderr: "",
+      exit_code: 0,
+    });
+    expect(screen.queryByTestId("yaml-result")).toBeNull();
+    expect(toast).not.toHaveBeenCalled();
+    expect(useYamlEditorStore.getState().isValidating).toBe(false);
+  });
+
+  /** Apply confirms only the text it sent. A later keystroke still needs a discard decision. */
+  it.each([false, true])(
+    "asks about an unsaved draft only when edited during Apply = %s",
+    async (changed) => {
+      const { user, answer } = await pending(applyManifest, true);
+      if (changed)
+        act(() =>
+          useYamlEditorStore.getState().setEditedContent(EDITED + "# later\n")
+        );
+      await answer(APPLIED);
+      expect(!!screen.queryByText("Unsaved Changes")).toBe(changed);
+      await user.click(screen.getAllByRole("button", { name: "Close" })[0]);
+      expect(useYamlEditorStore.getState().open).toBe(changed);
+      if (changed) {
+        expect(
+          screen.getByRole("alertdialog", { name: /discard.*changes/i })
+        ).toBeVisible();
+        expect(useYamlEditorStore.getState().editedContent).toBe(
+          EDITED + "# later\n"
+        );
+      }
+    }
+  );
 
   /** The write log must outlive the editor without blaming stored or unsent documents. */
   it.each(["refused", "unanswered"] as const)(
@@ -1397,6 +1998,356 @@ describe("applying where the cluster says this user may not", () => {
 });
 
 describe("a manifest read from a cluster the window has left", () => {
+  beforeEach(() => {
+    checkAccess.mockReset();
+    useClusterStore.setState((s) => ({
+      connectionAttemptId: s.connectionAttemptId + 1,
+      checkingEntries: [],
+      kubeconfigRevision: 0,
+    }));
+  });
+
+  /** After a shell remount the first confirmation is again number one, possibly on a different client. */
+  it.each([true, false])(
+    "never joins a dry run still pending after remount, new connection = %s",
+    async (replace) => {
+      const client = testQueryClient();
+      const user = userEvent.setup();
+      const ask = async () => {
+        const page = await renderWithRouter(<YamlEditorDialog />, {
+          at: "/c/test",
+          route: "/c/$cluster",
+          client,
+        });
+        if (!useYamlEditorStore.getState().open)
+          await act(async () =>
+            useYamlEditorStore.getState().openEditor({
+              title: "Edit Deployment: api",
+              resourceKey: {
+                kind: "Deployment",
+                name: "api",
+                namespace: "shop",
+              },
+              fetchYaml: async () => PLAIN,
+            })
+          );
+        await user.click(screen.getByRole("button", { name: /^Apply$/ }));
+        await screen.findByText("Apply Changes?");
+        return page;
+      };
+      let finish!: () => void;
+      dryRunManifest.mockReturnValueOnce(
+        new Promise((resolve) => {
+          finish = () =>
+            resolve({
+              documents: [
+                {
+                  id: "deployment/shop api",
+                  outcome: { says: "refused", said: "old rejection" },
+                },
+              ],
+            });
+        })
+      );
+      try {
+        const previous = await ask();
+        expect(dryRunManifest).toHaveBeenCalledOnce();
+        previous.unmount();
+        if (replace) {
+          useYamlEditorStore.getState().closeEditor();
+          useClusterStore.setState((s) => ({
+            connectionAttemptId: s.connectionAttemptId + 1,
+          }));
+        }
+        await ask();
+        expect(dryRunManifest).toHaveBeenCalledTimes(2);
+      } finally {
+        await act(async () => finish());
+      }
+      expect(await confirming()).toBeEnabled();
+      expect(screen.queryByText(/old rejection/)).toBeNull();
+    }
+  );
+
+  /** Lag can come from unrelated watches. Hold the action until checked without throwing away the work. */
+  it("holds an already open approval during lag and keeps it if the revision is unchanged", async () => {
+    let finish!: () => void;
+    reconnects.mockReturnValueOnce(
+      new Promise((resolve) => {
+        finish = () => resolve({ stale: [], revision: 0 });
+      })
+    );
+    const user = await openWith(PLAIN, true);
+    const draft = useYamlEditorStore.getState().editedContent;
+    await user.click(screen.getByRole("button", { name: /^Apply$/ }));
+    await screen.findByText("Apply Changes?");
+    const confirm = await confirming();
+    try {
+      act(() => {
+        for (const handler of lagListeners) handler(1, 0);
+        confirm.click();
+      });
+      expect(applyManifest).not.toHaveBeenCalled();
+      expect(confirm).toBeDisabled();
+      await waitFor(() => expect(reconnects).toHaveBeenCalledOnce());
+    } finally {
+      await act(async () => finish());
+    }
+    await waitFor(() => expect(confirm).toBeEnabled());
+    expect(confirm).toBeInTheDocument();
+    expect(useYamlEditorStore.getState().editedContent).toBe(draft);
+    expect(dryRunManifest).toHaveBeenCalledTimes(1);
+  });
+
+  /** An old reply must not enable an earlier editor after the reader moves to another client. */
+  it("keeps a draft and blocks validation through a late lag response and a client change", async () => {
+    let finish!: () => void;
+    reconnects
+      .mockReturnValueOnce(
+        new Promise((resolve) => {
+          finish = () => resolve({ stale: ["test"], revision: 1 });
+        })
+      )
+      .mockResolvedValueOnce({ stale: [], revision: 1 });
+    await openWith(PLAIN, true);
+    const draft = useYamlEditorStore.getState().editedContent;
+    const validate = screen.getByRole("button", { name: /Validate/ });
+    act(() => {
+      for (const handler of lagListeners) handler(1, 0);
+      validate.click();
+    });
+    await waitFor(() => expect(reconnects).toHaveBeenCalledOnce());
+    await act(async () => {
+      useClusterStore.setState((s) => ({
+        connectionAttemptId: s.connectionAttemptId + 1,
+      }));
+      finish();
+    });
+    await waitFor(() => expect(reconnects).toHaveBeenCalledTimes(2));
+    expect(validate).toBeDisabled();
+    expect(validateManifest).not.toHaveBeenCalled();
+    expect(useYamlEditorStore.getState().editedContent).toBe(draft);
+    expect(applyManifest).not.toHaveBeenCalled();
+  });
+
+  /** A symlink can return to A while the backend is checking A → B. The old confirmation still expires. */
+  it("keeps a draft while rechecking its connection and asks for fresh approval on the same client", async () => {
+    let finish!: () => void;
+    reconnects.mockReturnValueOnce(
+      new Promise((resolve) => {
+        finish = () => resolve({ stale: [], revision: 1 });
+      })
+    );
+    const user = await openWith(PLAIN, true);
+    const draft = useYamlEditorStore.getState().editedContent;
+    await user.click(screen.getByRole("button", { name: /^Apply$/ }));
+    await screen.findByText("Apply Changes?");
+    const oldConfirm = await confirming();
+    try {
+      act(() => {
+        for (const handler of notices)
+          handler({ payload: { changed: ["test"], revision: 1 } });
+        oldConfirm.click();
+      });
+      expect.soft(applyManifest).not.toHaveBeenCalled();
+      expect.soft(screen.queryByText("Apply Changes?")).toBeNull();
+      expect(useYamlEditorStore.getState().editedContent).toBe(draft);
+      expect(screen.getByRole("button", { name: /Validate/ })).toBeDisabled();
+      expect(screen.getByRole("button", { name: /^Apply$/ })).toHaveAttribute(
+        "aria-disabled",
+        "true"
+      );
+    } finally {
+      await act(async () => finish());
+    }
+    expect(useYamlEditorStore.getState().editedContent).toBe(draft);
+    expect(screen.queryByText("Apply Changes?")).toBeNull();
+    expect(screen.getByRole("button", { name: /Validate/ })).toBeEnabled();
+    await user.click(screen.getByRole("button", { name: /^Apply$/ }));
+    await screen.findByText("Apply Changes?");
+    await waitFor(() => expect(dryRunManifest).toHaveBeenCalledTimes(2));
+    expect(applyManifest).not.toHaveBeenCalled();
+  });
+
+  /** The old confirmation can never be used to send the draft to the new client. */
+  it("keeps a changed buffer for copying but retires the confirmation when a name is rebound", async () => {
+    const user = await openWith(PLAIN);
+    const draft = useYamlEditorStore.getState().editedContent;
+    await user.click(screen.getByRole("button", { name: /^Apply$/ }));
+    await screen.findByText("Apply Changes?");
+    await confirming();
+    act(() => namesRebound());
+    expect(screen.queryByText("Apply Changes?")).toBeNull();
+    expect(useYamlEditorStore.getState().editedContent).toBe(draft);
+    expect(screen.getByText(/replicas: 4/)).toBeVisible();
+    expect(screen.getByText(/connection changed/i)).toBeVisible();
+    const copy = vi
+      .spyOn(navigator.clipboard, "writeText")
+      .mockRejectedValueOnce(new Error("YAML write refused"))
+      .mockResolvedValueOnce();
+    try {
+      const button = screen.getByRole("button", { name: "Copy to Clipboard" });
+      await user.click(button);
+      expect(toast).toHaveBeenCalledWith(
+        expect.objectContaining({
+          title: "Could not copy",
+          description: "YAML write refused",
+        })
+      );
+      expect(button).toBeEnabled();
+      expect(useYamlEditorStore.getState().editedContent).toBe(draft);
+      await user.click(button);
+      expect(copy.mock.calls).toEqual([[draft], [draft]]);
+      expect(toast).toHaveBeenCalledWith(
+        expect.objectContaining({ description: "YAML copied to clipboard." })
+      );
+      expect(useYamlEditorStore.getState().editedContent).toBe(draft);
+    } finally {
+      copy.mockRestore();
+    }
+    expect(screen.getByRole("button", { name: /Validate/ })).toBeDisabled();
+    const apply = screen.getByRole("button", { name: /^Apply$/ });
+    expect(apply).toHaveAttribute("aria-disabled", "true");
+    await user.click(apply);
+    expect(screen.queryByText("Apply Changes?")).toBeNull();
+    expect(applyManifest).not.toHaveBeenCalled();
+    expect(validateManifest).not.toHaveBeenCalled();
+    expect(dryRunManifest).toHaveBeenCalledTimes(1);
+  });
+
+  /** Escape and both close buttons must ask before discarding a draft from another cluster. */
+  it.each(["Escape", "Close", "X"])(
+    "keeps edits on cancel and discards them only on confirmation via %s",
+    async (action) => {
+      const user = await openWith(PLAIN);
+      const draft = useYamlEditorStore.getState().editedContent;
+      act(() => useClusterStore.setState({ currentContext: "other" }));
+      const close = async () => {
+        if (action === "Escape") {
+          await user.click(screen.getByText(/replicas: 4/));
+          await user.keyboard("{Escape}");
+        } else {
+          const buttons = screen.getAllByRole("button", { name: "Close" });
+          await user.click(
+            buttons[action === "Close" ? 0 : buttons.length - 1]
+          );
+        }
+      };
+      await close();
+      expect(useYamlEditorStore.getState().editedContent).toBe(draft);
+      expect(
+        screen.getByRole("alertdialog", { name: /discard.*changes/i })
+      ).toBeVisible();
+      await user.click(screen.getByRole("button", { name: "Cancel" }));
+      expect(useYamlEditorStore.getState().editedContent).toBe(draft);
+      await close();
+      await user.click(screen.getByRole("button", { name: "Discard changes" }));
+      expect(useYamlEditorStore.getState()).toMatchObject({
+        open: false,
+        editedContent: "",
+      });
+      expect(applyManifest).not.toHaveBeenCalled();
+    }
+  );
+
+  /** The confirmation is a second dialog. Closing the editor must dismiss both. */
+  it("drops the confirmation and its dry run as soon as the editor is released", async () => {
+    checkAccess.mockReset();
+    useClusterStore.setState((s) => ({
+      connectionAttemptId: s.connectionAttemptId + 1,
+    }));
+    const user = await openWith(PLAIN);
+    act(() => useYamlEditorStore.getState().resetToOriginal());
+    await user.click(screen.getByRole("button", { name: /^Apply$/ }));
+    await screen.findByText("Apply Changes?");
+    await waitFor(() => expect(dryRunManifest).toHaveBeenCalledTimes(1));
+    act(() => namesRebound());
+    expect(screen.queryAllByRole("dialog")).toHaveLength(0);
+    expect(dryRunManifest).toHaveBeenCalledTimes(1);
+    expect(applyManifest).not.toHaveBeenCalled();
+  });
+
+  /** Importing the formatter can finish after a new edit or even another editor opening. */
+  it.each(["edit", "reopen"])(
+    "never replaces a later buffer when formatting finishes after %s",
+    async (change) => {
+      await openWith(PLAIN);
+      const editor = useYamlEditorStore.getState;
+      const updated = "kind: ConfigMap\nmetadata: { name: new }\n";
+      let success: boolean | undefined;
+      await act(async () => {
+        const formatted = editor().formatYaml();
+        if (change === "reopen") {
+          editor().closeEditor();
+          await editor().openEditor({
+            title: "Settings",
+            resourceKey: {
+              kind: "ConfigMap",
+              name: "settings",
+              namespace: "shop",
+            },
+            fetchYaml: async () => updated,
+          });
+        } else editor().setEditedContent(updated);
+        success = await formatted;
+      });
+      expect(editor().editedContent).toBe(updated);
+      expect(success).toBe(false);
+    }
+  );
+
+  /** Returning to a name cannot restore a session that was replaced. */
+  it("asks the reader to reopen the manifest when both the name and connection have changed", async () => {
+    checkAccess.mockReset();
+    useClusterStore.setState((s) => ({
+      connectionAttemptId: s.connectionAttemptId + 1,
+    }));
+    const user = await openWith(PLAIN);
+    act(() =>
+      useClusterStore.setState((s) => ({
+        currentContext: "prod",
+        connectionAttemptId: s.connectionAttemptId + 1,
+      }))
+    );
+    const apply = screen.getByRole("button", { name: /^Apply$/ });
+    await user.hover(apply);
+    expect(
+      (await screen.findAllByText(/reopen the manifest/i)).length
+    ).toBeGreaterThan(0);
+    expect(apply).toHaveAttribute("aria-disabled", "true");
+  });
+
+  /** A dropped file notice can leave an editor open under the same name on another connection. */
+  it("keeps the edit but sends nothing when another connection takes the same context name", async () => {
+    checkAccess.mockReset();
+    useClusterStore.setState((s) => ({
+      connectionAttemptId: s.connectionAttemptId + 1,
+    }));
+    const user = await openWith(PLAIN);
+    const draft = useYamlEditorStore.getState().editedContent;
+    await user.click(screen.getByRole("button", { name: /^Apply$/ }));
+    expect(await screen.findByText("Apply Changes?")).toBeInTheDocument();
+    act(() =>
+      useClusterStore.setState((s) => ({
+        connectionAttemptId: s.connectionAttemptId + 1,
+      }))
+    );
+    expect(screen.queryByText("Apply Changes?")).toBeNull();
+    expect(useYamlEditorStore.getState().editedContent).toBe(draft);
+    const apply = screen.getByRole("button", { name: /^Apply$/ });
+    expect(apply).toHaveAttribute("aria-disabled", "true");
+    const validate = screen.getByRole("button", { name: /Validate/ });
+    expect(validate).toBeDisabled();
+    await user.hover(apply);
+    expect(
+      (await screen.findAllByText(/connection changed/i)).length
+    ).toBeGreaterThan(0);
+    await user.click(apply);
+    expect(applyManifest).not.toHaveBeenCalled();
+    expect(validateManifest).not.toHaveBeenCalled();
+    expect(screen.queryByText("Apply Changes?")).toBeNull();
+  });
+
   /**
    * The editor sits over the whole shell, so Ctrl+Tab moved the window to
    * prod under a staging manifest and Apply sent it to prod. Fails if Apply

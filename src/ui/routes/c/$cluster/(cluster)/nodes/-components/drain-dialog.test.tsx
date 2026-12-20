@@ -21,12 +21,15 @@ import { useClusterStore } from "@/stores/clusterStore";
 const neighbourhood = vi.hoisted(() => ({
   answer: undefined as ResourceConnections | undefined,
   error: null as Error | null,
+  pending: false,
+  fetchStatus: "idle" as "idle" | "fetching" | "paused",
 }));
 vi.mock("@/hooks/useConnections", () => ({
   useConnections: () => ({
     data: neighbourhood.answer,
     error: neighbourhood.error,
-    isPending: false,
+    isPending: neighbourhood.pending,
+    fetchStatus: neighbourhood.fetchStatus,
   }),
 }));
 
@@ -89,6 +92,7 @@ const refused = (over: Partial<RefusedPod> = {}): RefusedPod => ({
 });
 
 const report = (over: Partial<DrainReport> = {}): DrainReport => ({
+  cordonUnanswered: false,
   evicted: 12,
   alreadyGone: 0,
   leaving: 0,
@@ -113,6 +117,35 @@ const dialog = (
 );
 
 describe("confirming a drain", () => {
+  /** TanStack can keep a disabled or paused query pending without a request in flight. */
+  it.each(["idle", "paused", "fetching"] as const)(
+    "only says it is reading for an active fetch when the query is %s",
+    async (status) => {
+      neighbourhood.pending = true;
+      neighbourhood.fetchStatus = status;
+      try {
+        await wrap(
+          dialog(
+            { phase: "idle" },
+            { blocked: status === "idle" ? "Checking connection" : undefined }
+          )
+        );
+        const reading = screen.queryByText(
+          /reading what would refuse to move/i
+        );
+        if (status === "fetching") expect(reading).toBeVisible();
+        else expect(reading).toBeNull();
+        if (status === "idle") {
+          expect(screen.getByText("Checking connection")).toBeVisible();
+          expect(screen.getByRole("button", { name: "Drain" })).toBeDisabled();
+        }
+      } finally {
+        neighbourhood.pending = false;
+        neighbourhood.fetchStatus = "idle";
+      }
+    }
+  );
+
   /**
    * The whole of the security report, as a test of the click. The old list
    * called `drainNode(node, true, true)` — both opt-ins hard on, no way to
@@ -334,6 +367,18 @@ describe("watching a drain run", () => {
     expect(screen.queryByText(/may already have finished/i)).toBeNull();
   });
 
+  /** Losing the first report leaves no count or last report the reader could inspect. */
+  it("does not offer a last progress report before the first one arrived", async () => {
+    await wrap(dialog(running({ evicted: 0, refused: [] }, 0, true)));
+    expect(screen.getByText(/no progress report arrived/i)).toBeVisible();
+    expect(
+      screen.queryByText(
+        /reading what would refuse|pods moved off|the last one that arrived/i
+      )
+    ).toBeNull();
+    expect(screen.getByRole("button", { name: "Stop draining" })).toBeVisible();
+  });
+
   /**
    * The reason this is a dialog and not a spinner: "still waiting" and
    * "stuck" look identical without a count of tries.
@@ -381,6 +426,34 @@ describe("watching a drain run", () => {
     await wrap(dialog(running({ leaving: 4 })));
 
     expect(screen.getByText(/4 are on their way out/i)).toBeInTheDocument();
+    expect(screen.getByText(/8 pods moved off/i)).toBeInTheDocument();
+    expect(screen.queryByText(/12 pods moved off/i)).toBeNull();
+  });
+
+  /** One eviction got no answer while another pod is still waiting on a budget. */
+  it("does not claim zero departures while a retry and an unanswered eviction coexist", async () => {
+    await wrap(
+      dialog(
+        running({
+          evicted: 0,
+          refused: [
+            refused({
+              name: "unconfirmed",
+              refusal: "unanswered",
+              message: "gateway returned 503",
+            }),
+            refused({ name: "waiting", refusal: "notNow" }),
+          ],
+        })
+      )
+    );
+    expect(screen.getByText(/waiting on one pod/i)).toBeVisible();
+    expect(
+      screen.getByText(/no answer for one eviction request/i)
+    ).toBeVisible();
+    expect(screen.getByText("prod/unconfirmed")).toBeVisible();
+    expect(screen.getByText("prod/waiting")).toBeVisible();
+    expect(screen.queryByText(/0 pods moved off/i)).toBeNull();
   });
 
   /**
@@ -411,14 +484,44 @@ describe("watching a drain run", () => {
 describe("reading how a drain ended", () => {
   const ended = (
     outcome: "drained" | "stopped" | "cancelled",
-    over: Partial<DrainReport> = {}
+    over: Partial<DrainReport> = {},
+    stoppedByUser = false
   ): DrainState => ({
     phase: "done",
+    stoppedByUser,
     node: "node-7",
     outcome,
     report: report(over),
     message: null,
   });
+
+  /** A confirmed success and an unread ending must not look alike in either report. */
+  it("uses the success tone only for a confirmed drained node", async () => {
+    await wrap(dialog(ended("drained", { refused: [] })));
+    expect(screen.getByText("The node is drained.")).toHaveClass("text-ok");
+  });
+
+  /** A stop before the first write has no uncertain cordon to warn about. */
+  it.each([true, false])(
+    "warns about a cancelled cordon only if its answer is missing, unanswered %s",
+    async (cordonUnanswered) => {
+      await wrap(
+        dialog(
+          ended("cancelled", { evicted: 0, refused: [], cordonUnanswered })
+        )
+      );
+      const warning = screen.queryByText(
+        /check the node before draining again/i
+      );
+      if (cordonUnanswered) {
+        expect(warning).toBeVisible();
+        expect(screen.queryByText(/0 pods moved off/i)).toBeNull();
+      } else expect(warning).toBeNull();
+      expect(screen.getByText("The drain was cancelled.")).toHaveClass(
+        "text-fg-mid"
+      );
+    }
+  );
 
   it("names every pod that stayed and why", async () => {
     await wrap(
@@ -504,9 +607,28 @@ describe("reading how a drain ended", () => {
   });
 
   it("says who stopped it when it was the operator", async () => {
-    await wrap(dialog(ended("cancelled")));
+    await wrap(dialog(ended("cancelled", {}, true)));
 
     expect(screen.getByText(/you stopped the drain/i)).toBeInTheDocument();
+  });
+
+  /** A cancelled eviction could be in flight, and accepted evictions need not have left the node. */
+  it("keeps accepted departures distinct from confirmed moves in the final report", async () => {
+    await wrap(
+      dialog(ended("cancelled", { evicted: 5, leaving: 3, alreadyGone: 2 }))
+    );
+    expect.soft(screen.queryByText(/2 pods moved off/i)).not.toBeNull();
+    expect.soft(screen.queryByText(/3 are on their way out/i)).not.toBeNull();
+    expect.soft(screen.queryByText(/2 pods had already gone/i)).not.toBeNull();
+    expect
+      .soft(screen.queryByText(/eviction was refused or skipped for one pod/i))
+      .not.toBeNull();
+    expect
+      .soft(screen.queryByText(/check the node before draining again/i))
+      .not.toBeNull();
+    expect(
+      screen.queryByText(/5 pods moved off|one pod stayed on the node/i)
+    ).toBeNull();
   });
 
   /**
@@ -551,6 +673,92 @@ describe("reading how a drain ended", () => {
 });
 
 describe("a drain the cluster refused", () => {
+  /** One known refusal and two requests without an answer must not become three refusals. */
+  it.each(["unanswered", "cancelled"] as const)(
+    "separates missing eviction replies from refusals when the drain was %s",
+    async (outcome) => {
+      await wrap(
+        dialog({
+          phase: "done",
+          outcome,
+          node: "node-7",
+          message: null,
+          report: report({
+            evicted: 4,
+            leaving: 1,
+            refused: [
+              refused({ name: "blocked", refusal: "holdsLocalData" }),
+              refused({
+                name: "ambiguous",
+                refusal: "unanswered",
+                message: "gateway returned 503",
+              }),
+              refused({ name: "lost", refusal: "unanswered" }),
+            ],
+          }),
+        })
+      );
+      expect.soft(screen.queryByText(/3 pods moved off/i)).toBeVisible();
+      expect.soft(screen.queryByText(/one is on its way out/i)).toBeVisible();
+      expect
+        .soft(
+          screen.queryByText(/eviction was refused or skipped for one pod/i)
+        )
+        .toBeVisible();
+      expect
+        .soft(screen.queryByText(/no answer for 2 eviction requests/i))
+        .toBeVisible();
+      expect.soft(screen.queryByText("prod/ambiguous")).toBeVisible();
+      expect.soft(screen.queryByText(/gateway returned 503/)).toBeVisible();
+      expect.soft(screen.queryByText("prod/lost")).toBeVisible();
+      expect
+        .soft(screen.queryByText(/no reply to the eviction request/i))
+        .toBeVisible();
+      expect
+        .soft(screen.queryByText(/check the node before draining again/i))
+        .toBeVisible();
+      expect
+        .soft(
+          screen.queryByText(
+            /nothing here changes by waiting|refused or skipped for 3 pods|the drain broke/i
+          )
+        )
+        .toBeNull();
+      expect(
+        screen.getByText(
+          outcome === "cancelled"
+            ? "The drain was cancelled."
+            : "The outcome of the drain is unknown."
+        )
+      ).toHaveClass("text-fg-mid");
+    }
+  );
+
+  /** An unanswered cordon can have taken effect before any pods were considered. */
+  it("reports an unanswered node write without declaring a rejection or zero moves", async () => {
+    await wrap(
+      dialog({
+        phase: "done",
+        node: "node-7",
+        outcome: "unanswered",
+        report: report({ evicted: 0, refused: [] }),
+        message: "cordon timed out",
+      })
+    );
+    expect(
+      screen.getByText("The outcome of the drain is unknown.")
+    ).toHaveClass("text-fg-mid");
+    expect(screen.getByText(/cordon timed out/)).toBeVisible();
+    expect(
+      screen.getByText(/check the node before draining again/i)
+    ).toBeVisible();
+    expect(
+      screen.queryByText(
+        /pods moved off|refused or skipped|the drain broke|the cluster refused/i
+      )
+    ).toBeNull();
+  });
+
   /**
    * A cordon the cluster refused read "The drain broke. 0 pods moved off."
    * beside Scale, Restart and Delete saying the cluster refused. Fails if a
@@ -637,6 +845,48 @@ describe("draining a node on critical infrastructure", () => {
 });
 
 describe("a drain whose ending never arrived", () => {
+  /** A local stop happened before any request could have reached Kubernetes. */
+  it("says that a local stop never started the drain and makes no eviction claims", async () => {
+    await wrap(
+      dialog({
+        phase: "done",
+        node: "node-7",
+        outcome: "cancelled",
+        neverStarted: true,
+        stoppedByUser: true,
+        report: null,
+        message: null,
+      })
+    );
+    expect(screen.getByText(/cancelled before it started/i)).toBeVisible();
+    expect(
+      screen.queryByText(
+        /the outcome is unknown|eviction request|pods moved off/i
+      )
+    ).toBeNull();
+  });
+
+  /** Without even a progress report a timeout cannot support a count of zero. */
+  it("names the missing report instead of claiming no pods moved", async () => {
+    await wrap(
+      dialog({
+        phase: "done",
+        node: "node-7",
+        outcome: null,
+        report: null,
+        message: null,
+      })
+    );
+    expect(screen.getByText(/no drain report arrived/i)).toBeVisible();
+    expect(screen.getByText(/no drain report arrived/i)).toHaveClass(
+      "text-fg-mid"
+    );
+    expect(
+      screen.queryByText(/pods moved off|you stopped the drain/i)
+    ).toBeNull();
+    expect(screen.queryByRole("button", { name: "Stop draining" })).toBeNull();
+  });
+
   /**
    * The backend no longer runs it and the window was never told how it
    * ended. Fails if the dialog names an outcome nobody reported, or still
@@ -656,6 +906,9 @@ describe("a drain whose ending never arrived", () => {
     expect(
       screen.getByText(/the report of how it ended was lost/)
     ).toBeInTheDocument();
+    expect(screen.getByText(/the report of how it ended was lost/)).toHaveClass(
+      "text-fg-mid"
+    );
     expect(screen.getByText(/api-7f9/)).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Stop draining" })).toBeNull();
     expect(screen.queryByText(/The drain stopped|You stopped/)).toBeNull();
