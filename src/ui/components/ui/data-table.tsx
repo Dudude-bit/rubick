@@ -208,6 +208,7 @@ const VIRTUAL_SCROLL_DEFAULT_HEIGHT = 600;
  * pulls focus off whatever the reader had moved to since.
  */
 const PENDING_FOCUS_MS = 1000;
+const SEARCH_WRITE_PAUSE_MS = 250;
 
 /** A column's id as the table files it: its own, or the key it reads. */
 const columnIdOf = (column: object) => {
@@ -756,18 +757,23 @@ function DataTableInner<TData extends RowData>({
   const setSearch = useSetSearch();
   const inTheUrl = useAppSearchValue(searchParam) ?? "";
   const [searchValue, setSearchValue] = React.useState(inTheUrl);
-  // The query string is the authority, and the state beside it is only so
-  // that typing does not wait for a navigation. Seeded once, the two came
-  // apart whenever the address changed under a mounted table — the sidebar
-  // row for the list you are already on, a deep link, a jump from the
-  // palette: the box and the rows kept the old search while the tab
-  // recorded the new address, and the filter vanished on the way back.
-  React.useEffect(() => setSearchValue(inTheUrl), [inTheUrl]);
+  const written = React.useRef(inTheUrl);
+  React.useEffect(() => {
+    if (inTheUrl === written.current) return;
+    written.current = inTheUrl;
+    setSearchValue(inTheUrl);
+  }, [inTheUrl]);
+  React.useEffect(() => {
+    if (!searchParam || searchValue === written.current) return;
+    const pause = window.setTimeout(() => {
+      written.current = searchValue;
+      setSearch({ [searchParam]: searchValue || undefined }, { replace: true });
+    }, SEARCH_WRITE_PAUSE_MS);
+    return () => window.clearTimeout(pause);
+  }, [searchParam, searchValue, setSearch]);
   const changeSearch = (value: string) => {
     releasePointerHold(holdId);
     setSearchValue(value);
-    if (!searchParam) return;
-    setSearch({ [searchParam]: value || undefined }, { replace: true });
   };
   // One road. The box used to be able to aim at a single column instead,
   // chosen by whether a caller passed a `searchKey`, and nothing said which

@@ -3274,6 +3274,24 @@ describe("the search box", () => {
 });
 
 describe("typing in the search box", () => {
+  it("writes the address once the reader pauses, not on every keystroke", async () => {
+    await wrap(
+      <DataTable<Item> columns={columns} data={DATA} searchParam="q" />
+    );
+    let writes = 0;
+    const stop = router.history.subscribe(() => {
+      writes += 1;
+    });
+    for (const value of ["a", "a-", "a-1"]) {
+      fireEvent.change(search(), { target: { value } });
+    }
+    expect(search()).toHaveValue("a-1");
+    await goesTo("/c/prod/pods?q=a-1");
+    await settle(router);
+    stop();
+    expect(writes).toBe(1);
+  });
+
   /**
    * Every name link in a list read the whole query to learn the peek, so a
    * keystroke that wrote `?q=` drew them all again, and the shell's dock with
