@@ -1,12 +1,3 @@
-//! `kubectl proxy` as the second way in.
-//!
-//! When the app's own credential path fails — an exec plugin it cannot run,
-//! a token the cluster will not take — kubectl on the same machine often
-//! still works, because kubectl runs the plugin itself and keeps the token
-//! fresh. So the fallback is to let it: start `kubectl proxy` on a loopback
-//! port, and talk to the cluster through that, with no credentials of our
-//! own at all.
-
 use std::net::TcpListener;
 use std::process::ExitStatus;
 use std::sync::{Arc, Mutex};

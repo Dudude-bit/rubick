@@ -48,6 +48,9 @@ vi.mock("@/components/ui/use-toast", () => ({
   useToast: () => ({ toast: showToast, dismiss: () => {} }),
 }));
 
+import { ErrorProvider } from "@/contexts/error-context";
+import { named } from "@/lib/named";
+import { useClusterStore } from "@/stores/clusterStore";
 import { useAuthFlowEvents } from "./useAuthFlowEvents";
 
 function emit(event: string, payload: unknown) {
@@ -165,6 +168,51 @@ describe("the sign-in pane nobody should have to see", () => {
     });
     expect(result.current.authTerminalSession).toBeNull();
   });
+
+  it.each(["before", "after"])(
+    "shows one sign-in error when the plugin finishes %s the connection reports it",
+    async (order) => {
+      const previous = useClusterStore.getState();
+      useClusterStore.setState({ pendingContext: "prod" });
+      const { unmount } = renderHook(() => useAuthFlowEvents(), {
+        wrapper: ErrorProvider,
+      });
+      const complete = async () => {
+        emit("auth-flow-completed", {
+          session_id: "auth-1",
+          context: "prod",
+          success: false,
+        });
+        await act(() => vi.advanceTimersByTimeAsync(100));
+      };
+      try {
+        await waitFor(() => {
+          expect(handlers["auth-flow-completed"]).toHaveLength(1);
+        });
+        if (order === "before") await complete();
+        act(() => {
+          useClusterStore.setState({
+            pendingContext: null,
+            errorContext: "prod",
+            error: "Credential plugin failed",
+            failures: named({
+              prod: { kind: "signIn", error: "Credential plugin failed" },
+            }),
+          });
+        });
+        if (order === "after") await complete();
+        expect(showToast).toHaveBeenCalledExactlyOnceWith(
+          expect.objectContaining({
+            title: "Could not connect to prod",
+            duration: 10 * 60 * 1000,
+          })
+        );
+      } finally {
+        unmount();
+        useClusterStore.setState(previous);
+      }
+    }
+  );
 
   /**
    * A plugin that prompts writes the prompt while the pane is still held

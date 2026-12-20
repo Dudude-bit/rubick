@@ -14,6 +14,7 @@ import React, { useCallback, useEffect, useRef } from "react";
 import { useToast } from "@/components/ui/use-toast";
 import { useClusterStore } from "@/stores/clusterStore";
 import {
+  AUTH_TOAST_DURATION_MS,
   failureLine,
   useConnectionError,
 } from "@/components/cluster/connect-failure";
@@ -43,9 +44,8 @@ export function ErrorProvider({ children }: Props) {
   const clusterError = useConnectionError();
   const clusterErrorContext = useClusterStore((state) => state.errorContext);
 
-  // Deduplicated toast emitter
   const emitToast = useCallback(
-    (title: string, description?: string) => {
+    (title: string, description?: string, duration?: number) => {
       const key = `${title}:${description}`;
       const now = Date.now();
       const lastShown = recentToasts.current.get(key);
@@ -59,9 +59,9 @@ export function ErrorProvider({ children }: Props) {
         title,
         description,
         variant: "destructive",
+        duration,
       });
 
-      // Clean up old entries
       if (recentToasts.current.size > 50) {
         const cutoff = now - TOAST_DEDUPE_MS * 2;
         for (const [k, v] of recentToasts.current.entries()) {
@@ -94,23 +94,22 @@ export function ErrorProvider({ children }: Props) {
     [emitToast]
   );
 
-  // Why, in the page's own plain words; the server's stay folded under the
-  // page's Details. A toast that only said "could not connect" was the one
-  // trace a failure left wherever the page did not stay to say more.
   useEffect(() => {
     if (!clusterError || !clusterErrorContext) return;
     reportError(clusterError, clusterErrorContext);
     const { failures, contexts } = useClusterStore.getState();
+    const failure = entryOf(failures, clusterErrorContext);
     const info = contexts.find((each) => each.name === clusterErrorContext);
     emitToast(
       t("cluster", "couldNotConnect", { context: clusterErrorContext }),
       failureLine(
         t,
-        entryOf(failures, clusterErrorContext) ?? "unknown",
+        failure ?? "unknown",
         clusterErrorContext,
         info?.server,
         info?.exec_command
-      )
+      ),
+      failure?.kind === "signIn" ? AUTH_TOAST_DURATION_MS : undefined
     );
   }, [clusterError, clusterErrorContext, emitToast, t]);
 

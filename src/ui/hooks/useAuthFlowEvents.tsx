@@ -1,6 +1,8 @@
 import React, { useEffect, useRef, useState } from "react";
 import { HostWindow, openOutside } from "@/lib/host";
 import { useToast } from "@/components/ui/use-toast";
+import { AUTH_TOAST_DURATION_MS } from "@/components/cluster/connect-failure";
+import { useClusterStore } from "@/stores/clusterStore";
 import { useT, type T } from "@/i18n/useT";
 import { ToastAction } from "@/components/ui/toast";
 import { commands } from "@/lib/commands";
@@ -201,14 +203,7 @@ export function useAuthFlowEvents() {
                 ]
                   .filter(Boolean)
                   .join(" "),
-                // Auto-dismiss after 10 minutes — long enough for a
-                // realistic browser-auth flow (password manager,
-                // SSO redirect, MFA) but short enough that an
-                // abandoned attempt doesn't accumulate. The toast
-                // is also dismissed proactively on auth-flow-
-                // completed / -cancelled events (see closeWindow),
-                // so this is only a worst-case fallback.
-                duration: 10 * 60 * 1000,
+                duration: AUTH_TOAST_DURATION_MS,
                 action: React.createElement(
                   ToastAction,
                   {
@@ -277,13 +272,10 @@ export function useAuthFlowEvents() {
           if (!mounted) return;
 
           const payload = event.payload;
-          // Before the first `await`: a release deferred past the timer
-          // shows a pane for a sign-in that is already over.
           releaseHold(payload.session_id);
           active.delete(payload.session_id);
           await closeWindow(payload.session_id);
 
-          // Close auth terminal modal if this is the active session
           setAuthTerminalSession((current) =>
             current?.authSessionId === payload.session_id ? null : current
           );
@@ -296,12 +288,19 @@ export function useAuthFlowEvents() {
               }),
             });
           } else {
+            const { pendingContext, errorContext } = useClusterStore.getState();
+            if (
+              pendingContext === payload.context ||
+              errorContext === payload.context
+            )
+              return;
             toastRef.current({
               title: tRef.current("auth", "failed"),
               description:
                 (payload.why && outcomeWords(payload.why, tRef.current)) ||
                 tRef.current("auth", "failedFor", { context: payload.context }),
               variant: "destructive",
+              duration: AUTH_TOAST_DURATION_MS,
             });
           }
         }
@@ -314,7 +313,6 @@ export function useAuthFlowEvents() {
           if (!mounted) return;
 
           const payload = event.payload;
-          // Before the first `await`; see the completed listener above.
           releaseHold(payload.session_id);
           active.delete(payload.session_id);
           await closeWindow(payload.session_id);

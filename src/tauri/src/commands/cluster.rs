@@ -134,9 +134,6 @@ fn failed_path(error: &Error) -> PathOutcome {
     }
 }
 
-/// One attempt at a context, both ways. It holds what it builds to itself
-/// and installs it only by landing, so one that was abandoned and returns
-/// late has nothing of a newer session's to take down or write over.
 async fn attempt(
     state: &AppState,
     context: &str,
@@ -154,8 +151,6 @@ async fn attempt(
             },
         );
     };
-    // Keep the binding from the file used to connect. It may have been
-    // replaced by the time the browser returns.
     let (mut config, source) = starting(state, context, generation)
         .await
         .inspect_err(|error| {
@@ -216,8 +211,6 @@ async fn attempt(
                             kubectl,
                         },
                     );
-                    // The first failure is the one to read; the proxy's is
-                    // in the attempt record, one click away.
                     return Err(direct);
                 }
             }
@@ -645,37 +638,18 @@ async fn probe(
     }
 }
 
-/// A failure from preparing credentials, filed the way the connect flow reads
-/// it back.
-///
-/// A timeout keeps its own variant. It has to: `proxy_could_help` tells a
-/// timeout apart from an auth failure by the variant, and flattening every
-/// error into `Error::Auth` turned a timed-out login (exec's 30-minute
-/// ceiling, OIDC's 3-minute redirect wait) into one the proxy would retry —
-/// popping a fresh browser at a person who just let one lapse. Cancellation
-/// still rides through as `Error::Auth`; its word survives in the string,
-/// which is how `proxy_could_help` already recognises it.
 fn prepared_failure(error: Error) -> Error {
     match error {
-        Error::Timeout(_) => error,
+        Error::Timeout(_) | Error::Auth(_) => error,
         other => Error::Auth(crate::error::AuthError::Kubeconfig(other.to_string())),
     }
 }
 
-/// Whether a failure of the app's own path is one kubectl might get past.
-///
-/// kubectl dials the same address with the same CA and environment, so a dial
-/// refused, unresolved, unanswered or untrusted fails there too, later. A
-/// proxy kubectl would use is one the app reads and cannot speak: it fails
-/// building its client, before any lookup. A cancelled login asked for no
-/// second one; a flow waiting two minutes would wait at kubectl's too.
-pub(crate) fn proxy_could_help(direct: &Error, dialled: bool) -> bool {
+fn proxy_could_help(direct: &Error, dialled: bool) -> bool {
     match ConnectFailure::of(direct) {
+        ConnectFailure::SignIn | ConnectFailure::Timeout => false,
         ConnectFailure::Refused | ConnectFailure::Dns if dialled => false,
-        // rustls refuses a CA:TRUE serving certificate that Go, kubectl's TLS, accepts.
         ConnectFailure::Tls if dialled => direct.to_string().contains("CaUsedAsEndEntity"),
-        ConnectFailure::Timeout => false,
-        ConnectFailure::SignIn => !direct.to_string().to_lowercase().contains("cancel"),
         ConnectFailure::Refused
         | ConnectFailure::Dns
         | ConnectFailure::Tls
@@ -931,13 +905,8 @@ fn source_of(overrides: Vec<std::path::PathBuf>) -> Result<KubeconfigSource> {
 mod proxy_tests {
     use super::{prepared_failure, proxy_could_help};
     use crate::client::ConnectFailure;
-    use crate::error::{AuthError, Error};
+    use crate::error::{AuthError, Error, PluginError};
 
-    /// The regression: the connect flow used to flatten a timed-out login
-    /// into `Error::Auth`, and `proxy_could_help` tells a timeout apart by
-    /// its variant — so a login that timed out got relaunched through
-    /// kubectl proxy, exactly what a timeout must never do. The variant has
-    /// to survive the filing.
     #[test]
     fn a_timed_out_login_keeps_its_variant_and_is_not_retried() {
         let filed = prepared_failure(Error::Timeout("Authentication timed out".into()));
@@ -945,45 +914,23 @@ mod proxy_tests {
         assert!(!proxy_could_help(&filed, false));
     }
 
-    /// Cancellation is filed as an auth error, but keeps its word — which is
-    /// how it is still recognised as not-worth-retrying.
     #[test]
-    fn a_cancelled_login_files_as_auth_and_is_still_not_retried() {
-        let filed = prepared_failure(Error::Auth(AuthError::Oidc(
-            "Authentication cancelled".into(),
-        )));
-        assert!(matches!(filed, Error::Auth(_)));
-        assert!(!proxy_could_help(&filed, false));
-    }
-
-    /// A broken plugin is filed as auth and is worth kubectl's try.
-    #[test]
-    fn a_broken_plugin_files_as_auth_and_is_retried() {
-        let filed = prepared_failure(Error::Connection("exec plugin not found".into()));
-        assert!(proxy_could_help(&filed, false));
-    }
-
-    /// A cancelled login turning into a `kubectl proxy` login is the app
-    /// answering "no" with "are you sure".
-    #[test]
-    fn a_cancelled_login_is_not_retried_through_kubectl() {
-        let cancelled = Error::Auth(AuthError::Kubeconfig("Authentication cancelled".into()));
-        assert!(!proxy_could_help(&cancelled, false));
-    }
-
-    #[test]
-    fn a_rejected_token_or_a_broken_plugin_is() {
-        assert!(proxy_could_help(
-            &Error::Connection("Failed to get server version: Unauthorized".into()),
-            true
-        ));
-        assert!(proxy_could_help(
-            &Error::Auth(AuthError::Kubeconfig(
-                "exec plugin kubectl-oidc_login not found".into()
+    fn a_failed_sign_in_is_final_for_every_provider() {
+        for error in [
+            Error::Auth(AuthError::GcpAuth("Account expired".into())),
+            Error::Auth(AuthError::AzureAuth("Sign in again".into())),
+            Error::Auth(AuthError::Kubeconfig(
+                "aws eks get-token exited with 1".into(),
             )),
-            false
-        ));
-        assert!(!proxy_could_help(&Error::Timeout("2 minutes".into()), true));
+            Error::Auth(AuthError::Oidc("Authentication cancelled".into())),
+            Error::Auth(AuthError::Oidc("Invalid response".into())),
+            Error::Plugin(PluginError::NotFound("kubectl-oidc_login".into())),
+            Error::Connection("Credential plugin failed: Unauthorized (401)".into()),
+        ] {
+            let filed = prepared_failure(error);
+            assert_eq!(ConnectFailure::of(&filed), ConnectFailure::SignIn);
+            assert!(!proxy_could_help(&filed, false), "{filed}");
+        }
     }
 
     fn dialled(said: &str) -> Error {
@@ -1107,17 +1054,70 @@ mod lifecycle_tests {
         .expect("kubeconfig")
     }
 
-    /// What an attempt at `context` holds once `/version` has answered it;
-    /// nothing is dialled until the client is asked.
-    async fn reached(state: &AppState, context: &str) -> (Reached, tempfile::NamedTempFile) {
-        let config = kubeconfig(context);
+    async fn load_config(
+        state: &AppState,
+        config: &kube::config::Kubeconfig,
+    ) -> tempfile::NamedTempFile {
         let file = tempfile::NamedTempFile::new().unwrap();
-        std::fs::write(file.path(), serde_json::to_vec(&config).unwrap()).unwrap();
+        std::fs::write(file.path(), serde_json::to_vec(config).unwrap()).unwrap();
         state
             .client_manager
             .load_kubeconfig_from_path(file.path().into())
             .await
             .unwrap();
+        file
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_failed_exec_session_records_sign_in_without_starting_a_proxy() {
+        use crate::client::{ConnectFailure, PathOutcome, ProxyOutcome};
+        use crate::state::AppEvent;
+
+        let state = AppState::new().unwrap();
+        let mut config = kubeconfig("prod");
+        config.auth_infos[0].auth_info.as_mut().unwrap().exec = Some(kube::config::ExecConfig {
+            command: Some("/bin/sh".into()),
+            args: Some(vec!["-c".into(), "exit 1".into()]),
+            ..Default::default()
+        });
+        let _file = load_config(&state, &config).await;
+        let generation = begin(&state, "prod");
+        let mut events = state.subscribe();
+        let listen = async {
+            loop {
+                match events.recv().await.unwrap() {
+                    AppEvent::AuthTerminalSessionCreated {
+                        terminal_session_id,
+                        ..
+                    } => {
+                        state
+                            .terminal_manager
+                            .mark_subscribed(&terminal_session_id)
+                            .unwrap();
+                    }
+                    AppEvent::AuthFlowCompleted { success, .. } => break success,
+                    _ => {}
+                }
+            }
+        };
+        let (result, success) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(super::attempt(&state, "prod", generation, None), listen)
+        })
+        .await
+        .expect("the failed sign-in should finish without waiting for kubectl");
+        assert!(!success);
+        let error = result.unwrap_err();
+        let record = state.client_manager.attempt_for("prod").unwrap();
+        assert!(matches!(record.direct, PathOutcome::Failed {
+            error: said, failure: ConnectFailure::SignIn,
+        } if said == error.to_string()));
+        assert!(matches!(record.proxy, ProxyOutcome::NotTried));
+    }
+
+    async fn reached(state: &AppState, context: &str) -> (Reached, tempfile::NamedTempFile) {
+        let config = kubeconfig(context);
+        let file = load_config(state, &config).await;
         (
             Reached {
                 browser_oidc: false,
@@ -1325,18 +1325,11 @@ mod lifecycle_tests {
         assert!(manager.connected_cli_target("prod").await.is_err());
     }
 
-    /// A failed exchange cannot authorise fallback with a nearly expired token still on disk.
     #[tokio::test]
     async fn a_failed_oidc_preparation_leaves_no_pair_for_a_proxy_to_reuse() {
         let state = AppState::new().unwrap();
-        let file = tempfile::NamedTempFile::new().unwrap();
         let config = oidc_valid_for("reader", "first", 50);
-        std::fs::write(file.path(), serde_json::to_vec(&config).unwrap()).unwrap();
-        state
-            .client_manager
-            .load_kubeconfig_from_path(file.path().into())
-            .await
-            .unwrap();
+        let _file = load_config(&state, &config).await;
         let entry = crate::client::watch::entry(&config, "prod").unwrap();
         assert!(crate::client::watch::oidc(&config, "prod").is_some());
         let Err(failure) = super::connect_direct(
@@ -1753,7 +1746,6 @@ mod lifecycle_tests {
         assert!(state.client_manager.get_client("prod").is_none());
     }
 
-    /// A connect can finish after the file already points to a different server.
     #[tokio::test]
     async fn a_delayed_connect_cannot_land_over_a_different_kubeconfig_entry() {
         let state = AppState::new().unwrap();
@@ -1761,13 +1753,7 @@ mod lifecycle_tests {
         let (ready, _config) = reached(&state, "prod").await;
         let mut next = kubeconfig("prod");
         next.clusters[0].cluster.as_mut().unwrap().server = Some("http://127.0.0.1:41006".into());
-        let file = tempfile::NamedTempFile::new().unwrap();
-        std::fs::write(file.path(), serde_json::to_vec(&next).unwrap()).unwrap();
-        state
-            .client_manager
-            .load_kubeconfig_from_path(file.path().into())
-            .await
-            .unwrap();
+        let _file = load_config(&state, &next).await;
         assert!(land(&state, generation, ready).await.unwrap().is_none());
         assert!(state.client_manager.get_client("prod").is_none());
     }
