@@ -31,7 +31,7 @@ import { WITHHELD_MARKER } from "@/lib/withheld";
 import { credentialsRestored, readExpiredCredentials } from "@/lib/credentials";
 import { entryOf } from "@/lib/named";
 import { namesRebound } from "@/lib/kept-by-name";
-import { useWriteLog } from "@/stores/writeLogStore";
+import { recordWriteFailure, useWriteLog } from "@/stores/writeLogStore";
 import { useWatchForKubeconfig } from "@/hooks/useWatchForKubeconfig";
 
 type Notice = (event: {
@@ -194,6 +194,7 @@ async function openWith(yamlText: string, watch = false) {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  toast.mockReturnValue({ id: "notice", update: vi.fn() });
   useWriteLog.setState({ records: [] });
   connections = () => ({ object: null, edges: [], notLookedAt: [] });
   useYamlEditorStore.getState().closeEditor();
@@ -783,6 +784,8 @@ describe("an answer that comes back after its editor is gone", () => {
     async (when) => {
       useClusterStore.setState({ checkingEntries: [], kubeconfigRevision: 0 });
       const { answer } = await pending(applyManifest, true, true);
+      const update = vi.fn();
+      toast.mockReturnValueOnce({ id: "original", update });
       const editor = useYamlEditorStore.getState;
       const connection = editor().openedConnection;
       let finish!: () => void;
@@ -818,11 +821,21 @@ describe("an answer that comes back after its editor is gone", () => {
           "test:Deployment:shop:api",
           expect.objectContaining({ content: EDITED })
         );
-      expect
-        .soft(toast)
-        .toHaveBeenCalledWith(
+      if (when === "during") {
+        expect(toast).toHaveBeenCalledWith(
+          expect.objectContaining({
+            title: "Cluster unconfirmed · Apply succeeded",
+          })
+        );
+        expect(update).toHaveBeenCalledExactlyOnceWith({
+          id: "original",
+          title: "Apply succeeded",
+        });
+      } else {
+        expect(toast).toHaveBeenCalledWith(
           expect.objectContaining({ title: "Apply succeeded" })
         );
+      }
       expect(screen.getByTestId("yaml-result")).toHaveAttribute(
         "data-verdict",
         "ok"
@@ -888,6 +901,164 @@ describe("an answer that comes back after its editor is gone", () => {
       expect(addYamlHistoryEntry).toHaveBeenCalledTimes(
         outcome === "applied" ? 1 : 0
       );
+    }
+  );
+
+  /** A closed toast can never be corrected by a later kubeconfig answer. */
+  it.each(["applied", "rejected", "unanswered"] as const)(
+    "qualifies the %s notice before confirmation and corrects it for the original client",
+    async (result) => {
+      const { answer, fail } = await pending(applyManifest, true);
+      const update = vi.fn();
+      toast.mockReturnValueOnce({ id: "pending", update });
+      act(() => useClusterStore.setState({ checkingEntries: ["test"] }));
+      try {
+        if (result === "applied") await answer(APPLIED);
+        else if (result === "rejected")
+          await fail(new Error("command refused"));
+        else
+          await fail(
+            Object.assign(new Error("deadline"), { code: "NO_ANSWER" })
+          );
+        expect(toast).toHaveBeenCalledOnce();
+        expect
+          .soft(toast.mock.calls[0][0].title)
+          .toMatch(/^Cluster unconfirmed · /);
+        expect(update).not.toHaveBeenCalled();
+      } finally {
+        await act(async () =>
+          useClusterStore.setState({ checkingEntries: [] })
+        );
+      }
+      expect(toast).toHaveBeenCalledOnce();
+      expect(update).toHaveBeenCalledExactlyOnceWith({
+        id: "pending",
+        title: toast.mock.calls[0][0].title.replace(
+          /^Cluster unconfirmed · /,
+          ""
+        ),
+      });
+    }
+  );
+
+  /** A provisional failure cannot push another cluster's oldest record out of the bounded log. */
+  it.each(["refused", "rejected", "unanswered"] as const)(
+    "keeps all 50 other writes through the %s reply from a client that gets replaced",
+    async (result) => {
+      useClusterStore.setState({ currentContext: "dev" });
+      for (let n = 0; n < 50; n++)
+        recordWriteFailure("Apply", new Error("dev-" + n));
+      const prior = useWriteLog.getState().records;
+      expect(prior.at(-1)?.said).toBe("dev-0");
+      useClusterStore.setState({ currentContext: "test" });
+      const { answer, fail } = await pending(applyManifest, true);
+      act(() => useClusterStore.setState({ checkingEntries: ["test"] }));
+      try {
+        if (result === "rejected") await fail(new Error("command refused"));
+        else
+          await answer({
+            documents: [
+              {
+                id: "deployment/shop api",
+                outcome: {
+                  says: result,
+                  code: "PERMISSION_DENIED",
+                  said: "not verified",
+                },
+              },
+            ],
+          });
+        expect.soft(useWriteLog.getState().records.at(-1)?.said).toBe("dev-0");
+        expect.soft(useWriteLog.getState().records[0].context).toBe("dev");
+      } finally {
+        await act(async () => {
+          namesRebound({ names: ["test"], checking: false });
+          useClusterStore.setState({ checkingEntries: [] });
+        });
+      }
+      expect(useWriteLog.getState().records).toEqual(prior);
+    }
+  );
+
+  /** A later write stays newer than the pending record. Clearing the log discards both. */
+  it.each([false, true])(
+    "orders an earlier failure when its owner is confirmed, cleared %s",
+    async (clear) => {
+      const { fail } = await pending(applyManifest, true);
+      act(() => useClusterStore.setState({ checkingEntries: ["test"] }));
+      try {
+        await fail(new Error("old"));
+        expect.soft(useWriteLog.getState().records).toHaveLength(0);
+        if (clear) act(() => useWriteLog.getState().clear("test"));
+        act(() => {
+          useClusterStore.setState({ currentContext: "dev" });
+          recordWriteFailure("Edit", new Error("new"));
+        });
+      } finally {
+        await act(async () =>
+          useClusterStore.setState({ checkingEntries: [] })
+        );
+      }
+      expect(
+        useWriteLog.getState().records.map((r) => [r.context, r.said])
+      ).toEqual(
+        clear
+          ? [["dev", "new"]]
+          : [
+              ["dev", "new"],
+              ["test", "old"],
+            ]
+      );
+    }
+  );
+
+  /** An expired second document is a response, so the IPC rejection handler never sees it. */
+  it.each(["current", "replaced", "reconnected", "away"] as const)(
+    "signals expiry during a file check only for its client, now %s",
+    async (owner) => {
+      credentialsRestored();
+      const { answer } = await pending(applyManifest, true);
+      act(() => {
+        useClusterStore.setState({ checkingEntries: ["test"] });
+        if (owner === "replaced")
+          namesRebound({ names: ["test"], checking: false });
+        if (owner === "reconnected")
+          useClusterStore.setState((s) => ({
+            connectionAttemptId: s.connectionAttemptId + 1,
+          }));
+        if (owner === "away")
+          useClusterStore.setState({ currentContext: "dev" });
+      });
+      try {
+        await answer({
+          documents: [
+            { id: "configmap/shop already", outcome: { says: "applied" } },
+            {
+              id: "deployment/shop api",
+              outcome: {
+                says: "refused",
+                code: "CREDENTIALS_EXPIRED",
+                said: "expired during Apply",
+              },
+            },
+          ],
+        });
+        expect
+          .soft(readExpiredCredentials()?.reason)
+          .toBe(owner === "current" ? "expired during Apply" : undefined);
+        expect.soft(useWriteLog.getState().records).toHaveLength(0);
+        act(() => namesRebound({ names: ["dev"], checking: false }));
+        expect
+          .soft(readExpiredCredentials()?.reason)
+          .toBe(owner === "current" ? "expired during Apply" : undefined);
+        act(() => namesRebound({ names: ["test"], checking: false }));
+        expect(readExpiredCredentials()).toBeNull();
+      } finally {
+        await act(async () =>
+          useClusterStore.setState({ checkingEntries: [] })
+        );
+        credentialsRestored();
+      }
     }
   );
 

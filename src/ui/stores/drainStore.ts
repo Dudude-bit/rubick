@@ -360,14 +360,23 @@ export const drainOf = (
   return entryOf(drains, key) ?? IDLE;
 };
 
-export function canStartDrain(context: string, sessionId: string | null) {
+export function isCurrentDrainSession(
+  context: string,
+  sessionId: string | null
+) {
   const current = useClusterStore.getState();
   return (
     !!sessionId &&
     current.isConnected &&
     current.currentContext === context &&
-    current.sessionId === sessionId &&
-    !current.checkingEntries.includes(context)
+    current.sessionId === sessionId
+  );
+}
+
+export function canStartDrain(context: string, sessionId: string | null) {
+  return (
+    isCurrentDrainSession(context, sessionId) &&
+    !useClusterStore.getState().checkingEntries.includes(context)
   );
 }
 

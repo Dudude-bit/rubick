@@ -70,7 +70,7 @@ import { useAsk } from "../-object/useAsk";
 import { askableKind } from "@/lib/tell-me-when";
 import { AlertTriangle, Play, FileCheck } from "lucide-react";
 import { ERROR_CODES, errorToShow, isUnanswered } from "@/lib/error-utils";
-import { toastWriteError, writeTitle } from "@/lib/toast-error";
+import { toastWriteError, toastWriteResult } from "@/lib/toast-error";
 import { applyError } from "@/lib/apply-error";
 import { commandOrigin, knownOrigin } from "@/lib/command-origin";
 import { recordWriteFailure } from "@/stores/writeLogStore";
@@ -388,8 +388,7 @@ export function YamlEditorDialog() {
             ? "applyUnanswered"
             : "applyFailed"
       );
-      const notice = toast({
-        title: writeTitle(title, origin),
+      toastWriteResult(title, origin, {
         description: [shown.stdout, shown.stderr].filter(Boolean).join("\n"),
         variant: shown.verdict === "failed" ? "destructive" : "default",
       });
@@ -402,13 +401,19 @@ export function YamlEditorDialog() {
           );
       }
 
-      // The write has answered. Only the effects that need a current owner can wait for the files.
+      const refusal = applied.documents.find(
+        (doc) => doc.outcome.says === "refused"
+      )?.outcome;
+      if (
+        origin &&
+        sent.context === commandOrigin().context &&
+        refusal?.says === "refused" &&
+        refusal.code === ERROR_CODES.CREDENTIALS_EXPIRED
+      )
+        credentialsExpired(refusal.said, connection);
+
       const reconcile = () => {
-        if (!knownOrigin(sent)) {
-          if (origin)
-            notice.update({ id: notice.id, title: writeTitle(title, null) });
-          return;
-        }
+        if (!knownOrigin(sent)) return;
         if (shown.verdict === "ok") {
           addHistoryEntry(editedContent, "Applied", { resourceKey, openedOn });
           const askable = resourceKey ? askableKind(resourceKey.kind) : null;
@@ -434,12 +439,7 @@ export function YamlEditorDialog() {
           connection !== currentConnection()
         )
           return;
-        const refusal = applied.documents.find(
-          (doc) => doc.outcome.says === "refused"
-        )?.outcome;
         if (refusal?.says !== "refused") return;
-        if (refusal.code === ERROR_CODES.CREDENTIALS_EXPIRED)
-          credentialsExpired(refusal.said, connection);
         if (resourceKey && applied.documents.length === 1)
           noteDenied(
             "patch",
@@ -485,7 +485,6 @@ export function YamlEditorDialog() {
     setIsApplying,
     setApplyResult,
     addHistoryEntry,
-    toast,
     t,
   ]);
 

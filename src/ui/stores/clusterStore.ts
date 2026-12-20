@@ -840,7 +840,14 @@ export const useClusterStore = create<ClusterState>((set, get) => ({
 
 followConnections(() => useClusterStore.getState().connectionAttemptId);
 followCommandContext(() => useClusterStore.getState().currentContext);
-keptByName(forgetCommandOrigins, { unheld: true });
+keptByName(
+  (released) => {
+    forgetCommandOrigins(released);
+    if (released(useClusterStore.getState().currentContext))
+      credentialsRestored();
+  },
+  { unheld: true }
+);
 
 /** An answer about a write belongs to the client that sent it, even when a recheck is pending. */
 export async function waitForKubeconfig(context: string | null) {

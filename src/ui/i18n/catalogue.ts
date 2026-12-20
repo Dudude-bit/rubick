@@ -1471,6 +1471,7 @@ export const en = {
     writeFailedLead: "It did not go through:",
     writeUnanswered: "The cluster did not answer",
     previousClusterWrite: "Previous cluster · {title}",
+    unconfirmedClusterWrite: "Cluster unconfirmed · {title}",
     writeUnansweredDetail:
       "No answer came back ({said}). The cluster may have done it all the same: check before doing it again.",
 

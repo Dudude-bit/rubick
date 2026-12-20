@@ -7,11 +7,13 @@ import { useT } from "@/i18n/useT";
 import { queryKeys } from "@/lib/query-keys";
 import { ResourceType } from "@/lib/resource-registry";
 import { drainVerdict } from "@/lib/tell-me-when";
+import { useWindowActivity } from "@/lib/window-activity";
 import { SAYS_KEY } from "@/hooks/useTellMeWhen";
 import { useClusterStore, waitForKubeconfig } from "@/stores/clusterStore";
 import {
   canStartDrain,
   forgetDrain,
+  isCurrentDrainSession,
   onDrainFinished,
   useDrainStore,
 } from "@/stores/drainStore";
@@ -21,18 +23,28 @@ export function refreshNodes(
   context: string,
   sessionId: string
 ): void {
+  const views = [
+    queryKeys.resources(ResourceType.Node, null),
+    queryKeys.details(ResourceType.Node),
+  ];
   const refresh = () => {
     if (!canStartDrain(context, sessionId)) return;
-    void client.invalidateQueries({
-      queryKey: queryKeys.resources(ResourceType.Node, null),
-    });
-    void client.invalidateQueries({
-      queryKey: queryKeys.details(ResourceType.Node),
-    });
+    const visible = useWindowActivity.getState().visible;
+    for (const queryKey of views)
+      void client.invalidateQueries(
+        visible ? { queryKey } : { queryKey, refetchType: "none" }
+      );
   };
-  if (useClusterStore.getState().checkingEntries.includes(context))
-    void waitForKubeconfig(context).then(refresh);
-  else refresh();
+  if (!useClusterStore.getState().checkingEntries.includes(context))
+    return refresh();
+  // Open views can still read the bound client while the file remains unreadable.
+  if (
+    isCurrentDrainSession(context, sessionId) &&
+    useWindowActivity.getState().visible
+  )
+    for (const queryKey of views)
+      void client.refetchQueries({ queryKey, type: "active" });
+  void waitForKubeconfig(context).then(refresh);
 }
 
 /**

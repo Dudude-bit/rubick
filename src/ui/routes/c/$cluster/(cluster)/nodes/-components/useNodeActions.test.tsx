@@ -1,5 +1,10 @@
 import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import { act, renderHook, screen, waitFor } from "@testing-library/react";
+import {
+  QueryObserver,
+  type QueryClient,
+  type QueryKey,
+} from "@tanstack/react-query";
 import userEvent from "@testing-library/user-event";
 
 const listeners: Record<
@@ -28,13 +33,14 @@ vi.mock("@/hooks/useConnections", () => ({
   useConnections: () => ({ data: undefined, error: null, isPending: true }),
 }));
 
-import { useDrainEndings } from "@/hooks/useDrainEndings";
+import { refreshNodes, useDrainEndings } from "@/hooks/useDrainEndings";
 import { PreviousDrains } from "@/components/DrainLive";
 import { Toaster } from "@/components/ui/toaster";
 import { useToast } from "@/components/ui/use-toast";
 import { namesRebound } from "@/lib/kept-by-name";
 import { queryKeys } from "@/lib/query-keys";
 import { ResourceType } from "@/lib/resource-registry";
+import { useWindowActivity } from "@/lib/window-activity";
 import { useClusterStore } from "@/stores/clusterStore";
 import { useClusterIdentityStore } from "@/stores/clusterIdentityStore";
 import { MAX_WATCHES_PER_CLUSTER } from "@/lib/tell-me-when";
@@ -298,6 +304,138 @@ describe("node scheduling on the original connection", () => {
       expect(send).toHaveBeenCalledExactlyOnceWith("prod", "node-a", "s2");
     });
   }
+});
+
+describe("node views during a kubeconfig recheck", () => {
+  const list = queryKeys.resources(ResourceType.Node, null);
+  const detail = queryKeys.detail(ResourceType.Node, null, "node-a");
+  function observe(client: QueryClient, queryKey: QueryKey, enabled = true) {
+    client.setQueryData(queryKey, "before");
+    const read = vi.fn(async () => "after");
+    const off = new QueryObserver(client, {
+      queryKey,
+      queryFn: read,
+      enabled,
+      staleTime: Infinity,
+    }).subscribe(() => {});
+    return { read, off };
+  }
+
+  /** A confirmed change must reach the open list and detail even if the file stays unreadable. */
+  it.each(["drain", "cordon", "uncordon"])(
+    "updates only the visible node reads after %s while writes remain blocked",
+    async (action) => {
+      const { client } = await open();
+      let accepted!: () => void;
+      if (action === "drain") await drain("node-a");
+      else {
+        const send =
+          action === "cordon" ? commands.cordonNode : commands.uncordonNode;
+        send.mockReturnValueOnce(
+          new Promise<void>((done) => {
+            accepted = done;
+          })
+        );
+        await userEvent.click(
+          screen.getByRole("button", { name: action + " node-a" })
+        );
+        await waitFor(() => expect(send).toHaveBeenCalledOnce());
+      }
+      const table = observe(client, list);
+      const page = observe(client, detail);
+      const hidden = observe(
+        client,
+        queryKeys.detail(ResourceType.Node, null, "hidden"),
+        false
+      );
+      const closed = observe(
+        client,
+        queryKeys.detail(ResourceType.Node, null, "closed")
+      );
+      closed.off();
+      const pods = observe(client, queryKeys.resources(ResourceType.Pod, null));
+      try {
+        act(() => useClusterStore.setState({ checkingEntries: ["prod"] }));
+        if (action === "drain") await finish("d1", "node-a", "drained");
+        else await act(async () => accepted());
+        expect.soft(client.getQueryData(list)).toBe("after");
+        expect.soft(client.getQueryData(detail)).toBe("after");
+        expect(table.read).toHaveBeenCalledOnce();
+        expect(page.read).toHaveBeenCalledOnce();
+        expect(hidden.read).not.toHaveBeenCalled();
+        expect(closed.read).not.toHaveBeenCalled();
+        expect(pods.read).not.toHaveBeenCalled();
+        await userEvent.click(
+          screen.getByRole("button", { name: "uncordon node-b" })
+        );
+        expect(commands.uncordonNode).not.toHaveBeenCalledWith(
+          "prod",
+          "node-b",
+          "s1"
+        );
+      } finally {
+        for (const observer of [table, page, hidden, pods]) observer.off();
+        await act(async () =>
+          useClusterStore.setState({ checkingEntries: [] })
+        );
+      }
+    }
+  );
+
+  /** Node keys are shared across connections, so an old result must not wake the successor's reads. */
+  it.each([
+    ["another session", { sessionId: "s2" }],
+    ["another context", { currentContext: "dev" }],
+    ["disconnect", { isConnected: false }],
+  ] as const)(
+    "leaves open node views untouched after %s",
+    async (_, changed) => {
+      const { client } = await open();
+      const page = observe(client, detail);
+      try {
+        act(() =>
+          useClusterStore.setState({ ...changed, checkingEntries: ["prod"] })
+        );
+        refreshNodes(client, "prod", "s1");
+        expect(page.read).not.toHaveBeenCalled();
+        await act(async () =>
+          useClusterStore.setState({ checkingEntries: [] })
+        );
+        expect(page.read).not.toHaveBeenCalled();
+        expect(client.getQueryState(detail)?.isInvalidated).toBe(false);
+      } finally {
+        page.off();
+        await act(async () =>
+          useClusterStore.setState({ checkingEntries: [] })
+        );
+      }
+    }
+  );
+
+  /** Minimising the window leaves observers active but the next visible screen owns the re-read. */
+  it("only marks a hidden window stale once the file check resolves", async () => {
+    const { client } = await open();
+    const table = observe(client, list);
+    const visible = useWindowActivity.getState().visible;
+    try {
+      act(() => {
+        useWindowActivity.setState({ visible: false });
+        useClusterStore.setState({ checkingEntries: ["prod"] });
+      });
+      refreshNodes(client, "prod", "s1");
+      expect(table.read).not.toHaveBeenCalled();
+      expect(client.getQueryState(list)?.isInvalidated).toBe(false);
+      await act(async () => useClusterStore.setState({ checkingEntries: [] }));
+      expect(client.getQueryState(list)?.isInvalidated).toBe(true);
+      expect(table.read).not.toHaveBeenCalled();
+    } finally {
+      table.off();
+      await act(async () => {
+        useWindowActivity.setState({ visible });
+        useClusterStore.setState({ checkingEntries: [] });
+      });
+    }
+  });
 });
 
 describe("drain reminders at capacity", () => {
