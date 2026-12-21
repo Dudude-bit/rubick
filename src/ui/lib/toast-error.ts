@@ -23,7 +23,7 @@ export function writeTitle(title: string, origin: Origin | null) {
       title: label,
     });
   return origin.context && origin.context !== commandOrigin().context
-    ? `${shownPath(origin.context)} · ${label}`
+    ? `${shownPath(withoutCredentials(origin.context))} · ${label}`
     : label;
 }
 
@@ -88,17 +88,23 @@ export function toastedUnanswered(
   const title = translate(locale, "action", "writeUnanswered");
   recordWriteFailure(action ?? title, error, subject);
   if (writeToastsHeld()) return true;
+  const target = subject && appliedAddress(subject) ? subject : null;
   const notice = toastWriteResult(
-    subject && appliedAddress(subject)
-      ? [title, `${subject.kind} ${subject.name}`, subject.namespace]
+    target
+      ? [title, action, `${target.kind} ${target.name}`, target.namespace]
           .filter(Boolean)
           .join(" · ")
       : title,
     failureOrigin(error),
     {
-      description: translate(locale, "action", "writeUnansweredDetail", {
-        said: shownPath(errorToShow(error)),
-      }),
+      description: translate(
+        locale,
+        "action",
+        target ? "checkOriginalWrite" : "writeUnansweredDetail",
+        {
+          said: shownPath(errorToShow(error)),
+        }
+      ),
     }
   );
   if (notice) onNotice?.(notice.dismiss);
@@ -109,9 +115,10 @@ export function toastedUnanswered(
 export function toastWriteError(
   title: string,
   error: unknown,
-  action?: string
+  action?: string,
+  subject?: YamlSubject
 ) {
-  if (toastedUnanswered(error, action)) return;
+  if (toastedUnanswered(error, action, subject)) return;
   recordWriteFailure(title, error);
   toastWriteResult(title, failureOrigin(error), {
     ...shownError(error),

@@ -22,6 +22,7 @@ vi.mock("@tauri-apps/api/event", () => ({
 
 const commands = vi.hoisted(() => ({
   focusCluster: vi.fn(),
+  checkAccess: vi.fn(),
   saveClusterPreferences: vi.fn(),
   releaseClusters: vi.fn(),
   cordonNode: vi.fn(),
@@ -41,6 +42,8 @@ import { PreviousDrains } from "@/components/DrainLive";
 import { Toaster } from "@/components/ui/toaster";
 import { useToast } from "@/components/ui/use-toast";
 import { namesRebound } from "@/lib/kept-by-name";
+import { commandOrigin, fromCommand } from "@/lib/command-origin";
+import { useWriteLog } from "@/stores/writeLogStore";
 import { queryKeys } from "@/lib/query-keys";
 import { ResourceType } from "@/lib/resource-registry";
 import { useWindowActivity } from "@/lib/window-activity";
@@ -149,6 +152,7 @@ beforeEach(async () => {
   vi.resetAllMocks();
   useClusterIdentityStore.getState().setCritical("prod", null);
   commands.cordonNode.mockResolvedValue(undefined);
+  commands.checkAccess.mockResolvedValue([{ allowed: null }]);
   commands.uncordonNode.mockResolvedValue(undefined);
   useTellMeWhenStore.setState({ watches: [] });
   let started = 0;
@@ -219,6 +223,83 @@ describe("node scheduling on the original connection", () => {
     ["cordon", "Cordon", commands.cordonNode],
     ["uncordon", "Uncordon", commands.uncordonNode],
   ] as const) {
+    /** A dropped reply needs the node and operation even after the connection was replaced. */
+    it(`keeps an unanswered ${action} with the original node in Writes`, async () => {
+      useWriteLog.setState({ records: [], previous: [], pending: [] });
+      let finish!: () => void;
+      send.mockImplementationOnce(() => {
+        const sent = commandOrigin();
+        return new Promise<void>((_, reject) => {
+          finish = () =>
+            reject(
+              fromCommand(
+                Object.assign(new Error("lost reply"), { code: "NO_ANSWER" }),
+                sent
+              )
+            );
+        });
+      });
+      const { client } = await open();
+      const invalidate = vi.spyOn(client, "invalidateQueries");
+      await userEvent.click(
+        screen.getByRole("button", { name: action + " node-a" })
+      );
+      await waitFor(() => expect(send).toHaveBeenCalledOnce());
+      await act(async () => {
+        namesRebound({ names: ["prod"], checking: false });
+        useClusterStore.setState({ sessionId: "new" });
+        finish();
+      });
+      await waitFor(() =>
+        expect(useWriteLog.getState().previous).toHaveLength(1)
+      );
+      expect.soft(useWriteLog.getState().previous).toMatchObject([
+        {
+          title: label,
+          context: "prod",
+          document: "node node-a",
+          outcome: "unanswered",
+        },
+      ]);
+      const notice = await screen.findByText(
+        /Previous cluster · The cluster did not answer/
+      );
+      expect.soft(notice).toHaveTextContent(label);
+      expect.soft(notice).toHaveTextContent("Node node-a");
+      expect
+        .soft(screen.getByText(/lost reply/))
+        .toHaveTextContent(/original connection/);
+      expect.soft(useWriteLog.getState().records).toHaveLength(0);
+      expect(send).toHaveBeenCalledOnce();
+      expect(invalidate).not.toHaveBeenCalledWith({
+        queryKey: queryKeys.resources(ResourceType.Node, null),
+      });
+    });
+
+    /** A refusal keeps its detail, without repeating the node in both action and address. */
+    it(`names the refused ${action} once in Writes`, async () => {
+      useWriteLog.setState({ records: [], previous: [], pending: [] });
+      send.mockRejectedValueOnce(
+        Object.assign(new Error("not allowed"), { code: "PERMISSION_DENIED" })
+      );
+      await open();
+      await userEvent.click(
+        screen.getByRole("button", { name: action + " node-a" })
+      );
+      expect(
+        await screen.findByText("Could not " + action + " node-a")
+      ).toBeVisible();
+      expect(commands.checkAccess).toHaveBeenCalledOnce();
+      expect(useWriteLog.getState().records).toMatchObject([
+        {
+          title: "Could not " + action + " node-a",
+          context: "prod",
+          outcome: "refused",
+        },
+      ]);
+      expect(useWriteLog.getState().records[0].document).toBeUndefined();
+    });
+
     /** The write can be accepted while a file check holds the reads needed to show the change. */
     it.each(["s1", "s2"])(
       "refreshes an accepted " +
@@ -242,9 +323,22 @@ describe("node scheduling on the original connection", () => {
           accepted();
         });
         expect(invalidate).not.toHaveBeenCalled();
+        const title = action === "cordon" ? "Node cordoned" : "Node uncordoned";
+        expect
+          .soft(screen.queryByText("Cluster unconfirmed · " + title))
+          .not.toBeNull();
         await act(async () => {
+          if (sessionId === "s2")
+            namesRebound({ names: ["prod"], checking: false });
           useClusterStore.setState({ sessionId, checkingEntries: [] });
         });
+        expect
+          .soft(
+            screen.queryByText(
+              sessionId === "s2" ? "Previous cluster · " + title : title
+            )
+          )
+          .not.toBeNull();
         for (const queryKey of [
           queryKeys.resources(ResourceType.Node, null),
           queryKeys.details(ResourceType.Node),

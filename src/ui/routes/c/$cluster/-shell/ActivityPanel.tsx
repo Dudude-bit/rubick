@@ -109,7 +109,7 @@ export function ActivityPanel() {
 
       {/* The sheet itself is the elevation; everything inside it is back
           on the flat rules — hairlines and alignment, no inner panels. */}
-      <SheetContent className="flex w-[400px] flex-col gap-0 p-0 sm:w-[460px]">
+      <SheetContent className="flex w-[400px] max-w-full flex-col gap-0 p-0 sm:w-[460px]">
         <SheetHeader className="flex-none px-3 py-2">
           <SheetTitle>{t("activity", "title")}</SheetTitle>
         </SheetHeader>
@@ -117,7 +117,7 @@ export function ActivityPanel() {
         <div
           role="tablist"
           aria-label={t("activity", "title")}
-          className="flex flex-none items-center gap-1 overflow-x-auto border-b border-hair px-2 pb-1.5"
+          className="grid flex-none grid-cols-2 items-center gap-1 border-b border-hair px-2 pb-1.5 sm:flex sm:flex-wrap"
         >
           {TABS.map((item) => {
             const selected = tab === item.id;

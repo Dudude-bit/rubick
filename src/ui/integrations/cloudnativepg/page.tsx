@@ -16,7 +16,8 @@ import {
 import { crdInstancesLink, objectLink } from "@/lib/links";
 import { errorToShow } from "@/lib/error-utils";
 import { toastedUnanswered, toastWriteResult } from "@/lib/toast-error";
-import { shownError } from "@/lib/hide-paths";
+import { shownError, useShownPath } from "@/lib/hide-paths";
+import { withoutCredentials } from "@/lib/redact";
 import { failureOrigin } from "@/lib/command-origin";
 import { recordWriteFailure } from "@/stores/writeLogStore";
 import { ResourceType } from "@/lib/resource-registry";
@@ -413,6 +414,7 @@ const TONE_OF: Record<"err" | "warn" | "none", "err" | "warn" | "ok"> = {
 // A row can remount while the request is in flight. Writes only keeps the last 50 failures.
 type BackupAttempt = {
   name: string;
+  context: string;
   sending: PgAction | null;
   dismiss?: () => void;
 };
@@ -445,11 +447,9 @@ function ClusterRow({
   const t = useT();
   const [pending, setPending] = useState<PgAction | null>(null);
   const [busy, setBusy] = useState(false);
-  const key = JSON.stringify([
-    writes.session?.context,
-    cluster.namespace,
-    cluster.uid,
-  ]);
+  const showPath = useShownPath();
+  // Two kubeconfig contexts can reach the same Cluster and start the same backup twice.
+  const key = JSON.stringify([cluster.namespace, cluster.name, cluster.uid]);
   const attempt = useBackupAttempts((attempts) => attempts.get(key));
   const previous =
     pending?.id === "backup" && !attempt?.sending ? attempt : null;
@@ -487,7 +487,14 @@ function ClusterRow({
     const subject = backup
       ? backupSubject(cluster, started.toISOString())
       : undefined;
-    if (subject) rememberBackup(key, { name: subject.name, sending: action });
+    const receipt =
+      subject && writes.session
+        ? {
+            name: subject.name,
+            context: withoutCredentials(writes.session.context),
+          }
+        : null;
+    if (receipt) rememberBackup(key, { ...receipt, sending: action });
     let unanswered = false;
     let dismiss: (() => void) | undefined;
     setBusy(true);
@@ -524,10 +531,10 @@ function ClusterRow({
         );
       }
     } finally {
-      if (subject)
+      if (receipt)
         rememberBackup(
           key,
-          unanswered ? { name: subject.name, sending: null, dismiss } : null
+          unanswered ? { ...receipt, sending: null, dismiss } : null
         );
       setBusy(false);
       setPending(null);
@@ -722,6 +729,7 @@ function ClusterRow({
           <div className="space-y-2 text-xs">
             <p className="break-words text-warn">
               {t("operators", "backupUnconfirmed", {
+                context: showPath(previous.context),
                 name: previous.name,
                 namespace: cluster.namespace,
               })}

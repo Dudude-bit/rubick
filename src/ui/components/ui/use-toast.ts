@@ -2,6 +2,7 @@ import * as React from "react";
 
 import type { ToastActionElement, ToastProps } from "@/components/ui/toast";
 import { writeToastsHeld } from "@/lib/write-hold";
+import { withoutCredentials } from "@/lib/redact";
 
 const TOAST_LIMIT = 1;
 const TOAST_REMOVE_DELAY = 1000000;
@@ -69,19 +70,31 @@ const addToRemoveQueue = (toastId: string) => {
   toastTimeouts.set(toastId, timeout);
 };
 
+function safeNotice(toast: ToasterToast): ToasterToast {
+  const next = { ...toast };
+  for (const key of ["title", "description", "webAddress"] as const) {
+    const text = next[key];
+    if (typeof text === "string") next[key] = withoutCredentials(text);
+  }
+  return next;
+}
+
 export const reducer = (state: State, action: Action): State => {
   switch (action.type) {
     case "ADD_TOAST":
       return {
         ...state,
-        toasts: [action.toast, ...state.toasts].slice(0, TOAST_LIMIT),
+        toasts: [safeNotice(action.toast), ...state.toasts].slice(
+          0,
+          TOAST_LIMIT
+        ),
       };
 
     case "UPDATE_TOAST":
       return {
         ...state,
         toasts: state.toasts.map((t) =>
-          t.id === action.toast.id ? { ...t, ...action.toast } : t
+          t.id === action.toast.id ? safeNotice({ ...t, ...action.toast }) : t
         ),
       };
 

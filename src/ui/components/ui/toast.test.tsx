@@ -11,6 +11,38 @@ import { useWriteLog } from "@/stores/writeLogStore";
 import { WriteFailure } from "./write-failure";
 
 describe("ToastDescription", () => {
+  /** A drain can finish after a switch, with the original context in either line of its notice. */
+  it("masks a signed context on the initial notice and a later update", () => {
+    const original = usePrivacyStore.getState();
+    const context = "https://demo.invalid/shop?signature=example";
+    const expected = "https://demo.invalid/shop?signature=…";
+    usePrivacyStore.setState({ hidePaths: false });
+    const page = render(<Toaster />);
+    try {
+      let notice!: ReturnType<typeof toast>;
+      act(() => {
+        notice = toast({
+          title: "Drain on " + context,
+          description: "Started",
+        });
+      });
+      expect.soft(document.body).toHaveTextContent("Drain on " + expected);
+      act(() => {
+        notice.update({
+          id: notice.id,
+          title: "Drained",
+          description: "Result on " + context,
+        });
+      });
+      expect.soft(document.body).toHaveTextContent("Drained");
+      expect.soft(document.body).toHaveTextContent("Result on " + expected);
+      expect(document.body).not.toHaveTextContent("signature=example");
+    } finally {
+      page.unmount();
+      usePrivacyStore.setState(original);
+    }
+  });
+
   /** The verb and subresource explain the refusal even if the local path lookup failed. */
   it.each(["read", "write", "dialog"] as const)(
     "keeps the denied API operation while masking the rest of the diagnostic, %s",

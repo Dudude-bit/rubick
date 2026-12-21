@@ -885,7 +885,7 @@ export const en = {
     contentRestoredFromHistory: "Content restored from history.",
     unsavedChanges: "Unsaved Changes",
     yamlProxyDraft:
-      "Local draft. Rubick cannot verify which account kubectl proxy will use. Copy your edits and connect directly to apply them or view your history.",
+      "Local draft. Rubick cannot verify which account {proxy} will use. Copy your edits and connect directly to apply them or view your history.",
     yamlUnverifiedDraft:
       "Local draft. SelfSubjectReview could not confirm your account. Copy your edits and reopen after the check succeeds to apply changes or view your history. {error}",
     yamlCheckingConnection:
@@ -1493,6 +1493,8 @@ export const en = {
     writeRefusedLead: "The cluster refused it:",
     writeFailedLead: "It did not go through:",
     writeUnanswered: "The cluster did not answer",
+    checkOriginalWrite:
+      "The change may have gone through. Check the object on the original connection before trying again. {said}",
     rolloutNotTracked:
       "No rollout watch for {id}. The cluster did not report a UID and generation.",
     previousClusterWrite: "Previous cluster · {title}",
@@ -3628,7 +3630,7 @@ export const en = {
       "Re-reads postgresql.conf and pg_hba without restarting, by stamping cnpg.io/reloadedAt on the Cluster.",
     actionBackup: "Backup now",
     backupUnconfirmed:
-      "The previous request got no reply. Check for Backup {name} in namespace {namespace} on the original connection. Starting another backup may create a duplicate.",
+      "The previous request got no reply. Check for Backup {name} in namespace {namespace} on the original connection {context}. Starting another backup may create a duplicate.",
     backupChecked: "I checked for this Backup",
     actionBackupExplained:
       "Creates a Backup object for this cluster with method {method}, which the cluster's spec configures. The operator runs it and writes the outcome on that object.",

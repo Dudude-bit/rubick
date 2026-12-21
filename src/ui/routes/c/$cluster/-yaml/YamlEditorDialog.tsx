@@ -304,7 +304,7 @@ export function YamlEditorDialog() {
   const blocked =
     elsewhere ??
     (editor.localDraft === "proxy"
-      ? t("action", "yamlProxyDraft")
+      ? t("action", "yamlProxyDraft", { proxy: t("settings", "pathProxy") })
       : editor.localDraft
         ? t("action", "yamlUnverifiedDraft", {
             error: showPath(editor.localDraft.reason),

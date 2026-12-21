@@ -27,6 +27,64 @@ afterEach(() =>
 );
 
 describe("the Writes tab", () => {
+  /** A context can be a signed URL. Its original spelling is still needed for a later reconnect. */
+  it("masks a signed context in late notices and previous Writes without changing the owner", async () => {
+    const context = "https://demo.invalid/shop?signature=example";
+    const safe = "https://demo.invalid/shop?signature=…";
+    const before = usePrivacyStore.getState();
+    usePrivacyStore.setState({ hidePaths: false });
+    try {
+      useClusterStore.setState({
+        currentContext: context,
+        checkingEntries: [],
+      });
+      const error = fromCommand(
+        failure("NO_ANSWER", "lost reply"),
+        commandOrigin()
+      );
+      useClusterStore.setState({ currentContext: "next" });
+      toastWriteError("Cordon", error);
+      expect
+        .soft(vi.mocked(toast).mock.lastCall?.[0].title)
+        .toBe(safe + " · The cluster did not answer");
+      namesRebound({ names: [context], checking: false });
+      expect(useWriteLog.getState().previous[0].context).toBe(context);
+      await renderWithProviders(<WritesTab />);
+      await userEvent.click(
+        screen.getByRole("button", { name: /Previous connections/ })
+      );
+      const label = screen.getByText(/Previous cluster · /);
+      expect.soft(label).toHaveTextContent(safe);
+      expect(label).not.toHaveTextContent("signature=example");
+    } finally {
+      usePrivacyStore.setState(before);
+    }
+  });
+
+  /** After reconnecting, the namesake node on screen cannot confirm the original write. */
+  it("keeps the original connection check with an unanswered node after the toast closes", async () => {
+    useClusterStore.setState({ currentContext: "dev" });
+    const error = fromCommand(
+      failure("NO_ANSWER", "lost reply"),
+      commandOrigin()
+    );
+    namesRebound({ names: ["dev"], checking: false });
+    recordWriteFailure("Cordon", error, {
+      kind: "Node",
+      name: "node-1",
+      namespace: null,
+      group: "",
+    });
+    await renderWithProviders(<WritesTab />);
+    await userEvent.click(
+      screen.getByRole("button", { name: /Previous connections/ })
+    );
+    expect(screen.getByText("Cordon · node node-1")).toBeVisible();
+    expect(screen.getByText(/lost reply/)).toHaveTextContent(
+      /original connection/
+    );
+  });
+
   /** A client can be retired while the file check that held an ordinary write is still waiting. */
   it.each(["open", "cleared", "dismissed"])(
     "settles an ordinary pending write on renewal before the file answers, %s",

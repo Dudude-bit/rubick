@@ -3,6 +3,7 @@ import { ChevronRight, CircleX, Hourglass, History, Lock } from "lucide-react";
 
 import { useNow } from "@/hooks/useNow";
 import { useShownPath } from "@/lib/hide-paths";
+import { withoutCredentials } from "@/lib/redact";
 import { useT } from "@/i18n/useT";
 import { cn, formatSince } from "@/lib/utils";
 import { useClusterStore } from "@/stores/clusterStore";
@@ -119,7 +120,11 @@ function Row({
   const { icon: Icon, tone } = OUTCOME[record.outcome];
   const words =
     record.outcome === "unanswered"
-      ? t("action", "writeUnansweredDetail", { said })
+      ? t(
+          "action",
+          record.document ? "checkOriginalWrite" : "writeUnansweredDetail",
+          { said }
+        )
       : `${t("action", record.outcome === "refused" ? "writeRefusedLead" : "writeFailedLead")} ${said}`;
   return (
     <div
@@ -136,7 +141,9 @@ function Row({
             {ownership === "unconfirmed"
               ? t("activity", "clusterUnconfirmed")
               : t("action", "previousClusterWrite", {
-                  title: show(record.context ?? record.title),
+                  title: show(
+                    withoutCredentials(record.context ?? record.title)
+                  ),
                 })}
           </span>
         )}

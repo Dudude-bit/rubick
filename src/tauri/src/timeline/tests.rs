@@ -2711,6 +2711,205 @@ fn a_turn_keeps_its_appended_rows_when_the_same_writer_then_splits() {
     }
 }
 
+/// Refusing to create the very first file cannot lose the packet or reserve its numbers.
+#[test]
+fn the_first_open_failure_retries_every_class_on_the_next_idle_tick() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = disk::dir_of(root.path(), "kind");
+    let timelines = holder(Some(root.path().to_path_buf()), true).0;
+    let cluster = timelines.cluster("kind");
+    cluster.seen_cluster("uid-a".into());
+    let now = ClusterTimeline::now();
+    recorded(&cluster, "change");
+    cluster.event(event("warning", "Warning", 1, now), now);
+    cluster.event(event("normal", "Normal", 1, now), now);
+    let path = dir.join("changes-000001.jsonl");
+    crate::config::private_file::OMIT_CREATE_FOR
+        .with(|slot| *slot.borrow_mut() = Some(path.clone()));
+    timelines.flush();
+    crate::config::private_file::OMIT_CREATE_FOR.with(|slot| *slot.borrow_mut() = None);
+    assert!(!path.exists());
+    assert!(matches!(
+        cluster.page(&query(Show::All)).keeping,
+        Keeping::Failed { .. }
+    ));
+    let high = cluster.publishing.lock().high;
+    timelines.flush();
+    assert_eq!(cluster.page(&query(Show::All)).keeping, Keeping::Kept);
+    let restored = holder(Some(root.path().to_path_buf()), true)
+        .0
+        .cluster("kind");
+    restored.seen_cluster("uid-a".into());
+    assert_eq!(
+        placed(&restored.page(&query(Show::All))),
+        (
+            vec!["change".into(), "normal".into(), "warning".into()],
+            vec![]
+        )
+    );
+    assert_eq!(high, 0);
+    assert!(cluster.inner.lock().unkept.is_empty());
+    assert_eq!(disk::load(&dir, now).rows.len(), 3);
+    #[cfg(unix)]
+    assert_eq!(mode_of(&path), 0o600);
+}
+
+/// A later open error cannot turn an already written class into a replayable packet.
+#[test]
+fn failing_to_open_the_second_class_preserves_the_first_without_replaying_it() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = disk::dir_of(root.path(), "kind");
+    let timelines = holder(Some(root.path().to_path_buf()), true).0;
+    let cluster = timelines.cluster("kind");
+    cluster.seen_cluster("uid-a".into());
+    let now = ClusterTimeline::now();
+    recorded(&cluster, "written");
+    cluster.event(event("not-written", "Warning", 1, now), now);
+    let path = dir.join("warnings-000001.jsonl");
+    crate::config::private_file::OMIT_CREATE_FOR
+        .with(|slot| *slot.borrow_mut() = Some(path.clone()));
+    timelines.flush();
+    crate::config::private_file::OMIT_CREATE_FOR.with(|slot| *slot.borrow_mut() = None);
+    assert!(matches!(
+        cluster.page(&query(Show::All)).keeping,
+        Keeping::Failed { .. }
+    ));
+    assert!(!path.exists());
+    assert_eq!(cluster.publishing.lock().high, 2);
+    assert!(!cluster.inner.lock().unkept.is_empty());
+    timelines.flush();
+    recorded(&cluster, "after");
+    timelines.flush();
+    let saved = disk::load(&dir, now);
+    assert_eq!(
+        saved
+            .rows
+            .iter()
+            .map(|r| (r.seq, r.id.as_str()))
+            .collect::<Vec<_>>(),
+        [(1, "written"), (3, "after")]
+    );
+    assert_eq!(saved.unreadable, 0);
+}
+
+/// An old checkpoint may be followed by a fresh row through exactly the same connection.
+#[test]
+fn a_fresh_uncommitted_change_keeps_its_owner_after_a_week_without_a_flush() {
+    resumed_tail(true, false, None);
+}
+
+/// A cluster clock in year 9999 cannot change the local lifetime of either append.
+#[test]
+fn a_fresh_uncommitted_event_keeps_its_owner_but_the_older_skewed_event_still_expires() {
+    resumed_tail(true, true, None);
+}
+
+/// More than one append may survive without a single successful state write.
+#[test]
+fn a_tail_with_no_prior_checkpoint_uses_its_last_local_time_without_claiming_the_gap() {
+    resumed_tail(false, true, None);
+}
+
+/// Proof for the recovered suffix must not vouch for a week of the earlier recording.
+#[test]
+fn a_split_after_recovering_a_recent_row_never_extends_the_earlier_observation() {
+    resumed_tail(true, false, Some("changes-000001.jsonl"));
+}
+
+/// A recovered event's local clock cannot keep an earlier skewed event or its old range alive.
+#[test]
+fn a_split_after_recovering_a_skewed_event_never_revives_the_old_range() {
+    resumed_tail(true, true, Some("normal-000001.jsonl"));
+}
+
+fn resumed_tail(checkpoint: bool, skew: bool, hide: Option<&str>) {
+    let root = tempfile::tempdir().unwrap();
+    let dir = disk::dir_of(root.path(), "kind");
+    let open = || holder(Some(root.path().to_path_buf()), true).0;
+    let now = ClusterTimeline::now();
+    let old = now - KEEP_FOR_MS - 86_400_000;
+    {
+        let first = open();
+        let cluster = first.cluster("kind");
+        cluster.seen_cluster("uid-a".into());
+        cluster.change(change("old", old, "Pod", None, "api"));
+        if checkpoint && skew {
+            cluster.event(event("expired", "Normal", 1, LAST_SECOND_OF_9999), old);
+        }
+        let mut initial = Timelines::take(&cluster, true);
+        initial.now = old;
+        let range = initial.state.as_mut().unwrap().lineages.last_mut().unwrap();
+        range.from = old - 1000;
+        range.to = old;
+        disk::FAIL_FINAL_STATE.set(!checkpoint);
+        first.write(&cluster, true, initial);
+        assert_eq!(dir.join("state.json").exists(), checkpoint);
+        if skew {
+            cluster.event(event("fresh", "Normal", 1, LAST_SECOND_OF_9999), now);
+        } else {
+            recorded(&cluster, "fresh");
+        }
+        disk::FAIL_FINAL_STATE.set(true);
+        first.flush();
+        assert!(matches!(
+            cluster.page(&query(Show::All)).keeping,
+            Keeping::Failed { .. }
+        ));
+    }
+    let recovered = disk::load(&dir, ClusterTimeline::now());
+    assert_eq!(recovered.unreadable, 0);
+    assert!(!recovered
+        .lineages
+        .iter()
+        .any(|r| r.from < now - 86_400_000 && r.to >= now - 86_400_000));
+    let expected = (vec!["fresh".into()], vec![]);
+    for pass in 0..2 {
+        let same = open();
+        let cluster = same.cluster("kind");
+        cluster.seen_cluster("uid-a".into());
+        assert_eq!(placed(&cluster.page(&query(Show::All))), expected);
+        let hidden = hide.filter(|_| pass == 0).map(|name| dir.join(name));
+        skip_entry(hidden.as_deref());
+        same.flush();
+        skip_entry(None);
+        let page = cluster.page(&query(Show::All));
+        if hide.is_some() {
+            assert!(dir.join("recovered-000001/state.json").is_file());
+            let joined = disk::load(&dir, ClusterTimeline::now());
+            assert_eq!(joined.unreadable, 0);
+            assert!(!joined
+                .lineages
+                .iter()
+                .any(|r| r.from < now - 86_400_000 && r.to >= now - 86_400_000));
+            assert!(!page.vouched.iter().any(|r| r.first == 1));
+        }
+        assert_eq!(placed(&page), expected);
+        assert!(page.spans.meta.is_empty() && page.spans.followed.is_empty());
+    }
+    if skew {
+        let later = disk::load(&dir, now + KEEP_FOR_MS + 3_600_000);
+        assert!(!later
+            .rows
+            .iter()
+            .any(|row| row.id == "fresh" || row.id == "expired"));
+    }
+    let other = open();
+    let cluster = other.cluster("kind");
+    cluster.seen_cluster("uid-b".into());
+    recorded(&cluster, "new-b");
+    other.flush();
+    let again = open().cluster("kind");
+    again.seen_cluster("uid-b".into());
+    assert_eq!(
+        placed(&again.page(&query(Show::All))),
+        (vec!["new-b".into()], vec![])
+    );
+    assert!(!disk::load(&dir, now)
+        .rows
+        .iter()
+        .any(|row| row.id == "fresh"));
+}
+
 /// A second class may never have reached the file. The first cannot be appended twice.
 #[test]
 fn a_failure_after_the_first_append_blocks_replay_and_marks_the_observation_gap() {

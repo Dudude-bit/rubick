@@ -9,10 +9,12 @@ import {
 import { useToast } from "@/components/ui/use-toast";
 import { useShownPath } from "@/lib/hide-paths";
 import { useT } from "@/i18n/useT";
+import { useActivityPanelStore } from "@/stores/activityPanelStore";
 
 export function Toaster() {
   const t = useT();
   const { toasts } = useToast();
+  const activityOpen = useActivityPanelStore((s) => s.open);
   const show = useShownPath();
   const showRefusal = useShownPath(true);
 
@@ -50,7 +52,11 @@ export function Toaster() {
           </Toast>
         );
       })}
-      <ToastViewport />
+      <ToastViewport
+        className={
+          activityOpen ? "top-auto bottom-6 lg:right-auto lg:left-0" : undefined
+        }
+      />
     </ToastProvider>
   );
 }

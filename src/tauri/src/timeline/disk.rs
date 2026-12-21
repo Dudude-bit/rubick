@@ -5,7 +5,7 @@
 //! alone, written as `config.toml` is.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Once;
 use std::time::{Duration, UNIX_EPOCH};
@@ -427,7 +427,8 @@ pub(super) struct Recovery {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Confirmation {
     uid: String,
-    through: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    through: Option<i64>,
 }
 
 impl Recovery {
@@ -632,13 +633,17 @@ impl Loaded {
             return;
         }
         tail.sort_unstable_by_key(|(seq, _, _)| *seq);
+        // Keep the tail a point: a new row proves no watching since the last checkpoint.
+        let saved = self.lineages.len();
         for (seq, at, by) in tail {
-            if let Some(last) = self.lineages.last_mut().filter(|last| {
+            if let Some(last) = self.lineages[saved..].last_mut().filter(|last| {
                 last.recording == Some(by.recording)
                     && last.uid == by.uid
                     && last.last.checked_add(1) == Some(seq)
             }) {
                 last.last = seq;
+                last.to = last.to.max(at);
+                last.from = last.to;
             } else {
                 self.lineages.push(Lineage {
                     uid: by.uid,
@@ -668,7 +673,9 @@ impl Loaded {
                 Some(None) => false,
                 Some(Some(proof)) => {
                     range.uid = Some(proof.uid.clone());
-                    range.to = range.to.max(proof.through);
+                    if let Some(through) = proof.through {
+                        range.to = range.to.max(through);
+                    }
                     true
                 }
                 None => {
@@ -1629,15 +1636,17 @@ impl Journal {
                         continue;
                     }
                     if let (Some(id), Some(uid)) = (range.recording, &range.uid) {
+                        // A recovered point proves who recorded the row, not a continuous watch.
+                        let through = (range.from < range.to).then_some(range.to);
                         let proof = recovery.owners.entry(id).or_insert_with(|| {
                             changed = true;
                             Some(Confirmation {
                                 uid: uid.clone(),
-                                through: range.to,
+                                through,
                             })
                         });
                         if let Some(proof) = proof {
-                            proof.through = proof.through.max(range.to);
+                            proof.through = proof.through.max(through);
                         }
                     }
                 }
@@ -1879,6 +1888,7 @@ fn write_batch(
                 path
             }
         };
+        let mut file = private_file::open_append(&path)?;
         if !*attempted {
             // Reserve numbers, not ownership. Even an error can leave part of this batch on disk.
             journal.high = journal.high.max(
@@ -1897,10 +1907,10 @@ fn write_batch(
             } else {
                 lines.len() / 2
             };
-            private_file::append(&path, &lines[..end])?;
+            file.write_all(&lines[..end])?;
             return Err(io::ErrorKind::WriteZero.into());
         }
-        private_file::append(&path, &lines)?;
+        file.write_all(&lines)?;
         #[cfg(test)]
         if FAIL_AFTER_APPEND.replace(false) {
             return Err(io::ErrorKind::WriteZero.into());

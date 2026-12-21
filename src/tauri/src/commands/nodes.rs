@@ -161,7 +161,8 @@ async fn schedule_on(
     crate::validation::validate_dns_subdomain(name)?;
     let (client, released) = node_session(state, context.to_owned(), session_id.to_owned())()
         .ok_or_else(|| Error::NotConnected(context.to_owned()))?;
-    let api: kube::Api<Node> = kube::Api::all(client);
+    let write = crate::client::edits::SessionPatch::new(&client, released);
+    let api: kube::Api<Node> = kube::Api::all(write.client.clone());
 
     let patch = serde_json::json!({
         "spec": { "unschedulable": unschedulable }
@@ -169,13 +170,10 @@ async fn schedule_on(
 
     let params = kube::api::PatchParams::default();
     let patch = kube::api::Patch::Merge(&patch);
-    tokio::select! {
-        biased;
-        () = released.cancelled() => Err(Error::KubeApi(kube::Error::Service(
-            "The cluster session ended before the patch was confirmed.".into(),
-        ))),
-        result = api.patch(name, &params, &patch) => result.map(|_| ()).map_err(Error::from),
-    }
+    write
+        .answer(context, api.patch(name, &params, &patch))
+        .await??;
+    Ok(())
 }
 
 /// Uncordon a node (mark as schedulable)
@@ -309,6 +307,7 @@ mod tests {
         let calls = Calls::default();
         let heard = calls.clone();
         let service = tower::service_fn(move |request: Request<Body>| {
+            let request = crate::client::edits::same_reader(request).unwrap();
             let path = request.uri().path();
             let first = {
                 let mut called = heard.lock();
@@ -505,6 +504,146 @@ mod tests {
         assert_eq!(current.lock().len(), 2);
     }
 
+    /// A patch already answered by the old API must not be reported as a lost reply.
+    #[tokio::test]
+    async fn scheduling_keeps_the_original_answer_when_the_session_ends() {
+        for cordon in [true, false] {
+            for refused in [true, false] {
+                let state = AppState::new().unwrap();
+                let id = session(&state, "prod");
+                let release = state.sessions.get("prod").unwrap().released.clone();
+                let (client, calls) = server_with(false, move |_| {
+                    release.cancel();
+                    refused.then_some((403, r#"{"apiVersion":"v1","kind":"Status","status":"Failure","reason":"Forbidden","message":"forbidden","code":403}"#))
+                });
+                state.client_manager.install("prod", client, None);
+                let result = schedule_on(&state, "prod", &id, "node-1", cordon).await;
+                assert_eq!(*calls.lock(), ["/api/v1/nodes/node-1"]);
+                if refused {
+                    assert!(result.unwrap_err().is_refusal());
+                } else {
+                    result.unwrap();
+                }
+            }
+        }
+    }
+
+    /// The released session may still have a client, but nothing has left the machine.
+    #[tokio::test]
+    async fn scheduling_after_release_is_not_an_uncertain_write() {
+        let state = AppState::new().unwrap();
+        let id = session(&state, "prod");
+        let (client, calls) = server(false);
+        state.client_manager.install("prod", client, None);
+        state.sessions.get("prod").unwrap().released.cancel();
+        for cordon in [true, false] {
+            assert!(matches!(
+                schedule_on(&state, "prod", &id, "node-1", cordon).await,
+                Err(Error::NotConnected(_))
+            ));
+        }
+        assert!(calls.lock().is_empty());
+    }
+
+    /// A credential refresh may still be waiting when the next session takes the name.
+    #[tokio::test]
+    async fn scheduling_stops_at_transport_if_the_session_ends_during_refresh() {
+        use http::{Request, Response};
+        use kube::client::Body;
+        let state = AppState::new().unwrap();
+        let id = session(&state, "prod");
+        let release = state.sessions.get("prod").unwrap().released.clone();
+        let calls = Calls::default();
+        let heard = calls.clone();
+        let service = tower::service_fn(move |request: Request<Body>| {
+            let heard = heard.clone();
+            release.cancel();
+            async move {
+                let allowed = crate::client::edits::same_reader(request)?;
+                heard.lock().push(allowed.uri().path().to_owned());
+                Ok::<_, tower::BoxError>(Response::new(Body::from(
+                    br#"{"metadata":{"name":"node-1"}}"#.to_vec(),
+                )))
+            }
+        });
+        state
+            .client_manager
+            .install("prod", Arc::new(kube::Client::new(service, "n")), None);
+        let result = schedule_on(&state, "prod", &id, "node-1", true).await;
+        assert!(calls.lock().is_empty(), "old session reached the transport");
+        assert!(matches!(result, Err(Error::NotConnected(_))), "{result:?}");
+    }
+
+    /// Dropping an operation while credentials are still refreshing cannot leave an unknown write.
+    #[tokio::test]
+    async fn scheduling_waiting_for_transport_is_not_an_uncertain_write() {
+        use http::{Request, Response};
+        use kube::client::Body;
+        let state = AppState::new().unwrap();
+        let id = session(&state, "prod");
+        let release = state.sessions.get("prod").unwrap().released.clone();
+        let service = tower::service_fn(move |request: Request<Body>| {
+            let release = release.clone();
+            async move {
+                release.cancel();
+                std::future::pending::<()>().await;
+                let _ = crate::client::edits::same_reader(request)?;
+                Ok::<_, tower::BoxError>(Response::new(Body::empty()))
+            }
+        });
+        state
+            .client_manager
+            .install("prod", Arc::new(kube::Client::new(service, "n")), None);
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            schedule_on(&state, "prod", &id, "node-1", false),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(result, Err(Error::NotConnected(_))), "{result:?}");
+    }
+
+    /// A failed refresh never reached the node. Asking the operator to verify that patch is wrong.
+    #[tokio::test]
+    async fn scheduling_waiting_for_transport_preserves_a_local_failure() {
+        failed_refresh(false).await;
+    }
+
+    /// The client deadline includes the queue, where the cluster has not received a PATCH.
+    #[tokio::test]
+    async fn scheduling_waiting_for_transport_does_not_blame_the_cluster_for_a_local_deadline() {
+        failed_refresh(true).await;
+    }
+
+    async fn failed_refresh(timeout: bool) {
+        use http::{Request, Response};
+        use kube::client::Body;
+        let state = AppState::new().unwrap();
+        let id = session(&state, "prod");
+        let service = tower::service_fn(move |_: Request<Body>| async move {
+            let cause: tower::BoxError = if timeout {
+                Box::new(tower::timeout::error::Elapsed::new())
+            } else {
+                Box::new(std::io::Error::other("refresh unavailable"))
+            };
+            Err::<Response<Body>, _>(cause)
+        });
+        state
+            .client_manager
+            .install("prod", Arc::new(kube::Client::new(service, "n")), None);
+        let error = schedule_on(&state, "prod", &id, "node-1", true)
+            .await
+            .unwrap_err();
+        let reason = if timeout {
+            tower::timeout::error::Elapsed::new().to_string()
+        } else {
+            "refresh unavailable".into()
+        };
+        assert!(error.said().contains(&reason), "{error:?}");
+        assert!(!error.said().contains("READ_DEADLINE"));
+        assert!(!error.is_unanswered(), "{error:?}");
+    }
+
     /// Once the patch left the process, cancellation cannot say whether the server stored it.
     #[tokio::test]
     async fn a_cluster_uid_change_interrupts_a_cordon_with_an_unknown_outcome() {
@@ -514,6 +653,7 @@ mod tests {
         let entered = Arc::new(tokio::sync::Notify::new());
         let seen = entered.clone();
         let service = tower::service_fn(move |request: Request<Body>| {
+            let request = crate::client::edits::same_reader(request).unwrap();
             assert_eq!(request.uri().path(), "/api/v1/nodes/node-1");
             let seen = seen.clone();
             async move {

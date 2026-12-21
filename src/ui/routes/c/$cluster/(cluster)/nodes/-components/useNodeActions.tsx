@@ -28,7 +28,7 @@ import { commands } from "@/lib/commands";
 import { queryKeys } from "@/lib/query-keys";
 import { listQueryFor, ResourceType } from "@/lib/resource-registry";
 import { useT } from "@/i18n/useT";
-import { toastWriteError, writeTitle } from "@/lib/toast-error";
+import { toastWriteError, toastWriteResult } from "@/lib/toast-error";
 import { commandOrigin, knownOrigin, type Origin } from "@/lib/command-origin";
 import { guardedOf, noteDenied, useDenied, useRowDenial } from "@/lib/access";
 
@@ -95,23 +95,35 @@ export function useNodeActions(asked: string | null): NodeActions {
       }
       refreshNodes(queryClient, change.context, change.sessionId);
       const cordon = change.action === "cordon";
-      toast({
-        title: writeTitle(
-          t("action", cordon ? "nodeCordoned" : "nodeUncordoned"),
-          knownOrigin(change.origin)
-        ),
-        description: t(
-          "action",
-          cordon ? "nodeCordonedDetail" : "nodeUncordonedDetail",
-          { name: change.node }
-        ),
-      });
+      toastWriteResult(
+        t("action", cordon ? "nodeCordoned" : "nodeUncordoned"),
+        knownOrigin(change.origin),
+        {
+          description: t(
+            "action",
+            cordon ? "nodeCordonedDetail" : "nodeUncordonedDetail",
+            { name: change.node }
+          ),
+        }
+      );
     },
     onError: (error, change) => {
       const { action, node } = change;
+      const subject = { group: "", kind: "Node", name: node, namespace: null };
       if (action === "cordon")
-        toastWriteError(t("action", "cordonFailed", { node }), error);
-      else toastWriteError(t("action", "uncordonFailed", { node }), error);
+        toastWriteError(
+          t("action", "cordonFailed", { node }),
+          error,
+          t("action", action),
+          subject
+        );
+      else
+        toastWriteError(
+          t("action", "uncordonFailed", { node }),
+          error,
+          t("action", action),
+          subject
+        );
       if (current(change))
         noteDenied("patch", guardedOf(ResourceType.Node, null, node), error);
     },

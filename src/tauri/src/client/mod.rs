@@ -805,13 +805,11 @@ fn client_with(
     let builder = kube::client::ClientBuilder::try_from(config)
         .map_err(|e| Error::Connection(format!("Failed to create client: {e}")))?;
     Ok(builder
+        // Check after the queue as well as after authentication. The session can end during either wait.
+        .with_layer(&tower::ServiceBuilder::new().filter(edits::same_reader))
         // Authentication and retries clone the service under them. Kube's boxed stack cannot be cloned.
         .with_layer(&tower::buffer::BufferLayer::new(1024))
-        .with_layer(
-            &tower::ServiceBuilder::new()
-                .option_layer(refresh)
-                .filter(edits::same_reader),
-        )
+        .with_layer(&tower::ServiceBuilder::new().option_layer(refresh))
         .with_layer(&tower::retry::RetryLayer::new(
             send_again::SendAgain::default(),
         ))

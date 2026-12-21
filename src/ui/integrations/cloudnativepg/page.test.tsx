@@ -165,13 +165,20 @@ const backupConfirmation = () =>
   });
 
 /** A second submission picks a new name. The first Backup may already be running. */
-it.each(["same", "replaced", "transport", "evicted"] as const)(
+it.each([
+  "same",
+  "replaced",
+  "transport",
+  "evicted",
+  "alias",
+  "later alias",
+] as const)(
   "keeps the unanswered Backup address and requires a check before another, %s",
   async (where) => {
     const dismiss = vi.fn();
     toast.mockReturnValueOnce({ dismiss });
     const resource = {
-      ...cluster(),
+      ...cluster("backup-" + where.replace(" ", "-")),
       spec: { instances: 3, backup: { barmanObjectStore: {} } },
     };
     list.mockResolvedValue([resource]);
@@ -204,6 +211,21 @@ it.each(["same", "replaced", "transport", "evicted"] as const)(
     const { name } = (load(manifest) as { metadata: { name: string } })
       .metadata;
     expect(name).toMatch(/^orders-[a-z0-9-]+$/);
+    const alias = () => {
+      act(() =>
+        useClusterStore.setState({
+          currentContext: "other",
+          sessionId: "admin",
+        })
+      );
+    };
+    if (where === "alias") {
+      alias();
+      await waitFor(() => expect(fence()).toBeEnabled());
+      expect
+        .soft(screen.getByRole("button", { name: "Backup now" }))
+        .toBeDisabled();
+    }
     if (where === "replaced") {
       act(() => {
         namesRebound({ names: ["test"], checking: false });
@@ -233,6 +255,7 @@ it.each(["same", "replaced", "transport", "evicted"] as const)(
         },
       ]);
     expect(dismiss).not.toHaveBeenCalled();
+    if (where === "later alias") alias();
     const review = await openBackup();
     expect.soft(dismiss).toHaveBeenCalledOnce();
     if (where === "evicted") {
@@ -247,6 +270,9 @@ it.each(["same", "replaced", "transport", "evicted"] as const)(
     expect.soft(backupConfirmation()).toBeDisabled();
     expect(screen.getByRole("alertdialog")).toHaveTextContent(name);
     expect(screen.getByRole("alertdialog")).toHaveTextContent("shop");
+    expect(screen.getByRole("alertdialog")).toHaveTextContent(
+      "connection test"
+    );
     fireEvent.click(review.getByRole("checkbox"));
     expect(backupConfirmation()).toBeEnabled();
     fireEvent.click(review.getByRole("button", { name: "Cancel" }));
@@ -259,6 +285,19 @@ it.each(["same", "replaced", "transport", "evicted"] as const)(
     });
     fireEvent.click(backupConfirmation());
     await waitFor(() => expect(backup).toHaveBeenCalledTimes(2));
+    if (where === "alias" || where === "later alias") {
+      expect(backup.mock.calls[1][2]).toEqual({
+        via: "session",
+        context: "other",
+        id: "admin",
+      });
+      act(() =>
+        useClusterStore.setState({
+          currentContext: "test",
+          sessionId: "original",
+        })
+      );
+    }
     const another = load(backup.mock.calls[1][0]) as {
       metadata: { name: string };
     };

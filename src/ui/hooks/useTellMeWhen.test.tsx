@@ -1093,6 +1093,69 @@ describe("questions the cluster does not answer through a watch", () => {
     hook.unmount();
   });
 
+  /** The window and the desktop both receive the drain's context, including in a batch. */
+  it.each([false, true])(
+    "masks a signed context in drain notifications, batched %s",
+    async (batch) => {
+      const context = "https://demo.invalid/shop?signature=example";
+      const expected =
+        "https://demo.invalid/shop?signature=… · node-7 is drained";
+      useTellMeWhenStore.setState({
+        watches: [
+          { ...drainWatch(), context },
+          ...(batch
+            ? [
+                {
+                  ...drainWatch(),
+                  context: "second",
+                  id: "another",
+                  sessionId: "d2",
+                },
+              ]
+            : []),
+        ],
+      });
+      const hook = await mounted();
+      try {
+        act(() => {
+          for (const id of batch ? ["d1", "d2"] : ["d1"])
+            emit("drain-finished", {
+              drain_id: id,
+              node: "node-7",
+              outcome: "drained",
+              report: { refused: [] },
+              message: null,
+            });
+        });
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(10_000);
+        });
+        const words = batch
+          ? expected + "\nsecond · node-7 is drained"
+          : expected;
+        expect
+          .soft(notifyMock)
+          .toHaveBeenCalledWith(
+            expect.objectContaining(batch ? { body: words } : { title: words })
+          );
+        expect
+          .soft(toastMock)
+          .toHaveBeenCalledWith(
+            expect.objectContaining(
+              batch ? { description: words } : { title: words }
+            )
+          );
+        expect(
+          useTellMeWhenStore
+            .getState()
+            .watches.find((watch) => watch.id === "w-drain")?.context
+        ).toBe(context);
+      } finally {
+        hook.unmount();
+      }
+    }
+  );
+
   /** A batch can include two nodes of the same name on different clusters. */
   it("names each drain's own cluster in a mixed notification", async () => {
     useTellMeWhenStore.setState({

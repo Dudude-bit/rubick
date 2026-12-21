@@ -88,7 +88,7 @@ async fn apply_of(
     let mut stopped = false;
     // Once, for every document: read again after the first one's wait, the
     // rest of a manifest went to whichever cluster the window was on by then.
-    let client = &here.client;
+    let client = here.client.as_ref();
 
     for parsed in parsed_docs {
         let ns = parsed.effective_namespace(namespace);
@@ -113,9 +113,14 @@ async fn apply_of(
                             }
                         }
                     }
-                    let sender = verified
-                        .as_ref()
-                        .map_or(client.as_ref(), |e| &e.requests.client);
+                    let session = released.as_ref().map(|token| {
+                        crate::client::edits::SessionPatch::new(client, token.clone())
+                    });
+                    let sender = match (&verified, &session) {
+                        (Some(editor), None) => &editor.requests.client,
+                        (None, Some(write)) => &write.client,
+                        _ => return Err(Error::NotConnected(here.context.clone())),
+                    };
                     let ctx = ResourceContext::held(sender, Some(ns.clone()), true)?;
                     let api = ctx.dynamic_api_for_resource(
                         &parsed.api_resource,
@@ -125,37 +130,26 @@ async fn apply_of(
                     let requested_at = chrono::Utc::now().timestamp_millis();
                     let name = parsed.name();
                     let send = api.patch(&name, &patch_params, &patch);
-                    let answer = if let Some(released) = &released {
-                        if released.is_cancelled() {
-                            let error = Error::NotConnected(here.context.clone());
-                            if documents.is_empty() {
-                                return Err(error);
+                    let dispatched = if let Some(write) = &session {
+                        write.answer(&here.context, send).await
+                    } else {
+                        match send.await {
+                            Err(e) if crate::client::edits::blocked(&e) => {
+                                Err(Error::NotConnected(here.context.clone()))
                             }
+                            reply => Ok(reply),
+                        }
+                    };
+                    let answer = match dispatched {
+                        Ok(reply) => reply,
+                        Err(error) if documents.is_empty() => return Err(error),
+                        Err(error) => {
                             return Ok(ApplyOutcome::Unverified {
                                 code: error.code().to_string(),
                                 said: shown(&error),
-                            });
+                            })
                         }
-                        tokio::select! {
-                            biased;
-                            () = released.cancelled() => return Ok(ApplyOutcome::Unanswered {
-                                said: shown(&Error::NotConnected(here.context.clone())),
-                            }),
-                            result = send => result,
-                        }
-                    } else {
-                        send.await
                     };
-                    if answer.as_ref().is_err_and(crate::client::edits::blocked) {
-                        let error = Error::NotConnected(here.context.clone());
-                        if documents.is_empty() {
-                            return Err(error);
-                        }
-                        return Ok(ApplyOutcome::Unverified {
-                            code: error.code().to_string(),
-                            said: shown(&error),
-                        });
-                    }
                     if let Ok(object) = &answer {
                         let meta = &object.metadata;
                         revision = meta
@@ -1489,6 +1483,96 @@ mod tests {
         assert!(hits.lock().unwrap().is_empty());
     }
 
+    /// A session closing as the first reply arrives must not erase the receipt or send the next patch.
+    #[tokio::test]
+    async fn applying_keeps_the_original_answer_when_the_session_ends() {
+        let gate = tokio_util::sync::CancellationToken::new();
+        let release = gate.clone();
+        let (state, hits) = connected(ServedIndex::default(), move |path, _| {
+            assert_eq!(path, "/api/v1/namespaces/shop/configmaps/a");
+            release.cancel();
+            (200, r#"{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"a","namespace":"shop"}}"#.to_owned())
+        }).await;
+        let source = operator_session(open_session(&state));
+        state.sessions.get_mut("fake").unwrap().released = gate;
+        let result = super::apply_of(&state, TWO_CONFIGMAPS, Some("shop"), &source)
+            .await
+            .unwrap();
+        assert_eq!(hits.lock().unwrap().values().sum::<usize>(), 1);
+        assert_eq!(result.documents[0].outcome, ApplyOutcome::Applied);
+        assert!(matches!(
+            result.documents[1].outcome,
+            ApplyOutcome::Unverified { .. }
+        ));
+    }
+
+    /// A receipt for an earlier document proves nothing about the next request still in the queue.
+    #[tokio::test]
+    async fn a_patch_waiting_for_transport_does_not_inherit_the_first_dispatch() {
+        queued_after_a_receipt(false).await;
+    }
+
+    /// A document that timed out locally must not report a missing answer from the API.
+    #[tokio::test]
+    async fn a_patch_waiting_for_transport_keeps_its_local_timeout_reason() {
+        queued_after_a_receipt(true).await;
+    }
+
+    async fn queued_after_a_receipt(timeout: bool) {
+        use http::{Request, Response};
+        use kube::client::Body;
+        use std::sync::Arc;
+        let state = crate::state::AppState::new().unwrap();
+        let source = operator_session(open_session(&state));
+        let release = state.sessions.get("fake").unwrap().released.clone();
+        let client = kube::Client::new(
+            tower::service_fn(move |request: Request<Body>| {
+                let release = release.clone();
+                async move {
+                    if request.uri().path().ends_with("/b") {
+                        if timeout {
+                            return Err::<_, tower::BoxError>(Box::new(
+                                tower::timeout::error::Elapsed::new(),
+                            ));
+                        }
+                        release.cancel();
+                        std::future::pending::<()>().await;
+                    }
+                    let allowed = crate::client::edits::same_reader(request)?;
+                    assert_eq!(allowed.uri().path(), "/api/v1/namespaces/shop/configmaps/a");
+                    Ok::<_, tower::BoxError>(Response::new(Body::from(
+                        br#"{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"a"}}"#
+                            .to_vec(),
+                    )))
+                }
+            }),
+            "shop",
+        );
+        state.client_manager.install("fake", Arc::new(client), None);
+        state.set_current_context(Some("fake".into()));
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            super::apply_of(&state, TWO_CONFIGMAPS, Some("shop"), &source),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(result.documents[0].outcome, ApplyOutcome::Applied);
+        let ApplyOutcome::Unverified { code, said } = &result.documents[1].outcome else {
+            panic!("{result:?}")
+        };
+        if timeout {
+            assert_eq!(code, "NETWORK_ERROR");
+            assert!(
+                said.contains(&tower::timeout::error::Elapsed::new().to_string()),
+                "{said}"
+            );
+        } else {
+            assert_eq!(code, "NOT_CONNECTED");
+        }
+        assert_eq!(result.documents[2].outcome, ApplyOutcome::NotSent);
+    }
+
     /// Once the first patch has left, a replacement cannot prove it was refused or send the rest.
     #[tokio::test]
     async fn a_delayed_backup_losing_its_session_in_flight_has_an_unknown_result() {
@@ -1500,6 +1584,7 @@ mod tests {
         let ready = entered.clone();
         let client = kube::Client::new(
             tower::service_fn(move |request: Request<Body>| {
+                let request = crate::client::edits::same_reader(request).unwrap();
                 assert_eq!(request.uri().path(), "/api/v1/namespaces/shop/configmaps/a");
                 let started = ready.clone();
                 async move {

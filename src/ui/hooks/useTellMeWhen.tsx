@@ -11,6 +11,8 @@ import {
   type ResourceEvent,
 } from "@/lib/events";
 import { notify } from "@/lib/notify";
+import { shownPath } from "@/lib/hide-paths";
+import { withoutCredentials } from "@/lib/redact";
 import { forwardNoteSaying } from "@/lib/port-forward";
 import { queryKeys } from "@/lib/query-keys";
 import {
@@ -77,7 +79,10 @@ export function notice(
   const lines = answers.map((a) => {
     const text = answerLine(a, t);
     return a.watch.kind === "Node"
-      ? t("action", "inCluster", { context: a.watch.context, text })
+      ? t("action", "inCluster", {
+          context: shownPath(withoutCredentials(a.watch.context)),
+          text,
+        })
       : text;
   });
   if (answers.length === 1) {

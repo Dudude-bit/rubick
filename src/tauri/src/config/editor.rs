@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct YamlEditorConfig {
-    /// Verified cluster and account keys coexist with untouched, unscoped legacy entries.
+    /// History entries by resource key (kind:namespace:name)
     #[serde(default)]
     pub history: std::collections::BTreeMap<String, Vec<YamlHistoryEntry>>,
 }
