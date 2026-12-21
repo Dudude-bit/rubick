@@ -309,6 +309,7 @@ it.each([
         via: "create",
         context: "other",
         id: "admin",
+        uid: resource.uid,
       });
       act(() =>
         useClusterStore.setState({
@@ -462,6 +463,111 @@ it("releases the check when the typed critical name changes while reading", asyn
   } finally {
     critical(null);
   }
+});
+
+/** A read remains valid even when the permission or typed name needed only to write changes. */
+it.each(["critical", "permission", "method"] as const)(
+  "keeps a pending standalone Backup read when write eligibility changes, %s",
+  async (change) => {
+    const client = testQueryClient();
+    const id = "independent-" + change;
+    const name = await missingBackup(id, false, client);
+    const critical = (value: boolean | null) =>
+      act(() => useClusterIdentityStore.getState().setCritical("test", value));
+    if (change === "critical") critical(true);
+    try {
+      let done!: () => void;
+      backups.mockReturnValueOnce(
+        new Promise((resolve) => {
+          done = () => resolve([{ ...cluster("match"), kind: "Backup", name }]);
+        })
+      );
+      const dialog = await openBackup();
+      fireEvent.click(dialog.getByRole("button", { name: "Check for Backup" }));
+      expect(backups).toHaveBeenCalledOnce();
+      if (change === "critical")
+        fireEvent.change(dialog.getByRole("textbox"), {
+          target: { value: "test" },
+        });
+      else {
+        if (change === "permission")
+          operator.mockReturnValue({
+            data: {
+              patchOn: new Map(),
+              createIn: new Map([["shop", false]]),
+              checkedAt: Date.now(),
+              controller: null,
+              controllerKnown: true,
+            },
+          });
+        act(() =>
+          client.setQueryData(queryKey, [
+            {
+              ...cluster(id, "v2"),
+              ...(change === "permission"
+                ? { spec: { backup: { barmanObjectStore: {} } } }
+                : {}),
+            },
+          ])
+        );
+        await waitFor(() => expect(screen.queryByRole("checkbox")).toBeNull());
+      }
+      await act(async () => done());
+      expect(
+        await screen.findByText(/A previous check found Backup/)
+      ).toHaveTextContent(name);
+      expect(backupConfirmation()).toBeDisabled();
+      expect(backup).toHaveBeenCalledOnce();
+    } finally {
+      critical(null);
+    }
+  }
+);
+
+/** When the source cannot be confirmed the reminder stays open and can still be resolved locally. */
+it("keeps an unreadable Cluster check visible alongside a create refusal", async () => {
+  const client = testQueryClient();
+  const name = await missingBackup("denied-and-unreadable", false, client);
+  operator.mockReturnValue({
+    data: {
+      patchOn: new Map(),
+      createIn: new Map([["shop", false]]),
+      checkedAt: Date.now(),
+      controller: null,
+      controllerKnown: true,
+    },
+  });
+  list.mockRejectedValueOnce(new Error("Cluster read refused"));
+  await act(() => client.refetchQueries({ queryKey }));
+  expect(await screen.findByText(/Cluster read refused/)).toBeVisible();
+  fireEvent.click(checkPrevious());
+  expect(
+    screen.getByRole("button", { name: "Check for Backup" })
+  ).toBeDisabled();
+  expect(screen.getByRole("alertdialog")).toHaveTextContent(name);
+  expect(screen.getByRole("alertdialog")).toHaveTextContent("could not verify");
+  fireEvent.click(finishCheck());
+  expect(screen.queryByRole("alertdialog")).toBeNull();
+  expect(backups).not.toHaveBeenCalled();
+  expect(backup).toHaveBeenCalledOnce();
+});
+
+/** The last parent read in Rust may see a replacement after the confirmation in the UI. */
+it("reports an unconfirmed Backup target as unsent and keeps the earlier receipt", async () => {
+  const name = await missingBackup("parent-at-send");
+  backup.mockRejectedValueOnce(
+    Object.assign(new Error("CloudNativePG Backup"), {
+      code: "VALIDATION_ERROR",
+    })
+  );
+  await retryBackup();
+  await waitFor(() => expect(toast).toHaveBeenCalledTimes(2));
+  const notice = toast.mock.calls[1][0];
+  expect(notice.description).toContain("No request was sent");
+  expect(notice.description).not.toContain("did not answer");
+  await openBackup();
+  expect(screen.getByRole("alertdialog")).toHaveTextContent(name);
+  expect(backupConfirmation()).toBeDisabled();
 });
 
 /** Checking a receipt never requires an action the operator is no longer allowed to take. */
@@ -760,6 +866,113 @@ it("keeps the previous Backup unavailable only while a Reload is still active", 
   fireEvent.click(checkPrevious());
   expect(backupConfirmation()).toBeDisabled();
   expect(backup).toHaveBeenCalledOnce();
+});
+
+/** A read-only operator can check the original address even after losing the last backup method. */
+it.each(["denied", "gone", "empty", "refused", "cancel", "reconnect"] as const)(
+  "checks for the previous Backup independently of any creation right, %s",
+  async (change) => {
+    const client = testQueryClient();
+    const id = "read-only-" + change;
+    const name = await missingBackup(id, false, client);
+    const calls = access.mock.calls.length;
+    if (change === "denied")
+      operator.mockReturnValue({
+        data: {
+          patchOn: new Map(),
+          createIn: new Map([["shop", false]]),
+          checkedAt: Date.now(),
+          controller: null,
+          controllerKnown: true,
+        },
+      });
+    const item = {
+      ...cluster(id, "v2"),
+      ...(change === "denied"
+        ? { spec: { instances: 3, backup: { barmanObjectStore: {} } } }
+        : {}),
+    };
+    act(() => client.setQueryData(queryKey, [item]));
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: /^Backup now/ })).toBeDisabled()
+    );
+    fireEvent.click(checkPrevious());
+    const lookup = () =>
+      screen.getByRole("button", { name: "Check for Backup" });
+    let done!: () => void;
+    backups.mockReturnValueOnce(
+      new Promise((resolve, reject) => {
+        done = () => {
+          if (change === "refused")
+            reject(
+              Object.assign(new Error("not allowed"), {
+                code: "PERMISSION_DENIED",
+              })
+            );
+          else
+            resolve([
+              {
+                ...cluster("match"),
+                name,
+                kind: "Backup",
+                namespace: change === "empty" ? "another" : "shop",
+              },
+            ]);
+        };
+      })
+    );
+    fireEvent.click(lookup());
+    expect(backups).toHaveBeenCalledExactlyOnceWith(
+      BACKUPS_CRD,
+      "shop",
+      null,
+      null
+    );
+    expect(lookup()).toBeDisabled();
+    expect(backupConfirmation()).toBeDisabled();
+    if (change === "cancel")
+      fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    if (change === "reconnect")
+      act(() => useClusterStore.setState({ sessionId: "another" }));
+    await act(async () => done());
+    if (change === "cancel" || change === "reconnect") {
+      expect(screen.queryByRole("alertdialog")).toBeNull();
+      fireEvent.click(checkPrevious());
+    }
+    const dialog = screen.getByRole("alertdialog");
+    expect(dialog).toHaveTextContent(name);
+    if (change === "denied" || change === "gone") {
+      expect(dialog).toHaveTextContent("A previous check found Backup");
+      expect(dialog).not.toHaveTextContent("may still appear");
+    } else {
+      expect(dialog).toHaveTextContent("may still appear");
+      expect(dialog).not.toHaveTextContent("A previous check found Backup");
+      if (change === "empty")
+        expect(dialog).toHaveTextContent("was not in the latest list");
+      if (change === "refused") {
+        expect(dialog).toHaveTextContent("Could not read the Backups");
+        expect(dialog).not.toHaveTextContent("was not in the latest list");
+      }
+      expect(lookup()).toBeEnabled();
+    }
+    expect(backupConfirmation()).toBeDisabled();
+    expect(backup).toHaveBeenCalledOnce();
+    expect(access).toHaveBeenCalledTimes(calls);
+  }
+);
+
+/** Reading the list separately never approves a later write. */
+it("clears consent when checking the original Backup without a retry", async () => {
+  await missingBackup("standalone-read");
+  const prompt = await openBackup();
+  fireEvent.click(prompt.getByRole("checkbox"));
+  expect(backupConfirmation()).toBeEnabled();
+  fireEvent.click(prompt.getByRole("button", { name: "Check for Backup" }));
+  expect(await screen.findByText(/was not in the latest list/)).toBeVisible();
+  expect(backupConfirmation()).toBeDisabled();
+  expect(prompt.getByRole("checkbox")).not.toBeChecked();
+  expect(backup).toHaveBeenCalledOnce();
+  expect(backups).toHaveBeenCalledOnce();
 });
 
 /** Once a user finds the requested object, closing the check must not submit another one. */
@@ -1289,7 +1502,7 @@ it.each(["same", "changed", "checking", "missing"] as const)(
       expect(backup).toHaveBeenCalledExactlyOnceWith(
         expect.stringContaining("kind: Backup"),
         "shop",
-        { via: "create", context: "test", id: "original" }
+        { via: "create", context: "test", id: "original", uid: "uid-1" }
       );
     else {
       expect(backup).not.toHaveBeenCalled();

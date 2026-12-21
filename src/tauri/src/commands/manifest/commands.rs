@@ -53,7 +53,168 @@ pub async fn apply_manifest(
     source: ApplySource,
     state: State<'_, AppState>,
 ) -> Result<Applied> {
-    apply_of(&state, &manifest, namespace.as_deref(), &source).await
+    apply_of(
+        &state,
+        &manifest,
+        namespace.as_deref(),
+        &Submission::Request(source),
+    )
+    .await
+}
+
+enum Submission {
+    Request(ApplySource),
+    // Exercise per-document dispatch and cancellation without granting raw PATCH over IPC.
+    #[cfg(test)]
+    Session {
+        context: String,
+        id: String,
+    },
+}
+
+const CNPG_API: &str = "postgresql.cnpg.io/v1";
+
+fn backup_target_changed() -> Error {
+    Error::InvalidInput("CloudNativePG Backup".into())
+}
+
+struct Backup {
+    namespace: String,
+    cluster: String,
+    name: String,
+    method: String,
+    plugin: Option<String>,
+}
+
+impl Backup {
+    fn read(manifest: &str, namespace: Option<&str>) -> Result<Self> {
+        let input: serde_json::Value =
+            serde_yaml::from_str(manifest).map_err(|_| backup_target_changed())?;
+        let field = |key| {
+            input
+                .pointer(key)
+                .and_then(|v| v.as_str())
+                .map(str::to_owned)
+                .ok_or_else(backup_target_changed)
+        };
+        let namespace = namespace.ok_or_else(backup_target_changed)?.to_owned();
+        let name = field("/metadata/name")?;
+        let cluster = field("/spec/cluster/name")?;
+        let method = field("/spec/method")?;
+        crate::validation::validate_dns_label(&namespace)?;
+        crate::validation::validate_dns_subdomain(&cluster)?;
+        crate::validation::validate_dns_subdomain(&name)?;
+        let (prefix, stamp) = name.rsplit_once('-').ok_or_else(backup_target_changed)?;
+        if !cluster.starts_with(prefix)
+            || (prefix != cluster
+                && crate::validation::validate_dns_label(&format!("{cluster}-{stamp}")).is_ok())
+            || stamp.len() != 18
+            || !stamp.bytes().enumerate().all(|(i, c)| {
+                if i == 8 {
+                    c == b't'
+                } else {
+                    c.is_ascii_digit()
+                }
+            })
+        {
+            return Err(backup_target_changed());
+        }
+        let plugin = match method.as_str() {
+            "barmanObjectStore" | "volumeSnapshot" => None,
+            "plugin" => {
+                let name = field("/spec/pluginConfiguration/name")?;
+                crate::validation::validate_dns_subdomain(&name)?;
+                Some(name)
+            }
+            _ => return Err(backup_target_changed()),
+        };
+        let request = Self {
+            namespace,
+            cluster,
+            name,
+            method,
+            plugin,
+        };
+        if input != request.object() {
+            return Err(backup_target_changed());
+        }
+        Ok(request)
+    }
+
+    fn object(&self) -> serde_json::Value {
+        let mut object = serde_json::json!({
+            "apiVersion": CNPG_API, "kind": "Backup",
+            "metadata": {"name":self.name,"namespace":self.namespace},
+            "spec":{"cluster":{"name":self.cluster},"method":self.method}
+        });
+        if let Some(plugin) = &self.plugin {
+            object["spec"]["pluginConfiguration"] = serde_json::json!({"name":plugin});
+        }
+        object
+    }
+
+    fn available(&self, parent: &kube::core::DynamicObject, uid: &str) -> bool {
+        let meta = &parent.metadata;
+        let spec = &parent.data["spec"];
+        let status = &parent.data["status"];
+        let asleep = "cnpg.io/hibernation";
+        if meta.uid.as_deref() != Some(uid)
+            || meta.name.as_ref() != Some(&self.cluster)
+            || meta.namespace.as_ref() != Some(&self.namespace)
+            || meta.deletion_timestamp.is_some()
+            || meta
+                .annotations
+                .as_ref()
+                .and_then(|m| m.get(asleep))
+                .is_some_and(|s| s == "on")
+            || status["phase"] == "Cluster is hibernated"
+            || status["conditions"].as_array().is_some_and(|rows| {
+                rows.iter()
+                    .any(|c| c["type"] == asleep && c["status"] == "True")
+            })
+        {
+            return false;
+        }
+        match &self.plugin {
+            Some(plugin) => spec["plugins"].as_array().is_some_and(|plugins| {
+                plugins
+                    .iter()
+                    .any(|p| p["name"].as_str() == Some(plugin) && p["enabled"] != false)
+            }),
+            None => !spec["backup"][&self.method].is_null(),
+        }
+    }
+
+    async fn documents(
+        &self,
+        here: &crate::state::Here<'_>,
+        uid: &str,
+        released: &tokio_util::sync::CancellationToken,
+    ) -> Result<Vec<super::parse::ParsedManifest>> {
+        if uid.trim().is_empty() {
+            return Err(backup_target_changed());
+        }
+        // Build the sole POST body here. A caller's YAML never reaches create.
+        let docs = parse_all_documents(&self.object().to_string())?;
+        let ctx = ResourceContext::held(&here.client, Some(self.namespace.clone()), true)?;
+        let api = ctx.dynamic_api_for_resource(&api_resource_for("Cluster", CNPG_API), false);
+        let params = kube::api::ListParams::default()
+            .fields(&format!("metadata.name={}", self.cluster))
+            .limit(1);
+        let parents = tokio::select! {
+            biased;
+            () = released.cancelled() => return Err(Error::NotConnected(here.context.clone())),
+            answer = api.list(&params) => answer.map_err(|error| {
+                let error = Error::from(error);
+                // No Backup has been submitted when this read times out.
+                if error.is_unanswered() { Error::Connection(error.said()) } else { error }
+            })?,
+        };
+        if !matches!(parents.items.as_slice(), [parent] if self.available(parent, uid)) {
+            return Err(backup_target_changed());
+        }
+        Ok(docs)
+    }
 }
 
 /// Every document in turn, stopping at the first that did not go in: the
@@ -62,27 +223,42 @@ async fn apply_of(
     state: &AppState,
     manifest: &str,
     namespace: Option<&str>,
-    source: &ApplySource,
+    source: &Submission,
 ) -> Result<Applied> {
     let (here, released) = {
         let _lifecycle = state.cluster_lifecycle.lock();
         let here = state.here()?;
-        let released = match source {
-            ApplySource::Editor { .. } => None,
-            ApplySource::Session { context, id } | ApplySource::Create { context, id } => {
-                let session = state
+        let session = match source {
+            Submission::Request(ApplySource::Editor { .. }) => None,
+            Submission::Request(ApplySource::Create { context, id, .. }) => Some((context, id)),
+            #[cfg(test)]
+            Submission::Session { context, id } => Some((context, id)),
+        };
+        let released = session
+            .map(|(context, id)| {
+                state
                     .sessions
                     .get(context)
                     .filter(|held| context == &here.context && &held.id == id)
-                    .ok_or_else(|| Error::NotConnected(context.clone()))?;
-                Some(session.released.clone())
-            }
-        };
+                    .map(|session| session.released.clone())
+                    .ok_or_else(|| Error::NotConnected(context.clone()))
+            })
+            .transpose()?;
         (here, released)
     };
     let mut edits = None;
     let mut stored = Vec::new();
-    let parsed_docs = parse_all_documents(manifest)?;
+    let parsed_docs = match (source, &released) {
+        (Submission::Request(ApplySource::Create { uid, .. }), Some(token)) => {
+            Backup::read(manifest, namespace)?
+                .documents(&here, uid, token)
+                .await?
+        }
+        (Submission::Request(ApplySource::Create { .. }), None) => {
+            return Err(backup_target_changed())
+        }
+        _ => parse_all_documents(manifest)?,
+    };
     let patch_params = PatchParams::apply("k8s-gui").force();
     let mut documents = Vec::new();
     let mut stopped = false;
@@ -99,7 +275,7 @@ async fn apply_of(
         } else {
             let sent =
                 async {
-                    if let ApplySource::Editor { id } = source {
+                    if let Submission::Request(ApplySource::Editor { id }) = source {
                         match super::history::editor(state, &here, id).await {
                             Ok(editor) => verified = Some(editor),
                             Err(
@@ -128,7 +304,7 @@ async fn apply_of(
                     );
                     let requested_at = chrono::Utc::now().timestamp_millis();
                     let send = async {
-                        if matches!(source, ApplySource::Create { .. }) {
+                        if matches!(source, Submission::Request(ApplySource::Create { .. })) {
                             api.create(&kube::api::PostParams::default(), &parsed.object)
                                 .await
                         } else {
@@ -1431,15 +1607,15 @@ mod tests {
             .id
     }
 
-    fn operator_session(id: String) -> ApplySource {
-        ApplySource::Session {
+    fn operator_session(id: String) -> super::Submission {
+        super::Submission::Session {
             context: "fake".into(),
             id,
         }
     }
 
-    fn editing(id: &str) -> ApplySource {
-        ApplySource::Editor { id: id.into() }
+    fn editing(id: &str) -> super::Submission {
+        super::Submission::Request(ApplySource::Editor { id: id.into() })
     }
 
     /// An operator request can arrive after a new session took over the same context.
@@ -1579,6 +1755,242 @@ mod tests {
         assert_eq!(result.documents[2].outcome, ApplyOutcome::NotSent);
     }
 
+    const BACKUP: &str = "apiVersion: postgresql.cnpg.io/v1\nkind: Backup\nmetadata: {namespace: shop, name: orders-20261221t123456789}\nspec: {cluster: {name: orders}, method: barmanObjectStore}\n";
+
+    fn create_backup(id: String) -> super::Submission {
+        super::Submission::Request(
+            serde_json::from_value(serde_json::json!({
+                "via": "create", "context": "fake", "id": id, "uid":"orders-uid"
+            }))
+            .unwrap(),
+        )
+    }
+
+    /// Only a verified editor or a Backup with its expected Cluster UID can cross IPC.
+    #[test]
+    fn backup_input_requires_a_cluster_uid_and_never_grants_a_session_only_apply() {
+        for via in ["create", "session"] {
+            assert!(
+                serde_json::from_value::<ApplySource>(serde_json::json!({
+                    "via":via,"context":"fake","id":"original"
+                }))
+                .is_err(),
+                "{via}"
+            );
+        }
+    }
+
+    /// A Backup action accepts exactly one object at the same address as the confirmed namespace.
+    #[tokio::test]
+    async fn backup_input_rejects_unrelated_or_ambiguous_documents_before_any_request() {
+        let (state, hits) =
+            connected(ServedIndex::default(), |_, _| failure(403, "Forbidden")).await;
+        let source = create_backup(open_session(&state));
+        for (case, ns, text) in [
+            (
+                "kind",
+                Some("shop"),
+                BACKUP.replace("kind: Backup", "kind: Cluster"),
+            ),
+            ("version", Some("shop"), BACKUP.replace(".io/v1", ".io/v2")),
+            (
+                "group",
+                Some("shop"),
+                BACKUP.replace("postgresql.cnpg.io", "database.example.org"),
+            ),
+            ("multiple", Some("shop"), format!("{BACKUP}---\n{BACKUP}")),
+            ("namespace", Some("other"), BACKUP.to_owned()),
+            ("no namespace", None, BACKUP.to_owned()),
+            (
+                "no object namespace",
+                Some("shop"),
+                BACKUP.replace("namespace: shop, ", ""),
+            ),
+            (
+                "name",
+                Some("shop"),
+                BACKUP.replace("orders-2026", "inventory-2026"),
+            ),
+            (
+                "method",
+                Some("shop"),
+                BACKUP.replace("barmanObjectStore", "other"),
+            ),
+            (
+                "metadata",
+                Some("shop"),
+                BACKUP.replace("namespace: shop", "labels: {app: another}, namespace: shop"),
+            ),
+            (
+                "extra spec",
+                Some("shop"),
+                BACKUP.replace("method:", "extra: true, method:"),
+            ),
+            (
+                "plugin without name",
+                Some("shop"),
+                BACKUP.replace("barmanObjectStore", "plugin"),
+            ),
+            (
+                "status",
+                Some("shop"),
+                format!("{BACKUP}status: {{phase: stopped}}\n"),
+            ),
+        ] {
+            let result = super::apply_of(&state, &text, ns, &source).await;
+            assert!(
+                matches!(result, Err(Error::InvalidInput(_))),
+                "{case}: {result:?}"
+            );
+            assert!(hits.lock().unwrap().is_empty(), "{case}");
+        }
+    }
+
+    /// An old confirmation cannot be used when the current Cluster no longer offers the operation.
+    #[tokio::test]
+    async fn backup_input_checks_the_current_matching_cluster_before_posting() {
+        for (uid, method) in [
+            ("changed", "barmanObjectStore"),
+            ("orders-uid", "volumeSnapshot"),
+        ] {
+            let (state, hits) =
+                connected(ServedIndex::default(), move |path, _| {
+                    if path.starts_with("/apis/postgresql.cnpg.io/v1/namespaces/shop/clusters") {
+                        return (200, serde_json::json!({
+                        "apiVersion":"postgresql.cnpg.io/v1","kind":"ClusterList","metadata":{},
+                        "items":[{"apiVersion":"postgresql.cnpg.io/v1","kind":"Cluster",
+                            "metadata":{"name":"orders","namespace":"shop","uid":uid},
+                            "spec":{"backup":{(method):{}}}}]
+                    }).to_string());
+                    }
+                    failure(403, "Forbidden")
+                })
+                .await;
+            let source = create_backup(open_session(&state));
+            let result = super::apply_of(&state, BACKUP, Some("shop"), &source).await;
+            let seen = hits.lock().unwrap();
+            assert!(
+                seen.keys()
+                    .all(|p| p.starts_with("/apis/postgresql.cnpg.io/v1/namespaces/shop/clusters")),
+                "{seen:?}"
+            );
+            assert_eq!(seen.values().sum::<usize>(), 1);
+            assert!(matches!(result, Err(Error::InvalidInput(_))), "{result:?}");
+        }
+    }
+
+    const PARENT: &str = r#"{"apiVersion":"postgresql.cnpg.io/v1","kind":"ClusterList","metadata":{},"items":[{"apiVersion":"postgresql.cnpg.io/v1","kind":"Cluster","metadata":{"name":"orders","namespace":"shop","uid":"orders-uid"},"spec":{"backup":{"barmanObjectStore":{},"volumeSnapshot":{}},"plugins":[{"name":"barman-cloud.cloudnative-pg.io"}]}}]}"#;
+
+    fn parent_read(
+        request: &http::Request<kube::client::Body>,
+    ) -> Option<http::Response<kube::client::Body>> {
+        if request.method() != http::Method::GET {
+            return None;
+        }
+        assert_eq!(
+            request.uri().path(),
+            "/apis/postgresql.cnpg.io/v1/namespaces/shop/clusters"
+        );
+        let query = request.uri().query().unwrap();
+        assert!(
+            query.contains("fieldSelector=metadata.name%3Dorders") && query.contains("limit=1"),
+            "{query}"
+        );
+        Some(http::Response::new(kube::client::Body::from(
+            PARENT.as_bytes().to_vec(),
+        )))
+    }
+
+    /// Adding a timestamp may shorten the Backup name but never the reference to its parent.
+    #[test]
+    fn backup_input_accepts_a_shortened_label_for_a_long_cluster() {
+        let parent = format!("new-{}", "a".repeat(59));
+        let prefix = format!("new-{}", "a".repeat(40));
+        let text = BACKUP
+            .replace("orders-2026", &format!("{prefix}-2026"))
+            .replace("name: orders}", &format!("name: {parent}}}"));
+        let request = super::Backup::read(&text, Some("shop")).unwrap();
+        assert_eq!(request.cluster, parent);
+        assert_eq!(request.name, format!("{prefix}-20261221t123456789"));
+        assert!(
+            super::Backup::read(&BACKUP.replace("orders-2026", "ord-2026"), Some("shop")).is_err()
+        );
+    }
+
+    /// The admitted body contains only the requested method and the selected plugin.
+    #[test]
+    fn backup_input_builds_the_three_configured_methods_and_refuses_a_sleeping_parent() {
+        let doc = serde_json::from_str::<serde_json::Value>(PARENT).unwrap();
+        for method in ["barmanObjectStore", "volumeSnapshot", "plugin"] {
+            let mut input: serde_json::Value = serde_yaml::from_str(BACKUP).unwrap();
+            input["spec"]["method"] = method.into();
+            if method == "plugin" {
+                input["spec"]["pluginConfiguration"] =
+                    serde_json::json!({"name":"barman-cloud.cloudnative-pg.io"});
+            }
+            let request = super::Backup::read(&input.to_string(), Some("shop")).unwrap();
+            assert_eq!(request.object(), input);
+            let mut parent: kube::core::DynamicObject =
+                serde_json::from_value(doc["items"][0].clone()).unwrap();
+            assert!(request.available(&parent, "orders-uid"));
+            if method == "plugin" {
+                parent.data["spec"]["plugins"][0]["enabled"] = false.into();
+                assert!(!request.available(&parent, "orders-uid"));
+                parent.data["spec"]["plugins"][0]["enabled"] = true.into();
+            }
+            parent.data["status"] =
+                serde_json::json!({"conditions":[{"type":"cnpg.io/hibernation","status":"True"}]});
+            assert!(!request.available(&parent, "orders-uid"));
+            parent.data["status"] = serde_json::json!({"phase":"Cluster is hibernated"});
+            assert!(!request.available(&parent, "orders-uid"));
+            parent.data["status"] = serde_json::Value::Null;
+            parent.metadata.annotations =
+                Some([("cnpg.io/hibernation".into(), "on".into())].into());
+            assert!(!request.available(&parent, "orders-uid"));
+        }
+    }
+
+    /// A failed preflight has not sent a Backup, even when the API did not answer.
+    #[tokio::test]
+    async fn backup_input_separates_unreadable_parent_from_a_lost_post() {
+        for code in [403, 503] {
+            let (state, hits) = connected(ServedIndex::default(), move |_, _| {
+                failure(code, "Unavailable")
+            })
+            .await;
+            let source = create_backup(open_session(&state));
+            let error = super::apply_of(&state, BACKUP, Some("shop"), &source)
+                .await
+                .unwrap_err();
+            assert_eq!(error.is_refusal(), code == 403);
+            assert!(!error.is_unanswered());
+            assert!(hits
+                .lock()
+                .unwrap()
+                .keys()
+                .all(|p| p.starts_with("/apis/postgresql.cnpg.io/v1/namespaces/shop/clusters")));
+        }
+    }
+
+    /// Ending the session while checking the parent closes the gate before any POST.
+    #[tokio::test]
+    async fn backup_input_cannot_send_after_its_parent_read_loses_the_session() {
+        let gate = tokio_util::sync::CancellationToken::new();
+        let release = gate.clone();
+        let (state, hits) = connected(ServedIndex::default(), move |_, _| {
+            release.cancel();
+            (200, PARENT.into())
+        })
+        .await;
+        let source = create_backup(open_session(&state));
+        state.sessions.get_mut("fake").unwrap().released = gate;
+        let error = super::apply_of(&state, BACKUP, Some("shop"), &source)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, Error::NotConnected(_)));
+        assert_eq!(hits.lock().unwrap().values().sum::<usize>(), 1);
+    }
+
     /// Changing sessions while a Backup is being stored must not turn its acknowledgement into a retry.
     #[tokio::test(start_paused = true)]
     async fn a_late_backup_confirmation_belongs_to_the_original_session() {
@@ -1586,14 +1998,14 @@ mod tests {
         use kube::client::Body;
         use std::sync::Arc;
         let state = crate::state::AppState::new().unwrap();
-        let source = ApplySource::Create {
-            context: "fake".into(),
-            id: open_session(&state),
-        };
+        let source = create_backup(open_session(&state));
         let release = state.sessions.get("fake").unwrap().released.clone();
         let service = tower::service_fn(move |request: Request<Body>| {
             let release = release.clone();
             async move {
+                if let Some(response) = parent_read(&request) {
+                    return Ok(response);
+                }
                 let sent = crate::client::edits::same_reader(request)?;
                 assert_eq!(sent.method(), http::Method::POST);
                 assert_eq!(
@@ -1603,7 +2015,7 @@ mod tests {
                 release.cancel();
                 tokio::time::sleep(crate::client::READ_DEADLINE / 2).await;
                 Ok::<_,tower::BoxError>(Response::new(Body::from(
-                    br#"{"apiVersion":"postgresql.cnpg.io/v1","kind":"Backup","metadata":{"name":"pg","namespace":"shop"}}"#.to_vec(),
+                    br#"{"apiVersion":"postgresql.cnpg.io/v1","kind":"Backup","metadata":{"name":"orders-20261221t123456789","namespace":"shop"}}"#.to_vec(),
                 )))
             }
         });
@@ -1611,7 +2023,7 @@ mod tests {
             .client_manager
             .install("fake", Arc::new(kube::Client::new(service, "shop")), None);
         state.set_current_context(Some("fake".into()));
-        let yaml = "apiVersion: postgresql.cnpg.io/v1\nkind: Backup\nmetadata: {namespace: shop, name: pg}\nspec: {cluster: {name: orders}}\n";
+        let yaml = BACKUP;
         let answer = super::apply_of(&state, yaml, Some("shop"), &source)
             .await
             .unwrap();
@@ -1625,18 +2037,18 @@ mod tests {
         use kube::client::Body;
         use std::sync::Arc;
         let state = crate::state::AppState::new().unwrap();
-        let source: ApplySource = serde_json::from_value(serde_json::json!({
-            "via": "create", "context": "fake", "id": open_session(&state)
-        }))
-        .unwrap();
+        let source = create_backup(open_session(&state));
         let service = tower::service_fn(move |request: Request<Body>| async move {
+            if let Some(response) = parent_read(&request) {
+                return Ok(response);
+            }
             let request = crate::client::edits::same_reader(request)?;
             assert_eq!(request.method(), http::Method::POST);
             assert_eq!(
                 request.uri().path(),
                 "/apis/postgresql.cnpg.io/v1/namespaces/shop/backups"
             );
-            let body = br#"{"status":"Failure","reason":"AlreadyExists","message":"Backup pg already exists","code":409}"#;
+            let body = br#"{"status":"Failure","reason":"AlreadyExists","message":"Backup orders-20261221t123456789 already exists","code":409}"#;
             Ok::<_, tower::BoxError>(
                 Response::builder()
                     .status(409)
@@ -1648,7 +2060,7 @@ mod tests {
             .client_manager
             .install("fake", Arc::new(kube::Client::new(service, "shop")), None);
         state.set_current_context(Some("fake".into()));
-        let yaml = "apiVersion: postgresql.cnpg.io/v1\nkind: Backup\nmetadata: {namespace: shop, name: pg}\nspec: {cluster: {name: orders}}\n";
+        let yaml = BACKUP;
         let answer = super::apply_of(&state, yaml, Some("shop"), &source)
             .await
             .unwrap();

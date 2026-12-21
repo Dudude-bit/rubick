@@ -1,11 +1,10 @@
 import { commands } from "@/lib/commands";
-import type { ApplySource } from "@/generated/types";
 import { applyError } from "@/lib/apply-error";
 import { commandOrigin, fromCommand } from "@/lib/command-origin";
 import type { en } from "@/i18n/catalogue";
 import type { T } from "@/i18n/useT";
 import { CLUSTERS_CRD, GROUP } from "./data";
-import { operatorUid } from "../operator-writes";
+import { operatorUid, type OperatorWrites } from "../operator-writes";
 import {
   FENCED,
   HIBERNATION,
@@ -205,10 +204,14 @@ const WOULD_NARROW =
   "the whole cluster is fenced with `*`; one instance cannot be taken out of it";
 
 export function backupSubject(cluster: PgCluster, stamp: string) {
+  const suffix = stamp.replace(/[-:.Z]/g, "").toLowerCase();
+  const prefix = cluster.name
+    .slice(0, 63 - suffix.length - 1)
+    .replace(/[.-]+$/, "");
   return {
     group: GROUP,
     kind: "Backup",
-    name: `${cluster.name}-${stamp.replace(/[-:.]/g, "").slice(0, 18).toLowerCase()}`,
+    name: `${prefix}-${suffix}`,
     namespace: cluster.namespace,
   };
 }
@@ -217,7 +220,7 @@ export function backupSubject(cluster: PgCluster, stamp: string) {
 export async function perform(
   action: PgAction,
   cluster: PgCluster,
-  session: Extract<ApplySource, { via: "session" }> | null = null,
+  session: OperatorWrites["session"] = null,
   now: Date = new Date()
 ): Promise<void> {
   const stamp = now.toISOString();
@@ -271,7 +274,7 @@ export async function perform(
       const applied = await commands.applyManifest(
         manifest,
         cluster.namespace,
-        { ...session, via: "create" }
+        { ...session, via: "create", uid: operatorUid(cluster.uid) }
       );
       const outcome = applied.documents[0]?.outcome;
       if (!outcome || outcome.says === "notSent")

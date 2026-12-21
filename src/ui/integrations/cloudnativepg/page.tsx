@@ -29,7 +29,7 @@ import {
   type DetailTab,
 } from "@/components/object/detail-tab";
 import { crdInstancesLink, objectLink } from "@/lib/links";
-import { errorToShow } from "@/lib/error-utils";
+import { ERROR_CODES, errorCode, errorToShow } from "@/lib/error-utils";
 import { toastedUnanswered, toastWriteResult } from "@/lib/toast-error";
 import { shownError, useShownPath } from "@/lib/hide-paths";
 import { withoutCredentials } from "@/lib/redact";
@@ -555,6 +555,7 @@ function BackupDialog({
   onFinish,
   current,
   onResult,
+  onFound,
 }: {
   cluster: PgCluster;
   action: PgAction;
@@ -569,8 +570,9 @@ function BackupDialog({
     | null;
   onClose: () => void;
   onFinish: () => void;
-  current: () => boolean;
+  current: (reading?: boolean) => boolean;
   onResult: (result: BackupCheck) => void;
+  onFound: () => void;
 }) {
   const t = useT();
   const showPath = useShownPath();
@@ -579,16 +581,44 @@ function BackupDialog({
   const gate = useCriticalGate(canSend);
   const [checked, setChecked] = useState(false);
   const [checking, setChecking] = useState(false);
+  const [reading, setReading] = useState(false);
+  const [lookup, setLookup] = useState<
+    "backupNotListed" | "backupListUnread"
+  >();
   const [failure, setFailure] =
     useState<Exclude<BackupCheck["code"], "ready" | "listed">>();
-  const active = useRef(false);
+  const active = useRef<"read" | "confirm" | null>(null);
   useLayoutEffect(
     () => () => {
-      active.current = false;
+      active.current = null;
     },
-    [gate.blocked]
+    []
   );
+  useLayoutEffect(() => {
+    if ((!canSend || gate.blocked) && active.current === "confirm")
+      active.current = null;
+  }, [canSend, gate.blocked]);
+  if (!canSend && checked) setChecked(false);
+  if (!canSend && failure) setFailure(undefined);
   const warning = seen ? null : (blocked ?? failure);
+  const lookUp = async () => {
+    if (!previous || seen || active.current || !current(true)) return;
+    active.current = "read";
+    setReading(true);
+    setChecked(false);
+    setLookup(undefined);
+    setFailure(undefined);
+    const items = await askAgain(() =>
+      commands.listCustomResources(BACKUPS_CRD, cluster.namespace, null, null)
+    ).catch(() => null);
+    setReading(false);
+    if (active.current !== "read") return;
+    active.current = null;
+    if (!current(true)) return;
+    if (items === null) setLookup("backupListUnread");
+    else if (containsBackup(items, cluster.namespace, previous.name)) onFound();
+    else setLookup("backupNotListed");
+  };
   const confirm = async () => {
     if (
       (previous && !checked) ||
@@ -598,14 +628,15 @@ function BackupDialog({
       !current()
     )
       return;
-    active.current = true;
+    active.current = "confirm";
     setChecking(true);
+    setLookup(undefined);
     setFailure(undefined);
     const result = await askAgain(() => checkBackup(cluster, action, previous));
     setChecking(false);
     setChecked(false);
-    if (!active.current) return;
-    active.current = false;
+    if (active.current !== "confirm") return;
+    active.current = null;
     if (!current()) return;
     onResult(result);
     if (result.code !== "ready" && result.code !== "listed")
@@ -616,7 +647,7 @@ function BackupDialog({
       open
       onOpenChange={(open) => {
         if (!open) {
-          active.current = false;
+          active.current = null;
           onClose();
         }
       }}
@@ -660,29 +691,47 @@ function BackupDialog({
             })}
           </p>
         )}
+        {!seen && lookup && (
+          <p role="status" className="text-xs text-fg-mid">
+            {t("operators", lookup)}
+          </p>
+        )}
         {previous && (
-          <Button
-            type="button"
-            size="sm"
-            variant="outline"
-            className="justify-self-start"
-            onClick={() => {
-              active.current = false;
-              onFinish();
-            }}
-          >
-            {t(
-              "operators",
-              warning && warning !== "backupSameMethod"
-                ? "backupFinishCheck"
-                : "backupFound"
+          <div className="flex flex-wrap gap-2">
+            {!seen && (
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                pending={reading}
+                disabled={checking || blocked === "backupCheckFailed"}
+                onClick={() => void lookUp()}
+              >
+                {t("operators", "backupLookUp")}
+              </Button>
             )}
-          </Button>
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              onClick={() => {
+                active.current = null;
+                onFinish();
+              }}
+            >
+              {t(
+                "operators",
+                warning && warning !== "backupSameMethod"
+                  ? "backupFinishCheck"
+                  : "backupFound"
+              )}
+            </Button>
+          </div>
         )}
         {previous && canSend && (
           <label className="flex items-center gap-2 text-xs">
             <Checkbox
-              disabled={checking}
+              disabled={checking || reading}
               checked={checked}
               onCheckedChange={(value) => setChecked(value === true)}
             />
@@ -695,7 +744,9 @@ function BackupDialog({
           <Button
             type="button"
             pending={checking}
-            disabled={gate.blocked || (!!previous && !checked) || !canSend}
+            disabled={
+              reading || gate.blocked || (!!previous && !checked) || !canSend
+            }
             onClick={() => void confirm()}
           >
             {t("operators", "actionBackup")}
@@ -750,12 +801,12 @@ function ClusterRow({
   const available = (action: PgAction) =>
     actions.some((a) => !a.reason && sameAction(action, a));
   const blocked =
-    pending?.id === "backup" && allowed.createBackups === false
-      ? "backupCreateDenied"
-      : !previous
-        ? null
-        : !writes.known || !writes.session
-          ? "backupCheckFailed"
+    previous && (!writes.known || !writes.session)
+      ? "backupCheckFailed"
+      : pending?.id === "backup" && allowed.createBackups === false
+        ? "backupCreateDenied"
+        : !previous
+          ? null
           : !available(previous.action)
             ? "backupMethodGone"
             : !sameAction(pending, previous.action)
@@ -795,14 +846,24 @@ function ClusterRow({
   };
   const stillAvailable = (items: CustomResourceInfo[]) =>
     !!pending && sameBackupTarget(items, cluster, pending);
-  const current = () => {
+  const current = (reading = false) => {
     const latest = useBackupAttempts.getState().get(key);
     if (
       latest?.attempt !== opened ||
-      !writes.current(stillAvailable) ||
+      !writes.current(
+        reading
+          ? (items) =>
+              items.some(
+                (item) =>
+                  item.uid === cluster.uid &&
+                  item.name === cluster.name &&
+                  item.namespace === cluster.namespace
+              )
+          : stillAvailable
+      ) ||
       !writes.session
     ) {
-      setPending(null);
+      if (!reading) setPending(null);
       return false;
     }
     if (latest?.observed) return false;
@@ -879,7 +940,12 @@ function ClusterRow({
           operatorFailure(title, error, t),
           failureOrigin(error),
           {
-            ...shownError(error, sentenceFor(error, t)),
+            ...shownError(
+              error,
+              backup && errorCode(error) === ERROR_CODES.VALIDATION
+                ? t("operators", "backupCheckFailed")
+                : sentenceFor(error, t)
+            ),
             variant: "destructive",
           }
         );
@@ -1078,7 +1144,6 @@ function ClusterRow({
       </TroubleRow>
       {pending?.id === "backup" ? (
         <BackupDialog
-          key={blocked ?? (listed || observed ? "listed" : "ready")}
           observed={observed}
           cluster={cluster}
           action={pending}
@@ -1095,6 +1160,7 @@ function ClusterRow({
             setPending(null);
           }}
           current={current}
+          onFound={found}
           onResult={({ code, permission }) => {
             if (permission !== allowed.createBackups && writes.session)
               void client.invalidateQueries({

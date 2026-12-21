@@ -37,7 +37,7 @@ const PLUGIN: BackupMethod = {
 };
 const backup = { id: "backup", method: OBJECT_STORE } as PgAction;
 const session = { via: "session", context: "dev", id: "original" } as const;
-const cluster = { name: "pg", namespace: "shop" } as PgCluster;
+const cluster = { name: "pg", namespace: "shop", uid: "pg-uid" } as PgCluster;
 const clusterWith = (...backupMethods: BackupMethod[]) =>
   ({
     name: "pg",
@@ -157,6 +157,30 @@ describe("the method a Backup is created with", () => {
     expect(applyManifest.mock.calls[0][2]).toEqual({
       ...session,
       via: "create",
+      uid: "pg-uid",
+    });
+  });
+
+  /** A Backup refers to its parent by name in Kubernetes, so Rubick must also send the UID it saw. */
+  it("does not submit a Backup for an unidentified Cluster", async () => {
+    await expect(
+      perform(backup, { ...cluster, uid: "  " }, session)
+    ).rejects.toThrow();
+    expect(applyManifest).not.toHaveBeenCalled();
+  });
+
+  /** Adding the timestamp to a long Cluster name must not make the Backup impossible to create. */
+  it("keeps a long Cluster name intact in the spec and the Backup within one DNS label", async () => {
+    const parent = "new-" + "a".repeat(59);
+    await perform(
+      backup,
+      { ...cluster, name: parent },
+      session,
+      new Date("2026-12-21T12:34:56.789Z")
+    );
+    expect(load(sent())).toMatchObject({
+      metadata: { name: "new-" + "a".repeat(40) + "-20261221t123456789" },
+      spec: { cluster: { name: parent } },
     });
   });
 

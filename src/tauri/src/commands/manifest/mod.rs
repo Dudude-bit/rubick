@@ -52,19 +52,16 @@ impl ManifestResult {
 
 /// A generated operator manifest has no editor, but still belongs to the session that approved it.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "via", rename_all = "camelCase")]
+#[serde(tag = "via", rename_all = "camelCase", deny_unknown_fields)]
 pub enum ApplySource {
     Editor {
         id: String,
     },
-    Session {
-        context: String,
-        id: String,
-    },
-    /// Create a named object without changing an existing one.
+    /// Create a single `CloudNativePG` Backup for this Cluster UID.
     Create {
         context: String,
         id: String,
+        uid: String,
     },
 }
 

@@ -3630,6 +3630,9 @@ export const en = {
       "Re-reads postgresql.conf and pg_hba without restarting, by stamping cnpg.io/reloadedAt on the Cluster.",
     actionBackup: "Backup now",
     checkPreviousBackup: "Check previous Backup",
+    backupLookUp: "Check for Backup",
+    backupNotListed:
+      "This Backup was not in the latest list. The original request may still complete.",
     backupListUnread:
       "Could not read the Backups in this namespace. No request was sent. Check again before retrying.",
     backupClusterUnread:

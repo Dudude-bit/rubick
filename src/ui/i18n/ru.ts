@@ -3867,6 +3867,9 @@ export const ru: Catalogue = {
       "Перечитывает postgresql.conf и pg_hba без перезапуска, через отметку cnpg.io/reloadedAt на Cluster.",
     actionBackup: "Бэкап сейчас",
     checkPreviousBackup: "Проверить предыдущий Backup",
+    backupLookUp: "Проверить наличие Backup",
+    backupNotListed:
+      "В последнем списке этого Backup нет. Исходный запрос ещё может выполниться.",
     backupListUnread:
       "Не удалось прочитать список Backup в этом пространстве имён. Запрос не отправлен. Перед повтором проверьте список ещё раз.",
     backupClusterUnread:
