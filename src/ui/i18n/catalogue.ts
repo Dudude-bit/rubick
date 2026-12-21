@@ -3629,6 +3629,21 @@ export const en = {
     actionReloadExplained:
       "Re-reads postgresql.conf and pg_hba without restarting, by stamping cnpg.io/reloadedAt on the Cluster.",
     actionBackup: "Backup now",
+    checkPreviousBackup: "Check previous Backup",
+    backupListUnread:
+      "Could not read the Backups in this namespace. No request was sent. Check again before retrying.",
+    backupClusterUnread:
+      "Could not read the Cluster. No request was sent. Check again before retrying.",
+    backupAccessUnknown:
+      "Could not verify permission to create a Backup in this namespace. No request was sent.",
+    backupObserved:
+      "A previous check found Backup {name} in namespace {namespace}. Check its current status on the original connection {context} before starting another backup.",
+    backupCheckFailed:
+      "Rubick could not verify the Backup, Cluster or permission to create a Backup. No request was sent. Check again before retrying.",
+    backupTargetChanged:
+      "The original Cluster or backup method is no longer available. No request was sent. Refresh the list before trying again.",
+    backupCreateDenied:
+      "The cluster does not allow you to create a Backup in this namespace. No request was sent.",
     backupUnconfirmed:
       "The previous request got no reply. Check for Backup {name} in namespace {namespace} on the original connection {context}. It may still appear.",
     backupFound: "I found this Backup",

@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { create } from "zustand";
 import { Reading } from "@/components/ui/states";
@@ -6,6 +6,19 @@ import { Link } from "@tanstack/react-router";
 import { Archive, Box, Database, Network } from "lucide-react";
 
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
+import {
+  AlertDialog,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from "@/components/ui/alert-dialog";
+import { useCriticalGate } from "@/hooks/useCriticalGate";
+import { askAccess } from "@/lib/access";
+import { commands } from "@/lib/commands";
+import { askAgain } from "@/lib/refusals";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { SectionHeader } from "@/components/ui/section";
@@ -61,6 +74,7 @@ import {
   BACKUPS_CRD,
   CLUSTERS_CRD,
   CLUSTERS_KEY,
+  GROUP,
   POOLERS_CRD,
   allowedOn,
   useClusters,
@@ -122,6 +136,21 @@ export default function CloudNativePgPage() {
   // `patch clusters` in one namespace, or on one named Cluster, answers
   // "no" to the wider question, and every button on their own went dead.
   const operator = useOperator(clusters);
+  const backups = companions.data?.backups;
+  useLayoutEffect(() => {
+    const attempts = useBackupAttempts.getState();
+    if (!backups?.ok || !attempts.size) return;
+    for (const cluster of clusters) {
+      const key = backupKey(cluster);
+      const entry = attempts.get(key);
+      if (
+        entry &&
+        !entry.observed &&
+        containsBackup(backups.items, cluster.namespace, entry.attempt.name)
+      )
+        rememberBackup(key, entry.attempt, true);
+    }
+  }, [backups, clusters]);
 
   if (failedWithNothing(clustersQuery)) {
     return (
@@ -346,7 +375,7 @@ function ClustersTab({
   operator,
 }: {
   clusters: PgCluster[];
-  writes: OperatorWrites;
+  writes: OperatorWrites<CustomResourceInfo[]>;
   loading: boolean;
   companions: Companions | undefined;
   operator: OperatorInfo | undefined;
@@ -423,15 +452,258 @@ type BackupAttempt = {
   sending: boolean;
   dismiss?: () => void;
 };
-const useBackupAttempts = create<ReadonlyMap<string, BackupAttempt>>(
+// Two kubeconfig contexts can reach the same Cluster and start the same backup twice.
+const backupKey = (cluster: PgCluster) =>
+  JSON.stringify([cluster.namespace, cluster.name, cluster.uid]);
+type BackupEntry = { attempt: BackupAttempt; observed: boolean };
+const useBackupAttempts = create<ReadonlyMap<string, BackupEntry>>(
   () => new Map()
 );
 
-function rememberBackup(key: string, attempt: BackupAttempt | null) {
+function rememberBackup(
+  key: string,
+  attempt: BackupAttempt | null,
+  observed = false
+) {
   const next = new Map(useBackupAttempts.getState());
-  if (attempt) next.set(key, attempt);
-  else next.delete(key);
+  const prior = next.get(key);
+  if (attempt) {
+    const seen = prior?.observed && prior.attempt.name === attempt.name;
+    next.set(key, { attempt, observed: observed || !!seen });
+  } else next.delete(key);
   useBackupAttempts.setState(next, true);
+}
+
+function containsBackup(
+  items: CustomResourceInfo[],
+  namespace: string,
+  name: string
+) {
+  return items.some(
+    (item) => item.namespace === namespace && item.name === name
+  );
+}
+
+function sameBackupTarget(
+  items: CustomResourceInfo[],
+  cluster: PgCluster,
+  action: PgAction
+) {
+  const current = items.find(
+    (item) =>
+      item.namespace === cluster.namespace &&
+      item.name === cluster.name &&
+      item.uid === cluster.uid
+  );
+  return (
+    !!current &&
+    actionsFor(readCluster(current), {
+      patchClusters: null,
+      createBackups: true,
+    }).some((option) => !option.reason && sameAction(action, option))
+  );
+}
+
+async function checkBackup(
+  cluster: PgCluster,
+  action: PgAction,
+  previous?: BackupAttempt
+) {
+  const { namespace } = cluster;
+  const [backups, clusters, access] = await Promise.allSettled([
+    previous
+      ? commands.listCustomResources(BACKUPS_CRD, namespace, null, null)
+      : null,
+    commands.listCustomResources(CLUSTERS_CRD, namespace, null, null),
+    askAccess([
+      {
+        group: GROUP,
+        resource: "backups",
+        verb: "create",
+        namespace,
+        name: null,
+      },
+    ]),
+  ]);
+  const permission =
+    access.status === "fulfilled" ? (access.value[0] ?? null) : null;
+  const result = <Code extends string>(code: Code) => ({ code, permission });
+  if (backups.status === "rejected") return result("backupListUnread");
+  if (
+    previous &&
+    backups.value &&
+    containsBackup(backups.value, namespace, previous.name)
+  )
+    return result("listed");
+  if (clusters.status === "rejected") return result("backupClusterUnread");
+  if (!sameBackupTarget(clusters.value, cluster, action))
+    return result("backupTargetChanged");
+  if (permission === null) return result("backupAccessUnknown");
+  return result(permission ? "ready" : "backupCreateDenied");
+}
+
+type BackupCheck = Awaited<ReturnType<typeof checkBackup>>;
+
+function BackupDialog({
+  cluster,
+  action,
+  previous,
+  observed,
+  listed,
+  blocked,
+  onClose,
+  onFinish,
+  current,
+  onResult,
+}: {
+  cluster: PgCluster;
+  action: PgAction;
+  previous?: BackupAttempt;
+  observed: boolean;
+  listed: boolean;
+  blocked:
+    | "backupMethodGone"
+    | "backupSameMethod"
+    | "backupCreateDenied"
+    | "backupCheckFailed"
+    | null;
+  onClose: () => void;
+  onFinish: () => void;
+  current: () => boolean;
+  onResult: (result: BackupCheck) => void;
+}) {
+  const t = useT();
+  const showPath = useShownPath();
+  const seen = listed || observed;
+  const canSend = !seen && !blocked;
+  const gate = useCriticalGate(canSend);
+  const [checked, setChecked] = useState(false);
+  const [checking, setChecking] = useState(false);
+  const [failure, setFailure] =
+    useState<Exclude<BackupCheck["code"], "ready" | "listed">>();
+  const active = useRef(false);
+  useLayoutEffect(
+    () => () => {
+      active.current = false;
+    },
+    [gate.blocked]
+  );
+  const warning = seen ? null : (blocked ?? failure);
+  const confirm = async () => {
+    if (
+      (previous && !checked) ||
+      active.current ||
+      gate.blocked ||
+      !canSend ||
+      !current()
+    )
+      return;
+    active.current = true;
+    setChecking(true);
+    setFailure(undefined);
+    const result = await askAgain(() => checkBackup(cluster, action, previous));
+    setChecking(false);
+    setChecked(false);
+    if (!active.current) return;
+    active.current = false;
+    if (!current()) return;
+    onResult(result);
+    if (result.code !== "ready" && result.code !== "listed")
+      setFailure(result.code);
+  };
+  return (
+    <AlertDialog
+      open
+      onOpenChange={(open) => {
+        if (!open) {
+          active.current = false;
+          onClose();
+        }
+      }}
+    >
+      <AlertDialogContent>
+        <AlertDialogHeader>
+          <AlertDialogTitle>
+            {previous
+              ? t("operators", "checkPreviousBackup")
+              : t("operators", "confirmTitle", {
+                  action: t("operators", action.label),
+                  target: cluster.name,
+                })}
+          </AlertDialogTitle>
+          {canSend && gate.notice}
+          <AlertDialogDescription
+            className={cn("wrap-anywhere", previous && "text-warn")}
+            aria-live="polite"
+          >
+            {previous
+              ? t(
+                  "operators",
+                  listed
+                    ? "backupListed"
+                    : observed
+                      ? "backupObserved"
+                      : "backupUnconfirmed",
+                  {
+                    context: showPath(previous.context),
+                    name: previous.name,
+                    namespace: cluster.namespace,
+                  }
+                )
+              : explain(action, t)}
+          </AlertDialogDescription>
+        </AlertDialogHeader>
+        {warning && (
+          <p role="status" className="wrap-anywhere text-xs text-fg-mut">
+            {t("operators", warning, {
+              method: methodName((previous?.action ?? action).method!),
+            })}
+          </p>
+        )}
+        {previous && (
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            className="justify-self-start"
+            onClick={() => {
+              active.current = false;
+              onFinish();
+            }}
+          >
+            {t(
+              "operators",
+              warning && warning !== "backupSameMethod"
+                ? "backupFinishCheck"
+                : "backupFound"
+            )}
+          </Button>
+        )}
+        {previous && canSend && (
+          <label className="flex items-center gap-2 text-xs">
+            <Checkbox
+              disabled={checking}
+              checked={checked}
+              onCheckedChange={(value) => setChecked(value === true)}
+            />
+            {t("operators", "backupChecked")}
+          </label>
+        )}
+        {canSend && gate.input}
+        <AlertDialogFooter>
+          <AlertDialogCancel>{t("action", "cancel")}</AlertDialogCancel>
+          <Button
+            type="button"
+            pending={checking}
+            disabled={gate.blocked || (!!previous && !checked) || !canSend}
+            onClick={() => void confirm()}
+          >
+            {t("operators", "actionBackup")}
+          </Button>
+        </AlertDialogFooter>
+      </AlertDialogContent>
+    </AlertDialog>
+  );
 }
 
 function ClusterRow({
@@ -443,7 +715,7 @@ function ClusterRow({
   last,
 }: {
   cluster: PgCluster;
-  writes: OperatorWrites;
+  writes: OperatorWrites<CustomResourceInfo[]>;
   companions: Companions | undefined;
   operator: OperatorInfo | undefined;
   openByDefault: boolean;
@@ -452,68 +724,109 @@ function ClusterRow({
   const t = useT();
   const [pending, setPending] = useState<PgAction | null>(null);
   const [busy, setBusy] = useState(false);
-  const showPath = useShownPath();
-  // Two kubeconfig contexts can reach the same Cluster and start the same backup twice.
-  const key = JSON.stringify([cluster.namespace, cluster.name, cluster.uid]);
-  const attempt = useBackupAttempts((attempts) => attempts.get(key));
+  const key = backupKey(cluster);
+  const entry = useBackupAttempts((attempts) => attempts.get(key));
+  const attempt = entry?.attempt;
+  const observed = !!entry?.observed;
   const client = useQueryClient();
   const [opened, setOpened] = useState<BackupAttempt>();
   const previous =
-    pending?.id === "backup" && !attempt?.sending ? attempt : null;
+    pending?.id === "backup" && !attempt?.sending && opened === attempt
+      ? attempt
+      : null;
   const present = (data?: Companions) =>
-    previous &&
-    data?.backups.ok &&
-    data.backups.items.some(
-      (item) =>
-        item.namespace === cluster.namespace && item.name === previous.name
-    );
+    !!previous &&
+    !!data?.backups.ok &&
+    containsBackup(data.backups.items, cluster.namespace, previous.name);
   const listed = present(companions);
-  const retryable = previous && !listed && sameAction(pending, previous.action);
-  const [checked, setChecked] = useState<BackupAttempt | null>(null);
-  if (checked && (!retryable || checked !== previous)) setChecked(null);
   const now = useNow();
 
   const backups = companions ? backupsOf(cluster, companions.backups) : null;
   const schedules = companions
     ? schedulesOf(cluster, companions.scheduled)
     : null;
-  const actions = actionsFor(cluster, allowedOn(operator, cluster));
-  const unavailable =
-    previous &&
-    !listed &&
-    !actions.some(
-      (action) => !action.reason && sameAction(previous.action, action)
-    );
+  const allowed = allowedOn(operator, cluster);
+  const actions = actionsFor(cluster, allowed);
+  const available = (action: PgAction) =>
+    actions.some((a) => !a.reason && sameAction(action, a));
+  const blocked =
+    pending?.id === "backup" && allowed.createBackups === false
+      ? "backupCreateDenied"
+      : !previous
+        ? null
+        : !writes.known || !writes.session
+          ? "backupCheckFailed"
+          : !available(previous.action)
+            ? "backupMethodGone"
+            : !sameAction(pending, previous.action)
+              ? "backupSameMethod"
+              : null;
+
   if (
     pending &&
+    !previous &&
     (!writes.known ||
       (pending.id === "backup" &&
         (!writes.session || attempt?.sending || opened !== attempt)) ||
-      !actions.some((action) => !action.reason && sameAction(pending, action)))
+      (!available(pending) && blocked !== "backupCreateDenied"))
   )
     setPending(null);
 
-  const run = async (action: PgAction) => {
+  const pick = (next: PgAction) => {
+    if (next.id === "backup") {
+      attempt?.dismiss?.();
+      setOpened(attempt);
+    }
+    setPending(next);
+  };
+  const companionsKey = queryKeys.integrationData(
+    writes.session?.context ?? null,
+    CLUSTERS_KEY[0],
+    "companions"
+  );
+  const found = () => {
+    if (
+      !previous ||
+      useBackupAttempts.getState().get(key)?.attempt !== previous
+    )
+      return;
+    rememberBackup(key, previous, true);
+    void client.invalidateQueries({ queryKey: companionsKey, exact: true });
+  };
+  const stillAvailable = (items: CustomResourceInfo[]) =>
+    !!pending && sameBackupTarget(items, cluster, pending);
+  const current = () => {
+    const latest = useBackupAttempts.getState().get(key);
+    if (
+      latest?.attempt !== opened ||
+      !writes.current(stillAvailable) ||
+      !writes.session
+    ) {
+      setPending(null);
+      return false;
+    }
+    if (latest?.observed) return false;
+    if (present(client.getQueryData<Companions>(companionsKey))) {
+      found();
+      return false;
+    }
+    return true;
+  };
+
+  const run = async (action: PgAction, retry?: BackupAttempt) => {
     const backup = action.id === "backup";
-    const prior = backup ? useBackupAttempts.getState().get(key) : undefined;
+    const latest = backup ? useBackupAttempts.getState().get(key) : undefined;
+    const prior = latest?.attempt;
     if (
       busy ||
       prior?.sending ||
-      (backup && prior !== opened) ||
+      (backup && (prior !== opened || prior !== retry)) ||
       (prior &&
-        (prior !== checked ||
-          !retryable ||
-          present(
-            client.getQueryData<Companions>(
-              queryKeys.integrationData(
-                writes.session?.context ?? null,
-                CLUSTERS_KEY[0],
-                "companions"
-              )
-            )
-          ) ||
+        (blocked ||
+          listed ||
+          latest?.observed ||
           !sameAction(action, prior.action))) ||
-      !writes.current() ||
+      !writes.current(backup ? stillAvailable : undefined) ||
       (backup && !writes.session)
     ) {
       setPending(null);
@@ -579,7 +892,9 @@ function ClusterRow({
             ? null
             : unanswered
               ? { ...receipt, sending: false, dismiss }
-              : (prior ?? null)
+              : prior
+                ? { ...prior }
+                : null
         );
       setBusy(false);
       setPending(null);
@@ -706,6 +1021,18 @@ function ClusterRow({
               t("action", "writeNeedsUid")
             ) : (
               <>
+                {attempt && !attempt.sending && (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    className="text-caption text-warn"
+                    disabled={busy}
+                    onClick={() => pick(attempt.action)}
+                  >
+                    {t("operators", "checkPreviousBackup")}
+                  </Button>
+                )}
                 {actions
                   .filter((a) => a.id !== "fence" && a.id !== "unfence")
                   .map((action) => (
@@ -729,13 +1056,7 @@ function ClusterRow({
                         (!!attempt?.sending &&
                           sameAction(attempt.action, action))
                       }
-                      onPick={(next) => {
-                        if (next.id === "backup") {
-                          attempt?.dismiss?.();
-                          setOpened(attempt);
-                        }
-                        setPending(next);
-                      }}
+                      onPick={pick}
                     />
                   ))}
                 {actions
@@ -755,73 +1076,59 @@ function ClusterRow({
           </div>
         </div>
       </TroubleRow>
-      <ConfirmDialog
-        open={pending !== null}
-        title={
-          pending
-            ? t("operators", "confirmTitle", {
-                action: t("operators", pending.label),
-                target: pending.instance ?? cluster.name,
-              })
-            : ""
-        }
-        description={pending && !previous ? explain(pending, t) : undefined}
-        confirmLabel={pending ? t("operators", pending.label) : undefined}
-        confirmVariant={pending?.danger ? "destructive" : "default"}
-        confirmDisabled={
-          busy || (!!previous && (!retryable || checked !== previous))
-        }
-        onOpenChange={(open) => {
-          if (!open) setPending(null);
-        }}
-        onConfirm={() => pending && void run(pending)}
-      >
-        {previous && (
-          <div className="space-y-2 text-xs">
-            <p className="break-words text-warn">
-              {t("operators", listed ? "backupListed" : "backupUnconfirmed", {
-                context: showPath(previous.context),
-                name: previous.name,
-                namespace: cluster.namespace,
-              })}
-            </p>
-            <Button
-              type="button"
-              size="sm"
-              variant="outline"
-              onClick={() => {
-                if (useBackupAttempts.getState().get(key) === previous)
-                  rememberBackup(key, null);
-                setPending(null);
-              }}
-            >
-              {t(
-                "operators",
-                unavailable ? "backupFinishCheck" : "backupFound"
-              )}
-            </Button>
-            {retryable ? (
-              <label className="flex items-center gap-2">
-                <Checkbox
-                  checked={checked === previous}
-                  onCheckedChange={(value) =>
-                    setChecked(value === true ? previous : null)
-                  }
-                />
-                {t("operators", "backupChecked")}
-              </label>
-            ) : listed ? null : (
-              <p className="wrap-anywhere text-fg-mut">
-                {t(
-                  "operators",
-                  unavailable ? "backupMethodGone" : "backupSameMethod",
-                  { method: methodName(previous.action.method!) }
-                )}
-              </p>
-            )}
-          </div>
-        )}
-      </ConfirmDialog>
+      {pending?.id === "backup" ? (
+        <BackupDialog
+          key={blocked ?? (listed || observed ? "listed" : "ready")}
+          observed={observed}
+          cluster={cluster}
+          action={pending}
+          previous={previous ?? undefined}
+          listed={listed}
+          blocked={blocked}
+          onClose={() => setPending(null)}
+          onFinish={() => {
+            if (
+              previous &&
+              useBackupAttempts.getState().get(key)?.attempt === previous
+            )
+              rememberBackup(key, null);
+            setPending(null);
+          }}
+          current={current}
+          onResult={({ code, permission }) => {
+            if (permission !== allowed.createBackups && writes.session)
+              void client.invalidateQueries({
+                queryKey: queryKeys.integrationData(
+                  writes.session.context,
+                  CLUSTERS_KEY[0],
+                  "operator"
+                ),
+              });
+            if (code === "listed") found();
+            if (code === "ready") void run(pending, previous ?? undefined);
+          }}
+        />
+      ) : (
+        <ConfirmDialog
+          open={pending !== null}
+          title={
+            pending
+              ? t("operators", "confirmTitle", {
+                  action: t("operators", pending.label),
+                  target: pending.instance ?? cluster.name,
+                })
+              : ""
+          }
+          description={pending ? explain(pending, t) : undefined}
+          confirmLabel={pending ? t("operators", pending.label) : undefined}
+          confirmVariant={pending?.danger ? "destructive" : "default"}
+          confirmDisabled={busy}
+          onOpenChange={(open) => {
+            if (!open) setPending(null);
+          }}
+          onConfirm={() => pending && void run(pending)}
+        />
+      )}
     </>
   );
 }
