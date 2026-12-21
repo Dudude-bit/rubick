@@ -151,6 +151,15 @@ describe("the method a Backup is created with", () => {
   );
   const sent = () => applyManifest.mock.calls[0][0] as string;
 
+  /** A Backend that hears the first call late must not have its Backup patched by the second one. */
+  it("requests only creation of the named Backup on the approved session", async () => {
+    await perform(backup, cluster, session);
+    expect(applyManifest.mock.calls[0][2]).toEqual({
+      ...session,
+      via: "create",
+    });
+  });
+
   /** A legal DNS label can also be a YAML boolean, null or number. */
   it.each(["true", "null", "123"])(
     "writes string names even for a cluster and namespace named %s",

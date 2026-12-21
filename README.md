@@ -133,6 +133,16 @@ Or grab the build for your platform from [Releases](https://github.com/Dudude-bi
 
 **Requirements.** Kubernetes 1.21+ (EndpointSlices). Cloud login (EKS, GKE, AKS, OIDC, exec plugins) uses the same credentials `kubectl` does; **Settings → Clusters** shows each context, how it authenticates, and what is missing if it cannot.
 
+### Editing YAML across sign-ins
+
+For credentials that can change while a connection stays open, Rubick checks the Kubernetes account before opening an editor and again before writing. The API server must support `authentication.k8s.io/v1` SelfSubjectReview and allow that account to `create` `selfsubjectreviews.authentication.k8s.io`. Check with `kubectl auth whoami` using the same context and credentials. Permission to patch the object alone does not establish who is writing.
+
+If the server does not support this API, denies access or cannot confirm the user, you can edit and copy a local draft as long as the original YAML can be read on the same connection. Connections through `kubectl proxy` also work in draft mode. If verification times out or the connection changes while opening the editor, reopen it once the connection is stable.
+
+A direct connection with fixed credentials in an unchanged kubeconfig entry can still apply edits without account verification. Rubick saves revisions to disk only when it can verify both the account and the UID of the `kube-system` namespace.
+
+Versions saved by Rubick 5.3.0 and earlier remain under `yaml_editor.history` in the local `k8s-gui/config.toml`. Those records lack verified ownership. Reusing a context name never adds them to the signed-in account’s History. Keep the configuration file private. It can contain credentials.
+
 ### Keeping Changes during a downgrade
 
 Changes keeps the time reported by each Kubernetes Event. For the seven-day window, Rubick allows a cluster clock to run up to ten minutes ahead of the local write time. It records that local time in new event rows. If an older file is dated far in the future, Rubick checks each event and saves its retention date once, after a complete read. If the file cannot be updated yet, Rubick leaves it intact and keeps the first date separately for the same file contents. If neither write is possible, Rubick reports the gap. With saving off, Rubick only reads dates already saved. Reopening the journal does not restart the window.

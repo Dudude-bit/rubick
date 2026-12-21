@@ -54,8 +54,18 @@ impl ManifestResult {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "via", rename_all = "camelCase")]
 pub enum ApplySource {
-    Editor { id: String },
-    Session { context: String, id: String },
+    Editor {
+        id: String,
+    },
+    Session {
+        context: String,
+        id: String,
+    },
+    /// Create a named object without changing an existing one.
+    Create {
+        context: String,
+        id: String,
+    },
 }
 
 /// What applying a manifest did, document by document and in order.

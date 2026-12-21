@@ -8,7 +8,6 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
@@ -45,7 +44,7 @@ struct Dispatch {
 }
 
 impl Dispatch {
-    // Either the transport takes this PATCH, or its caller closes the gate while it is queued.
+    // Either the transport takes the write, or its caller closes the gate while it is queued.
     fn admit(&self) -> bool {
         !self.released.is_cancelled() && self.sent.set(true).is_ok()
     }
@@ -55,12 +54,12 @@ impl Dispatch {
     }
 }
 
-pub(crate) struct SessionPatch {
+pub(crate) struct SessionWrite {
     pub client: Client,
     dispatch: Arc<Dispatch>,
 }
 
-impl SessionPatch {
+impl SessionWrite {
     pub fn new(client: &Client, released: CancellationToken) -> Self {
         let dispatch = Arc::new(Dispatch {
             released,
@@ -90,8 +89,8 @@ impl SessionPatch {
                 if !self.dispatch.close() {
                     return Err(retired());
                 }
-                // Give an in-flight response a chance to settle, even if the old server has stalled.
-                tokio::time::timeout(Duration::from_secs(1), send)
+                // Keep the original API deadline. Bound a stalled body after the session closes.
+                tokio::time::timeout(super::READ_DEADLINE, send)
                     .await
                     .unwrap_or_else(|e| Err(kube::Error::Service(e.into())))
             }

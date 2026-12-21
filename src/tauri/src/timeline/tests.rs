@@ -1776,6 +1776,7 @@ fn a_clipped_clock_within_the_allowance_keeps_the_original_file_time() {
     let dir = tempfile::tempdir().unwrap();
     let now = ClusterTimeline::now();
     let path = event_segment(dir.path(), now + 600_000);
+    set_segment_ms(&path, now);
     let before = segment_ms(&path);
     disk::SET_TIME_AS.set(Some(Ok(
         std::time::UNIX_EPOCH + std::time::Duration::from_secs(10)
@@ -4913,6 +4914,17 @@ fn backdated_events(root: &std::path::Path) -> Arc<Timelines> {
     timelines
 }
 
+fn set_segment_ms(path: &std::path::Path, at: i64) {
+    std::fs::File::options()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(
+            std::time::UNIX_EPOCH + std::time::Duration::from_millis(at.try_into().unwrap()),
+        )
+        .unwrap();
+}
+
 fn segment_ms(path: &std::path::Path) -> i64 {
     std::fs::metadata(path)
         .unwrap()
@@ -5015,10 +5027,14 @@ fn an_invalid_event_instant_is_reported_without_hiding_its_neighbour() {
         ),
     )
     .unwrap();
-    let loaded = disk::load(root.path(), now);
-    assert_eq!(loaded.unreadable, 1);
-    assert_eq!(loaded.rows, vec![good]);
-    assert_eq!(segment_ms(&path), now + 600_000);
+    // A legacy row's ten minutes start at the file's mtime, which can lag the wall clock.
+    for (written, expected) in [(now - 1, now - 1), (now, now + 600_000)] {
+        set_segment_ms(&path, written);
+        let loaded = disk::load(root.path(), now);
+        assert_eq!(loaded.unreadable, 1);
+        assert_eq!(loaded.rows, std::slice::from_ref(&good));
+        assert_eq!(segment_ms(&path), expected);
+    }
 }
 
 /// A malformed instant must fail before it can pin an otherwise valid segment.
@@ -5162,6 +5178,7 @@ fn an_unreadable_timestamp_after_repair_preserves_the_original_date_and_the_next
     let dir = root.path();
     let now = ClusterTimeline::now();
     let path = event_segment(dir, now + 600_000);
+    set_segment_ms(&path, now);
     let before = segment_ms(&path);
     disk::FAIL_TIME_CHECK.set(true);
     let mut loaded = disk::load(dir, now);
@@ -5263,6 +5280,7 @@ fn a_link_in_place_of_an_event_segment_cannot_redate_an_unrelated_file() {
     std::fs::create_dir(&dir).unwrap();
     let row = series_row(event("late", "Warning", 1, now + 600_000));
     std::fs::write(&outside, serde_json::to_vec(&row).unwrap()).unwrap();
+    set_segment_ms(&outside, now);
     let before = segment_ms(&outside);
     std::os::unix::fs::symlink(&outside, dir.join("warnings-000001.jsonl")).unwrap();
     let loaded = disk::load(&dir, now);

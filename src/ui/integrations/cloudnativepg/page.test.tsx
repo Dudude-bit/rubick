@@ -27,6 +27,7 @@ vi.mock("@/components/ui/use-toast", () => ({
 const list = vi.fn();
 const patch = vi.fn();
 const backup = vi.fn();
+const companions = vi.fn();
 vi.mock("@/lib/commands", () => ({
   commands: {
     listCustomResources: () => list(),
@@ -38,7 +39,7 @@ vi.mock("@/lib/commands", () => ({
 vi.mock("./data", async (original) => ({
   ...(await original<typeof import("./data")>()),
   useOperator: () => ({}),
-  useCompanions: () => ({}),
+  useCompanions: () => companions(),
 }));
 vi.mock("@/components/share/ShareAction", async (original) =>
   (await import("@/test/shared-scope")).withSharedScope(original as never)
@@ -146,6 +147,7 @@ beforeEach(() => {
     checkingEntries: [],
   });
   backup.mockReset();
+  companions.mockReset().mockReturnValue({});
   useWriteLog.setState({ records: [], pending: [], previous: [] });
   toast.mockClear();
   list.mockReset().mockResolvedValue([cluster()]);
@@ -164,7 +166,7 @@ const backupConfirmation = () =>
     name: "Backup now",
   });
 
-/** A second submission picks a new name. The first Backup may already be running. */
+/** A late first request and a retry must converge on the same Backup. */
 it.each([
   "same",
   "replaced",
@@ -287,7 +289,7 @@ it.each([
     await waitFor(() => expect(backup).toHaveBeenCalledTimes(2));
     if (where === "alias" || where === "later alias") {
       expect(backup.mock.calls[1][2]).toEqual({
-        via: "session",
+        via: "create",
         context: "other",
         id: "admin",
       });
@@ -301,12 +303,196 @@ it.each([
     const another = load(backup.mock.calls[1][0]) as {
       metadata: { name: string };
     };
-    expect.soft(another.metadata.name).not.toBe(name);
+    expect.soft(another.metadata.name).toBe(name);
+    expect(backup.mock.calls[1][0]).toBe(manifest);
     await openBackup();
     expect(backupConfirmation()).toBeEnabled();
     expect(screen.queryByRole("checkbox")).not.toBeInTheDocument();
   }
 );
+
+const missingBackup = async (
+  id: string,
+  multiple = false,
+  client = testQueryClient()
+) => {
+  list.mockResolvedValue([
+    {
+      ...cluster(id),
+      spec: {
+        instances: 3,
+        backup: {
+          barmanObjectStore: {},
+          ...(multiple && { volumeSnapshot: {} }),
+        },
+      },
+    },
+  ]);
+  backup.mockRejectedValueOnce(
+    Object.assign(new Error("lost reply"), { code: "NO_ANSWER" })
+  );
+  await renderWithRouter(<CloudNativePgPage />, {
+    at: "/c/test/integrations/cloudnativepg",
+    route: "/c/$cluster/integrations/$vendor",
+    client,
+  });
+  fireEvent.click(
+    await screen.findByRole("button", {
+      name: multiple ? "Backup now (volumeSnapshot)" : "Backup now",
+    })
+  );
+  fireEvent.click(backupConfirmation());
+  await waitFor(() => expect(toast).toHaveBeenCalledOnce());
+  const manifest = backup.mock.calls[0][0] as string;
+  return (load(manifest) as { metadata: { name: string } }).metadata.name;
+};
+
+/** Once a user finds the requested object, closing the check must not submit another one. */
+it("acknowledges an existing Backup without writing and starts the next one under a new name", async () => {
+  const name = await missingBackup("found");
+  const review = await openBackup();
+  fireEvent.click(review.getByRole("button", { name: "I found this Backup" }));
+  expect(screen.queryByRole("alertdialog")).toBeNull();
+  expect(backup).toHaveBeenCalledOnce();
+  const fresh = await openBackup();
+  expect(fresh.queryByRole("checkbox")).toBeNull();
+  backup.mockResolvedValueOnce({
+    documents: [{ outcome: { says: "applied" } }],
+  });
+  fireEvent.click(backupConfirmation());
+  await waitFor(() => expect(backup).toHaveBeenCalledTimes(2));
+  expect(
+    (load(backup.mock.calls[1][0]) as { metadata: { name: string } }).metadata
+      .name
+  ).not.toBe(name);
+});
+
+/** A delayed list may already show the Backup that the caller did not hear about. */
+it("offers no retry for a Backup found while checking", async () => {
+  const name = await missingBackup("listed");
+  const empty = { ok: true, items: [] };
+  companions.mockReturnValue({
+    data: {
+      backups: {
+        ok: true,
+        items: [
+          {
+            ...cluster("done"),
+            kind: "Backup",
+            name,
+            spec: { cluster: { name: "orders" } },
+          },
+        ],
+      },
+      scheduled: empty,
+      poolers: empty,
+    },
+  });
+  act(() => useClusterStore.setState({ sessionId: "new" }));
+  const review = await openBackup();
+  const prompt = screen.getByRole("alertdialog");
+  expect(prompt).toHaveTextContent(name);
+  expect(prompt).toHaveTextContent("shop");
+  expect(prompt).toHaveTextContent("original connection test");
+  expect(prompt).toHaveTextContent("already contains");
+  expect(prompt).not.toHaveTextContent("may still appear");
+  expect(review.queryByRole("checkbox")).toBeNull();
+  expect(backupConfirmation()).toBeDisabled();
+  fireEvent.click(review.getByRole("button", { name: "I found this Backup" }));
+  expect(backup).toHaveBeenCalledOnce();
+});
+
+/** The list can finish before React has disabled a retry that would repeat an accepted request. */
+it("checks for the exact Backup in the newest list at the instant of the retry", async () => {
+  const client = testQueryClient();
+  const name = await missingBackup("newest", false, client);
+  const review = await openBackup();
+  fireEvent.click(review.getByRole("checkbox"));
+  const retry = backupConfirmation();
+  expect(retry).toBeEnabled();
+  await act(async () => {
+    client.setQueryData(
+      queryKeys.integrationData("test", "cloudnativepg", "companions"),
+      {
+        backups: {
+          ok: true,
+          items: [{ ...cluster("done"), kind: "Backup", name }],
+        },
+      }
+    );
+    fireEvent.click(retry);
+  });
+  expect(backup).toHaveBeenCalledOnce();
+});
+
+/** When the old method is no longer available, the operator can finish checking without inventing a Backup. */
+it("ends a check without sending when the original Backup method disappears", async () => {
+  const client = testQueryClient();
+  const name = await missingBackup("removed-method", true, client);
+  const remaining = {
+    ...cluster("removed-method", "v2"),
+    spec: { instances: 3, backup: { barmanObjectStore: {} } },
+  };
+  list.mockResolvedValue([remaining]);
+  act(() => client.setQueryData(queryKey, [remaining]));
+  await waitFor(() =>
+    expect(
+      screen.queryByRole("button", { name: "Backup now (volumeSnapshot)" })
+    ).toBeNull()
+  );
+  const review = await openBackup();
+  expect(screen.getByRole("alertdialog")).toHaveTextContent(name);
+  expect(screen.getByRole("alertdialog")).toHaveTextContent("may still appear");
+  expect(backupConfirmation()).toBeDisabled();
+  fireEvent.click(
+    review.getByRole("button", { name: "Finish checking without retrying" })
+  );
+  expect(backup).toHaveBeenCalledOnce();
+  expect(screen.queryByRole("alertdialog")).toBeNull();
+  await openBackup();
+  expect(backupConfirmation()).toBeEnabled();
+});
+
+/** A failed second write says nothing about whether the original request completed. */
+it("keeps the original address after a declined retry", async () => {
+  const name = await missingBackup("denied-retry");
+  const review = await openBackup();
+  backup.mockRejectedValueOnce(
+    Object.assign(new Error("denied"), { code: "PERMISSION_DENIED" })
+  );
+  fireEvent.click(review.getByRole("checkbox"));
+  fireEvent.click(backupConfirmation());
+  await waitFor(() => expect(backup).toHaveBeenCalledTimes(2));
+  await openBackup();
+  expect(backupConfirmation()).toBeDisabled();
+  expect(screen.getByRole("alertdialog")).toHaveTextContent(name);
+});
+
+/** Reapplying a different method to an existing Backup could rewrite its spec. */
+it("cannot switch methods to bypass an unanswered snapshot", async () => {
+  const name = await missingBackup("multiple", true);
+  const alternative = screen.getByRole("button", {
+    name: "Backup now (barmanObjectStore)",
+  });
+  await waitFor(() => expect(alternative).toBeEnabled());
+  fireEvent.click(alternative);
+  const review = within(screen.getByRole("alertdialog"));
+  expect(screen.getByRole("alertdialog")).toHaveTextContent(name);
+  expect(screen.getByRole("alertdialog")).toHaveTextContent("volumeSnapshot");
+  expect(review.queryByRole("checkbox")).toBeNull();
+  expect(backupConfirmation()).toBeDisabled();
+  fireEvent.click(review.getByRole("button", { name: "Cancel" }));
+  fireEvent.click(
+    screen.getByRole("button", { name: "Backup now (volumeSnapshot)" })
+  );
+  fireEvent.click(screen.getByRole("checkbox"));
+  backup.mockResolvedValueOnce({
+    documents: [{ outcome: { says: "applied" } }],
+  });
+  fireEvent.click(backupConfirmation());
+  await waitFor(() => expect(backup).toHaveBeenCalledTimes(2));
+  expect(backup.mock.calls[1][0]).toBe(backup.mock.calls[0][0]);
+});
 
 /** A pending snapshot blocks other methods without claiming those jobs started too. */
 it("shows only the submitted Backup method as running after reconnecting", async () => {
@@ -558,7 +744,7 @@ it.each(["same", "changed", "checking", "missing"] as const)(
       expect(backup).toHaveBeenCalledExactlyOnceWith(
         expect.stringContaining("kind: Backup"),
         "shop",
-        { via: "session", context: "test", id: "original" }
+        { via: "create", context: "test", id: "original" }
       );
     else {
       expect(backup).not.toHaveBeenCalled();

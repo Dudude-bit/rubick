@@ -3630,8 +3630,16 @@ export const en = {
       "Re-reads postgresql.conf and pg_hba without restarting, by stamping cnpg.io/reloadedAt on the Cluster.",
     actionBackup: "Backup now",
     backupUnconfirmed:
-      "The previous request got no reply. Check for Backup {name} in namespace {namespace} on the original connection {context}. Starting another backup may create a duplicate.",
-    backupChecked: "I checked for this Backup",
+      "The previous request got no reply. Check for Backup {name} in namespace {namespace} on the original connection {context}. It may still appear.",
+    backupFound: "I found this Backup",
+    backupFinishCheck: "Finish checking without retrying",
+    backupMethodGone:
+      "{method} is no longer available. Confirm the outcome before starting another backup.",
+    backupChecked:
+      "I couldn't find this Backup. Retry with the same name and method.",
+    backupSameMethod: "To retry the original request, select {method}.",
+    backupListed:
+      "The previous request got no reply. The list already contains Backup {name} in namespace {namespace}. Check its status on the original connection {context} before starting another backup.",
     actionBackupExplained:
       "Creates a Backup object for this cluster with method {method}, which the cluster's spec configures. The operator runs it and writes the outcome on that object.",
     noBackupMethod:

@@ -1,10 +1,12 @@
 import { useMemo, useState } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import { create } from "zustand";
 import { Reading } from "@/components/ui/states";
 import { Link } from "@tanstack/react-router";
 import { Archive, Box, Database, Network } from "lucide-react";
 
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
+import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { SectionHeader } from "@/components/ui/section";
 import { DetailTabs } from "@/components/object/DetailTabs";
@@ -19,6 +21,7 @@ import { toastedUnanswered, toastWriteResult } from "@/lib/toast-error";
 import { shownError, useShownPath } from "@/lib/hide-paths";
 import { withoutCredentials } from "@/lib/redact";
 import { failureOrigin } from "@/lib/command-origin";
+import { queryKeys } from "@/lib/query-keys";
 import { recordWriteFailure } from "@/stores/writeLogStore";
 import { ResourceType } from "@/lib/resource-registry";
 import { TONE_TEXT } from "@/lib/tone";
@@ -415,7 +418,9 @@ const TONE_OF: Record<"err" | "warn" | "none", "err" | "warn" | "ok"> = {
 type BackupAttempt = {
   name: string;
   context: string;
-  sending: PgAction | null;
+  started: Date;
+  action: PgAction;
+  sending: boolean;
   dismiss?: () => void;
 };
 const useBackupAttempts = create<ReadonlyMap<string, BackupAttempt>>(
@@ -451,10 +456,21 @@ function ClusterRow({
   // Two kubeconfig contexts can reach the same Cluster and start the same backup twice.
   const key = JSON.stringify([cluster.namespace, cluster.name, cluster.uid]);
   const attempt = useBackupAttempts((attempts) => attempts.get(key));
+  const client = useQueryClient();
+  const [opened, setOpened] = useState<BackupAttempt>();
   const previous =
     pending?.id === "backup" && !attempt?.sending ? attempt : null;
+  const present = (data?: Companions) =>
+    previous &&
+    data?.backups.ok &&
+    data.backups.items.some(
+      (item) =>
+        item.namespace === cluster.namespace && item.name === previous.name
+    );
+  const listed = present(companions);
+  const retryable = previous && !listed && sameAction(pending, previous.action);
   const [checked, setChecked] = useState<BackupAttempt | null>(null);
-  if (checked && checked !== previous) setChecked(null);
+  if (checked && (!retryable || checked !== previous)) setChecked(null);
   const now = useNow();
 
   const backups = companions ? backupsOf(cluster, companions.backups) : null;
@@ -462,10 +478,17 @@ function ClusterRow({
     ? schedulesOf(cluster, companions.scheduled)
     : null;
   const actions = actionsFor(cluster, allowedOn(operator, cluster));
+  const unavailable =
+    previous &&
+    !listed &&
+    !actions.some(
+      (action) => !action.reason && sameAction(previous.action, action)
+    );
   if (
     pending &&
     (!writes.known ||
-      (pending.id === "backup" && (!writes.session || attempt?.sending)) ||
+      (pending.id === "backup" &&
+        (!writes.session || attempt?.sending || opened !== attempt)) ||
       !actions.some((action) => !action.reason && sameAction(pending, action)))
   )
     setPending(null);
@@ -476,14 +499,27 @@ function ClusterRow({
     if (
       busy ||
       prior?.sending ||
-      (prior && prior !== checked) ||
+      (backup && prior !== opened) ||
+      (prior &&
+        (prior !== checked ||
+          !retryable ||
+          present(
+            client.getQueryData<Companions>(
+              queryKeys.integrationData(
+                writes.session?.context ?? null,
+                CLUSTERS_KEY[0],
+                "companions"
+              )
+            )
+          ) ||
+          !sameAction(action, prior.action))) ||
       !writes.current() ||
       (backup && !writes.session)
     ) {
       setPending(null);
       return;
     }
-    const started = new Date();
+    const started = prior?.started ?? new Date();
     const subject = backup
       ? backupSubject(cluster, started.toISOString())
       : undefined;
@@ -491,15 +527,20 @@ function ClusterRow({
       subject && writes.session
         ? {
             name: subject.name,
-            context: withoutCredentials(writes.session.context),
+            context:
+              prior?.context ?? withoutCredentials(writes.session.context),
+            started,
+            action,
           }
         : null;
-    if (receipt) rememberBackup(key, { ...receipt, sending: action });
+    if (receipt) rememberBackup(key, { ...receipt, sending: true });
+    let accepted = false;
     let unanswered = false;
     let dismiss: (() => void) | undefined;
     setBusy(true);
     try {
       await perform(action, cluster, writes.session, started);
+      accepted = true;
       await writes.succeeded(
         t("operators", "actionDone", {
           action: t("operators", action.label),
@@ -534,7 +575,11 @@ function ClusterRow({
       if (receipt)
         rememberBackup(
           key,
-          unanswered ? { ...receipt, sending: null, dismiss } : null
+          accepted
+            ? null
+            : unanswered
+              ? { ...receipt, sending: false, dismiss }
+              : (prior ?? null)
         );
       setBusy(false);
       setPending(null);
@@ -681,10 +726,14 @@ function ClusterRow({
                       }
                       running={
                         (busy && sameAction(pending, action)) ||
-                        sameAction(attempt?.sending ?? null, action)
+                        (!!attempt?.sending &&
+                          sameAction(attempt.action, action))
                       }
                       onPick={(next) => {
-                        if (next.id === "backup") attempt?.dismiss?.();
+                        if (next.id === "backup") {
+                          attempt?.dismiss?.();
+                          setOpened(attempt);
+                        }
                         setPending(next);
                       }}
                     />
@@ -716,10 +765,12 @@ function ClusterRow({
               })
             : ""
         }
-        description={pending ? explain(pending, t) : undefined}
+        description={pending && !previous ? explain(pending, t) : undefined}
         confirmLabel={pending ? t("operators", pending.label) : undefined}
         confirmVariant={pending?.danger ? "destructive" : "default"}
-        confirmDisabled={busy || (!!previous && checked !== previous)}
+        confirmDisabled={
+          busy || (!!previous && (!retryable || checked !== previous))
+        }
         onOpenChange={(open) => {
           if (!open) setPending(null);
         }}
@@ -728,21 +779,46 @@ function ClusterRow({
         {previous && (
           <div className="space-y-2 text-xs">
             <p className="break-words text-warn">
-              {t("operators", "backupUnconfirmed", {
+              {t("operators", listed ? "backupListed" : "backupUnconfirmed", {
                 context: showPath(previous.context),
                 name: previous.name,
                 namespace: cluster.namespace,
               })}
             </p>
-            <label className="flex items-center gap-2">
-              <Checkbox
-                checked={checked === previous}
-                onCheckedChange={(value) =>
-                  setChecked(value === true ? previous : null)
-                }
-              />
-              {t("operators", "backupChecked")}
-            </label>
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              onClick={() => {
+                if (useBackupAttempts.getState().get(key) === previous)
+                  rememberBackup(key, null);
+                setPending(null);
+              }}
+            >
+              {t(
+                "operators",
+                unavailable ? "backupFinishCheck" : "backupFound"
+              )}
+            </Button>
+            {retryable ? (
+              <label className="flex items-center gap-2">
+                <Checkbox
+                  checked={checked === previous}
+                  onCheckedChange={(value) =>
+                    setChecked(value === true ? previous : null)
+                  }
+                />
+                {t("operators", "backupChecked")}
+              </label>
+            ) : listed ? null : (
+              <p className="wrap-anywhere text-fg-mut">
+                {t(
+                  "operators",
+                  unavailable ? "backupMethodGone" : "backupSameMethod",
+                  { method: methodName(previous.action.method!) }
+                )}
+              </p>
+            )}
           </div>
         )}
       </ConfirmDialog>

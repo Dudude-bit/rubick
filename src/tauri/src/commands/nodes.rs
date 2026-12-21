@@ -161,7 +161,7 @@ async fn schedule_on(
     crate::validation::validate_dns_subdomain(name)?;
     let (client, released) = node_session(state, context.to_owned(), session_id.to_owned())()
         .ok_or_else(|| Error::NotConnected(context.to_owned()))?;
-    let write = crate::client::edits::SessionPatch::new(&client, released);
+    let write = crate::client::edits::SessionWrite::new(&client, released);
     let api: kube::Api<Node> = kube::Api::all(write.client.clone());
 
     let patch = serde_json::json!({
@@ -644,8 +644,56 @@ mod tests {
         assert!(!error.is_unanswered(), "{error:?}");
     }
 
+    /// A reconnect cannot shorten the API's time to confirm or refuse a dispatched node change.
+    #[tokio::test(start_paused = true)]
+    async fn scheduling_waits_for_a_late_answer_on_the_original_session() {
+        use http::{Request, Response};
+        use kube::client::Body;
+        for cordon in [true, false] {
+            for refused in [true, false] {
+                let state = AppState::new().unwrap();
+                let id = session(&state, "prod");
+                let release = state.sessions.get("prod").unwrap().released.clone();
+                let service = tower::service_fn(move |request: Request<Body>| {
+                    let release = release.clone();
+                    async move {
+                        let sent = crate::client::edits::same_reader(request)?;
+                        assert_eq!(sent.uri().path(), "/api/v1/nodes/node-1");
+                        release.cancel();
+                        tokio::time::sleep(crate::client::READ_DEADLINE / 2).await;
+                        let (code, body) = if refused {
+                            (
+                                403,
+                                r#"{"status":"Failure","reason":"Forbidden","message":"forbidden","code":403}"#,
+                            )
+                        } else {
+                            (200, r#"{"metadata":{"name":"node-1"}}"#)
+                        };
+                        Ok::<_, tower::BoxError>(
+                            Response::builder()
+                                .status(code)
+                                .body(Body::from(body.as_bytes().to_vec()))
+                                .unwrap(),
+                        )
+                    }
+                });
+                state.client_manager.install(
+                    "prod",
+                    Arc::new(kube::Client::new(service, "n")),
+                    None,
+                );
+                let answer = schedule_on(&state, "prod", &id, "node-1", cordon).await;
+                if refused {
+                    assert!(answer.unwrap_err().is_refusal());
+                } else {
+                    answer.unwrap();
+                }
+            }
+        }
+    }
+
     /// Once the patch left the process, cancellation cannot say whether the server stored it.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_cluster_uid_change_interrupts_a_cordon_with_an_unknown_outcome() {
         use http::{Request, Response};
         use kube::client::Body;
@@ -670,11 +718,14 @@ mod tests {
             entered.notified().await;
             identify(&state, &client, "B");
         };
-        let (answer, ()) = tokio::time::timeout(Duration::from_secs(2), async {
-            tokio::join!(request, change)
-        })
+        let started = tokio::time::Instant::now();
+        let (answer, ()) = tokio::time::timeout(
+            crate::client::READ_DEADLINE + Duration::from_secs(2),
+            async { tokio::join!(request, change) },
+        )
         .await
         .expect("a new cluster must release the old request");
+        assert!(started.elapsed() >= crate::client::READ_DEADLINE);
         assert!(answer.unwrap_err().is_unanswered());
     }
 

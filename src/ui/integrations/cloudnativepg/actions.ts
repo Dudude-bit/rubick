@@ -271,7 +271,7 @@ export async function perform(
       const applied = await commands.applyManifest(
         manifest,
         cluster.namespace,
-        session
+        { ...session, via: "create" }
       );
       const outcome = applied.documents[0]?.outcome;
       if (!outcome || outcome.says === "notSent")

@@ -186,4 +186,5 @@ p521 = { version = "0.13", default-features = false, features = [
   "getrandom",
 ] }
 protox = "0.10.0"
+tokio = { version = "1.42", features = ["test-util"] }
 tonic-prost-build = "0.14.9"

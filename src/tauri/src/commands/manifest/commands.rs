@@ -69,7 +69,7 @@ async fn apply_of(
         let here = state.here()?;
         let released = match source {
             ApplySource::Editor { .. } => None,
-            ApplySource::Session { context, id } => {
+            ApplySource::Session { context, id } | ApplySource::Create { context, id } => {
                 let session = state
                     .sessions
                     .get(context)
@@ -114,7 +114,7 @@ async fn apply_of(
                         }
                     }
                     let session = released.as_ref().map(|token| {
-                        crate::client::edits::SessionPatch::new(client, token.clone())
+                        crate::client::edits::SessionWrite::new(client, token.clone())
                     });
                     let sender = match (&verified, &session) {
                         (Some(editor), None) => &editor.requests.client,
@@ -126,10 +126,16 @@ async fn apply_of(
                         &parsed.api_resource,
                         is_cluster_scoped(&parsed.api_resource.kind),
                     );
-                    let patch = Patch::Apply(&parsed.object);
                     let requested_at = chrono::Utc::now().timestamp_millis();
-                    let name = parsed.name();
-                    let send = api.patch(&name, &patch_params, &patch);
+                    let send = async {
+                        if matches!(source, ApplySource::Create { .. }) {
+                            api.create(&kube::api::PostParams::default(), &parsed.object)
+                                .await
+                        } else {
+                            api.patch(&parsed.name(), &patch_params, &Patch::Apply(&parsed.object))
+                                .await
+                        }
+                    };
                     let dispatched = if let Some(write) = &session {
                         write.answer(&here.context, send).await
                     } else {
@@ -1573,8 +1579,87 @@ mod tests {
         assert_eq!(result.documents[2].outcome, ApplyOutcome::NotSent);
     }
 
-    /// Once the first patch has left, a replacement cannot prove it was refused or send the rest.
+    /// Changing sessions while a Backup is being stored must not turn its acknowledgement into a retry.
+    #[tokio::test(start_paused = true)]
+    async fn a_late_backup_confirmation_belongs_to_the_original_session() {
+        use http::{Request, Response};
+        use kube::client::Body;
+        use std::sync::Arc;
+        let state = crate::state::AppState::new().unwrap();
+        let source = ApplySource::Create {
+            context: "fake".into(),
+            id: open_session(&state),
+        };
+        let release = state.sessions.get("fake").unwrap().released.clone();
+        let service = tower::service_fn(move |request: Request<Body>| {
+            let release = release.clone();
+            async move {
+                let sent = crate::client::edits::same_reader(request)?;
+                assert_eq!(sent.method(), http::Method::POST);
+                assert_eq!(
+                    sent.uri().path(),
+                    "/apis/postgresql.cnpg.io/v1/namespaces/shop/backups"
+                );
+                release.cancel();
+                tokio::time::sleep(crate::client::READ_DEADLINE / 2).await;
+                Ok::<_,tower::BoxError>(Response::new(Body::from(
+                    br#"{"apiVersion":"postgresql.cnpg.io/v1","kind":"Backup","metadata":{"name":"pg","namespace":"shop"}}"#.to_vec(),
+                )))
+            }
+        });
+        state
+            .client_manager
+            .install("fake", Arc::new(kube::Client::new(service, "shop")), None);
+        state.set_current_context(Some("fake".into()));
+        let yaml = "apiVersion: postgresql.cnpg.io/v1\nkind: Backup\nmetadata: {namespace: shop, name: pg}\nspec: {cluster: {name: orders}}\n";
+        let answer = super::apply_of(&state, yaml, Some("shop"), &source)
+            .await
+            .unwrap();
+        assert_eq!(answer.documents[0].outcome, ApplyOutcome::Applied);
+    }
+
+    /// A retry must get `AlreadyExists` if the original object appeared in the meantime.
     #[tokio::test]
+    async fn a_backup_create_cannot_replace_the_original_after_a_lost_reply() {
+        use http::{Request, Response};
+        use kube::client::Body;
+        use std::sync::Arc;
+        let state = crate::state::AppState::new().unwrap();
+        let source: ApplySource = serde_json::from_value(serde_json::json!({
+            "via": "create", "context": "fake", "id": open_session(&state)
+        }))
+        .unwrap();
+        let service = tower::service_fn(move |request: Request<Body>| async move {
+            let request = crate::client::edits::same_reader(request)?;
+            assert_eq!(request.method(), http::Method::POST);
+            assert_eq!(
+                request.uri().path(),
+                "/apis/postgresql.cnpg.io/v1/namespaces/shop/backups"
+            );
+            let body = br#"{"status":"Failure","reason":"AlreadyExists","message":"Backup pg already exists","code":409}"#;
+            Ok::<_, tower::BoxError>(
+                Response::builder()
+                    .status(409)
+                    .body(Body::from(body.to_vec()))
+                    .unwrap(),
+            )
+        });
+        state
+            .client_manager
+            .install("fake", Arc::new(kube::Client::new(service, "shop")), None);
+        state.set_current_context(Some("fake".into()));
+        let yaml = "apiVersion: postgresql.cnpg.io/v1\nkind: Backup\nmetadata: {namespace: shop, name: pg}\nspec: {cluster: {name: orders}}\n";
+        let answer = super::apply_of(&state, yaml, Some("shop"), &source)
+            .await
+            .unwrap();
+        assert!(
+            matches!(&answer.documents[0].outcome, ApplyOutcome::Refused {said,..} if said.contains("already exists")),
+            "{answer:?}"
+        );
+    }
+
+    /// Once the first patch has left, a replacement cannot prove it was refused or send the rest.
+    #[tokio::test(start_paused = true)]
     async fn a_delayed_backup_losing_its_session_in_flight_has_an_unknown_result() {
         use http::{Request, Response};
         use kube::client::Body;
@@ -1606,11 +1691,14 @@ mod tests {
             entered.notified().await;
             assert_ne!(open_session(&state), old);
         };
-        let (answer, ()) = tokio::time::timeout(Duration::from_secs(2), async {
-            tokio::join!(write, change)
-        })
+        let started = tokio::time::Instant::now();
+        let (answer, ()) = tokio::time::timeout(
+            crate::client::READ_DEADLINE + Duration::from_secs(2),
+            async { tokio::join!(write, change) },
+        )
         .await
         .expect("a new session must release the old request");
+        assert!(started.elapsed() >= crate::client::READ_DEADLINE);
         let answer = answer.unwrap();
         assert!(matches!(
             answer.documents[0].outcome,

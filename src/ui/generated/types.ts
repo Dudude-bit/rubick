@@ -4120,7 +4120,8 @@ export type ApplyOutcome =
 
 export type ApplySource =
   | { via: "editor"; id: string }
-  | { via: "session"; context: string; id: string };
+  | { via: "session"; context: string; id: string }
+  | { via: "create"; context: string; id: string };
 
 export type TerminalState =
   | "idle"
