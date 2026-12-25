@@ -15,7 +15,7 @@ Prometheus with OpenCost's series answered for the usage and cost pages.
 | ------------------- | ----------------------------------------------------------------------------------------- | ------------------------------------------------------------------------- |
 | `pod-crash.webp`    | A pod in `CrashLoopBackOff`: the exit code, then the container's last log line            | `broken/checkout` starts without `PAYMENT_KEY`                            |
 | `service-path.webp` | A Service with ready pods and no endpoint, the path to it, and the sentence that says why | `broken/api` asks for `targetPort: htp`, which no container declares      |
-| `overview.webp`     | Every problem in the cluster, worst first                                                 | Both namespaces                                                           |
+| `overview.webp`     | Thirteen problems, each with its cause                                                    | Both namespaces                                                           |
 | `topology.webp`     | The map of one namespace, red where a path stops                                          | `broken`                                                                  |
 | `changes.webp`      | Changes in one namespace, with the gaps nobody watched                                    | Two rollouts, a replica count, a Secret and a ConfigMap changed in `shop` |
 | `scale.webp`        | The Scale dialog naming the autoscaler that will undo the change                          | `shop/search` has an autoscaler with bounds 2 and 4                       |

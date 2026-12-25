@@ -167,8 +167,8 @@ export const en = {
     items: {
       overview: {
         name: "Overview",
-        line: "Every problem in the cluster, worst first, each with its cause.",
-        shot: "The Overview page in Rubick: a list of problems, worst first, each with its cause in red.",
+        line: "What is broken in the cluster, each with its cause. What broke today comes above what has stood for days.",
+        shot: "The Overview page in Rubick: a list of problems, each with its cause in red.",
       },
       changes: {
         name: "Changes",
