@@ -9,7 +9,7 @@ Unlike them, it treats "I don't know" as an answer worth giving.
 
 [![Download](https://img.shields.io/badge/Download-macOS%20%C2%B7%20Windows%20%C2%B7%20Linux-2563eb?style=for-the-badge)](https://github.com/Dudude-bit/rubick/releases/latest)
 
-**[rubick.tech](https://rubick.tech)** — the website, with honest comparisons to [Lens](https://rubick.tech/vs/lens), [k9s](https://rubick.tech/vs/k9s) and [Headlamp](https://rubick.tech/vs/headlamp).
+**[rubick.tech](https://rubick.tech)** is the website, also [in Russian](https://rubick.tech/ru). It puts [four clients in front of one broken cluster](https://rubick.tech/compare) and says when to pick [Radar](https://rubick.tech/vs/radar), [Headlamp](https://rubick.tech/vs/headlamp), [k9s](https://rubick.tech/vs/k9s) or [Lens](https://rubick.tech/vs/lens) instead.
 
 [![CI](https://img.shields.io/github/actions/workflow/status/Dudude-bit/rubick/ci.yml?branch=main&label=CI)](https://github.com/Dudude-bit/rubick/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/Dudude-bit/rubick)](https://github.com/Dudude-bit/rubick/releases/latest)
@@ -20,7 +20,7 @@ Free and GPLv3. No account, no telemetry.
 
 </div>
 
-![Rubick on a workload page](docs/images/hero-workload-detail.png)
+![A crash-looping pod in Rubick, with the container's last log line under its name](docs/images/pod-crash.webp)
 
 ## Why another one
 
@@ -32,22 +32,21 @@ Free and GPLv3. No account, no telemetry.
 
 **It says what it cannot see.** A desktop app does not inherit your shell's environment, so at startup Rubick asks your login shell for it, `.zshrc` and `.bashrc` included, and adopts what comes back: `PATH`, `AWS_PROFILE`, `KUBECONFIG` and the rest. Settings → Diagnostics says whether that worked, names the directories it actually searches, which plugins resolve in them, and what each context needs, and copies the lot, redacted, for when the machine with the problem is not yours.
 
-![A path that stops, and why](docs/images/traffic-chain-stops.png)
+![A Service that publishes no endpoint, with the path to it and the reason it stops](docs/images/service-path.webp)
 
 ## What you get
 
-| Area                 | What Rubick shows                                                                                                                                                                                                                                                                                                                                                                                           |
-| -------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Workloads**        | Pods, Deployments, StatefulSets, DaemonSets, ReplicaSets, Jobs, CronJobs — with init containers as an ordered sequence, sidecars told apart from them, and CPU/memory over time                                                                                                                                                                                                                             |
-| **Logs**             | Virtualised, multi-container, server-side filtering, repeat collapsing — and they open **where the answer is**: on a pod stuck in init, that means the failing container's previous run                                                                                                                                                                                                                     |
-| **Shell**            | A real tab per pod whose session survives you looking elsewhere                                                                                                                                                                                                                                                                                                                                             |
-| **Network**          | Services, Ingresses, Endpoints and EndpointSlices, with the traffic chain above                                                                                                                                                                                                                                                                                                                             |
-| **Gateway API**      | Gateways, all five route kinds, ListenerSets, classes and policies. A route says whether it is serving, and where it is not, which of the eight links between a listener and a pod broke — with the controller's own words. A route that attaches to a ListenerSet belongs to that set's Gateway and is judged there. A map draws the whole road; a probe from your machine answers what the cluster cannot |
-| **Storage & config** | PVs, PVCs, StorageClasses, ConfigMaps, Secrets — binary values shown as binary, private keys never revealed                                                                                                                                                                                                                                                                                                 |
-| **Custom resources** | Every CRD, with YAML editing and validation                                                                                                                                                                                                                                                                                                                                                                 |
-| **Helm**             | Releases, revisions, rollback, uninstall                                                                                                                                                                                                                                                                                                                                                                    |
-
-![Logs open on the container that failed](docs/images/logs-failing-init-container.png)
+| Area                 | What Rubick shows                                                                                                                                                                                                                                                                                                                                                                                                   |
+| -------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Whole cluster**    | Overview puts every problem on one page, worst first, each with its cause. Topology draws routes, Services, workloads and what they lean on. Traffic shows who calls whom, from Istio, Hubble, Beyla or Caretta. Audit applies over forty rules. Cost reads OpenCost, or prices you enter. Changes keeps what moved while Rubick was connected, for up to seven days. Each page names the sources it could not read |
+| **Workloads**        | Pods, Deployments, StatefulSets, DaemonSets, ReplicaSets, Jobs, CronJobs — with init containers as an ordered sequence, sidecars told apart from them, and CPU/memory over time                                                                                                                                                                                                                                     |
+| **Logs**             | Virtualised, multi-container, server-side filtering, repeat collapsing — and they open **where the answer is**: on a pod stuck in init, that means the failing container's previous run                                                                                                                                                                                                                             |
+| **Shell**            | A real tab per pod whose session survives you looking elsewhere                                                                                                                                                                                                                                                                                                                                                     |
+| **Network**          | Services, Ingresses, Endpoints and EndpointSlices, with the traffic chain above                                                                                                                                                                                                                                                                                                                                     |
+| **Gateway API**      | Gateways, all five route kinds, ListenerSets, classes and policies. A route says whether it is serving, and where it is not, which of the eight links between a listener and a pod broke — with the controller's own words. A route that attaches to a ListenerSet belongs to that set's Gateway and is judged there. A map draws the whole road; a probe from your machine answers what the cluster cannot         |
+| **Storage & config** | PVs, PVCs, StorageClasses, ConfigMaps, Secrets — binary values shown as binary, private keys never revealed                                                                                                                                                                                                                                                                                                         |
+| **Custom resources** | Every CRD, with YAML editing and validation                                                                                                                                                                                                                                                                                                                                                                         |
+| **Helm**             | Releases, revisions, rollback, uninstall                                                                                                                                                                                                                                                                                                                                                                            |
 
 ### Integrations
 
@@ -85,8 +84,6 @@ LoadBalancer address works too, if you have one.
 > a diagnosis: paste the objects and say what you expected. Being wrong about
 > your cluster is the one thing this app is not allowed to be.
 
-![Integrations, with what each is doing](docs/images/integrations-settings.png)
-
 ### Getting around
 
 Every name you can go to is a link, with the gestures you expect: click to peek, middle-click for a background tab, shift for a foreground one. Tabs carry a route **and** a scope, so several clusters stay open side by side. Search reaches across clusters — `!cluster-name` aims it. Light and dark, and identity colouring that still works in greyscale or with colour blindness.
@@ -99,25 +96,24 @@ Every name you can go to is a link, with the gestures you expect: click to peek,
 
 <table>
 <tr>
-<td width="50%"><img src="docs/images/connections-tab.png" alt="Connections, grouped by question"><br><b>Connections</b> — grouped by the question you are asking</td>
-<td width="50%"><img src="docs/images/scale-interception.png" alt="Scaling something an autoscaler owns"><br><b>Before you act</b> — who will undo this, and how fast</td>
+<td width="50%"><img src="docs/images/overview.webp" alt="Every problem in the cluster, worst first"><br><b>Overview</b>: every problem, worst first, each with its cause</td>
+<td width="50%"><img src="docs/images/topology.webp" alt="A map of one namespace, red where a path stops"><br><b>Topology</b>: routes, Services, workloads and what they lean on</td>
 </tr>
 <tr>
-<td><img src="docs/images/usage-history.png" alt="Usage with real history"><br><b>Usage</b> — the watched window, or real ranges with Prometheus</td>
-<td><img src="docs/images/command-palette.png" alt="Search, from anywhere"><br><b>Search</b> — across clusters, aimed with <code>!cluster-name</code></td>
+<td><img src="docs/images/changes.webp" alt="What changed in a namespace, with a way back"><br><b>Changes</b>: what moved while Rubick was connected, with a way back</td>
+<td><img src="docs/images/scale.webp" alt="The Scale dialog naming the autoscaler that will undo the change"><br><b>Before you act</b>: who will undo this, and how fast</td>
+</tr>
+<tr>
+<td><img src="docs/images/audit.webp" alt="Audit findings by rule"><br><b>Audit</b>: a rule that could not be checked does not pass</td>
+<td><img src="docs/images/cost.webp" alt="Cost per hour, per month and idle"><br><b>Cost</b>: a part without a price makes the total “at least”</td>
 </tr>
 </table>
-
-![The same page in the light theme](docs/images/light-theme.png)
-
-**Light theme** — the same page, the same tokens.
 
 </details>
 
 ## What it deliberately does not do
 
-- **No cost estimates.** Committed use, sustained use, spot pricing and negotiated rates make them wrong more often than right, and a wrong number about money poisons the right ones.
-- **No whole-cluster topology graph.** Routing is a chain in fixed order, not a general graph; a force-directed blob looks like insight and answers nothing.
+- **No invented price.** Cost comes from OpenCost or from prices you enter. A part without one is called not priced, and the total says “at least”.
 - **No editing routes or renewing certificates.** Reading them well is a feature; writing them is a different one with a different blast radius — an ACME rate limit is five failures an hour.
 - **No guessing.** If a name in a log line might be an object, it stays text. If an integration was never asked, the app says _not looked at_ rather than leaving a gap that reads as _nothing there_.
 
