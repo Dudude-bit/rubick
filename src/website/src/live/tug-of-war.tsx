@@ -6,10 +6,12 @@ import { Sticker, type Look } from "../components/sticker";
 import { Tab, TabList } from "../components/tabs";
 import { useText } from "../lib/lang";
 import { useHydrated } from "../lib/use-hydrated";
+import { useScene, useStage } from "../stage/layer";
 import { chart, SPAN, type Mark } from "./tug";
 
 const HELD = 2;
 const MOST = 6;
+const SLOTS = Array.from({ length: MOST }, (_, slot) => slot);
 const PAUSE = 1900;
 const FRAME = 1000 / 30;
 const GUARDS: {
@@ -50,6 +52,8 @@ export function TugOfWar({ more = true }: { more?: boolean }) {
   const { t, to } = useText();
   const { guard } = t;
   const interactive = useHydrated();
+  const stage = useStage();
+  const scene = useScene("claw");
   const [who, setWho] = useState<string>("hpa");
   const [count, setCount] = useState(HELD);
   const [log, setLog] = useState<Entry[]>([
@@ -65,6 +69,7 @@ export function TugOfWar({ more = true }: { more?: boolean }) {
   labels.current = { you: guard.you, guard: keeper.name };
 
   useEffect(() => () => clearTimeout(timer.current), []);
+  useEffect(() => stage?.claw.watch(keeper.id), [stage, keeper]);
 
   useEffect(() => {
     const element = canvas.current;
@@ -150,10 +155,14 @@ export function TugOfWar({ more = true }: { more?: boolean }) {
     if (next === count) return;
     clearTimeout(timer.current);
     setCount(next);
+    stage?.claw.want(next, true);
+    stage?.stir();
     note({ who: guard.you, from: count, to: next }, 7, "you");
     if (next === HELD) return;
     timer.current = setTimeout(() => {
       setCount(HELD);
+      stage?.claw.want(HELD, false);
+      stage?.stir();
       note({ who: keeper.name, from: next, to: HELD }, keeper.after, "guard");
     }, PAUSE);
   }
@@ -206,7 +215,7 @@ export function TugOfWar({ more = true }: { more?: boolean }) {
           role="tabpanel"
           id={`guard-${who}-panel`}
           aria-labelledby={`guard-${who}`}
-          className="mt-7 text-body text-warn lg:min-h-[7.8em]"
+          className="mt-7 text-body text-warn lg:min-h-[6.2em]"
         >
           {guard.says[who as keyof typeof guard.says]}
         </p>
@@ -216,49 +225,53 @@ export function TugOfWar({ more = true }: { more?: boolean }) {
           </div>
         ) : null}
       </div>
-      <div className="flex min-w-0 flex-col max-lg:border-t max-lg:border-line">
-        <div aria-hidden className="flex flex-wrap gap-3 px-5 pt-6 sm:px-8">
-          {Array.from({ length: MOST }, (_, slot) => {
-            const runs = slot < count;
-            return (
-              <span
-                key={`${slot}-${runs}`}
-                className={runs ? "pod-in" : undefined}
-              >
-                <Sticker
-                  Icon={LuBox}
-                  colour={runs ? "green" : "ghost"}
-                  size="clamp(2.375rem, 1.6rem + 2.4vw, 3.25rem)"
-                />
-              </span>
-            );
-          })}
-        </div>
-        <canvas ref={canvas} aria-hidden className="h-52 w-full lg:h-60" />
-        <p className="px-5 pb-3 text-note text-faint sm:px-8">{guard.idle}</p>
-        <ol
-          aria-live="polite"
-          className="min-h-39 border-t border-line px-5 py-4 font-mono text-code sm:px-8"
-        >
-          {log.map((entry) => (
-            <li
-              key={`${entry.clock}-${entry.who}-${entry.to}`}
-              className="log-entry flex items-center gap-3 py-1"
+      <div
+        aria-hidden
+        ref={scene}
+        className="claw flex flex-wrap place-content-center gap-3 px-5 sm:px-8"
+      >
+        {SLOTS.map((slot) => {
+          const runs = slot < count;
+          return stage ? null : (
+            <span
+              key={`${slot}-${runs}`}
+              className={runs ? "pod-in" : undefined}
             >
-              <span className="text-faint">{clockOf(entry.clock)}</span>
               <Sticker
-                {...(GUARDS.find((item) => item.name === entry.who)?.look ?? {
-                  Icon: LuUserRound,
-                })}
-                size="1.375rem"
+                Icon={LuBox}
+                colour={runs ? "green" : "ghost"}
+                size="clamp(2.375rem, 1.6rem + 2.4vw, 4rem)"
               />
-              <span>{entry.who}</span>
-              <span className="text-mute">
-                {entry.from} → {entry.to}
-              </span>
-            </li>
-          ))}
-        </ol>
+            </span>
+          );
+        })}
+      </div>
+      <ol
+        aria-live="polite"
+        className="min-h-39 border-line px-5 pt-4 pb-6 font-mono text-code max-lg:order-1 max-lg:border-t sm:px-8 lg:border-r"
+      >
+        {log.map((entry) => (
+          <li
+            key={`${entry.clock}-${entry.who}-${entry.to}`}
+            className="log-entry flex items-center gap-3 py-1"
+          >
+            <span className="text-faint">{clockOf(entry.clock)}</span>
+            <Sticker
+              {...(GUARDS.find((item) => item.name === entry.who)?.look ?? {
+                Icon: LuUserRound,
+              })}
+              size="1.375rem"
+            />
+            <span>{entry.who}</span>
+            <span className="text-mute">
+              {entry.from} → {entry.to}
+            </span>
+          </li>
+        ))}
+      </ol>
+      <div className="flex min-w-0 flex-col">
+        <canvas ref={canvas} aria-hidden className="h-40 w-full" />
+        <p className="px-5 pb-5 text-note text-faint sm:px-8">{guard.idle}</p>
       </div>
     </div>
   );

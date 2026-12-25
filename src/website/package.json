@@ -6,6 +6,7 @@
     "dev": "vp dev --port 21734",
     "build": "vp build && bun scripts/seo-files.mjs && bun scripts/receipt.mjs && bun scripts/seo-check.mjs",
     "og": "bun scripts/og.mjs",
+    "stills": "bun scripts/stills.mjs",
     "check": "tsc --noEmit",
     "lint": "vp lint --max-warnings 0"
   },

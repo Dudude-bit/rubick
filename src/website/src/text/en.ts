@@ -65,10 +65,17 @@ export const en = {
 
   hero: {
     title: "Every crash leaves a last line. Rubick puts it first.",
-    lead: "A free desktop client for Kubernetes. Click anything with an exclamation mark and see what Rubick shows for it.",
+    lead: "A free desktop client for Kubernetes. This cube is a cluster with five things broken in it. Click one and see what Rubick shows.",
     download: "Download for {os}",
     others: "Other systems",
     pick: "Broken objects in the demo cluster",
+    news: {
+      hint: "Drag a layer. Click a healthy pod to delete it.",
+      deleted: "pod/{about} deleted by you",
+      created: "ReplicaSet created a new pod/{about}",
+      turned: "layers you turned: {about}",
+      healed: "The controller put everything back.",
+    },
     cases: {
       crash: {
         status: "CrashLoopBackOff",
@@ -98,9 +105,14 @@ export const en = {
     },
   },
 
+  stage: {
+    sound: "Sound",
+    pause: "Pause the animation",
+  },
+
   paths: {
     title: "See where a request stops.",
-    lead: "One Ingress, four paths, three of them broken. Pick a path and follow it to the pod.",
+    lead: "One Ingress, four paths, three of them broken. Pick a path and watch where the request falls off.",
     pick: "Paths of the Ingress",
     nodes: {
       ready: "3 of 3 ready",

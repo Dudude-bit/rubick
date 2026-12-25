@@ -9,8 +9,8 @@ import {
 } from "react-icons/lu";
 import { Sticker } from "../components/sticker";
 import { Tab, TabList } from "../components/tabs";
-import { WindowStack } from "../components/window";
 import { useText } from "../lib/lang";
+import { Drum } from "./drum";
 
 const VIEWS = [
   { id: "overview", Icon: LuLayoutDashboard, colour: "blue" },
@@ -44,7 +44,7 @@ export function Windows() {
       ref={host}
       className="grid items-start gap-x-8 gap-y-5 xl:grid-cols-[17rem_minmax(0,1fr)]"
     >
-      <div className="min-w-0">
+      <div className="min-w-0 xl:pt-10">
         <TabList
           label={views.pick}
           ids={VIEWS.map((item) => item.id)}
@@ -68,12 +68,11 @@ export function Windows() {
           {views.items[active as ViewId].line}
         </p>
       </div>
-      <WindowStack
+      <Drum
         group="view"
         active={active}
-        warm={near}
-        eager={false}
-        sizes="(min-width: 80rem) 57rem, calc(100vw - 4rem)"
+        near={near}
+        onPick={setActive}
         items={VIEWS.map(({ id }) => ({
           id,
           shot: id,

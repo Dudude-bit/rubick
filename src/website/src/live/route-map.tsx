@@ -1,19 +1,12 @@
-import { useState } from "react";
+import { Fragment, useEffect, useState } from "react";
 import type { IconType } from "react-icons";
 import { LuBox, LuCheck, LuGlobe, LuNetwork, LuX } from "react-icons/lu";
 import { Sticker, type Colour } from "../components/sticker";
 import { Tab, TabList } from "../components/tabs";
 import { useText } from "../lib/lang";
+import { useScene, useStage } from "../stage/layer";
 import { Packets } from "./packets";
-
-const ROUTES = [
-  { path: "/", service: "api-ok", port: ":80 → http", stops: null },
-  { path: "/legacy", service: "api", port: ":80 → htp", stops: "service" },
-  { path: "/checkout", service: "checkout", port: ":80 → 8080", stops: "pods" },
-  { path: "/api", service: "api-v2", port: ":80", stops: "ingress" },
-] as const;
-
-type Route = (typeof ROUTES)[number];
+import { ROUTES, type Route } from "./routes";
 
 const ROWS = [46, 138, 230, 322];
 const MIDDLE = 184;
@@ -133,7 +126,7 @@ function Diagram({ picked }: { picked: number }) {
   };
   const at = route.stops ? cross[route.stops] : null;
   return (
-    <div aria-hidden className="@container relative max-lg:hidden">
+    <div aria-hidden className="@container relative w-full max-lg:hidden">
       <svg viewBox="0 0 1180 368" className="block w-full">
         <path d={ENTRY} className="route-edge" />
         {ROUTES.map((item, index) => (
@@ -232,6 +225,66 @@ function Diagram({ picked }: { picked: number }) {
   );
 }
 
+const podsNote = (route: Route, nodes: { ready: string; none: string }) =>
+  route.stops === "pods" ? nodes.none : nodes.ready;
+
+function Marbles({
+  picked,
+  onPick,
+}: {
+  picked: number;
+  onPick: (lane: number) => void;
+}) {
+  const { t } = useText();
+  const { nodes } = t.paths;
+  const stage = useStage();
+  const scene = useScene("run");
+  useEffect(() => {
+    if (!stage) return;
+    stage.run.onLane = onPick;
+    if (stage.run.picked !== picked) stage.run.pick(picked);
+  });
+  return (
+    <div aria-hidden ref={scene} className="run">
+      <p data-spot="ingress" className="run-label max-sm:hidden">
+        <b>shop</b>
+        Ingress
+      </p>
+      {ROUTES.map((route, lane) => (
+        <Fragment key={route.path}>
+          <p
+            data-spot={`path-${lane}`}
+            data-live={lane === picked}
+            className="run-path"
+          >
+            {route.path}
+          </p>
+          <p
+            data-spot={`service-${lane}`}
+            data-live={lane === picked}
+            className="run-label max-sm:hidden"
+          >
+            <b>{route.service}</b>
+            {route.stops === "ingress"
+              ? nodes.missing
+              : `Service ${route.port}`}
+          </p>
+          {route.stops === "ingress" ? null : (
+            <p
+              data-spot={`pods-${lane}`}
+              data-live={lane === picked}
+              className="run-label max-sm:hidden"
+            >
+              <b>{route.service === "checkout" ? "checkout" : "api"}</b>
+              {podsNote(route, nodes)}
+            </p>
+          )}
+        </Fragment>
+      ))}
+    </div>
+  );
+}
+
 const COLOURS: Record<string, Colour> = {
   start: "blue",
   ok: "green",
@@ -241,6 +294,7 @@ const COLOURS: Record<string, Colour> = {
 
 function Trace({ route }: { route: Route }) {
   const { t } = useText();
+  const stage = useStage();
   const { nodes } = t.paths;
   const nowhere = route.stops === "ingress";
   const steps = [
@@ -260,14 +314,14 @@ function Trace({ route }: { route: Route }) {
       kind: "pods",
       Icon: LuBox,
       name: route.service === "checkout" ? "checkout" : "api",
-      note: route.stops === "pods" ? nodes.none : nodes.ready,
+      note: podsNote(route, nodes),
     },
   ];
   const broken = route.stops
     ? { ingress: 1, service: 1, pods: 2 }[route.stops]
     : steps.length;
   return (
-    <ol className="lg:hidden" aria-hidden>
+    <ol className={stage === null ? "lg:hidden" : "sm:hidden"} aria-hidden>
       {steps
         .slice(0, nowhere ? 2 : 3)
         .map(({ kind, Icon, name, note }, index) => {
@@ -310,8 +364,9 @@ export function RouteMap() {
   const [path, setPath] = useState<string>("/legacy");
   const picked = ROUTES.findIndex((item) => item.path === path);
   const route = ROUTES[picked]!;
+  const stage = useStage();
   return (
-    <div className="panel p-4 sm:p-8">
+    <div className={stage === null ? "panel p-4 sm:p-8" : ""}>
       <TabList
         label={paths.pick}
         ids={ROUTES.map((item) => item.path)}
@@ -331,7 +386,18 @@ export function RouteMap() {
         ))}
       </TabList>
       <div className="mt-6 lg:mt-9">
-        <Diagram picked={picked} />
+        {stage ? (
+          <Marbles
+            picked={picked}
+            onPick={(lane) => setPath(ROUTES[lane]!.path)}
+          />
+        ) : (
+          <div
+            className={`run flex items-center ${stage === null ? "max-lg:hidden" : ""}`}
+          >
+            <Diagram picked={picked} />
+          </div>
+        )}
         <Trace route={route} />
       </div>
       <p

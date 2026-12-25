@@ -2,7 +2,7 @@ import { useState } from "react";
 import { useText } from "../lib/lang";
 import { PHONE, SHOTS, type ShotName } from "../lib/shots";
 
-function Shot({
+export function Shot({
   shot,
   alt,
   sizes,
@@ -33,6 +33,7 @@ function Shot({
         alt={alt}
         fetchPriority={eager ? "high" : "low"}
         decoding="async"
+        draggable={false}
         className="block h-auto w-full"
       />
     </picture>

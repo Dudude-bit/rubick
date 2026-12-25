@@ -22,6 +22,7 @@ import {
   type Asset,
 } from "../lib/use-latest-release";
 import { SYSTEMS, useOs, type Os } from "../lib/use-os";
+import { useScene, useStage } from "../stage/layer";
 
 const ORDER = Object.keys(SYSTEMS) as Os[];
 
@@ -74,6 +75,8 @@ export function Install() {
   const { install } = t;
   const { version, assets } = useLatestRelease();
   const mine = useOs();
+  const stage = useStage();
+  const scene = useScene("logo");
   const [picked, setPicked] = useState<Os | null>(null);
   const active = picked ?? mine;
 
@@ -171,12 +174,20 @@ export function Install() {
     >
       <div className="grid items-start gap-x-14 gap-y-9 lg:grid-cols-[minmax(0,5fr)_minmax(0,7fr)]">
         <Pops>
-          <Sticker
-            Icon={LuDownload}
-            colour="green"
-            size="clamp(3rem, 2.4rem + 1.8vw, 4rem)"
-            className="mb-5"
-          />
+          <div
+            aria-hidden
+            ref={scene}
+            className={stage === null ? "" : "cube cube-small"}
+          >
+            {stage === null ? (
+              <Sticker
+                Icon={LuDownload}
+                colour="green"
+                size="clamp(3rem, 2.4rem + 1.8vw, 4rem)"
+                className="mb-5"
+              />
+            ) : null}
+          </div>
           <h2 id="install-title" className="text-title">
             {install.title}
           </h2>

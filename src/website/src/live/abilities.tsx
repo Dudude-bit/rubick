@@ -63,25 +63,27 @@ export function Abilities() {
 
   return (
     <div className="panel overflow-hidden">
-      {interactive ? (
-        <label className="flex items-center gap-3.5 border-b border-line px-5 sm:px-7">
-          <LuSearch aria-hidden className="size-5 text-faint" />
-          <span className="sr-only">{more.search}</span>
-          <input
-            type="search"
-            value={typed}
-            onChange={(event) => setTyped(event.target.value)}
-            placeholder={more.hint}
-            className="h-16 min-w-0 flex-1 bg-transparent text-lead text-ink outline-none placeholder:text-faint"
-          />
-          <span
-            aria-live="polite"
-            className="text-note text-faint tabular-nums"
-          >
-            {found.length}
-          </span>
-        </label>
-      ) : null}
+      <div className="min-h-16 border-b border-line">
+        {interactive ? (
+          <label className="flex items-center gap-3.5 px-5 sm:px-7">
+            <LuSearch aria-hidden className="size-5 text-faint" />
+            <span className="sr-only">{more.search}</span>
+            <input
+              type="search"
+              value={typed}
+              onChange={(event) => setTyped(event.target.value)}
+              placeholder={more.hint}
+              className="h-16 min-w-0 flex-1 bg-transparent text-lead text-ink outline-none placeholder:text-faint"
+            />
+            <span
+              aria-live="polite"
+              className="text-note text-faint tabular-nums"
+            >
+              {found.length}
+            </span>
+          </label>
+        ) : null}
+      </div>
       <Pops>
         <ul className="grid gap-px p-2 sm:grid-cols-2 sm:p-4 lg:grid-cols-3">
           {found.map((item, order) => (

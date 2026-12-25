@@ -131,6 +131,7 @@ export default defineConfig({
         files: ["scripts/**/*.mjs"],
         globals: {
           Buffer: "readonly",
+          Bun: "readonly",
           URL: "readonly",
           WebSocket: "readonly",
           console: "readonly",

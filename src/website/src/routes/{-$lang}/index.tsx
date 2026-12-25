@@ -10,6 +10,7 @@ import { MoreLink } from "../../components/more-link";
 import { Section } from "../../components/section";
 import { useText } from "../../lib/lang";
 import { pageHead } from "../../lib/site";
+import { StageLayer } from "../../stage/layer";
 import { Abilities } from "../../live/abilities";
 import { RouteMap } from "../../live/route-map";
 import { TugOfWar } from "../../live/tug-of-war";
@@ -28,7 +29,7 @@ function Landing() {
   const { t, to } = useText();
   const { paths, guard, matrix, views, more } = t;
   return (
-    <>
+    <StageLayer>
       <main>
         <Hero />
         <Section
@@ -75,6 +76,6 @@ function Landing() {
         <Install />
       </main>
       <Footer />
-    </>
+    </StageLayer>
   );
 }
