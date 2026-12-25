@@ -1,151 +1,158 @@
-// Renders the Open Graph cards into public/og.png and public/og/<lie>.png.
-// Needs a Chromium binary; run from web/: `node scripts/og.mjs`.
-import { spawn } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { LuGlobe, LuLock, LuShoppingCart, LuUserRound } from "react-icons/lu";
+import { SiArgo } from "react-icons/si";
+import { LANGS, TEXT } from "../src/lib/lang.ts";
+import { cardOf, PAGES, RIVALS } from "../src/lib/site.ts";
+import { openChrome } from "./chrome.mjs";
+import { cubeStill } from "./stills/shoot.mjs";
 
-const CHROMIUM = process.env.CHROMIUM ?? "/usr/bin/chromium";
 const ROOT = resolve(import.meta.dirname, "..");
-const FONT_DISPLAY = `${ROOT}/node_modules/@fontsource-variable/space-grotesk/files/space-grotesk-latin-wght-normal.woff2`;
-const FONT_MONO = `${ROOT}/node_modules/@fontsource/ibm-plex-mono/files/ibm-plex-mono-latin-400-normal.woff2`;
+const FONTS = `${ROOT}/node_modules/@fontsource-variable`;
 
-const CARDS = [
-  {
-    file: "og.png",
-    eyebrow: "A desktop Kubernetes client",
-    title: "Your cluster is lying to you.",
-    reported: "Running",
-    observed: "CrashLoopBackOff",
-  },
-  {
-    file: "og/running.png",
-    eyebrow: "Lie #1 of 4",
-    title: "“Running”, says the pod.",
-    reported: "Running",
-    observed: "CrashLoopBackOff",
-  },
-  {
-    file: "og/all-green.png",
-    eyebrow: "Lie #2 of 4",
-    title: "“All green”, says the Service.",
-    reported: "3 endpoints",
-    observed: "no port published",
-  },
-  {
-    file: "og/delivery.png",
-    eyebrow: "Delivered by",
-    title: "Argo CD and Flux, and whether your edit survives.",
-    reported: "Ready",
-    observed: "suspended, frozen at dd50717",
-  },
-  {
-    file: "og/certificates.png",
-    eyebrow: "cert-manager",
-    title: "Valid. For somebody else.",
-    reported: "Ready, 89 days left",
-    observed: "not covering api.shop.k8s-gui.test",
-  },
-  {
-    file: "og/no-route.png",
-    eyebrow: "Lie #3 of 4",
-    title: "“No route to host”, says nobody at all.",
-    reported: "Ingress accepted",
-    observed: "Service api-v2 not found",
-  },
-  {
-    file: "og/protected.png",
-    eyebrow: "Lie #4 of 4",
-    title: "\u201cProtected\u201d, says the namespace.",
-    reported: "4 policies",
-    observed: "1 thrown away for a typo",
-  },
-];
+const face = (family, file, range) =>
+  `@font-face{font-family:${family};font-weight:300 900;src:url("file://${FONTS}/${file}-wght-normal.woff2");unicode-range:${range}}`;
+const LATIN = "U+0000-00FF,U+2000-206F";
+const CYRILLIC = "U+0400-045F,U+2116";
 
-const html = (c) => `<!doctype html><html><head><meta charset="utf-8"><style>
-@font-face{font-family:D;src:url(file://${FONT_DISPLAY}) format("woff2")}
-@font-face{font-family:M;src:url(file://${FONT_MONO}) format("woff2")}
-html,body{margin:0;width:1200px;height:630px;background:#09090b;color:#fafafa;font-family:D,system-ui,sans-serif;-webkit-font-smoothing:antialiased}
-.grid{position:absolute;inset:0;background-image:linear-gradient(90deg,rgba(255,255,255,.035) 1px,transparent 1px),linear-gradient(rgba(255,255,255,.035) 1px,transparent 1px);background-size:48px 48px;-webkit-mask-image:radial-gradient(70% 70% at 40% 40%,#000 30%,transparent 100%)}
-.card{position:relative;padding:64px 72px;height:630px;box-sizing:border-box;display:flex;flex-direction:column}
-.brand{display:flex;align-items:center;gap:14px;font-weight:700;font-size:28px;letter-spacing:-.01em}
-.eyebrow{margin-top:56px;font-family:M,monospace;font-size:20px;letter-spacing:.14em;text-transform:uppercase;color:#3b82f6}
-h1{margin:20px 0 0;font-size:${c.title.length > 30 ? 66 : 76}px;line-height:1.05;letter-spacing:-.03em;font-weight:700;max-width:1000px}
-.row{margin-top:auto;display:flex;align-items:center;gap:22px;font-family:M,monospace;font-size:26px}
-.chip{display:inline-flex;align-items:center;gap:12px;padding:12px 22px;border-radius:999px;border:2px solid #52525b;background:#111114}
-.chip .dot{width:12px;height:12px;border-radius:50%;background:#4ade80}
-.chip.said{color:#71717a;text-decoration:line-through;text-decoration-color:#f87171;text-decoration-thickness:3px}
-.chip.seen{border-color:rgba(248,113,113,.7);color:#fca5a5}.chip.seen .dot{background:#f87171}
-.conn{width:64px;height:3px;background:#3b82f6;position:relative}.conn::after{content:"";position:absolute;right:-2px;top:-6px;border:7px solid transparent;border-left:10px solid #3b82f6}
-.foot{margin-left:auto;font-family:M,monospace;font-size:20px;color:#8e8e99;font-weight:400}
-</style></head><body><div class="grid"></div><div class="card">
-<div class="brand"><svg width="36" height="36" viewBox="0 0 24 24"><rect width="24" height="24" rx="5.25" fill="#12151a"/>${[0, 1, 2].flatMap((r) => [0, 1, 2].map((col) => `<rect x="${3.5 + col * 6}" y="${3.5 + r * 6}" width="4.9" height="4.9" rx=".85" fill="${col === 1 && r === 1 ? "#e0554f" : "#3f9e6a"}"/>`)).join("")}</svg>Rubick<span class="foot">rubick.tech · free · GPLv3 · no telemetry</span></div>
-<div class="eyebrow">${c.eyebrow}</div>
-<h1>${c.title}</h1>
-<div class="row"><span class="chip said"><span class="dot"></span>${c.reported}</span><span class="conn"></span><span class="chip seen"><span class="dot"></span>${c.observed}</span></div>
-</div></body></html>`;
+const GREEN = "#18b26b";
+const RED = "#f8484e";
+const BLUE = "#3b7cff";
+const ORANGE = "#ef7b4d";
+const NIGHT = "#14171d";
 
-const chrome = spawn(CHROMIUM, [
-  "--headless=new",
-  "--no-sandbox",
-  "--disable-gpu",
-  "--hide-scrollbars",
-  "--remote-debugging-port=0",
-  "about:blank",
-]);
-const wsUrl = await new Promise((res, rej) => {
-  let buf = "";
-  chrome.stderr.on("data", (d) => {
-    buf += d;
-    const m = buf.match(/ws:\/\/[^\s]+/);
-    if (m) res(m[0]);
-  });
-  chrome.on("exit", () => rej(new Error("chromium exited")));
-});
-const port = new URL(wsUrl).port;
-const page = (
-  await (await fetch(`http://127.0.0.1:${port}/json/list`)).json()
-).find((t) => t.type === "page");
-const ws = new WebSocket(page.webSocketDebuggerUrl);
-let id = 0;
-const pending = new Map();
-const send = (method, params = {}) =>
-  new Promise((res, rej) => {
-    const i = ++id;
-    pending.set(i, { res, rej });
-    ws.send(JSON.stringify({ id: i, method, params }));
-  });
-ws.onmessage = (m) => {
-  const d = JSON.parse(m.data);
-  const p = pending.get(d.id);
-  if (!p) return;
-  pending.delete(d.id);
-  if (d.error) p.rej(new Error(JSON.stringify(d.error)));
-  else p.res(d.result);
+const RIVAL_LOOKS = {
+  radar: `background:${BLUE}`,
+  headlamp: "background:#ffc82c;color:#3d2b00",
+  k9s: "background:#ff7a1f",
+  lens: "background:#1f9ab8",
 };
-await new Promise((r) => (ws.onopen = r));
-await send("Page.enable");
-await send("Emulation.setDeviceMetricsOverride", {
-  width: 1200,
-  height: 630,
-  deviceScaleFactor: 1,
-  mobile: false,
-});
+
+const icon = (Icon) => renderToStaticMarkup(createElement(Icon));
+
+const tile = (Icon, fill, size, style = "") =>
+  `<span class="tile" style="width:${size}px;height:${size}px;font-size:${size / 2}px;background:${fill};${style}">${icon(Icon)}</span>`;
+
+const mark = (size, wrong = RED, right = GREEN) =>
+  `<svg width="${size}" height="${size}" viewBox="0 0 17 17">${[0, 1, 2]
+    .flatMap((row) =>
+      [0, 1, 2].map(
+        (col) =>
+          `<rect x="${col * 6}" y="${row * 6}" width="5" height="5" rx="1.1" fill="${row === 1 && col === 1 ? wrong : right}"/>`
+      )
+    )
+    .join("")}</svg>`;
+
+const broken = (style) =>
+  `<div class="broken" style="${style}">${tile(LuShoppingCart, RED, 132)}<b>!</b></div>`;
+
+const title = (words, size, width) =>
+  `<h1 style="font-size:${size}px;width:${width}px">${words}</h1>`;
+
+const LOW = 508;
+const HIGH = 342;
+const RISE = 196;
+const FALL = 716;
+
+const run = (path, colour, floor = "") =>
+  `${floor && `<path d="${path}${floor}Z" fill="${colour}" opacity=".17"/>`}<path d="${path}" fill="none" stroke="${colour}" stroke-width="18" stroke-linejoin="round" stroke-linecap="round"/>`;
+
+const chart = `<svg class="chart" width="1200" height="630">${run(`M-20 ${LOW}H${RISE}V${HIGH}H${FALL}`, BLUE, "V640H-20")}${run(`M${FALL} ${LOW}H1220`, ORANGE, `V640H${FALL}`)}${run(`M${FALL} ${HIGH}V${LOW}`, ORANGE)}</svg>`;
+
+const pin = (Icon, fill, x, y, says) =>
+  `${tile(Icon, fill, 144, `position:absolute;left:${x - 72}px;top:${y - 72}px;box-shadow:0 0 0 12px ${NIGHT}`)}<p class="tag" style="left:${x + 104}px;top:${y + 26}px">${says}</p>`;
+
+const CARDS = {
+  "/": (headline, _, ru) =>
+    `<img class="cube" src="file://${join(scratch, "cube.png")}">${title(headline, ru ? 74 : 92, 560)}<p class="says"><em>FATAL:</em> PAYMENT_KEY is not set</p>`,
+  "/compare": (headline, { matrix, compare }, ru) =>
+    `${title(headline, ru ? 66 : 70, 900)}${broken("position:absolute;right:96px;top:84px;rotate:-14deg")}<div class="talk">${compare.cases[0].answers
+      .map(
+        ({ who }, at) =>
+          `<p><b>${who}</b>${at === 3 ? "FATAL: PAYMENT_KEY is not set" : matrix.rows[0].cells[at]}</p>`
+      )
+      .join("")}</div>`,
+  "/delivery": (headline, { guard }, ru) =>
+    `${chart}${title(headline, ru ? 84 : 98, 1072)}${pin(LuUserRound, BLUE, RISE, HIGH, `${guard.you}: 4`)}${pin(SiArgo, ORANGE, FALL, LOW, "argocd: 2")}`,
+  "/certificates": (headline, _, ru) =>
+    `${title(headline, ru ? 78 : 88, 1090)}<div class="hosts"><p>${tile(LuLock, GREEN, 116)}<span>shop.example.test</span></p><p>${tile(LuGlobe, RED, 116)}<span><em>api.</em>shop.example.test</span></p></div>`,
+  ...Object.fromEntries(
+    RIVALS.map(({ slug, name }) => [
+      `/vs/${slug}`,
+      (_, { rivals }) =>
+        `<div class="versus"><p>${mark(236)}Rubick</p><p style="${RIVAL_LOOKS[slug]}">${name}</p><b>${rivals.title.split(" ")[1]}</b></div>`,
+    ])
+  ),
+};
+
+const html = (
+  lang,
+  path
+) => `<!doctype html><html lang="${lang}"><meta charset="utf-8"><style>
+${face("R", "rubik/files/rubik-latin", LATIN)}
+${face("R", "rubik/files/rubik-cyrillic", CYRILLIC)}
+${face("M", "jetbrains-mono/files/jetbrains-mono-latin", LATIN)}
+${face("M", "jetbrains-mono/files/jetbrains-mono-cyrillic", CYRILLIC)}
+*{box-sizing:border-box;margin:0}
+body{position:relative;width:1200px;height:630px;overflow:hidden;background:${NIGHT};color:#fff;font-family:R}
+em{font-style:normal;color:${RED}}
+header{position:absolute;left:64px;top:46px;display:flex;align-items:center;gap:16px;font-size:40px;font-weight:600;letter-spacing:-.02em}
+header small{margin-left:4px;color:#aab1bc;font-size:25px;font-weight:400;letter-spacing:0}
+h1{position:absolute;left:62px;top:120px;line-height:1.02;font-weight:600;letter-spacing:-.035em;text-wrap:balance}
+.tile{display:grid;flex:none;place-items:center;border-radius:29%;color:#fff}
+.tile svg{width:1em;height:1em}
+.cube{position:absolute;left:0;top:0}
+.broken{position:relative}
+.broken .tile{box-shadow:0 0 0 9px ${NIGHT},0 0 0 17px ${RED}}
+.broken b{position:absolute;right:-24px;top:-24px;display:grid;width:58px;height:58px;place-items:center;border-radius:50%;background:#fff;color:${NIGHT};font-size:36px;rotate:14deg}
+.says{position:absolute;right:44px;bottom:44px;padding:30px 40px 32px;border-radius:40px;background:#fff;color:${NIGHT};font:600 40px/1 M}
+.says::before{content:"";position:absolute;left:372px;top:-16px;width:44px;height:44px;border-radius:10px;background:inherit;rotate:45deg}
+.talk{position:absolute;inset:auto 64px 50px;display:grid;grid-template-columns:repeat(3,1fr);gap:20px}
+.talk p{padding:18px 30px 24px;border-radius:34px;border-bottom-left-radius:10px;background:#272d39;font:600 36px/1.1 M;letter-spacing:-.02em}
+.talk b{display:block;margin-bottom:6px;color:#aab1bc;font:500 26px/1.2 R;letter-spacing:0}
+.talk p:last-child{grid-column:1/-1;padding:22px 34px 32px;background:${GREEN};font-size:54px}
+.talk p:last-child b{color:#d6f5e5;font-size:30px}
+.chart{position:absolute;inset:0}
+.tag{position:absolute;font-size:62px;line-height:1;font-weight:600;letter-spacing:-.03em}
+.hosts{position:absolute;left:64px;right:64px;bottom:56px;display:grid;gap:26px}
+.hosts p{display:flex;align-items:center;justify-content:space-between}
+.hosts span:last-child{font:600 74px/1 M;letter-spacing:-.03em}
+.versus{position:absolute;inset:0;display:grid;grid-template-columns:1fr 1fr}
+.versus p{padding:0 72px 0 0;display:grid;place-content:center;justify-items:center;gap:44px;font-size:92px;font-weight:600;letter-spacing:-.035em}
+.versus p+p{padding:0 0 0 72px}
+.versus b{position:absolute;left:50%;top:50%;display:grid;width:128px;height:128px;place-items:center;border-radius:50%;background:#fff;color:${NIGHT};font-size:56px;font-weight:600;translate:-50% -50%}
+</style><body>${CARDS[path](TEXT[lang].meta[path].headline, TEXT[lang], lang === "ru")}${path.startsWith("/vs") ? "" : `<header>${mark(44)}Rubick<small>${TEXT[lang].what}</small></header>`}</body></html>`;
+
+const chrome = await openChrome(1200, 630);
+const { send, scratch } = chrome;
 mkdirSync(`${ROOT}/public/og`, { recursive: true });
-const scratch = mkdtempSync(join(tmpdir(), "rubick-og-"));
-for (const c of CARDS) {
-  const tmp = join(scratch, `${c.file.replace(/[/.]/g, "-")}.html`);
-  writeFileSync(tmp, html(c));
-  await send("Page.navigate", { url: `file://${tmp}` });
-  await new Promise((r) => setTimeout(r, 700));
-  await send("Runtime.evaluate", {
-    expression: "document.fonts.ready",
-    awaitPromise: true,
+const only = process.argv.slice(2);
+if (only.length === 0 || only.includes("/")) {
+  const { picture } = await cubeStill(chrome, {
+    width: 1200,
+    height: 630,
+    px: 128,
+    shift: 310,
+    night: true,
   });
-  const shot = await send("Page.captureScreenshot", { format: "png" });
-  writeFileSync(`${ROOT}/public/${c.file}`, Buffer.from(shot.data, "base64"));
-  console.log("wrote", c.file);
+  writeFileSync(join(scratch, "cube.png"), picture);
 }
-ws.close();
-chrome.kill();
-rmSync(scratch, { recursive: true, force: true });
+for (const lang of LANGS) {
+  for (const path of only.length ? only : PAGES) {
+    const page = join(scratch, `${lang}.html`);
+    writeFileSync(page, html(lang, path));
+    await send("Page.navigate", { url: `file://${page}` });
+    await new Promise((done) => setTimeout(done, 350));
+    await send("Runtime.evaluate", {
+      expression: "document.fonts.ready.then(() => 1)",
+      awaitPromise: true,
+    });
+    const { data } = await send("Page.captureScreenshot", { format: "png" });
+    const file = `public${cardOf(lang, path)}`;
+    writeFileSync(join(ROOT, file), Buffer.from(data, "base64"));
+    console.log("wrote", file);
+  }
+}
+process.exit();

@@ -1,36 +1,23 @@
 # README screenshots
 
-Every image here is an unedited capture of the real app running against the `k3d-k8s-gui-dev`
-cluster, built from the merged `main` (K8s GUI 2.0, `cd1834a`). Nothing is mocked, retouched or
-composited; crops only remove surrounding chrome. Captured 2026-08-11.
+Every image is a capture of Rubick 5.3.0, the released amd64 `.deb`, running against a
+throwaway k3s 1.35 cluster named `shop`. Captured 2026-12-25. The website shows the same
+captures, in English and in Russian, from `src/website/public/images/`.
 
-The Rubick rename (`497aa08`) landed after these were taken, but it only changed window titles,
-bundle names and doc comments. No product name is visible inside any of these crops, so they still
-show the current app. The `k8s-gui-test` namespace and `*.k8s-gui.test` hostnames are cluster
-fixture names, not product names.
+The app ran on Linux and was told it was on macOS, so it drew the title bar it draws there. The
+three window buttons were added over that title bar. Nothing else was changed.
 
-Prometheus (`172.20.0.2:30090`) and Loki (`172.20.0.2:30310`) were connected and answering, so
-every usage chart is real query data over a real range.
+The `broken` namespace comes from `src/website/public/broken.yaml`, which anyone can apply to a
+cluster of their own. The `shop` namespace held a small online shop with its own faults. A
+Prometheus with OpenCost's series answered for the usage and cost pages.
 
-| File                              | Size     | What it shows                                                                                                                                                                                                                                                                                                                                                            | Cluster state that produced it                                                                                                                                                       |
-| --------------------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `hero-workload-detail.png`        | 1400x900 | Full window. `stateful-demo` StatefulSet detail: tab strip with glyphs and the Scale/Delete action row on one band, the Replicas block naming `hpa-stateful` (1 to 3) and `pdb-stateful-demo` (no disruption allowed), CPU/memory/network over a 1h Prometheus range, and the "How traffic gets here" chain from the `legacy-new` Ingress down to pod `stateful-demo-0`. | Pre-existing `stateful-demo` in `k8s-gui-test` with `hpa-stateful` and `pdb-stateful-demo`. The step in the CPU and network lines is `traffic-gen` being scaled 0 to 1 for the shot. |
-| `traffic-chain-stops.png`         | 1190x255 | Traefik integration, Routes tab, `ghost.k8s-gui.test`: the entry point / rule / middleware / service / published chain with `0 published`, "no service to send to", and the sentence explaining that the Ingress names a backend that was never created. Also the "served in the clear" TLS note.                                                                        | Pre-existing `ghost-traefik` Ingress in `k8s-gui-test` pointing at a Service named `never-created` that does not exist. Traefik ships with k3d.                                      |
-| `logs-failing-init-container.png` | 1190x350 | Pod `init-demo` in `Init:CrashLoopBackOff`, Logs tab. Viewer opened soloed on the failing `migrate` init container with "Previous run" on, showing `ERROR: relation "orders" does not exist` and the sentence explaining why it opened there rather than on the current run.                                                                                             | Pre-existing `init-demo` pod in `k8s-gui-test`, 342 restarts at capture time. Untouched.                                                                                             |
-| `connections-tab.png`             | 1190x380 | `mounts-demo` Deployment, Connections tab: relations grouped by question ("needs to run", "runs on", "made by, and makes") with per-mount facts, including the volume `unread-config` that no container mounts and the `not checked` markers.                                                                                                                            | Pre-existing `mounts-demo` in `k8s-gui-test` with `demo-config`, `demo-secret` and `pvc-demo`. Untouched.                                                                            |
-| `integrations-settings.png`       | 800x495  | Settings, Integrations: Prometheus 2.55.1 and Loki `release-3.1.x-89fe788` connected with their address, last answer and range facts; Traefik detected with "12 hosts, 3 middlewares, serves class traefik"; cert-manager and ingress-nginx correctly reported not installed.                                                                                            | Live `monitoring` namespace plus k3d's bundled Traefik. The not-installed rows were verified against `kubectl get crd`: only Traefik CRDs exist.                                     |
-| `scale-interception.png`          | 512x220  | The Scale dialog for `stateful-demo` naming who will undo the change: "hpa-stateful will put this number back", with its bounds and reconcile interval, and a "Scale anyway" escape.                                                                                                                                                                                     | Pre-existing `hpa-stateful` on `stateful-demo`. The dialog was opened and cancelled; no scale was applied.                                                                           |
-| `usage-history.png`               | 1190x340 | `busy-demo` Deployment: CPU ramping to and pinned at its 40m limit over a 1h Prometheus range, with the limit line, network shape, and the banner "hpa-busy wants more replicas than 2 - this is at its ceiling".                                                                                                                                                        | Created for the shot: `busy-demo` scaled 0 to 1, after which `hpa-busy` took it to its max of 2 and held it there. Restored to 0 afterwards.                                         |
-| `command-palette.png`             | 630x450  | Ctrl+K palette on the query `demo`, results grouped under the connected cluster with "50+ matches, capped", kind on each row, and the move/open/new tab/cluster hints.                                                                                                                                                                                                   | Steady state of `k8s-gui-test`; no object was changed.                                                                                                                               |
-| `light-theme.png`                 | 1400x900 | Full window. The same `stateful-demo` hero page in the light theme, for a side-by-side with `hero-workload-detail.png`.                                                                                                                                                                                                                                                  | Same as the hero shot; only the theme setting differs.                                                                                                                               |
-
-## Cluster states created and restored
-
-Only two objects were touched, both load generators the user had parked at zero:
-
-- `deploy/busy-demo` scaled 0 to 1 (then to 2 by `hpa-busy`), restored to 0.
-- `deploy/traffic-gen` scaled 0 to 1, restored to 0.
-
-Both are back at `0/0` and their pods are gone. Everything else that appears broken in these
-images - `init-demo`, `unready-demo`, the `ghost-traefik` Ingress - was already broken in the
-cluster and was left exactly as found.
+| File                | What it shows                                                                             | What produced it                                                          |
+| ------------------- | ----------------------------------------------------------------------------------------- | ------------------------------------------------------------------------- |
+| `pod-crash.webp`    | A pod in `CrashLoopBackOff`: the exit code, then the container's last log line            | `broken/checkout` starts without `PAYMENT_KEY`                            |
+| `service-path.webp` | A Service with ready pods and no endpoint, the path to it, and the sentence that says why | `broken/api` asks for `targetPort: htp`, which no container declares      |
+| `overview.webp`     | Thirteen problems, each with its cause                                                    | Both namespaces                                                           |
+| `topology.webp`     | The map of one namespace, red where a path stops                                          | `broken`                                                                  |
+| `changes.webp`      | Changes in one namespace, with the gaps nobody watched                                    | Two rollouts, a replica count, a Secret and a ConfigMap changed in `shop` |
+| `scale.webp`        | The Scale dialog naming the autoscaler that will undo the change                          | `shop/search` has an autoscaler with bounds 2 and 4                       |
+| `audit.webp`        | Audit findings by rule, and one rule that was not checked                                 | `shop`                                                                    |
+| `cost.webp`         | Cost per hour, per month and idle                                                         | OpenCost's series in Prometheus                                           |

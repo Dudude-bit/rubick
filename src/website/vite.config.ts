@@ -131,6 +131,7 @@ export default defineConfig({
         files: ["scripts/**/*.mjs"],
         globals: {
           Buffer: "readonly",
+          Bun: "readonly",
           URL: "readonly",
           WebSocket: "readonly",
           console: "readonly",
@@ -160,6 +161,9 @@ export default defineConfig({
     jsxSingleQuote: false,
     sortPackageJson: false,
     ignorePatterns: ["src/routeTree.gen.ts"],
+  },
+  build: {
+    cssTarget: ["chrome123", "edge123", "firefox120", "safari17.5"],
   },
   plugins: [
     tailwindcss(),
