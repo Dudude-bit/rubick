@@ -4,13 +4,14 @@
   "type": "module",
   "scripts": {
     "dev": "vp dev --port 21734",
-    "build": "vp build && bun scripts/seo-files.mjs && node scripts/receipt.mjs",
+    "build": "vp build && bun scripts/seo-files.mjs && bun scripts/receipt.mjs && bun scripts/seo-check.mjs",
+    "og": "bun scripts/og.mjs",
     "check": "tsc --noEmit",
     "lint": "vp lint --max-warnings 0"
   },
   "dependencies": {
-    "@fontsource-variable/space-grotesk": "^5.3.0",
-    "@fontsource/ibm-plex-mono": "^5.3.0",
+    "@fontsource-variable/jetbrains-mono": "^5.3.1",
+    "@fontsource-variable/rubik": "^5.3.1",
     "@tanstack/react-router": "^1.170.32",
     "@tanstack/react-start": "^1.168.49",
     "react": "^19.2.0",

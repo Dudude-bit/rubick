@@ -1,526 +1,634 @@
 @import "tailwindcss";
-@import "@fontsource-variable/space-grotesk";
-@import "@fontsource/ibm-plex-mono/400.css";
-@import "@fontsource/ibm-plex-mono/500.css";
+
+@font-face {
+  font-family: "Rubik";
+  font-weight: 300 900;
+  font-display: swap;
+  src: url("@fontsource-variable/rubik/files/rubik-latin-wght-normal.woff2")
+    format("woff2");
+  unicode-range:
+    U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC,
+    U+2000-206F, U+20AC, U+2122, U+2212;
+}
+
+@font-face {
+  font-family: "Rubik";
+  font-weight: 300 900;
+  font-display: swap;
+  src: url("@fontsource-variable/rubik/files/rubik-cyrillic-wght-normal.woff2")
+    format("woff2");
+  unicode-range: U+0301, U+0400-045F, U+0490-0491, U+04B0-04B1, U+2116;
+}
+
+@font-face {
+  font-family: "Rubik Stand-in";
+  font-weight: 300 449;
+  src: local("Arial"), local("Liberation Sans");
+  size-adjust: 103.6%;
+}
+
+@font-face {
+  font-family: "Rubik Stand-in";
+  font-weight: 450 900;
+  src: local("Arial"), local("Liberation Sans");
+  size-adjust: 107%;
+}
+
+@font-face {
+  font-family: "JetBrains Mono";
+  font-weight: 100 800;
+  font-display: swap;
+  src: url("@fontsource-variable/jetbrains-mono/files/jetbrains-mono-latin-wght-normal.woff2")
+    format("woff2");
+  unicode-range:
+    U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC,
+    U+2000-206F, U+20AC, U+2122, U+2212;
+}
+
+@font-face {
+  font-family: "JetBrains Mono";
+  font-weight: 100 800;
+  font-display: swap;
+  src: url("@fontsource-variable/jetbrains-mono/files/jetbrains-mono-cyrillic-wght-normal.woff2")
+    format("woff2");
+  unicode-range: U+0301, U+0400-045F, U+0490-0491, U+04B0-04B1, U+2116;
+}
 
 @theme {
-  --color-accent: #2563eb;
-  --font-display: "Space Grotesk Variable", system-ui, sans-serif;
-  --font-mono: "IBM Plex Mono", ui-monospace, monospace;
+  --color-*: initial;
+  --color-ground: light-dark(#f4f7fd, #14171d);
+  --color-panel: light-dark(#ffffff, #1c2027);
+  --color-raise: light-dark(#edf1f9, #272c35);
+  --color-ink: light-dark(#171b24, #eef0f3);
+  --color-on-ink: light-dark(#ffffff, #14171d);
+  --color-mute: light-dark(#535c6e, #aab1bc);
+  --color-faint: light-dark(#677085, #8b93a0);
+  --color-line: light-dark(rgb(23 27 36 / 0.09), rgb(255 255 255 / 0.1));
+  --color-edge: light-dark(rgb(23 27 36 / 0.2), rgb(255 255 255 / 0.24));
+  --color-ok: light-dark(#0b7f4d, #4bcf91);
+  --color-bad: light-dark(#c4222c, #ff7a74);
+  --color-warn: light-dark(#93600a, #f5bd50);
+  --color-sky: light-dark(#2f63e8, #a5b6ff);
+
+  --font-sans: "Rubik", "Rubik Stand-in", system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, monospace;
+
+  --text-*: initial;
+  --text-hero: clamp(2.25rem, 1.6rem + 2.4vw, 3.625rem);
+  --text-hero--line-height: 1.06;
+  --text-hero--letter-spacing: -0.032em;
+  --text-hero--font-weight: 500;
+  --text-title: clamp(1.75rem, 1.4rem + 1.5vw, 2.75rem);
+  --text-title--line-height: 1.12;
+  --text-title--letter-spacing: -0.026em;
+  --text-title--font-weight: 500;
+  --text-sub: 1.5rem;
+  --text-sub--line-height: 1.22;
+  --text-sub--letter-spacing: -0.018em;
+  --text-sub--font-weight: 500;
+  --text-head: 1.25rem;
+  --text-head--line-height: 1.3;
+  --text-head--letter-spacing: -0.012em;
+  --text-head--font-weight: 500;
+  --text-lead: clamp(1.0625rem, 1rem + 0.3vw, 1.1875rem);
+  --text-lead--line-height: 1.55;
+  --text-body: 1rem;
+  --text-body--line-height: 1.55;
+  --text-note: 0.875rem;
+  --text-note--line-height: 1.5;
+  --text-code: 0.8125rem;
+  --text-code--line-height: 1.55;
+
+  --radius-*: initial;
+  --radius-panel: 1.5rem;
+  --radius-window: 0.75rem;
+  --radius-control: 0.625rem;
+  --radius-chip: 0.375rem;
+
   --ease-enter: cubic-bezier(0.16, 1, 0.3, 1);
   --ease-state: cubic-bezier(0.4, 0, 0.2, 1);
-  --ease-trace: cubic-bezier(0.65, 0, 0.35, 1);
-  --ease-exit: cubic-bezier(0.4, 0, 1, 1);
 }
 
-html {
-  scroll-behavior: smooth;
+:root {
+  --spring: linear(
+    0,
+    0.36 9%,
+    0.94 22%,
+    1.14 32%,
+    1.09 43%,
+    0.98 61%,
+    0.99 74%,
+    1
+  );
 }
 
-@property --ring {
-  syntax: "<percentage>";
-  inherits: false;
-  initial-value: 0%;
-}
-
-::selection {
-  background: var(--color-accent);
-  color: white;
-}
-
-h1,
-h2,
-h3 {
-  text-wrap: balance;
-}
-
-p {
-  text-wrap: pretty;
-}
-
-.quiz-field[data-decisive] {
-  border-color: var(--color-amber-400);
-  background-color: color-mix(in srgb, var(--color-amber-400) 10%, transparent);
-}
-
-/* Everything below is progressive enhancement: the prerendered page is complete
-   and still without JavaScript or under reduced motion. Only inside this media
-   block do elements start hidden and move into place. */
-@media (scripting: enabled) and (prefers-reduced-motion: no-preference) {
-  .quiz-field[data-decisive] {
-    animation: lock-in 0.16s var(--ease-enter) both;
-  }
-  .quiz-answer {
-    animation: rise 0.22s var(--ease-enter) both;
+@layer base {
+  :root {
+    color-scheme: light dark;
+    accent-color: var(--color-ok);
+    scrollbar-color: var(--color-edge) transparent;
   }
 
   html {
-    --motion: 1;
+    background: var(--color-ground);
+    color: var(--color-ink);
+    font-family: var(--font-sans);
+    scroll-behavior: smooth;
+    scroll-padding-top: 5.5rem;
+    -webkit-font-smoothing: antialiased;
   }
 
-  @keyframes rise {
-    from {
-      opacity: 0;
-      transform: translateY(12px);
-    }
-    to {
-      opacity: 1;
-      transform: none;
-    }
+  body {
+    font-size: var(--text-body);
+    line-height: var(--text-body--line-height);
   }
 
-  @keyframes claim-in {
-    from {
-      opacity: 0;
-      transform: translate(var(--fx), var(--fy))
-        rotate(calc(var(--rot) + 18deg)) scale(0.7);
-    }
-    to {
-      opacity: 1;
-      transform: rotate(var(--rot));
-    }
+  h1,
+  h2,
+  h3 {
+    text-wrap: balance;
   }
 
-  @keyframes claim-drift {
-    0%,
-    100% {
-      transform: rotate(var(--rot));
-    }
-    50% {
-      transform: translate(var(--dx), var(--dy))
-        rotate(calc(var(--rot) + var(--wob)));
-    }
+  p,
+  dd,
+  li {
+    text-wrap: pretty;
   }
 
-  @keyframes draw-x {
-    from {
-      transform: scaleX(0);
-    }
-    to {
-      transform: scaleX(1);
-    }
+  h1,
+  h2,
+  h3,
+  p,
+  dt,
+  dd,
+  li {
+    overflow-wrap: anywhere;
   }
 
-  @keyframes draw-y {
-    from {
-      transform: scaleY(0);
-    }
-    to {
-      transform: scaleY(1);
-    }
+  ::selection {
+    background: #3b7cff;
+    color: #ffffff;
   }
 
-  @keyframes lock-in {
-    from {
-      opacity: 0;
-      transform: scale(0.85);
-    }
-    to {
-      opacity: 1;
-      transform: none;
-    }
+  :focus-visible {
+    outline: 2px solid var(--color-sky);
+    outline-offset: 2px;
   }
 
-  [data-rise] {
-    animation: rise 0.6s var(--ease-enter) var(--d, 0s) both;
+  button {
+    cursor: pointer;
+  }
+}
+
+@utility link {
+  text-decoration: underline;
+  text-decoration-color: var(--color-edge);
+  text-decoration-thickness: 1px;
+  text-underline-offset: 0.28em;
+  transition: text-decoration-color 0.15s var(--ease-state);
+
+  &:hover {
+    text-decoration-color: currentColor;
+  }
+}
+
+@utility panel {
+  border-radius: var(--radius-panel);
+  background: var(--color-panel);
+  box-shadow:
+    0 0 0 1px var(--color-line),
+    0 1.5rem 3rem -2rem light-dark(rgb(38 56 110 / 0.28), rgb(0 0 0 / 0.5));
+}
+
+@utility window {
+  display: block;
+  overflow: hidden;
+  border-radius: var(--radius-window);
+  background: #1e2024;
+  box-shadow:
+    0 0 0 1px light-dark(rgb(23 27 36 / 0.7), rgb(255 255 255 / 0.13)),
+    0 2.5rem 4rem -2rem light-dark(rgb(38 56 110 / 0.5), rgb(0 0 0 / 0.7));
+}
+
+@layer components {
+  .sticker {
+    --fill: #3b7cff;
+    --glyph: #ffffff;
+    --edge:
+      inset 0 1px 0 rgb(255 255 255 / 0.18), inset 0 -1px 0 rgb(0 0 0 / 0.08);
+    display: grid;
+    flex: none;
+    width: var(--size, 2.5rem);
+    height: var(--size, 2.5rem);
+    place-items: center;
+    border-radius: 29%;
+    background: var(--fill);
+    color: var(--glyph);
+    box-shadow: var(--edge);
+    font-size: calc(var(--size, 2.5rem) * 0.5);
   }
 
-  /* Armed by the inline script in `__root.tsx`, and disarmed by it if the
-     bundle never turns up. `scripting: enabled` says JavaScript is allowed,
-     not that it ran: without this gate a bundle that 404s or is stripped by a
-     proxy leaves every one of these at `opacity: 0` for good, which is the
-     whole page below the hero. */
-  [data-reveal-armed] [data-reveal] {
-    opacity: 0;
-    transform: translateY(12px);
-    transition:
-      opacity 0.36s var(--ease-enter) var(--d, 0s),
-      transform 0.36s var(--ease-enter) var(--d, 0s);
-  }
-  [data-reveal-armed] [data-reveal="settle"] {
-    transform: translateY(12px) scale(0.985);
-  }
-  [data-reveal][data-in],
-  [data-reveal]:focus-within {
-    opacity: 1;
-    transform: none;
+  .sticker > svg {
+    width: 1em;
+    height: 1em;
   }
 
-  /* claims: floating green things the cluster says, corrected one by one */
-  .claim-card {
-    animation:
-      claim-in 0.9s var(--ease-enter) var(--d) both,
-      claim-drift var(--dur) ease-in-out calc(var(--d) + 0.9s) infinite;
-    will-change: transform;
-  }
-  [data-offscreen] .claim-card {
-    animation-play-state: paused;
-  }
-  .claim {
-    translate: calc(var(--px, 0px) * var(--depth))
-      calc(var(--py, 0px) * var(--depth));
-    transition: translate 0.3s var(--ease-state);
-  }
-  .claim-card {
-    transition: border-color 0.2s var(--ease-state);
-  }
-  .claim-card[data-state="busted"] {
-    animation-play-state: paused;
-  }
-  .claim-said {
-    opacity: 1;
-    transition:
-      opacity 0.2s var(--ease-exit),
-      color 0.2s var(--ease-exit);
-  }
-  .claim-seen {
-    opacity: 0;
-    transition: opacity 0.25s var(--ease-enter) 0.15s;
-  }
-  .claim-card[data-state="inspecting"] {
-    border-color: var(--color-accent);
-    box-shadow: 0 0 0 3px
-      color-mix(in srgb, var(--color-accent) 30%, transparent);
-  }
-  .claim-card[data-state="inspecting"] .claim-said {
-    text-decoration: line-through;
-    text-decoration-color: var(--color-red-400);
-    color: var(--color-neutral-400);
-  }
-  .claim-card[data-state="busted"] {
-    border-color: color-mix(in srgb, var(--color-red-400) 60%, transparent);
-  }
-  .claim-card[data-state="busted"] .claim-said {
-    opacity: 0;
-  }
-  .claim-card[data-state="busted"] .claim-seen {
-    opacity: 1;
+  .sticker[data-colour="green"] {
+    --fill: #18b26b;
   }
 
-  .hero-shot {
-    transform: perspective(2000px) rotateX(2deg);
-    transition: transform 0.6s var(--ease-enter);
-  }
-  .hero-shot:hover {
-    transform: perspective(2000px) rotateX(0deg);
+  .sticker[data-colour="yellow"] {
+    --fill: #ffc82c;
+    --glyph: #3d2b00;
   }
 
-  /* truth swap: reported -> connector draws -> reported struck, observed settles */
-  .truth-conn {
-    transform: scaleX(0);
-    transform-origin: left;
-  }
-  .truth-said {
-    text-decoration: none;
-    color: inherit;
-  }
-  .truth-seen {
-    opacity: 0;
-    transform: translateY(6px);
-  }
-  [data-in] .truth-conn {
-    animation: draw-x 0.36s var(--ease-trace) calc(var(--d, 0s) + 0.2s) both;
-  }
-  [data-in] .truth-said {
-    transition:
-      color 0.16s var(--ease-exit) calc(var(--d, 0s) + 0.56s),
-      text-decoration-color 0.16s var(--ease-exit) calc(var(--d, 0s) + 0.56s);
-    text-decoration: line-through;
-    text-decoration-color: var(--color-red-400);
-    color: var(--color-neutral-500);
-  }
-  [data-in] .truth-seen {
-    transition:
-      opacity 0.22s var(--ease-enter) calc(var(--d, 0s) + 0.62s),
-      transform 0.22s var(--ease-enter) calc(var(--d, 0s) + 0.62s);
-    opacity: 1;
-    transform: none;
+  .sticker[data-colour="orange"] {
+    --fill: #ff8429;
   }
 
-  /* trace: a chain that draws itself link by link and can stop */
-  .trace-node {
-    opacity: 0;
-    transform: translateY(6px);
-  }
-  .trace-link {
-    transform: scaleX(0);
-    transform-origin: left;
-  }
-  .trace-reason {
-    opacity: 0;
-    transform: translateY(4px);
-  }
-  [data-in] .trace-node {
-    transition:
-      opacity 0.24s var(--ease-enter) var(--d),
-      transform 0.24s var(--ease-enter) var(--d);
-    opacity: 1;
-    transform: none;
-  }
-  [data-in] .trace-link {
-    animation: draw-x 0.42s var(--ease-trace) var(--d) both;
-  }
-  [data-in] .trace-reason {
-    transition:
-      opacity 0.18s var(--ease-enter) var(--d),
-      transform 0.18s var(--ease-enter) var(--d);
-    opacity: 1;
-    transform: none;
+  .sticker[data-colour="red"] {
+    --fill: #f8484e;
   }
 
-  .rule-x {
-    transform: scaleX(0);
-    transform-origin: left;
-  }
-  .rule-y {
-    transform: scaleY(0);
-    transform-origin: top;
-  }
-  [data-in] .rule-x {
-    animation: draw-x 0.26s var(--ease-trace) var(--d, 0s) both;
-  }
-  [data-in] .rule-y {
-    animation: draw-y 0.36s var(--ease-trace) var(--d, 0s) both;
-  }
-  .lock {
-    opacity: 0;
-    transform: scale(0.85);
-  }
-  [data-in] .lock {
-    animation: lock-in 0.16s var(--ease-enter) calc(var(--d, 0s) + 0.2s) both;
+  .sticker[data-colour="white"] {
+    --fill: #ffffff;
+    --glyph: #2a3140;
+    --edge: 0 0 0 1px rgb(23 27 36 / 0.1);
   }
 
-  @keyframes ring {
-    to {
-      --ring: 100%;
+  .sticker[data-colour="ghost"] {
+    --fill: transparent;
+    --glyph: var(--color-faint);
+    border: 2px dashed var(--color-edge);
+    box-shadow: none;
+  }
+
+  .shop {
+    position: relative;
+    margin-bottom: 3.5rem;
+    width: 100%;
+    aspect-ratio: 680 / 470;
+  }
+
+  @container (min-width: 30rem) {
+    .shop {
+      margin-bottom: 0;
     }
   }
-  .ring::before {
-    content: "";
+
+  .shop-item {
+    --size: clamp(2.625rem, 11.4cqi, 4.125rem);
     position: absolute;
-    inset: -1px;
-    border-radius: inherit;
-    padding: 1px;
-    background: conic-gradient(
-      from 0deg,
-      var(--color-accent) var(--ring),
-      transparent 0
-    );
-    mask:
-      linear-gradient(#000 0 0) content-box,
-      linear-gradient(#000 0 0);
-    mask-composite: exclude;
-    pointer-events: none;
-    opacity: 1;
-    transition: opacity 0.4s var(--ease-exit) 0.6s;
+    display: grid;
+    width: var(--size);
+    margin: calc(var(--size) / -2) 0 0 calc(var(--size) / -2);
+    justify-items: center;
   }
-  [data-in].ring::before {
-    animation: ring 0.52s var(--ease-trace) both;
+
+  .shop-name {
+    position: absolute;
+    top: calc(100% + 0.375rem);
+    border-radius: var(--radius-chip);
+    padding-inline: 0.375rem;
+    background: var(--color-ground);
+    font-size: 0.8125rem;
+    line-height: 1.2;
+    white-space: nowrap;
+    color: var(--color-mute);
+  }
+
+  .shop-item[aria-pressed="true"] .shop-name {
+    color: var(--color-ink);
+    font-weight: 500;
+  }
+
+  .shop-item[aria-pressed="true"] .sticker {
+    box-shadow:
+      0 0 0 4px var(--color-ground),
+      0 0 0 6.5px var(--fill),
+      var(--edge);
+  }
+
+  .shop-alarm {
+    position: absolute;
+    top: -0.5rem;
+    right: -0.5rem;
+    display: grid;
+    width: 1.5rem;
+    height: 1.5rem;
+    place-items: center;
+    border-radius: 50%;
+    background: var(--color-ink);
+    color: var(--color-on-ink);
+    font-size: 0.875rem;
+    font-weight: 600;
+    line-height: 1;
+  }
+
+  .packets > i {
+    --packet-size: 0.625rem;
+    position: absolute;
+    top: calc(var(--packet-size) / -2);
+    left: calc(var(--packet-size) / -2);
+    width: var(--packet-size);
+    height: var(--packet-size);
+    border-radius: 0.1875rem;
+    background: var(--packet);
     opacity: 0;
   }
 
-  .underline-draw {
-    background: linear-gradient(var(--color-accent), var(--color-accent))
-      no-repeat 0 100% / 0% 1px;
+  .shop-wire {
+    fill: none;
+    stroke: var(--color-edge);
+    stroke-width: 2.5;
+    stroke-linecap: round;
   }
-  [data-in] .underline-draw {
-    transition: background-size 0.38s var(--ease-trace) 0.2s;
-    background-size: 100% 1px;
+
+  .shop-wire[data-broken="true"] {
+    stroke: #f8484e;
+    stroke-dasharray: 1 9;
+  }
+
+  .bubble {
+    --away: calc(clamp(2.625rem, 11.4cqi, 4.125rem) / 2 + 0.875rem);
+    --wide: calc(var(--letters) * 1ch + 1.875rem);
+    --left: clamp(
+      0px,
+      var(--x) - var(--shift) * var(--wide),
+      100cqi - var(--wide)
+    );
+    --tail: calc(var(--x) - var(--left) - 0.5rem);
+    position: absolute;
+    z-index: 2;
+    top: 100%;
+    left: var(--left);
+    padding: 0.625rem 0.9375rem;
+    translate: 0 1.75rem;
+    border-radius: 1.125rem;
+    background: var(--color-ink);
+    color: var(--color-on-ink);
+    box-shadow: 0 1rem 2rem -0.75rem light-dark(rgb(38 56 110 / 0.5), #000);
+    font-family: var(--font-mono);
+    font-size: 0.8125rem;
+    line-height: 1.375rem;
+    white-space: nowrap;
+    pointer-events: none;
+  }
+
+  .bubble::after {
+    position: absolute;
+    left: var(--tail);
+    bottom: -0.375rem;
+    width: 1rem;
+    height: 1rem;
+    border-radius: 0.25rem;
+    background: inherit;
+    transform: rotate(45deg);
+  }
+
+  @container (min-width: 30rem) {
+    .bubble {
+      top: var(--y);
+      translate: 0 calc(-100% - var(--away));
+    }
+
+    .bubble::after {
+      content: "";
+    }
+
+    .bubble[data-below="true"] {
+      translate: 0 calc(var(--away) + 1.125rem);
+    }
+
+    .bubble[data-below="true"]::after {
+      top: -0.375rem;
+      bottom: auto;
+    }
   }
 }
 
-/* interactive state changes stay interruptible transitions, in every mode */
-.tab-panel {
-  grid-area: 1 / 1;
-  transition:
-    opacity 0.18s var(--ease-enter),
-    transform 0.18s var(--ease-enter),
-    visibility 0s linear;
+@layer components {
+  .scroll-tabs {
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+
+  .panels > * {
+    grid-area: 1 / 1;
+    transition:
+      opacity 0.22s var(--ease-enter),
+      visibility 0s linear;
+  }
+
+  .panels > [inert] {
+    opacity: 0;
+    visibility: hidden;
+    transition:
+      opacity 0.16s var(--ease-state) 0.06s,
+      visibility 0s linear 0.22s;
+  }
 }
-.tab-panel[inert] {
-  opacity: 0;
-  transform: translateY(6px);
-  visibility: hidden;
-  transition:
-    opacity 0.12s var(--ease-exit),
-    transform 0.12s var(--ease-exit),
-    visibility 0s linear 0.12s;
-}
+
 @media (prefers-reduced-motion: reduce) {
-  .tab-panel,
-  .tab-panel[inert] {
+  html {
+    scroll-behavior: auto;
+  }
+
+  .panels > *,
+  .panels > [inert] {
     transition: none;
   }
 }
 
-/* feature icons: one semantic move each, final state without motion */
-.fi-logs-dup {
-  opacity: 0;
-}
-.fi-secret-val {
-  opacity: 0;
-}
-.fi-rev {
-  transform: translateX(12px);
-}
-@media (scripting: enabled) and (prefers-reduced-motion: no-preference) {
-  @keyframes blink-twice {
-    0%,
-    100% {
-      opacity: 1;
-    }
-    25%,
-    75% {
-      opacity: 0;
-    }
-  }
-  @keyframes draw-path {
-    to {
-      stroke-dashoffset: 0;
-    }
-  }
-  @keyframes scan {
-    from {
-      transform: translateX(0);
-      opacity: 1;
-    }
-    to {
-      transform: translateX(19px);
-      opacity: 0;
-    }
-  }
-  @keyframes settle-centre {
-    from {
-      transform: scale(0.8);
-    }
-    to {
-      transform: none;
-    }
+@layer components {
+  .route-edge {
+    fill: none;
+    stroke: var(--color-edge);
+    stroke-width: 1.5;
+    opacity: 0.55;
   }
 
-  .fi-logs-dup {
-    opacity: 1;
-  }
-  .fi-logs-count {
-    opacity: 0;
-  }
-  [data-in] .fi-logs-dup {
-    transition:
-      opacity 0.26s var(--ease-state) calc(var(--d, 0s) + 0.4s),
-      transform 0.26s var(--ease-state) calc(var(--d, 0s) + 0.4s);
-    opacity: 0;
-    transform: translateY(-4px);
-  }
-  [data-in] .fi-logs-count {
-    transition: opacity 0.2s var(--ease-enter) calc(var(--d, 0s) + 0.66s);
-    opacity: 1;
-  }
-
-  [data-in] .fi-caret {
-    animation: blink-twice 0.5s steps(1) calc(var(--d, 0s) + 0.4s) 1 both;
-  }
-
-  .fi-route-path {
+  .route-live {
+    fill: none;
+    stroke-width: 2.5;
     stroke-dasharray: 1;
+  }
+
+  .route-name {
+    fill: var(--color-ink);
+    font-family: var(--font-mono);
+    font-size: 14px;
+    font-weight: 500;
+  }
+
+  .route-note {
+    fill: var(--color-mute);
+    font-family: var(--font-mono);
+    font-size: 12px;
+  }
+
+  .route-path {
+    fill: var(--color-ink);
+    font-family: var(--font-mono);
+    font-size: 19px;
+  }
+
+  .route-node {
+    transition: opacity 0.25s var(--ease-state);
+  }
+
+  .route-node[data-dim="true"] {
+    opacity: 0.55;
+  }
+
+  .route-step {
+    position: relative;
+    display: flex;
+    align-items: center;
+    gap: 0.875rem;
+    padding-block: 0.625rem;
+  }
+
+  .route-step + .route-step::before {
+    content: "";
+    position: absolute;
+    left: 1.375rem;
+    top: -0.625rem;
+    width: 2px;
+    height: 1.25rem;
+    margin-left: -1px;
+    background: var(--color-ok);
+  }
+
+  .route-step[data-state="bad"]::before {
+    background: var(--color-bad);
+  }
+
+  .route-step[data-state="never"] {
+    color: var(--color-mute);
+  }
+
+  .route-step[data-state="never"]::before {
+    background: var(--color-edge);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .packets {
+    display: none;
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .route-live {
+    animation: trace 0.8s var(--ease-enter) both;
+  }
+
+  .route-stop {
+    animation: appear 0.25s var(--ease-enter) 0.45s both;
+  }
+
+  .pod-in {
+    animation: pop 0.45s var(--spring) both;
+  }
+
+  .replica-count {
+    animation: roll 0.35s var(--ease-enter) both;
+  }
+
+  .log-entry {
+    animation: appear 0.3s var(--ease-enter) both;
+  }
+}
+
+@keyframes roll {
+  from {
+    opacity: 0;
+    transform: translateY(0.18em);
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .shop-item {
+    animation: pop 0.6s var(--spring) calc(var(--i) * 45ms) both;
+  }
+
+  .shop-body {
+    animation: bob calc(3.6s + var(--i) * 0.23s) ease-in-out
+      calc(var(--i) * -0.7s) infinite alternate;
+  }
+
+  .shop-item[data-broken="true"] .sticker {
+    animation: shiver 4.5s ease-in-out calc(var(--i) * 0.55s) infinite;
+  }
+
+  .bubble {
+    animation: pop 0.45s var(--spring) both;
+    transform-origin: var(--tail) 50%;
+  }
+
+  .lively:hover .sticker,
+  .group:hover .sticker {
+    animation: wiggle 0.5s ease-in-out;
+  }
+
+  .pops[data-seen="false"] .sticker {
+    transform: scale(0);
+  }
+
+  .pops[data-seen="true"] .sticker {
+    animation: pop 0.55s var(--spring) calc(var(--i, 0) * 40ms) both;
+  }
+}
+
+@keyframes pop {
+  from {
+    transform: scale(0);
+  }
+}
+
+@keyframes bob {
+  from {
+    transform: translateY(-4px) rotate(-1.2deg);
+  }
+  to {
+    transform: translateY(4px) rotate(1.2deg);
+  }
+}
+
+@keyframes shiver {
+  0%,
+  88%,
+  100% {
+    transform: none;
+  }
+  90%,
+  94% {
+    transform: rotate(-7deg);
+  }
+  92%,
+  96% {
+    transform: rotate(7deg);
+  }
+}
+
+@keyframes wiggle {
+  25% {
+    transform: rotate(-10deg) scale(1.08);
+  }
+  60% {
+    transform: rotate(8deg) scale(1.08);
+  }
+}
+
+@keyframes trace {
+  from {
     stroke-dashoffset: 1;
   }
-  [data-in] .fi-route-path {
-    animation: draw-path 0.32s var(--ease-trace) calc(var(--d, 0s) + 0.4s) both;
-  }
+}
 
-  .fi-secret-val {
-    opacity: 1;
-  }
-  .fi-secret-dots {
+@keyframes appear {
+  from {
     opacity: 0;
-  }
-  [data-in] .fi-secret-val {
-    transition: opacity 0.18s var(--ease-exit) calc(var(--d, 0s) + 0.45s);
-    opacity: 0;
-  }
-  [data-in] .fi-secret-dots {
-    transition: opacity 0.18s var(--ease-enter) calc(var(--d, 0s) + 0.6s);
-    opacity: 1;
-  }
-
-  .fi-brace-l {
-    transform: translateX(-2.5px);
-  }
-  .fi-brace-r {
-    transform: translateX(2.5px);
-  }
-  [data-in] .fi-brace-l,
-  [data-in] .fi-brace-r {
-    transition: transform 0.22s var(--ease-enter) calc(var(--d, 0s) + 0.4s);
-    transform: none;
-  }
-
-  .fi-rev {
-    transform: none;
-  }
-  [data-in] .fi-rev {
-    transition: transform 0.24s var(--ease-state) calc(var(--d, 0s) + 0.45s);
-    transform: translateX(12px);
-  }
-
-  .logo-scan {
-    animation: scan 0.6s var(--ease-trace) 0.3s both;
-  }
-  .logo-centre {
-    transform-origin: 12px 12px;
-    animation: settle-centre 0.18s var(--ease-enter) 0.58s both;
-  }
-}
-.logo-scan {
-  opacity: 0;
-}
-
-/* traffic chain: the intended route is dashed, the inspected one is solid
-   and draws link by link once the lane is in view, then the verdict fades in */
-.link-seen {
-  transform-origin: left;
-}
-@media (max-width: 767px) {
-  .link-seen {
-    transform-origin: top;
-  }
-}
-@media (scripting: enabled) and (prefers-reduced-motion: no-preference) {
-  @keyframes draw-link {
-    from {
-      transform: scaleX(0);
-    }
-    to {
-      transform: scaleX(1);
-    }
-  }
-  @keyframes draw-link-down {
-    from {
-      transform: scaleY(0);
-    }
-    to {
-      transform: scaleY(1);
-    }
-  }
-  .lane .link-seen {
-    transform: scaleX(0);
-  }
-  .lane .verdict {
-    opacity: 0;
-  }
-  .lane[data-in] .link-seen {
-    animation: draw-link 0.24s linear calc(var(--i) * 0.24s) both;
-  }
-  .lane[data-in] .verdict {
-    transition: opacity 0.18s var(--ease-enter) calc(var(--n) * 0.24s + 0.1s);
-    opacity: 1;
-  }
-  @media (max-width: 767px) {
-    .lane .link-seen {
-      transform: scaleY(0);
-    }
-    .lane[data-in] .link-seen {
-      animation-name: draw-link-down;
-    }
   }
 }

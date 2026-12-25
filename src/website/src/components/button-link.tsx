@@ -1,27 +1,25 @@
 import type { ReactNode } from "react";
 
-const styles = {
-  primary:
-    "border border-transparent bg-accent text-white hover:bg-blue-500 active:scale-[0.96] shadow-lg shadow-accent/25",
-  ghost:
-    "border border-neutral-700 text-neutral-200 hover:border-neutral-500 hover:text-white active:scale-[0.96]",
-} as const;
+const STYLES = {
+  primary: "bg-ink text-on-ink hover:bg-ink/85",
+  quiet:
+    "bg-panel text-ink shadow-[inset_0_0_0_1px_var(--color-edge)] hover:bg-raise",
+};
 
-export function buttonClass(variant: keyof typeof styles = "primary") {
-  return `inline-flex min-h-11 items-center justify-center gap-2 rounded-lg px-5 py-2.5 font-medium transition-[background-color,border-color,color,transform] duration-150 ${styles[variant]}`;
-}
+export const buttonClass = (style: keyof typeof STYLES = "primary") =>
+  `inline-flex min-h-12 items-center justify-center gap-2.5 rounded-control px-5 text-body font-medium transition-[background-color,box-shadow,scale] duration-150 active:scale-[0.97] ${STYLES[style]}`;
 
 export function ButtonLink({
   href,
-  variant = "primary",
+  style,
   children,
 }: {
   href: string;
-  variant?: keyof typeof styles;
+  style?: keyof typeof STYLES;
   children: ReactNode;
 }) {
   return (
-    <a href={href} className={buttonClass(variant)}>
+    <a href={href} className={buttonClass(style)}>
       {children}
     </a>
   );

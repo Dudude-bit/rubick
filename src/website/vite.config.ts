@@ -161,6 +161,9 @@ export default defineConfig({
     sortPackageJson: false,
     ignorePatterns: ["src/routeTree.gen.ts"],
   },
+  build: {
+    cssTarget: ["chrome123", "edge123", "firefox120", "safari17.5"],
+  },
   plugins: [
     tailwindcss(),
     tanstackStart({

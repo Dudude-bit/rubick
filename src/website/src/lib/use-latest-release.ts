@@ -64,9 +64,7 @@ export function useLatestRelease(): Release {
           setRelease({ version: rel.tag_name ?? null, assets });
         }
       )
-      .catch(() => {
-        // static fallback links to the releases page stay in place
-      });
+      .catch(() => {});
     return () => {
       cancelled = true;
     };
@@ -75,6 +73,4 @@ export function useLatestRelease(): Release {
   return release;
 }
 
-export function formatSize(bytes: number): string {
-  return `${(bytes / 1048576).toFixed(1)} MB`;
-}
+export const megabytes = (bytes: number) => (bytes / 1048576).toFixed(1);

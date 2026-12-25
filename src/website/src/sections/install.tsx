@@ -1,288 +1,231 @@
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import { FaApple, FaLinux, FaWindows } from "react-icons/fa6";
-import { CommandLine } from "../components/command-line";
-import { Reveal } from "../components/motion/reveal";
-import { Section } from "../components/section";
-import { LINKS } from "../lib/site";
+import { useState, type ReactNode } from "react";
+import type { IconType } from "react-icons";
+import { FaApple, FaWindows } from "react-icons/fa6";
+import { LuDownload } from "react-icons/lu";
 import {
-  formatSize,
+  SiAppimage,
+  SiDebian,
+  SiFedora,
+  SiFlatpak,
+  SiIntel,
+} from "react-icons/si";
+import { CommandLine } from "../components/command-line";
+import { MoreLink } from "../components/more-link";
+import { Pops } from "../components/pops";
+import { Sticker } from "../components/sticker";
+import { Tab, TabList } from "../components/tabs";
+import { useText } from "../lib/lang";
+import { fill, LINKS } from "../lib/site";
+import {
+  megabytes,
   useLatestRelease,
   type Asset,
 } from "../lib/use-latest-release";
+import { SYSTEMS, useOs, type Os } from "../lib/use-os";
 
-type OS = "macos" | "windows" | "linux";
+const ORDER = Object.keys(SYSTEMS) as Os[];
 
-const TABS: { os: OS; label: string; Icon: typeof FaApple }[] = [
-  { os: "macos", label: "macOS", Icon: FaApple },
-  { os: "windows", label: "Windows", Icon: FaWindows },
-  { os: "linux", label: "Linux", Icon: FaLinux },
-];
-
-function detect(): OS | null {
-  const ua = navigator.userAgent;
-  if (/Mac/i.test(ua)) return "macos";
-  if (/Win/i.test(ua)) return "windows";
-  if (/Linux/i.test(ua)) return "linux";
-  return null;
-}
-
-function Comment({ children }: { children: React.ReactNode }) {
-  return <p className="font-mono text-sm text-neutral-500"># {children}</p>;
-}
-
-function DownloadRow({
+function Package({
+  Icon,
+  fill: tint,
   asset,
-  fallbackLabel,
-  meta,
+  name,
+  about,
 }: {
+  Icon: IconType;
+  fill: string;
   asset: Asset | undefined;
-  fallbackLabel: string;
-  meta: string;
+  name: string;
+  about: string;
 }) {
+  const { t, lang } = useText();
+  const size = asset
+    ? megabytes(asset.size).replace(".", lang === "ru" ? "," : ".")
+    : null;
   return (
     <a
       href={asset?.url ?? LINKS.releases}
-      className="group flex min-h-11 min-w-0 flex-col justify-center gap-1 rounded-lg border border-neutral-800 bg-neutral-900/60 px-4 py-2.5 transition-colors hover:border-neutral-600 sm:flex-row sm:items-center sm:justify-between sm:gap-4"
+      className="group flex min-h-17 min-w-0 items-center gap-4 rounded-control bg-raise px-3.5 py-3 transition-[background-color,color] duration-150 hover:bg-[#3b7cff] hover:text-white"
     >
-      <span className="min-w-0 truncate font-mono text-sm text-neutral-100">
-        {asset?.name ?? fallbackLabel}
-      </span>
-      <span className="flex items-baseline gap-3 sm:shrink-0">
-        <span className="text-sm text-neutral-500">
-          {meta}
-          {asset ? ` · ${formatSize(asset.size)}` : ""}
-        </span>
-        <span
-          aria-hidden="true"
-          className="inline-block font-mono text-sm text-neutral-500 transition-[color,transform] duration-150 group-hover:translate-y-0.5 group-hover:text-accent motion-reduce:group-hover:translate-y-0"
-        >
-          {"↓"}
+      <Sticker Icon={Icon} fill={tint} size="2.5rem" />
+      <span className="min-w-0 flex-1">
+        <span className="block font-medium">{name}</span>
+        <span className="block text-note text-mute group-hover:text-inherit">
+          {about}
+          {size ? `, ${fill(t.install.size, { n: size })}` : ""}
         </span>
       </span>
+      <LuDownload
+        aria-hidden
+        className="size-5 shrink-0 text-faint transition-transform duration-150 group-hover:translate-y-0.5 group-hover:text-inherit motion-reduce:transition-none"
+      />
     </a>
   );
 }
 
-function Panel({
-  os,
-  active,
-  children,
-}: {
-  os: OS;
-  active: OS;
-  children: React.ReactNode;
-}) {
-  return (
-    <div
-      id={`install-${os}`}
-      role="tabpanel"
-      inert={active !== os}
-      className="tab-panel flex flex-col gap-5"
-    >
-      {children}
-    </div>
-  );
+function split(text: string, nodes: Record<string, ReactNode>) {
+  return text
+    .split(/(\{\w+\})/)
+    .map((part) => nodes[part.slice(1, -1)] ?? part);
 }
 
 export function Install() {
+  const { t } = useText();
+  const { install } = t;
   const { version, assets } = useLatestRelease();
-  const [active, setActive] = useState<OS>("macos");
-  const tabRefs = useRef<Partial<Record<OS, HTMLButtonElement | null>>>({});
-  const [bar, setBar] = useState({ left: 0, width: 0 });
+  const mine = useOs();
+  const [picked, setPicked] = useState<Os | null>(null);
+  const active = picked ?? mine;
 
-  useEffect(() => {
-    const mine = detect();
-    if (mine) setActive(mine);
-  }, []);
-
-  useLayoutEffect(() => {
-    const place = () => {
-      const el = tabRefs.current[active];
-      if (el) setBar({ left: el.offsetLeft, width: el.offsetWidth });
-    };
-    place();
-    window.addEventListener("resize", place);
-    return () => window.removeEventListener("resize", place);
-  }, [active]);
-
-  function onTabKeyDown(e: React.KeyboardEvent) {
-    const dir = e.key === "ArrowRight" ? 1 : e.key === "ArrowLeft" ? -1 : 0;
-    if (!dir) return;
-    e.preventDefault();
-    const i = TABS.findIndex((t) => t.os === active);
-    const next = TABS[(i + dir + TABS.length) % TABS.length];
-    if (next) {
-      setActive(next.os);
-      tabRefs.current[next.os]?.focus();
-    }
-  }
+  const panels: Record<Os, ReactNode> = {
+    macos: (
+      <>
+        <CommandLine command={LINKS.brew} />
+        <div className="grid gap-3 sm:grid-cols-2">
+          <Package
+            Icon={FaApple}
+            fill="#1d2430"
+            asset={assets.dmgArm}
+            name={install.macos.arm}
+            about=".dmg"
+          />
+          <Package
+            Icon={SiIntel}
+            fill="#0071c5"
+            asset={assets.dmgIntel}
+            name={install.macos.intel}
+            about=".dmg"
+          />
+        </div>
+        <p className="text-note text-mute">{install.macos.note}</p>
+      </>
+    ),
+    windows: (
+      <>
+        <Package
+          Icon={FaWindows}
+          fill="#0f7bd8"
+          asset={assets.exe}
+          name={install.windows.installer}
+          about=".exe"
+        />
+        <p className="text-note text-mute">{install.windows.note}</p>
+      </>
+    ),
+    linux: (
+      <>
+        <div className="grid gap-3 sm:grid-cols-2">
+          <Package
+            Icon={SiAppimage}
+            fill="#4e6f8f"
+            asset={assets.appimage}
+            name="AppImage"
+            about={install.linux.appimage}
+          />
+          <Package
+            Icon={SiDebian}
+            fill="#c4164a"
+            asset={assets.deb}
+            name=".deb"
+            about={install.linux.deb}
+          />
+          <Package
+            Icon={SiFedora}
+            fill="#3c6eb4"
+            asset={assets.rpm}
+            name=".rpm"
+            about={install.linux.rpm}
+          />
+          <Package
+            Icon={SiFlatpak}
+            fill="#4a90d9"
+            asset={assets.flatpak}
+            name="Flatpak"
+            about={install.linux.flatpak}
+          />
+        </div>
+        <p className="text-note text-mute">
+          {split(install.linux.arch, {
+            package: (
+              <a key="package" href={LINKS.aur} className="link text-ink">
+                rubick-kubernetes-bin
+              </a>
+            ),
+            who: (
+              <a key="who" href={LINKS.aurKeeper} className="link text-ink">
+                @Prototik
+              </a>
+            ),
+          })}{" "}
+          {install.linux.old}
+        </p>
+      </>
+    ),
+  };
 
   return (
-    <Section id="install" eyebrow="Install">
-      <Reveal>
-        <h2 className="max-w-3xl font-display text-3xl font-bold tracking-tight md:text-5xl">
-          Get it.
-        </h2>
-      </Reveal>
-      <Reveal
-        settle
-        className="mt-12 overflow-hidden rounded-xl border border-neutral-800 bg-neutral-900 shadow-2xl shadow-black/50"
-      >
-        <div className="relative flex items-center gap-4 border-b border-neutral-800 px-4">
-          <div className="hidden gap-1.5 sm:flex" aria-hidden="true">
-            <span className="size-3 rounded-full bg-neutral-700" />
-            <span className="size-3 rounded-full bg-neutral-700" />
-            <span className="size-3 rounded-full bg-neutral-700" />
+    <section
+      id="install"
+      aria-labelledby="install-title"
+      className="mx-auto w-full max-w-[80rem] px-5 pt-24 pb-24 sm:px-8 md:pt-36 md:pb-36"
+    >
+      <div className="grid items-start gap-x-14 gap-y-9 lg:grid-cols-[minmax(0,5fr)_minmax(0,7fr)]">
+        <Pops>
+          <Sticker
+            Icon={LuDownload}
+            colour="green"
+            size="clamp(3rem, 2.4rem + 1.8vw, 4rem)"
+            className="mb-5"
+          />
+          <h2 id="install-title" className="text-title">
+            {install.title}
+          </h2>
+          <p className="mt-4 max-w-[26rem] text-lead text-mute">
+            {install.lead}
+          </p>
+          <div className="mt-4">
+            <MoreLink href={LINKS.releases}>{install.releases}</MoreLink>
           </div>
-          <div
-            role="tablist"
-            aria-label="Operating system"
-            onKeyDown={onTabKeyDown}
-            className="relative flex"
-          >
-            {TABS.map((t) => (
-              <button
-                key={t.os}
-                ref={(el) => {
-                  tabRefs.current[t.os] = el;
-                }}
-                role="tab"
-                type="button"
-                aria-selected={active === t.os}
-                aria-controls={`install-${t.os}`}
-                tabIndex={active === t.os ? 0 : -1}
-                onClick={() => setActive(t.os)}
-                className={`flex min-h-11 items-center gap-2 px-3 font-mono text-sm transition-colors sm:px-4 ${
-                  active === t.os
-                    ? "text-white"
-                    : "text-neutral-500 hover:text-neutral-300"
-                }`}
+        </Pops>
+        <div className="panel min-w-0 p-3 sm:p-4">
+          <div className="flex items-center justify-between gap-4">
+            <TabList
+              label={install.systems}
+              ids={ORDER}
+              active={active}
+              onPick={(id) => setPicked(id as Os)}
+              className="flex gap-1"
+            >
+              {ORDER.map((os) => {
+                const { Icon, name } = SYSTEMS[os];
+                return (
+                  <Tab key={os} id={os} group="install">
+                    <Icon aria-hidden className="size-4 max-sm:hidden" />
+                    {name}
+                  </Tab>
+                );
+              })}
+            </TabList>
+            <span className="pr-3 font-mono text-code text-faint max-[27rem]:hidden">
+              {version ?? install.latest}
+            </span>
+          </div>
+          <div className="panels mt-3 grid">
+            {ORDER.map((os) => (
+              <div
+                key={os}
+                id={`install-${os}-panel`}
+                role="tabpanel"
+                aria-labelledby={`install-${os}`}
+                inert={active !== os}
+                className="min-w-0 space-y-4 p-1 sm:p-2"
               >
-                <t.Icon aria-hidden className="hidden size-4 sm:block" />
-                {t.label}
-              </button>
+                {panels[os]}
+              </div>
             ))}
-            <span
-              aria-hidden
-              className="bg-accent absolute -bottom-px h-0.5 transition-[left,width] duration-150 ease-[var(--ease-state)] motion-reduce:transition-none"
-              style={{ left: bar.left, width: bar.width }}
-            />
           </div>
-          <span className="ml-auto hidden font-mono text-xs text-neutral-600 transition-opacity duration-200 sm:block">
-            {version ?? "latest"}
-          </span>
         </div>
-
-        <div className="grid bg-neutral-950/60 p-6 md:p-8">
-          <Panel os="macos" active={active}>
-            <div className="flex flex-col gap-2">
-              <CommandLine command={LINKS.brew} />
-              <Comment>
-                signed with a Developer ID certificate, notarised by Apple.
-                Opens on a double-click, like software should.
-              </Comment>
-            </div>
-            <Comment>or take the .dmg straight:</Comment>
-            <div className="grid gap-3 md:grid-cols-2">
-              <DownloadRow
-                asset={assets.dmgArm}
-                fallbackLabel="Rubick.dmg"
-                meta="Apple silicon"
-              />
-              <DownloadRow
-                asset={assets.dmgIntel}
-                fallbackLabel="Rubick.dmg"
-                meta="Intel"
-              />
-            </div>
-          </Panel>
-
-          <Panel os="windows" active={active}>
-            <DownloadRow
-              asset={assets.exe}
-              fallbackLabel="Rubick-setup.exe"
-              meta="installer"
-            />
-            <div className="border-l-2 border-amber-400/60 py-1 pl-4">
-              <p className="text-sm text-neutral-300">
-                The installer is not signed, so SmartScreen will warn you on
-                first launch. More info, then Run anyway.
-              </p>
-              <p className="mt-1 text-sm text-neutral-500">
-                We would rather tell you that here than let the dialog surprise
-                you.
-              </p>
-            </div>
-          </Panel>
-
-          <Panel os="linux" active={active}>
-            <div className="grid gap-3">
-              <DownloadRow
-                asset={assets.appimage}
-                fallbackLabel="Rubick.AppImage"
-                meta="needs nothing installed"
-              />
-              <DownloadRow
-                asset={assets.deb}
-                fallbackLabel="Rubick.deb"
-                meta="Debian, Ubuntu"
-              />
-              <DownloadRow
-                asset={assets.rpm}
-                fallbackLabel="Rubick.rpm"
-                meta="Fedora, openSUSE"
-              />
-              <DownloadRow
-                asset={assets.flatpak}
-                fallbackLabel="Rubick.flatpak"
-                meta="RHEL 8, and anywhere old"
-              />
-            </div>
-            <Comment>
-              Arch:{" "}
-              <a
-                href={LINKS.aur}
-                className="text-neutral-300 underline decoration-neutral-700 underline-offset-4 transition-colors hover:text-white"
-              >
-                rubick-kubernetes-bin
-              </a>{" "}
-              is on the AUR, maintained by{" "}
-              <a
-                href="https://github.com/Prototik"
-                className="text-neutral-300 underline decoration-neutral-700 underline-offset-4 transition-colors hover:text-white"
-              >
-                @Prototik
-              </a>{" "}
-              from the same .deb we publish. Thanks to him for it.
-            </Comment>
-            <Comment>
-              On RHEL 8 and its rebuilds — AlmaLinux 8, Rocky 8 — take the
-              Flatpak. The others cannot run there: the .rpm wants a WebKitGTK
-              that platform has no package for, and the AppImage, which brings
-              its own, still needs a newer glibc than it has. The Flatpak runs
-              on a runtime that has both, and fetches it from Flathub the first
-              time you install — several hundred megabytes, once.{" "}
-              <code className="text-neutral-300">
-                flatpak install ./Rubick-*.flatpak
-              </code>
-            </Comment>
-          </Panel>
-        </div>
-      </Reveal>
-      <p className="mt-6 font-mono text-sm text-neutral-500">
-        Every version, with signatures, lives on{" "}
-        <a
-          href={LINKS.releases}
-          className="text-neutral-300 underline decoration-neutral-700 underline-offset-4 transition-colors hover:text-white"
-        >
-          GitHub Releases
-        </a>
-        .
-      </p>
-      <p className="mt-3 font-mono text-sm text-neutral-500">
-        It talks to your clusters, and to GitHub to check for updates. Nothing
-        else. There is nothing else to talk to.
-      </p>
-    </Section>
+      </div>
+    </section>
   );
 }
