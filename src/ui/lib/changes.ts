@@ -539,6 +539,7 @@ function refusedWithin(
   span: SpanCover,
   scope: readonly string[]
 ): SpanCover | null {
+  if (!span.unwatched?.length && !span.unwatchedIn?.length) return null;
   const unwatchedIn = (span.unwatchedIn ?? []).filter(
     (entry) =>
       scope.length === 0 || scope.includes(entry.slice(entry.indexOf("/") + 1))
@@ -801,41 +802,45 @@ export function watchedStretches(
 ): ChangeItem[] {
   const stretches: (Gap & { refused: SpanCover | null })[] = [];
   const clipped = spans
-    .map((span) => ({
-      from: Math.max(span.from, from),
-      to: Math.min(span.to ?? to, to),
-      refused: refusedWithin(span, scope),
-    }))
-    .filter((span) => span.to > span.from)
+    .filter((span) => span.from < to && (span.to ?? to) > from)
     .sort((a, b) => a.from - b.from);
   for (const span of clipped) {
+    const start = Math.max(span.from, from);
+    const end = Math.min(span.to ?? to, to);
+    if (end <= start) continue;
+    const refused = refusedWithin(span, scope);
     const last = stretches.at(-1);
-    const same = JSON.stringify(last?.refused) === JSON.stringify(span.refused);
-    if (last && same && span.from <= last.to)
-      last.to = Math.max(last.to, span.to);
-    else stretches.push({ ...span });
+    if (
+      last &&
+      start <= last.to &&
+      (last.refused === refused ||
+        JSON.stringify(last.refused) === JSON.stringify(refused))
+    )
+      last.to = Math.max(last.to, end);
+    else stretches.push({ from: start, to: end, refused });
   }
-  return stretches
-    .filter((stretch) => stretch.to < to)
-    .flatMap(({ refused, ...gap }): ChangeItem[] => {
-      const quiet =
-        gap.from >= knownFrom &&
-        !items.some(
-          (item) =>
-            item.kind === "journal" && item.at >= gap.from && item.at <= gap.to
-        );
-      return quiet || refused
-        ? [
-            {
-              kind: "watched",
-              at: gap.to,
-              gap,
-              quiet,
-              ...(refused && { refused }),
-            },
-          ]
-        : [];
-    });
+  const changes: number[] = [];
+  for (const item of items) if (item.kind === "journal") changes.push(item.at);
+  changes.sort((a, b) => a - b);
+  let change = 0;
+  const rows: ChangeItem[] = [];
+  for (const stretch of stretches) {
+    if (stretch.to >= to) continue;
+    while (change < changes.length && changes[change] < stretch.from) change++;
+    const quiet =
+      stretch.from >= knownFrom &&
+      (change === changes.length || changes[change] > stretch.to);
+    const { refused } = stretch;
+    if (quiet || refused)
+      rows.push({
+        kind: "watched",
+        at: stretch.to,
+        gap: { from: stretch.from, to: stretch.to },
+        quiet,
+        ...(refused && { refused }),
+      });
+  }
+  return rows;
 }
 
 /**
@@ -935,53 +940,55 @@ export function gapsOf(
     cursor = Math.max(cursor, span.to);
   }
   if (cursor < to) gaps.push({ from: cursor, to, running: true });
-  if (!watching) return gaps;
-  const watched = watching.map((span) => ({
-    from: span.from,
-    to: span.to ?? Math.max(span.seenAt, to),
-    scope: span.scope,
-  }));
-  return gaps.flatMap((gap) => partsOf(gap, watched, scope));
-}
-
-type Watched = { from: number; to: number; scope?: string[] };
-
-function partsOf(
-  gap: Gap,
-  watching: readonly Watched[],
-  scope: readonly string[]
-): Gap[] {
-  const cuts = [
-    ...new Set([
-      gap.from,
-      gap.to,
-      ...watching
-        .flatMap((span) => [span.from, span.to])
-        .filter((at) => at > gap.from && at < gap.to),
-    ]),
-  ].sort((a, b) => a - b);
-  const parts: Gap[] = [];
-  for (let index = 1; index < cuts.length; index += 1) {
-    const [start, end] = [cuts[index - 1], cuts[index]];
-    const part = {
-      from: start,
-      to: end,
-      ...watchedIn(
-        watching.filter((span) => span.from < end && span.to > start),
-        scope
-      ),
-    };
-    const last = parts.at(-1);
-    if (last && sameWatch(last, part)) last.to = end;
-    else parts.push(part);
+  // When the two lists are identical, no watch can add detail inside a gap.
+  if (
+    !watching ||
+    !gaps.length ||
+    (watching.length === spans.length &&
+      watching.every((span, i) => span === spans[i]))
+  )
+    return gaps;
+  const edges: { at: number; span: SpanLike; opening: boolean }[] = [];
+  for (const span of watching) {
+    const end = span.to ?? Math.max(span.seenAt, to);
+    if (end <= span.from || end <= from || span.from >= to) continue;
+    edges.push(
+      { at: span.from, span, opening: true },
+      { at: end, span, opening: false }
+    );
   }
-  if (gap.running) parts[parts.length - 1].running = true;
+  edges.sort((a, b) => a.at - b.at);
+
+  // The gaps are in time order. Carry watches across them, including changes while fully covered.
+  let edge = 0;
+  const active = new Set<SpanLike>();
+  const parts: Gap[] = [];
+  for (const gap of gaps) {
+    let start = gap.from;
+    let last: Gap | undefined;
+    while (start < gap.to) {
+      while (edge < edges.length && edges[edge].at <= start) {
+        const { span, opening } = edges[edge++];
+        if (opening) active.add(span);
+        else active.delete(span);
+      }
+      const end = Math.min(gap.to, edges[edge]?.at ?? gap.to);
+      const part = { from: start, to: end, ...watchedIn([...active], scope) };
+      if (last && sameWatch(last, part)) last.to = end;
+      else {
+        parts.push(part);
+        last = part;
+      }
+      start = end;
+    }
+    if (gap.running && last) last.running = true;
+  }
   return parts;
 }
 
 /** What the spans over one part of a gap watched, as the gap's words need it. */
 function watchedIn(
-  over: readonly Watched[],
+  over: readonly SpanLike[],
   scope: readonly string[]
 ): Pick<Gap, "elsewhere" | "partial"> {
   if (over.length === 0) return {};

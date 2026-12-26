@@ -1,4 +1,5 @@
 import * as generatedCommands from "@/generated/commands";
+import { readInParts } from "@/lib/transport/parts";
 import { isRefusal, normalizeTauriError } from "@/lib/error-utils";
 import {
   sendingFrom,
@@ -22,6 +23,7 @@ import {
   credentialsExpired,
   expiryReason,
   isCredentialsExpired,
+  readRenewals,
 } from "@/lib/credentials";
 
 type AsyncFn = (...args: unknown[]) => Promise<unknown>;
@@ -55,6 +57,8 @@ export function wrapCommand<T extends AsyncFn>(fn: T, commandName?: string): T {
     const refused = read === null ? undefined : refusalOf(read);
     if (refused !== undefined) throw refused;
     const connection = currentConnection();
+    const renewal = readRenewals();
+    const current = () => isCurrentOrigin(sent) && readRenewals() === renewal;
     const askedAt = Date.now();
     const startedAt = performance.now();
     try {
@@ -62,10 +66,11 @@ export function wrapCommand<T extends AsyncFn>(fn: T, commandName?: string): T {
         ? await measured(name, () => withErrors(sent, ...args))
         : await withErrors(sent, ...args);
       stallWatch.noteAnswer(name, value);
-      if (answers && read !== null) noteAnswer(name, args, askedAt, connection);
+      if (answers && read !== null && current())
+        noteAnswer(name, args, askedAt, connection);
       return value;
     } catch (error) {
-      if (read !== null && isRefusal(error))
+      if (read !== null && current() && isRefusal(error))
         noteRefusal(read, error, connection);
       throw error;
     } finally {
@@ -82,6 +87,7 @@ export function wrapCommand<T extends AsyncFn>(fn: T, commandName?: string): T {
 function wrapErrors<T extends AsyncFn>(fn: T, commandName?: string) {
   return async (sent: Origin, ...args: Parameters<T>) => {
     const connection = currentConnection();
+    const renewal = readRenewals();
     try {
       return await fn(...args);
     } catch (error) {
@@ -92,7 +98,11 @@ function wrapErrors<T extends AsyncFn>(fn: T, commandName?: string) {
       // session is over and every other request is failing too. Noticing it
       // once, centrally, is what stops the next command added from
       // forgetting to.
-      if (isCredentialsExpired(message) && isCurrentOrigin(sent)) {
+      if (
+        isCredentialsExpired(message) &&
+        isCurrentOrigin(sent) &&
+        renewal === readRenewals()
+      ) {
         credentialsExpired(expiryReason(message), connection);
       }
       // `cause` carries the backend's `{ code, message }`; `errorCode` reads it.
@@ -169,4 +179,37 @@ function wrapAllCommands<T extends Record<string, unknown>>(
   return result as Wrapped<T>;
 }
 
-export const commands = wrapAllCommands(generatedCommands);
+let journalRevision = 0;
+const inParts = readInParts(
+  (id) => generatedCommands.replyPart(id),
+  (id) => generatedCommands.replyFinish(id),
+  (journal) => {
+    const sent = sendingFrom();
+    const connection = currentConnection();
+    const renewal = readRenewals();
+    const revision = journalRevision;
+    return () =>
+      isCurrentOrigin(sent) &&
+      currentConnection() === connection &&
+      readRenewals() === renewal &&
+      (!journal || revision === journalRevision);
+  }
+);
+
+export const commands = wrapAllCommands({
+  ...generatedCommands,
+  timelineRead: inParts(() => generatedCommands.timelineRead, true),
+  timelineClear: async () => {
+    journalRevision++;
+    try {
+      await generatedCommands.timelineClear();
+    } finally {
+      journalRevision++;
+    }
+  },
+  listServiceBacking: inParts(() => generatedCommands.listServiceBacking),
+  listServiceEndpoints: inParts(() => generatedCommands.listServiceEndpoints),
+  listServiceHealthInputs: inParts(
+    () => generatedCommands.listServiceHealthInputs
+  ),
+});

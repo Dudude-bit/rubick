@@ -102,7 +102,9 @@ export function refusedResource(error: unknown): string | null {
   const said = wordsOf(error);
   const named =
     /cannot \w+ resource "([^"]+)"/.exec(said) ??
-    /([a-z0-9/-]+)(?:\.[a-z0-9.-]+)?(?: "[^"]*")? is forbidden/.exec(said);
+    /(?:^|[^a-z0-9./-])([a-z0-9/-]+)(?:\.[a-z0-9.-]+)?(?: "[^"]*")? is forbidden/.exec(
+      said
+    );
   return named ? stemOf(named[1]) : null;
 }
 

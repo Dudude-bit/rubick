@@ -1341,6 +1341,12 @@ export type PodFilters = {
   nodeName: string | null;
 } & ResourceFilters;
 
+export interface ReplyPart {
+  index: number;
+  count: number;
+  text: string;
+}
+
 export interface ResourceConnections {
   subject: ObjectRef;
   subjectUid?: string;
@@ -2037,6 +2043,11 @@ export interface TimelineRow {
   name: string;
   what: RowSays;
   atRelist: boolean;
+}
+
+export interface Delivery {
+  id: string;
+  failure: string | null;
 }
 
 export interface TimelineQuery {
@@ -4112,6 +4123,8 @@ export type RowSays =
 export type FieldMove =
   | { says: "moved"; path: string; from: string | null; to: string | null }
   | { says: "notKept"; path: string; was: boolean; is: boolean };
+
+export type Reply<T> = T | { delivery: Delivery };
 
 export type Show = "all" | "changes" | "warnings";
 

@@ -382,9 +382,7 @@ function ChangesPanel({
             {line}
           </p>
         ))}
-        {read.olderError && (
-          <ReadAgain error={read.olderError} onRetry={read.loadOlder} />
-        )}
+        {read.error && <ReadAgain error={read.error} onRetry={read.retry} />}
         {/* Nothing is known since a moment of a timeline that was not read, or whose last read failed. */}
         {read.read && !read.error && Number.isFinite(sinceMs) ? (
           <p className="px-1.5 pb-1 text-caption text-fg-fnt">

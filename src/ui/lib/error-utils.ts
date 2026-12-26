@@ -4,6 +4,8 @@
 
 import { withoutCredentials } from "@/lib/redact";
 import { logError } from "@/lib/logger";
+import { translate } from "@/i18n";
+import { currentLocale } from "@/stores/localeStore";
 
 /**
  * Normalized error structure for consistent error handling
@@ -309,7 +311,9 @@ function saidOf(error: unknown): string | null {
     at && typeof at === "object" && depth < 5;
     at = (at as { cause?: unknown }).cause, depth++
   ) {
-    const said = (at as Record<string, unknown>).said;
+    const { said, says } = at as Record<string, unknown>;
+    if (says === "incompleteReply")
+      return translate(currentLocale(), "empty", "incompleteReply");
     if (typeof said === "string" && said) return said;
   }
   return null;

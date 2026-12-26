@@ -13,7 +13,7 @@ pub(super) const MAX_CHANGES: usize = 20_000;
 pub(super) const MAX_WARNINGS: usize = 10_000;
 pub(super) const MAX_NORMAL: usize = 10_000;
 
-/// One answer stays well under the 256 KiB an IPC message is held to.
+/// A row larger than the page travels alone, split across IPC messages.
 pub(super) const PAGE_ROWS: usize = 500;
 pub(super) const PAGE_BYTES: usize = 192 * 1024;
 
@@ -268,7 +268,7 @@ impl Store {
         let mut rows = Vec::new();
         let mut bytes = 0;
         let mut take = |held: &Held| {
-            if rows.len() == PAGE_ROWS || bytes + held.bytes > PAGE_BYTES {
+            if rows.len() == PAGE_ROWS || (!rows.is_empty() && bytes + held.bytes > PAGE_BYTES) {
                 return false;
             }
             bytes += held.bytes;

@@ -71,6 +71,7 @@ export interface TimelineRead {
   /** Where the rows read end while older ones remain unread; `null` when all are read. */
   readFrom: number | null;
   loadOlder: () => void;
+  retry: () => void;
   olderError: Error | null;
   isPending: boolean;
   error: Error | null;
@@ -325,6 +326,13 @@ export function useTimeline(ask: TimelineAsk): TimelineRead {
     data?.olderFailure && data.olderFailure.tail === data.rows.at(-1)?.seq
       ? data.olderFailure.error
       : null;
+  const headError = query.error ?? (behind?.key === key ? behind.error : null);
+  const retry = async () => {
+    if (!headError) return loadOlder();
+    const result = await query.refetch({ cancelRefetch: false });
+    if (result.isSuccess)
+      setBehind((latest) => (latest === behind ? null : latest));
+  };
   return {
     read: data !== undefined,
     rows: data?.rows ?? NO_ROWS,
@@ -338,10 +346,10 @@ export function useTimeline(ask: TimelineAsk): TimelineRead {
     unreadable: data?.unreadable ?? 0,
     readFrom: data?.more ? (data.rows.at(-1)?.at ?? null) : null,
     loadOlder,
+    retry,
     olderError,
     isPending: enabled && query.isPending,
-    error:
-      query.error ?? (behind?.key === key ? behind.error : null) ?? olderError,
+    error: headError ?? olderError,
   };
 }
 

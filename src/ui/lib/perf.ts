@@ -273,11 +273,22 @@ export class PerfRecorder {
 export const perf = new PerfRecorder();
 
 const utf8 = new TextEncoder();
+const partSizes = new WeakMap<object, number>();
 
-/** The rows an answer carries: a list's, or a scoped list's `rows`. */
+export function recordPartSize(answer: object, bytes: number) {
+  partSizes.set(answer, bytes);
+}
+
+/** A Service and its published endpoints describe one row. */
 export function rowsOf(value: unknown): number | undefined {
   if (Array.isArray(value)) return value.length;
-  const rows = (value as { rows?: unknown } | null | undefined)?.rows;
+  const result = value as
+    | { rows?: unknown; services?: unknown; published?: unknown }
+    | null
+    | undefined;
+  const rows =
+    result?.rows ??
+    (Array.isArray(result?.published) ? result?.services : undefined);
   return Array.isArray(rows) ? rows.length : undefined;
 }
 
@@ -289,6 +300,10 @@ export function rowsOf(value: unknown): number | undefined {
  */
 export function sizeOf(value: unknown): { rows?: number; bytes?: number } {
   const rows = rowsOf(value);
+  const largest =
+    value && typeof value === "object" ? partSizes.get(value) : undefined;
+  if (largest !== undefined)
+    return rows === undefined ? { bytes: largest } : { rows, bytes: largest };
   let bytes: number | undefined;
   try {
     const text = JSON.stringify(value);
@@ -314,15 +329,30 @@ export async function measured<T>(
 ): Promise<T> {
   const generation = recorder.generation;
   const started = performance.now();
-  const value = await run();
-  if (!recorder.recording || recorder.generation !== generation) return value;
-  const at = performance.now();
-  recorder.record({
-    kind: "ipc",
-    name,
-    ms: at - started,
-    at,
-    ...sizeOf(value),
-  });
-  return value;
+  function record(value: unknown) {
+    if (!recorder.recording || recorder.generation !== generation) return;
+    const at = performance.now();
+    recorder.record({
+      kind: "ipc",
+      name,
+      ms: at - started,
+      at,
+      ...sizeOf(value),
+    });
+  }
+  try {
+    const value = await run();
+    record(value);
+    return value;
+  } catch (error) {
+    const response = error instanceof Error ? error.cause : error;
+    if (
+      response &&
+      typeof response === "object" &&
+      "code" in response &&
+      "message" in response
+    )
+      record(response);
+    throw error;
+  }
 }
