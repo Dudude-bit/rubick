@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   useMutation,
   useQuery,
@@ -183,6 +183,7 @@ export function useTimeline(ask: TimelineAsk): TimelineRead {
     key: typeof key;
     error: Error;
   } | null>(null);
+  const catchUpRef = useRef<(() => Promise<void>) | null>(null);
   useEffect(() => {
     if (!enabled) return;
     let reading = false;
@@ -256,6 +257,7 @@ export function useTimeline(ask: TimelineAsk): TimelineRead {
         }
       }
     };
+    catchUpRef.current = catchUp;
     const off = listenEvent("timeline-changed", ({ payload }) => {
       if (payload.context === context) void catchUp();
     });
@@ -267,6 +269,7 @@ export function useTimeline(ask: TimelineAsk): TimelineRead {
     });
     return () => {
       active = false;
+      catchUpRef.current = null;
       void off.then((unlisten) => unlisten());
     };
   }, [enabled, client, key, question, context, hasData, ask.windowMs]);
@@ -328,6 +331,10 @@ export function useTimeline(ask: TimelineAsk): TimelineRead {
       : null;
   const headError = query.error ?? (behind?.key === key ? behind.error : null);
   const retry = async () => {
+    if (behind?.key === key && !query.error) {
+      await catchUpRef.current?.();
+      return;
+    }
     if (!headError) return loadOlder();
     const result = await query.refetch({ cancelRefetch: false });
     if (result.isSuccess)

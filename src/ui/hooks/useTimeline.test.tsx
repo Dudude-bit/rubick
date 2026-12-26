@@ -512,6 +512,40 @@ describe("one surface reading the timeline", () => {
     await waitFor(() => expect(result.current.error).toBeNull());
   });
 
+  /** Retrying a failed catch-up must merge the new head into pages already opened below it. */
+  it("retries a failed catch-up without replacing older loaded rows", async () => {
+    answers = [
+      page([row("new", 10)], { more: true, newest: 10 }),
+      page([], { newest: 10 }),
+    ];
+    const { result } = renderHook(
+      () => useTimeline({ windowMs: WIDE, show: "all" }),
+      { wrapper: wrapperOf(fresh()) }
+    );
+    await waitFor(() =>
+      expect(result.current.rows.map((item) => item.id)).toEqual(["new"])
+    );
+    await settled();
+    answers = [page([row("old", 5)], { newest: 10 })];
+    act(() => result.current.loadOlder());
+    await waitFor(() =>
+      expect(result.current.rows.map((item) => item.id)).toEqual(["new", "old"])
+    );
+    answers = [new Error("catch-up refused")];
+    told("prod");
+    await waitFor(() =>
+      expect(result.current.error?.message).toContain("catch-up refused")
+    );
+    answers = [page([row("newer", 11)], { newest: 11 })];
+    await act(async () => result.current.retry());
+    await waitFor(() => expect(result.current.error).toBeNull());
+    expect(result.current.rows.map((item) => item.id)).toEqual([
+      "newer",
+      "new",
+      "old",
+    ]);
+  });
+
   /**
    * A catch-up of the 24-hour window was out when the reader switched to 7
    * days, whose catch-up failed; the first one's late success cleared that
