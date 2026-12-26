@@ -161,9 +161,48 @@ pub struct Ask {
     pub binding: Binding,
 }
 
+/// A reconnect changes the cluster behind a name. A credential renewal
+/// changes the client, but stays on the same connection.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct Connection(u64);
+
+impl Default for Connection {
+    fn default() -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Self(NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
+pub(crate) struct Delivery {
+    pub connection: Connection,
+    pub update: Update,
+}
+
+impl From<Delivery> for Update {
+    fn from(delivery: Delivery) -> Self {
+        delivery.update
+    }
+}
+
+pub struct Updates {
+    pub(crate) deliveries: mpsc::Receiver<Delivery>,
+}
+
+impl Updates {
+    pub async fn recv(&mut self) -> Option<Update> {
+        self.deliveries.recv().await.map(Into::into)
+    }
+
+    pub fn try_recv(&mut self) -> std::result::Result<Update, mpsc::error::TryRecvError> {
+        self.deliveries.try_recv().map(Into::into)
+    }
+}
+
 pub struct Subscription {
-    pub updates: mpsc::Receiver<Update>,
+    pub updates: Updates,
     pub lease: Lease,
+    pub(crate) connection: Connection,
 }
 
 /// Held while the subscriber follows its kinds; dropping it lets them go.
@@ -181,6 +220,17 @@ impl Lease {
         }
     }
 
+    pub(crate) fn active(&self) -> bool {
+        self.context.upgrade().is_some_and(|context| {
+            context
+                .inner
+                .lock()
+                .subscribers
+                .get(&self.id)
+                .is_some_and(|reader| !reader.tx.is_closed())
+        })
+    }
+
     /// A page-bound subscriber says it is still on screen.
     pub fn touch(&self) {
         if let Some(context) = self.context.upgrade() {
@@ -188,6 +238,30 @@ impl Lease {
                 sub.touched = Instant::now();
             }
         }
+    }
+
+    /// A snapshot about to be read cannot wait for the reaper's next
+    /// turn. After draining the queue, ask for any sets that did not fit.
+    pub(crate) fn catch_up(&self) -> bool {
+        let Some(context) = self.context.upgrade() else {
+            return false;
+        };
+        let lists = {
+            let mut inner = context.inner.lock();
+            if !inner
+                .subscribers
+                .get(&self.id)
+                .is_some_and(|sub| sub.lagged)
+            {
+                return false;
+            }
+            inner.resync(self.id);
+            std::mem::take(&mut inner.to_list)
+        };
+        for request in lists {
+            context.spawn_list(request);
+        }
+        true
     }
 
     /// The window's namespaces changed: every set it was handed is handed
@@ -203,7 +277,7 @@ impl Lease {
                 let filter = scope.clone().filter(|_| sub.narrow);
                 let moved = namespaces(sub.scope.as_deref()) != namespaces(filter.as_deref());
                 sub.scope = filter;
-                sub.fallback = scope;
+                sub.fallback = scope.into_iter().flatten().collect();
                 let kinds = sub.kinds.clone();
                 if moved {
                     inner.recut(self.id);
@@ -223,15 +297,7 @@ impl Lease {
 impl Drop for Lease {
     fn drop(&mut self) {
         if let Some(context) = self.context.upgrade() {
-            let kinds = {
-                let mut inner = context.inner.lock();
-                let kinds = inner.subscribers.get(&self.id).map(|sub| sub.kinds.clone());
-                inner.leave(self.id);
-                kinds
-            };
-            for kind in kinds.iter().flatten() {
-                context.fall_back_all(kind);
-            }
+            context.leave(|id, _| id == self.id);
         }
     }
 }
@@ -503,6 +569,7 @@ impl Feeds {
     /// serve is said `Unserved` and nothing more.
     pub async fn subscribe(&self, here: &crate::state::Here<'_>, ask: Ask) -> Result<Subscription> {
         let start = self.prepare(here, ask).await?;
+        let _lifecycle = here.hold_client()?;
         Ok(start())
     }
 
@@ -531,71 +598,80 @@ impl Feeds {
         let context = here.context.clone();
         let client = (*here.client).clone();
         Ok(move || {
-            self.context_for(&context, client)
-                .join(&ask, &kinds, &unserved)
+            self.with_context(&context, client, |feeds| {
+                feeds.join(&ask, &kinds, &unserved)
+            })
         })
     }
 
-    fn context_for(&self, name: &str, client: Client) -> Arc<ContextFeeds> {
+    // The reaper needs exclusive access until the old watches have stopped.
+    // Keep our entry through join so it cannot retire a just-reopened kind.
+    fn with_context<T>(
+        &self,
+        name: &str,
+        client: Client,
+        use_feeds: impl FnOnce(&Arc<ContextFeeds>) -> T,
+    ) -> T {
         if let Some(held) = self.contexts.get(name) {
-            return held.clone();
+            return use_feeds(&held);
         }
-        let context = Arc::new(ContextFeeds {
-            name: name.to_string(),
-            inner: Mutex::new(Inner::default()),
-            stop: CancellationToken::new(),
-            watches: self.watches.clone(),
-            turns: self.turns.clone(),
-            retry: Arc::new(Notify::new()),
-            linger: self.linger,
-            page_idle: self.page_idle,
-            queue: self.queue,
-            page_within: self.page_within,
-        });
-        let context = self
-            .contexts
-            .entry(name.to_string())
-            .or_insert(context)
-            .clone();
-        if context.inner.lock().generations.is_empty() {
-            let generation = context.generation(client);
-            let first = {
+        let held = self.contexts.entry(name.to_string()).or_insert_with(|| {
+            let context = Arc::new(ContextFeeds {
+                name: name.to_string(),
+                inner: Mutex::new(Inner::default()),
+                stop: CancellationToken::new(),
+                watches: self.watches.clone(),
+                turns: self.turns.clone(),
+                retry: Arc::new(Notify::new()),
+                linger: self.linger,
+                page_idle: self.page_idle,
+                queue: self.queue,
+                page_within: self.page_within,
+            });
+            let generation = context.generation(client, None);
+            {
                 let mut inner = context.inner.lock();
-                let first = inner.generations.is_empty();
-                if first {
-                    inner.serving = generation.id;
-                    inner.generations.insert(generation.id, generation);
-                }
-                first
-            };
-            if first {
-                spawn_reaper(self.contexts.clone(), context.clone());
+                inner.serving = generation.id;
+                inner.generations.insert(generation.id, generation);
             }
-        }
-        context
+            spawn_reaper(self.contexts.clone(), context.clone());
+            context
+        });
+        use_feeds(&held)
+    }
+
+    #[cfg(test)]
+    fn context_for(&self, name: &str, client: Client) -> Arc<ContextFeeds> {
+        self.with_context(name, client, Arc::clone)
     }
 
     /// A context's client was replaced or let go. With a new client every
     /// kind is read again on it, the old one serving until the new one has
     /// said what it will; with none every subscription ends.
     pub fn client_replaced(&self, context: &str, client: Option<Client>) {
-        let Some(held) = self.contexts.get(context).map(|held| held.clone()) else {
-            return;
-        };
-        match client {
-            None => {
-                self.contexts.remove(context);
-                held.end();
+        self.replace(context, client, Some(Connection::default()));
+    }
+
+    pub(crate) fn replace(
+        &self,
+        context: &str,
+        client: Option<Client>,
+        connection: Option<Connection>,
+    ) {
+        if let Some(client) = client {
+            if let Some(held) = self.contexts.get(context) {
+                held.hand_over(client, connection);
             }
-            Some(client) => held.hand_over(client),
+        } else if let Some((_, held)) = self.contexts.remove(context) {
+            held.end();
         }
     }
 
     pub fn forget_all(&self) {
-        for entry in self.contexts.iter() {
-            entry.end();
-        }
-        self.contexts.clear();
+        self.contexts.retain(|_, held| {
+            held.end();
+            false
+        });
     }
 
     #[cfg(test)]
@@ -625,7 +701,7 @@ impl Feeds {
             .iter()
             .filter_map(|kind| Some((kind.clone(), built_in(kind)?)))
             .collect();
-        self.context_for(name, client).join(ask, &kinds, &[])
+        self.with_context(name, client, |feeds| feeds.join(ask, &kinds, &[]))
     }
 }
 
@@ -634,11 +710,11 @@ struct Subscriber {
     /// What it is handed is held to these namespaces; `None` is everything.
     scope: Option<Vec<String>>,
     /// Where it asks a kind refused across the cluster to be read.
-    fallback: Option<Vec<String>>,
+    fallback: BTreeSet<String>,
     narrow: bool,
     binding: Binding,
     touched: Instant,
-    tx: mpsc::Sender<Update>,
+    tx: mpsc::Sender<Delivery>,
     /// Slots it has been handed a whole set of.
     seen: BTreeSet<SlotKey>,
     /// Its queue filled: it is resent every whole set once there is room.
@@ -693,11 +769,13 @@ struct Listing {
 
 #[derive(Default)]
 struct Inner {
+    connection: Connection,
     generations: BTreeMap<u64, Arc<Generation>>,
     serving: u64,
     next_generation: u64,
     kinds: BTreeMap<KindKey, KindFeed>,
     subscribers: BTreeMap<u64, Subscriber>,
+    closed: Arc<Notify>,
     next_subscriber: u64,
     states: BTreeMap<(u64, SlotKey), FeedState>,
     stores: BTreeMap<(u64, SlotKey), SlotStore>,
@@ -775,8 +853,7 @@ impl Inner {
         self.subscribers
             .values()
             .filter(|sub| sub.kinds.contains(kind))
-            .filter_map(|sub| sub.fallback.clone())
-            .flatten()
+            .flat_map(|sub| sub.fallback.iter().cloned())
             .collect()
     }
 
@@ -835,8 +912,8 @@ impl Inner {
         }
     }
 
-    fn pause_kind(&mut self, id: u64, kind: &KindKey) {
-        if !self.serves(id, kind) {
+    fn detach_kind(&mut self, id: u64, kind: &KindKey, keep_last: bool) {
+        if keep_last && !self.serves(id, kind) {
             return;
         }
         let previous: Vec<_> = self
@@ -846,21 +923,27 @@ impl Inner {
             .map(|(_, slot)| slot.clone())
             .collect();
         for slot in previous {
-            self.detach(id, &slot, true);
+            self.detach(id, &slot, keep_last);
         }
     }
 
-    fn leave(&mut self, id: u64) {
-        let Some(sub) = self.subscribers.remove(&id) else {
-            return;
-        };
+    fn leave(&mut self, leaving: impl Fn(u64, &Subscriber) -> bool) -> BTreeSet<KindKey> {
+        let mut kinds = BTreeSet::new();
+        self.subscribers.retain(|&id, sub| {
+            if !leaving(id, sub) {
+                return true;
+            }
+            kinds.append(&mut sub.kinds);
+            false
+        });
         let now = Instant::now();
-        for kind in sub.kinds {
-            let followed = self.subscribers.values().any(|s| s.kinds.contains(&kind));
-            if let (false, Some(feed)) = (followed, self.kinds.get_mut(&kind)) {
+        for kind in &kinds {
+            let followed = self.subscribers.values().any(|s| s.kinds.contains(kind));
+            if let (false, Some(feed)) = (followed, self.kinds.get_mut(kind)) {
                 feed.released_at = Some(now);
             }
         }
+        kinds
     }
 
     /// Hands `update` to every subscriber of `slot`'s kind whose scope holds it.
@@ -918,6 +1001,13 @@ impl Inner {
         }
     }
 
+    fn connection_of(&self, slot: &SlotKey) -> Option<Connection> {
+        self.kinds
+            .get(&slot.kind)
+            .and_then(|kind| self.generations.get(&kind.serving))
+            .map(|generation| generation.connection)
+    }
+
     fn send(&mut self, id: u64, update: Update) {
         let Some(sub) = self.subscribers.get(&id) else {
             return;
@@ -928,11 +1018,25 @@ impl Inner {
             self.resync(id);
             return;
         }
+        let connection = match &update {
+            Update::HandedOver => self.connection,
+            // A discovery miss has no watch. A later 404 belongs to its own client.
+            Update::State {
+                slot,
+                state: FeedState::Unserved,
+            } if !sub.kinds.contains(&slot.kind) => self.connection,
+            _ => {
+                let Some(source) = slot.as_ref().and_then(|slot| self.connection_of(slot)) else {
+                    return;
+                };
+                source
+            }
+        };
         let whole = matches!(update, Update::Whole { .. });
         let Some(sub) = self.subscribers.get_mut(&id) else {
             return;
         };
-        match sub.tx.try_send(update) {
+        match sub.tx.try_send(Delivery { connection, update }) {
             // A set it never received is not one it has seen.
             Ok(()) if whole => sub.seen.extend(slot),
             Ok(()) => {}
@@ -945,7 +1049,9 @@ impl Inner {
                 }
             }
             Err(mpsc::error::TrySendError::Closed(_)) => {
-                self.leave(id);
+                // Sending can hold a slot. The reaper releases all the reader's
+                // slots once this one is unlocked.
+                self.closed.notify_one();
                 return;
             }
         }
@@ -991,7 +1097,7 @@ impl Inner {
             let store = serving
                 .and_then(|g| self.stores.get(&(g, slot.clone())))
                 .filter(|store| store.synced);
-            let Some(state) = state else {
+            let (Some(state), Some(connection)) = (state, self.connection_of(&slot)) else {
                 // Let go of meanwhile: nothing to hand.
                 if let Some(sub) = self.subscribers.get_mut(&id) {
                     sub.behind.remove(&slot);
@@ -999,6 +1105,9 @@ impl Inner {
                 continue;
             };
             if store.is_some() && !keeps(&slot.kind) {
+                if sub.tx.capacity() == 0 {
+                    return;
+                }
                 // Listed for it, which says its own states.
                 if let Some(sub) = self.subscribers.get_mut(&id) {
                     sub.behind.remove(&slot);
@@ -1026,13 +1135,19 @@ impl Inner {
             let Some(sub) = self.subscribers.get_mut(&id) else {
                 return;
             };
-            let _ = sub.tx.try_send(Update::State {
-                slot: slot.clone(),
-                state,
+            let _ = sub.tx.try_send(Delivery {
+                connection,
+                update: Update::State {
+                    slot: slot.clone(),
+                    state,
+                },
             });
             if let Some(whole) = whole {
                 sub.seen.insert(slot.clone());
-                let _ = sub.tx.try_send(whole);
+                let _ = sub.tx.try_send(Delivery {
+                    connection,
+                    update: whole,
+                });
             }
             sub.behind.remove(&slot);
         }
@@ -1078,10 +1193,18 @@ impl Inner {
     /// Lists `slot` for subscriber `id` alone, once the lock is let go; the
     /// slot's changes wait in its queue until the set has arrived.
     fn list_for(&mut self, id: u64, slot: SlotKey) {
+        let Some(connection) = self.connection_of(&slot) else {
+            return;
+        };
         let Some(sub) = self.subscribers.get_mut(&id) else {
             return;
         };
         if sub.pending.contains_key(&slot) {
+            return;
+        }
+        if sub.tx.capacity() == 0 {
+            sub.lagged = true;
+            sub.behind.insert(slot);
             return;
         }
         let stop = Arc::new(CancellationToken::new());
@@ -1092,9 +1215,12 @@ impl Inner {
                 buffered: Vec::new(),
             },
         );
-        let _ = sub.tx.try_send(Update::State {
-            slot: slot.clone(),
-            state: FeedState::Syncing,
+        let _ = sub.tx.try_send(Delivery {
+            connection,
+            update: Update::State {
+                slot: slot.clone(),
+                state: FeedState::Syncing,
+            },
         });
         self.to_list.push(PrivateList { id, slot, stop });
     }
@@ -1175,12 +1301,18 @@ impl Inner {
     /// A list for `id` failed: it is told, and the list is tried again. What
     /// waited on it is let go: the next list holds it.
     fn list_failed(&mut self, id: u64, slot: &SlotKey, message: String) {
+        let Some(connection) = self.connection_of(slot) else {
+            return;
+        };
         if let Some(sub) = self.subscribers.get_mut(&id) {
             if let Some(waited) = sub.pending.get_mut(slot) {
                 waited.buffered.clear();
-                let _ = sub.tx.try_send(Update::State {
-                    slot: slot.clone(),
-                    state: FeedState::Failed { message },
+                let _ = sub.tx.try_send(Delivery {
+                    connection,
+                    update: Update::State {
+                        slot: slot.clone(),
+                        state: FeedState::Failed { message },
+                    },
                 });
             }
         }
@@ -1212,7 +1344,7 @@ impl Inner {
             self.states.get(&(generation, wide)),
             Some(FeedState::Synced)
         ) {
-            self.pause_kind(old, kind);
+            self.detach_kind(old, kind, true);
         }
         for subscriber in self.subscribers.values_mut() {
             subscriber.pending.retain(|slot, _| &slot.kind != kind);
@@ -1271,17 +1403,40 @@ impl Inner {
                 .into_iter()
                 .collect();
         }
-        let Some(gone) = self.generations.remove(&old) else {
+        self.retire_unused()
+    }
+
+    /// The newest client is still listing. Any other generation that no
+    /// longer serves a single kind has been passed, even if it never listed.
+    fn retire_unused(&mut self) -> Vec<Retire> {
+        let Some((&newest, _)) = self.generations.last_key_value() else {
             return Vec::new();
         };
+        let serving: BTreeSet<_> = self.kinds.values().map(|feed| feed.serving).collect();
+        self.serving = serving.first().copied().unwrap_or(newest);
+        let mut retired = Vec::new();
+        self.generations.retain(|id, client| {
+            if *id == newest || serving.contains(id) {
+                true
+            } else {
+                retired.push(Retire::Generation(client.clone()));
+                false
+            }
+        });
+        if retired.is_empty() {
+            return retired;
+        }
+        self.stores
+            .retain(|(id, _), _| self.generations.contains_key(id));
+        self.states
+            .retain(|(id, _), _| self.generations.contains_key(id));
         if self.generations.len() == 1 {
-            self.serving = generation;
             let ids: Vec<u64> = self.subscribers.keys().copied().collect();
             for id in ids {
                 self.send(id, Update::HandedOver);
             }
         }
-        vec![Retire::Generation(gone)]
+        retired
     }
 
     fn serves(&self, generation: u64, kind: &KindKey) -> bool {
@@ -1323,14 +1478,22 @@ pub(crate) struct ContextFeeds {
 }
 
 impl ContextFeeds {
-    fn generation(self: &Arc<Self>, client: Client) -> Arc<Generation> {
-        let id = {
+    fn generation(
+        self: &Arc<Self>,
+        client: Client,
+        connection: Option<Connection>,
+    ) -> Arc<Generation> {
+        let (id, connection) = {
             let mut inner = self.inner.lock();
             inner.next_generation += 1;
-            inner.next_generation
+            if let Some(connection) = connection {
+                inner.connection = connection;
+            }
+            (inner.next_generation, inner.connection)
         };
         Arc::new(Generation {
             id,
+            connection,
             client,
             stop: self.stop.child_token(),
             slots: Mutex::new(BTreeMap::new()),
@@ -1349,7 +1512,9 @@ impl ContextFeeds {
         kinds: &[(KindKey, (ApiResource, bool))],
         unserved: &[KindKey],
     ) -> Subscription {
-        let (tx, updates) = mpsc::channel(self.queue);
+        // Discovery has no slot to replay. Deliver all its answers before
+        // the cached snapshots, which a full queue can request again.
+        let (tx, updates) = mpsc::channel(self.queue.max(unserved.len()).max(2));
         let mut start: Vec<(Arc<Generation>, KindKey, ApiResource)> = Vec::new();
         let id = {
             let mut inner = self.inner.lock();
@@ -1360,7 +1525,7 @@ impl ContextFeeds {
                 Subscriber {
                     kinds: kinds.iter().map(|(kind, _)| kind.clone()).collect(),
                     scope: ask.scope.clone().filter(|_| ask.narrow),
-                    fallback: ask.scope.clone(),
+                    fallback: ask.scope.iter().flatten().cloned().collect(),
                     narrow: ask.narrow,
                     binding: ask.binding,
                     touched: Instant::now(),
@@ -1389,6 +1554,18 @@ impl ContextFeeds {
                 for generation in inner.generations.values() {
                     start.push((generation.clone(), kind.clone(), resource.clone()));
                 }
+            }
+            for kind in unserved {
+                inner.send(
+                    id,
+                    Update::State {
+                        slot: SlotKey {
+                            kind: kind.clone(),
+                            namespace: None,
+                        },
+                        state: FeedState::Unserved,
+                    },
+                );
             }
             // What is already known, as a subscriber joining then would see it.
             let known: Vec<Known> = inner
@@ -1435,21 +1612,9 @@ impl ContextFeeds {
                     );
                 }
             }
-            for kind in unserved {
-                inner.send(
-                    id,
-                    Update::State {
-                        slot: SlotKey {
-                            kind: kind.clone(),
-                            namespace: None,
-                        },
-                        state: FeedState::Unserved,
-                    },
-                );
-            }
-            (id, std::mem::take(&mut inner.to_list))
+            (id, std::mem::take(&mut inner.to_list), inner.connection)
         };
-        let (id, lists) = id;
+        let (id, lists, connection) = id;
         for request in lists {
             self.spawn_list(request);
         }
@@ -1460,7 +1625,10 @@ impl ContextFeeds {
             self.fall_back_all(kind);
         }
         Subscription {
-            updates,
+            updates: Updates {
+                deliveries: updates,
+            },
+            connection,
             lease: Lease {
                 context: Arc::downgrade(self),
                 id,
@@ -1539,12 +1707,10 @@ impl ContextFeeds {
                 .filter(|((g, slot), state)| {
                     *g == generation.id
                         && reader.kinds.contains(&slot.kind)
-                        && slot.namespace.as_ref().is_none_or(|ns| {
-                            reader
-                                .fallback
-                                .as_ref()
-                                .is_some_and(|names| names.contains(ns))
-                        })
+                        && slot
+                            .namespace
+                            .as_ref()
+                            .is_none_or(|ns| reader.fallback.contains(ns))
                         && matches!(state, FeedState::Refused { .. })
                 })
                 .filter_map(|((_, slot), _)| {
@@ -1617,15 +1783,6 @@ impl ContextFeeds {
                     kind: kind.clone(),
                     namespace: Some(namespace.clone()),
                 };
-                // A paused namespace has a last snapshot but no task.
-                if generation
-                    .slots
-                    .lock()
-                    .get(&slot)
-                    .is_some_and(|state| !matches!(state, SlotState::Syncing))
-                {
-                    continue;
-                }
                 generation.spawn(&slot, resource.clone(), false);
             }
         }
@@ -1633,19 +1790,28 @@ impl ContextFeeds {
 
     /// Starts every followed kind again on `client`; the generation serving
     /// now goes on serving each kind until the new one has settled it.
-    fn hand_over(self: &Arc<Self>, client: Client) {
-        let generation = self.generation(client);
-        let kinds: Vec<(KindKey, ApiResource)> = {
+    fn hand_over(self: &Arc<Self>, client: Client, connection: Option<Connection>) {
+        let generation = self.generation(client, connection);
+        let (kinds, retired) = {
             let mut inner = self.inner.lock();
             inner.generations.insert(generation.id, generation.clone());
-            inner
+            let kinds: Vec<_> = inner
                 .kinds
                 .iter()
                 .map(|(kind, feed)| (kind.clone(), feed.resource.clone()))
-                .collect()
+                .collect();
+            (kinds, inner.retire_unused())
         };
+        Generation::release(retired);
         for (kind, resource) in kinds {
             generation.start(&kind, resource);
+            self.fall_back_all(&kind);
+        }
+    }
+
+    fn leave(&self, leaving: impl Fn(u64, &Subscriber) -> bool) {
+        let kinds = self.inner.lock().leave(leaving);
+        for kind in kinds {
             self.fall_back_all(&kind);
         }
     }
@@ -1663,26 +1829,25 @@ impl ContextFeeds {
 
     /// Lets go of page subscriptions nobody touched, and of kinds nobody
     /// has followed for the linger. `true` once nothing is left.
-    fn reap(self: &Arc<Self>, now: Instant) -> bool {
+    #[cfg(test)]
+    pub(crate) fn reap(self: &Arc<Self>, now: Instant) -> bool {
+        self.reap_then(now, || {})
+    }
+
+    fn reap_then(self: &Arc<Self>, now: Instant, before_stop: impl FnOnce()) -> bool {
         let generations: Vec<Arc<Generation>> =
             self.inner.lock().generations.values().cloned().collect();
         for generation in generations {
             generation.overdue(chrono::Utc::now());
         }
+        self.leave(|_, sub| {
+            sub.tx.is_closed()
+                || (sub.binding == Binding::Page
+                    && now.duration_since(sub.touched) > self.page_idle)
+        });
         let mut stopping: Vec<(Arc<Generation>, KindKey)> = Vec::new();
-        let (empty, lists) = {
+        let (empty, lists, retired) = {
             let mut inner = self.inner.lock();
-            let idle: Vec<u64> = inner
-                .subscribers
-                .iter()
-                .filter(|(_, sub)| {
-                    sub.binding == Binding::Page && now.duration_since(sub.touched) > self.page_idle
-                })
-                .map(|(id, _)| *id)
-                .collect();
-            for id in idle {
-                inner.leave(id);
-            }
             // A reader that read its queue empty after falling behind is
             // caught up from here too, not only on the next change: there may
             // be none.
@@ -1706,21 +1871,39 @@ impl ContextFeeds {
                 .collect();
             for kind in done {
                 inner.kinds.remove(&kind);
-                inner.stores.retain(|(_, slot), _| slot.kind != kind);
-                inner.states.retain(|(_, slot), _| slot.kind != kind);
                 for generation in inner.generations.values() {
                     stopping.push((generation.clone(), kind.clone()));
                 }
             }
+            let retired = if stopping.is_empty() {
+                Vec::new()
+            } else {
+                inner.retire_unused()
+            };
             // A kind kept as nothing is caught up by listing it again: the
             // lists a catch-up asked for are run here, or nothing would.
             (
                 inner.kinds.is_empty() && inner.subscribers.is_empty(),
                 std::mem::take(&mut inner.to_list),
+                retired,
             )
         };
-        for (generation, kind) in stopping {
-            generation.stop_kind(&kind);
+        before_stop();
+        Generation::release(retired);
+        if !stopping.is_empty() {
+            for (generation, kind) in stopping {
+                generation.stop_kind(&kind);
+            }
+            // The final list may have landed between release and cancellation.
+            let mut inner = self.inner.lock();
+            let Inner {
+                kinds,
+                stores,
+                states,
+                ..
+            } = &mut *inner;
+            stores.retain(|(_, slot), _| kinds.contains_key(&slot.kind));
+            states.retain(|(_, slot), _| kinds.contains_key(&slot.kind));
         }
         for request in lists {
             self.spawn_list(request);
@@ -1782,25 +1965,40 @@ async fn list_slot(
 }
 
 fn spawn_reaper(contexts: Arc<DashMap<String, Arc<ContextFeeds>>>, context: Arc<ContextFeeds>) {
+    let closed = context.inner.lock().closed.clone();
     tokio::spawn(async move {
         loop {
             tokio::select! {
                 biased;
                 () = context.stop.cancelled() => break,
+                () = closed.notified() => {}
                 () = tokio::time::sleep(REAP_EVERY) => {}
             }
-            if context.reap(Instant::now()) {
-                contexts.remove_if(&context.name, |_, held| Arc::ptr_eq(held, &context));
-                context.stop.cancel();
+            if reap_context(&contexts, &context, || {}) {
                 break;
             }
         }
     });
 }
 
+fn reap_context(
+    contexts: &DashMap<String, Arc<ContextFeeds>>,
+    context: &Arc<ContextFeeds>,
+    before_stop: impl FnOnce(),
+) -> bool {
+    let removed = contexts.remove_if(&context.name, |_, held| {
+        Arc::ptr_eq(held, context) && held.reap_then(Instant::now(), before_stop)
+    });
+    if removed.is_some() {
+        context.stop.cancel();
+    }
+    removed.is_some()
+}
+
 /// Every watch one client holds for a context: the slot loop's host.
 pub(crate) struct Generation {
     id: u64,
+    connection: Connection,
     client: Client,
     stop: CancellationToken,
     slots: Mutex<BTreeMap<SlotKey, SlotState>>,
@@ -1830,23 +2028,7 @@ impl Generation {
             resource,
             RELIST_EVERY,
             PAGE_WITHIN,
-            |slots| {
-                if retry {
-                    if !matches!(slots.get(slot), Some(SlotState::Refused { .. })) {
-                        return false;
-                    }
-                    self.refusals.lock().remove(slot);
-                } else if slot.namespace.is_some() {
-                    let wide = SlotKey {
-                        kind: slot.kind.clone(),
-                        namespace: None,
-                    };
-                    if !matches!(slots.get(&wide), Some(SlotState::Refused { .. })) {
-                        return false;
-                    }
-                }
-                true
-            },
+            retry,
         );
         let slots = self.slots.lock();
         if matches!(slots.get(slot), Some(SlotState::Queued)) {
@@ -1897,7 +2079,10 @@ impl Generation {
     }
 
     fn stop_kind(&self, kind: &KindKey) {
-        let mut slots = self.slots.lock();
+        self.stop_kind_locked(&mut self.slots.lock(), kind);
+    }
+
+    fn stop_kind_locked(&self, slots: &mut BTreeMap<SlotKey, SlotState>, kind: &KindKey) {
         let mut stops = self.stops.lock();
         slots.retain(|slot, _| {
             if slot.kind != *kind {
@@ -1941,7 +2126,7 @@ impl Generation {
                     generation.stop_kind(&kind);
                     let id = generation.id;
                     generation.tell(|inner| {
-                        inner.pause_kind(id, &kind);
+                        inner.detach_kind(id, &kind, true);
                     });
                 }
             }
@@ -1990,6 +2175,53 @@ impl SlotHost for Generation {
 
     fn slots(&self) -> &Mutex<BTreeMap<SlotKey, SlotState>> {
         &self.slots
+    }
+
+    fn begin_slot(
+        &self,
+        slot: &SlotKey,
+        resource: &ApiResource,
+        slots: &BTreeMap<SlotKey, SlotState>,
+        retry: bool,
+    ) -> bool {
+        let Some(feeds) = self.feeds.upgrade() else {
+            return false;
+        };
+        let inner = feeds.inner.lock();
+        let Some(feed) = inner.kinds.get(&slot.kind) else {
+            return false;
+        };
+        if !inner.generations.contains_key(&self.id)
+            || self.id < feed.serving
+            || feed.resource.version != resource.version
+        {
+            return false;
+        }
+        if let Some(namespace) = &slot.namespace {
+            if !feed.namespaced
+                || !inner.subscribers.values().any(|reader| {
+                    reader.kinds.contains(&slot.kind) && reader.fallback.contains(namespace)
+                })
+            {
+                return false;
+            }
+            if !retry {
+                let wide = SlotKey {
+                    kind: slot.kind.clone(),
+                    namespace: None,
+                };
+                // A paused namespace has a last snapshot but no task.
+                return matches!(slots.get(&wide), Some(SlotState::Refused { .. }))
+                    && matches!(slots.get(slot), None | Some(SlotState::Syncing));
+            }
+        }
+        if retry {
+            if !matches!(slots.get(slot), Some(SlotState::Refused { .. })) {
+                return false;
+            }
+            self.refusals.lock().remove(slot);
+        }
+        true
     }
 
     fn stops(&self) -> &Mutex<BTreeMap<SlotKey, CancellationToken>> {
@@ -2239,16 +2471,11 @@ impl SlotHost for Generation {
         Self::release(retired);
     }
 
-    fn refused(
-        self: &Arc<Self>,
-        slot: &SlotKey,
-        message: String,
-        stop: Option<&CancellationToken>,
-    ) {
+    fn refused(self: &Arc<Self>, slot: &SlotKey, message: String, stop: &CancellationToken) {
         let mut retired = Vec::new();
         {
             let mut slots = self.slots.lock();
-            if stop.is_some_and(CancellationToken::is_cancelled) {
+            if stop.is_cancelled() {
                 return;
             }
             self.refusals.lock().insert(slot.clone(), message.clone());
@@ -2274,8 +2501,13 @@ impl SlotHost for Generation {
         }
     }
 
-    fn retire(&self, kind: &KindKey) {
-        self.stop_kind(kind);
+    fn retire(&self, kind: &KindKey, stop: &CancellationToken) {
+        let mut slots = self.slots.lock();
+        if stop.is_cancelled() {
+            return;
+        }
+        self.stop_kind_locked(&mut slots, kind);
+        self.refusals.lock().retain(|slot, _| &slot.kind != kind);
         let mut retired = Vec::new();
         let id = self.id;
         let slot = SlotKey {
@@ -2283,12 +2515,12 @@ impl SlotHost for Generation {
             namespace: None,
         };
         self.tell(|inner| {
-            inner
-                .stores
-                .retain(|(g, s), _| !(*g == id && s.kind == *kind));
+            // Only the kind-wide answer may survive a 404, including on replay.
+            inner.detach_kind(id, kind, false);
             inner.state(id, &slot, FeedState::Unserved);
             retired = inner.take_over(id, kind);
         });
+        drop(slots);
         Self::release(retired);
     }
 }
@@ -3431,7 +3663,7 @@ mod tests {
             &wide,
         );
         new.saw(&wide, &resource, Event::Init, &token);
-        new.refused(&wide, "new refusal".into(), Some(&token));
+        new.refused(&wide, "new refusal".into(), &token);
         old.saw(
             &shop,
             &resource,
@@ -3583,14 +3815,14 @@ mod tests {
         list(&generation, &wide, vec![deployment("shop", "web", "2")]);
         assert!(!generation.holds(&shop));
         assert!(!generation.holds(&ops));
-        generation.refused(&shop, "late denial".into(), Some(&working));
+        generation.refused(&shop, "late denial".into(), &working);
         assert!(generation.known_refusal(&shop).is_none());
         context.end();
     }
 
     fn refuse(generation: &Arc<Generation>, slot: &SlotKey) {
         let stop = generation.stops.lock().get(slot).unwrap().clone();
-        generation.refused(slot, "denied".into(), Some(&stop));
+        generation.refused(slot, "denied".into(), &stop);
         stop.cancel();
     }
 
@@ -3749,7 +3981,7 @@ mod tests {
             &generation,
             &whole(&kind),
             "deployments is forbidden".to_string(),
-            None,
+            &CancellationToken::new(),
         );
         for namespace in ["shop", "billing"] {
             assert!(generation.holds(&SlotKey {
@@ -3799,7 +4031,7 @@ mod tests {
             &generation,
             &whole(&kind),
             "deployments is forbidden".to_string(),
-            None,
+            &CancellationToken::new(),
         );
         let billing = SlotKey {
             kind: kind.clone(),
@@ -3808,7 +4040,7 @@ mod tests {
         assert!(generation.holds(&billing));
 
         // The leaver's drop, with a reader of billing joining in between.
-        context.inner.lock().leave(leaving.lease.id);
+        context.inner.lock().leave(|id, _| id == leaving.lease.id);
         let (hand, arrived) = std::sync::mpsc::channel();
         let mut joiner = Some((context.clone(), tokio::runtime::Handle::current()));
         let mut kept = None;
@@ -3868,7 +4100,7 @@ mod tests {
             &generation,
             &whole(&kind),
             "deployments is forbidden".to_string(),
-            None,
+            &CancellationToken::new(),
         );
         let held = |namespace: &str| {
             generation.holds(&SlotKey {
@@ -4095,7 +4327,7 @@ mod tests {
             &generation,
             &whole(&deployments().0),
             "deployments is forbidden".to_string(),
-            None,
+            &CancellationToken::new(),
         );
         assert!(generation.holds(&SlotKey {
             kind: deployments().0,
@@ -4103,6 +4335,456 @@ mod tests {
         }));
         context.end();
         refusing.end();
+    }
+
+    /// Reopening a page while its previous watch is stopping must leave
+    /// a live subscription even when this was the context's last kind.
+    #[tokio::test]
+    async fn a_reader_rejoining_a_reaped_kind_keeps_its_watch() {
+        for last in [false, true] {
+            let feeds = Arc::new(feeds().lingering(Duration::ZERO, PAGE_IDLE, QUEUE));
+            let client = client().await;
+            let request = ask(None, Binding::Session);
+            let first = feeds.joined("prod", client.clone(), &request);
+            let context = feeds.context("prod").unwrap();
+            let _other = (!last).then(|| {
+                let mut other = ask(None, Binding::Session);
+                other.kinds = vec![key_of(&ApiResource::erase::<Pod>(&()))];
+                feeds.joined("prod", client.clone(), &other)
+            });
+            drop(first);
+            let (start, go) = std::sync::mpsc::channel();
+            let (done, joined) = std::sync::mpsc::channel();
+            let source = feeds.clone();
+            let reader = tokio::task::spawn_blocking(move || {
+                go.recv().unwrap();
+                let reader = source.joined("prod", client, &request);
+                let _ = done.send(());
+                reader
+            });
+            reap_context(&feeds.contexts, &context, || {
+                start.send(()).unwrap();
+                let _ = joined.recv_timeout(Duration::from_millis(100));
+            });
+            let mut reader = reader.await.unwrap();
+            let live = feeds.context("prod").expect("the page is still subscribed");
+            let slot = whole(&deployments().0);
+            let generation = live.serving();
+            assert!(generation.holds(&slot));
+            list(&generation, &slot, vec![deployment("shop", "web", "2")]);
+            assert!(drain(&mut reader).iter().any(|update| matches!(update, Update::Whole { objects, .. } if names(objects) == ["web"])));
+            live.end();
+        }
+    }
+
+    /// A final list can still arrive after a kind was released and before
+    /// its slot was stopped. The next subscriber must wait for its own list.
+    #[tokio::test]
+    async fn a_reaped_watch_cannot_repopulate_the_next_subscribers_snapshot() {
+        let feeds = feeds().lingering(Duration::ZERO, PAGE_IDLE, QUEUE);
+        let client = client().await;
+        let request = ask(None, Binding::Session);
+        let old = feeds.joined("prod", client.clone(), &request);
+        let mut other = ask(None, Binding::Session);
+        other.kinds = vec![key_of(&ApiResource::erase::<Pod>(&()))];
+        let _other = feeds.joined("prod", client.clone(), &other);
+        let context = feeds.context("prod").unwrap();
+        let slot = whole(&deployments().0);
+        let generation = context.serving();
+        drop(old);
+        reap_context(&feeds.contexts, &context, || {
+            list(&generation, &slot, vec![deployment("shop", "old", "1")]);
+        });
+        let mut next = feeds.joined("prod", client, &request);
+        list(&generation, &slot, vec![deployment("shop", "new", "2")]);
+        let lists: Vec<_> = drain(&mut next)
+            .into_iter()
+            .filter_map(|update| match update {
+                Update::Whole { objects, .. } => Some(names(&objects)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(lists, [vec!["new"]]);
+        context.end();
+    }
+
+    /// The old watch selected a 404 just before its stop was cancelled.
+    /// Reporting it after a new join must leave the new list running.
+    #[tokio::test]
+    async fn a_reaped_watch_cannot_end_the_watch_that_reopened_the_kind() {
+        let feeds = feeds().lingering(Duration::ZERO, PAGE_IDLE, QUEUE);
+        let client = client().await;
+        let request = ask(None, Binding::Session);
+        let old = feeds.joined("prod", client.clone(), &request);
+        let mut other = ask(None, Binding::Session);
+        other.kinds = vec![key_of(&ApiResource::erase::<Pod>(&()))];
+        let _other = feeds.joined("prod", client.clone(), &other);
+        let context = feeds.context("prod").unwrap();
+        let slot = whole(&deployments().0);
+        let generation = context.serving();
+        let stop = generation.stops.lock()[&slot].clone();
+        drop(old);
+        reap_context(&feeds.contexts, &context, || {});
+        assert!(stop.is_cancelled());
+        let mut next = feeds.joined("prod", client, &request);
+        generation.retire(&slot.kind, &stop);
+        assert!(generation.holds(&slot));
+        assert!(!drain(&mut next).iter().any(|update| matches!(
+            update,
+            Update::State {
+                state: FeedState::Unserved,
+                ..
+            }
+        )));
+        context.end();
+    }
+
+    /// A watch retiring on the old connection and a fresh discovery
+    /// can both report the same kind unserved. Only one answers for B.
+    #[tokio::test]
+    async fn a_reaped_watch_reports_its_own_connections_unserved_answer() {
+        let feeds = feeds();
+        let request = ask(None, Binding::Session);
+        let mut reader = feeds.joined("prod", client().await, &request);
+        let context = feeds.context("prod").unwrap();
+        let old = context.serving();
+        drain(&mut reader);
+        feeds.client_replaced("prod", Some(client().await));
+        let current = context.newest();
+        assert_ne!(old.connection, current.connection);
+        let stop = old.stops.lock()[&whole(&deployments().0)].clone();
+        old.retire(&deployments().0, &stop);
+        let answer = |reader: &mut Subscription| {
+            let delivery = reader.updates.deliveries.try_recv().expect("unserved");
+            assert!(matches!(
+                delivery.update,
+                Update::State {
+                    state: FeedState::Unserved,
+                    ..
+                }
+            ));
+            delivery.connection
+        };
+        let mut discovery = context.join(&request, &[], &request.kinds);
+        assert_eq!(answer(&mut discovery), current.connection);
+        assert_eq!(answer(&mut reader), old.connection);
+        context.end();
+    }
+
+    fn http_routes() -> (KindKey, (ApiResource, bool)) {
+        let resource = ApiResource {
+            group: "gateway.networking.k8s.io".into(),
+            version: "v1".into(),
+            api_version: "gateway.networking.k8s.io/v1".into(),
+            kind: "HTTPRoute".into(),
+            plural: "httproutes".into(),
+        };
+        (key_of(&resource), (resource, true))
+    }
+
+    /// A namespace can return just before a sibling reports that the CRD
+    /// is gone. Its cached denial must not be sent after Unserved.
+    #[tokio::test]
+    async fn a_cached_refusal_cannot_revive_a_kind_that_was_just_retired() {
+        let feeds = feeds();
+        let context = feeds.context_for("prod", client().await);
+        let resolved = [http_routes()];
+        let wide = whole(&resolved[0].0);
+        let local = |ns: &str| SlotKey {
+            kind: wide.kind.clone(),
+            namespace: Some(ns.into()),
+        };
+        let shop = local("shop");
+        let billing = local("billing");
+        let mut request = ask(Some(vec!["shop", "billing"]), Binding::Session);
+        request.kinds = vec![wide.kind.clone()];
+        let mut reader = context.join(&request, &resolved, &[]);
+        let generation = context.serving();
+        refuse(&generation, &wide);
+        refuse(&generation, &shop);
+        generation.stop_slot(&mut generation.slots.lock(), &shop);
+        assert!(generation.known_refusal(&shop).is_some());
+        assert!(!generation.holds(&shop));
+        drain(&mut reader);
+        let billing_stop = generation.stops.lock()[&billing].clone();
+        crate::ownership::slots::spawn_slot_then(
+            &generation,
+            shop.clone(),
+            resolved[0].1 .0.clone(),
+            RELIST_EVERY,
+            PAGE_WITHIN,
+            false,
+            || generation.retire(&wide.kind, &billing_stop),
+        );
+        let answers = drain(&mut reader);
+        assert!(
+            matches!(answers.as_slice(), [Update::State { slot, state: FeedState::Unserved }] if *slot == wide),
+            "answers after retirement {answers:?}"
+        );
+        assert!(!generation.holds(&shop));
+        assert!(generation.known_refusal(&shop).is_none());
+        context.end();
+    }
+
+    /// A previous fallback pass already chose shop when a later scope
+    /// dropped it. Neither a real watch nor a cached denial may come back.
+    #[tokio::test]
+    async fn a_delayed_scope_cannot_reopen_an_unrequested_feed_namespace() {
+        let mut revived = Vec::new();
+        for cached in [false, true] {
+            let feeds = feeds();
+            let context = feeds.context_for("prod", client().await);
+            let resolved = [http_routes()];
+            let wide = whole(&resolved[0].0);
+            let shop = SlotKey {
+                kind: wide.kind.clone(),
+                namespace: Some("shop".into()),
+            };
+            let billing = SlotKey {
+                kind: wide.kind.clone(),
+                namespace: Some("billing".into()),
+            };
+            let mut request = ask(Some(vec!["billing", "shop"]), Binding::Session);
+            request.kinds = vec![wide.kind.clone()];
+            let mut reader = context.join(&request, &resolved, &[]);
+            let generation = context.serving();
+            refuse(&generation, &wide);
+            assert!(generation.holds(&shop));
+            if cached {
+                refuse(&generation, &shop);
+            }
+            reader.lease.rescope(Some(vec!["billing".into()]));
+            assert!(!generation.holds(&shop));
+            drain(&mut reader);
+            generation.spawn(&shop, resolved[0].1 .0.clone(), false);
+            assert!(generation.holds(&billing));
+            if generation.holds(&shop) || !drain(&mut reader).is_empty() {
+                revived.push(cached);
+            }
+            context.end();
+        }
+        assert!(revived.is_empty(), "revived feed, cached = {revived:?}");
+    }
+
+    /// A CRD removed after a namespace fallback must not become live
+    /// again when a reader joins or catches up from a full queue.
+    #[tokio::test]
+    async fn a_retired_kind_is_unserved_for_both_late_and_lagging_readers() {
+        let feeds = feeds().lingering(LINGER, PAGE_IDLE, 4);
+        let context = feeds.context_for("prod", client().await);
+        let resolved = [http_routes()];
+        let wide = whole(&resolved[0].0);
+        let shop = SlotKey {
+            kind: wide.kind.clone(),
+            namespace: Some("shop".into()),
+        };
+        let mut request = ask(Some(vec!["shop", "billing"]), Binding::Session);
+        request.kinds = vec![wide.kind.clone()];
+        let mut reader = context.join(&request, &resolved, &[]);
+        let generation = context.serving();
+        refuse(&generation, &wide);
+        drain(&mut reader);
+        let route = |version: &str| {
+            serde_json::from_value(json!({
+                "apiVersion":"gateway.networking.k8s.io/v1", "kind":"HTTPRoute",
+                "metadata": {"name":"web","namespace":"shop","uid":"web","resourceVersion":version}
+            }))
+            .unwrap()
+        };
+        list(&generation, &shop, vec![route("1")]);
+        assert!(drain(&mut reader).iter().any(
+            |update| matches!(update, Update::Whole { objects, .. } if names(objects) == ["web"])
+        ));
+        for version in ["2", "3", "4", "5"] {
+            apply(&generation, &shop, route(version));
+        }
+        let cancel = generation.stops.lock()[&shop].clone();
+        generation.retire(&wide.kind, &cancel);
+        assert!(cancel.is_cancelled());
+        assert_eq!(drain(&mut reader).len(), 4);
+        context.reap(Instant::now());
+        let replayed = drain(&mut reader);
+        let mut late = context.join(&request, &resolved, &[]);
+        let initial = drain(&mut late);
+        let unserved = |seen: &[Update]| matches!(seen, [Update::State { slot, state: FeedState::Unserved }] if *slot == wide);
+        assert!(
+            unserved(&initial) && unserved(&replayed),
+            "late {initial:?}, replay {replayed:?}"
+        );
+        context.end();
+    }
+
+    /// The private list the old fallback started must never replace a
+    /// later Unserved answer with a namespace's former contents.
+    #[tokio::test]
+    async fn a_retired_kind_cancels_the_private_namespace_list_in_flight() {
+        let feeds = feeds();
+        let (client, mut calls) = paused_api();
+        let context = feeds.context_for("prod", client);
+        let mut request = config_maps_of(&context);
+        request.scope = Some(vec!["shop".into()]);
+        let wide = slot_of("", "configmaps");
+        let shop = SlotKey {
+            kind: wide.kind.clone(),
+            namespace: Some("shop".into()),
+        };
+        let resolved = [(
+            wide.kind.clone(),
+            (ApiResource::erase::<ConfigMap>(&()), true),
+        )];
+        let _holder = context.join(&request, &resolved, &[]);
+        let generation = context.serving();
+        refuse(&generation, &wide);
+        list(&generation, &shop, vec![config_map("app", "1")]);
+        let mut reader = context.join(&request, &resolved, &[]);
+        let mut pending = tokio::time::timeout(
+            Duration::from_secs(2),
+            next_call(&mut calls, "/api/v1/namespaces/shop/configmaps", None),
+        )
+        .await
+        .unwrap();
+        drain(&mut reader);
+        let cancel = generation.stops.lock()[&shop].clone();
+        generation.retire(&wide.kind, &cancel);
+        tokio::time::timeout(Duration::from_secs(2), pending.closed())
+            .await
+            .expect("retired list still active");
+        assert!(
+            matches!(drain(&mut reader).as_slice(), [Update::State { slot, state: FeedState::Unserved }] if *slot == wide)
+        );
+        context.end();
+    }
+
+    /// A new instance of a removed kind may allow a cluster-wide list.
+    /// The old fallback's cached 403 must not prevent a new attempt.
+    #[tokio::test]
+    async fn a_retired_kind_gets_a_new_cluster_read_after_recreation() {
+        let feeds = feeds().lingering(Duration::ZERO, PAGE_IDLE, QUEUE);
+        let context = feeds.context_for("prod", client().await);
+        let _other = context.join(&ask(None, Binding::Session), &[deployments()], &[]);
+        let resolved = [http_routes()];
+        let wide = whole(&resolved[0].0);
+        let shop = SlotKey {
+            kind: wide.kind.clone(),
+            namespace: Some("shop".into()),
+        };
+        let mut request = ask(Some(vec!["shop"]), Binding::Session);
+        request.kinds = vec![wide.kind.clone()];
+        let first = context.join(&request, &resolved, &[]);
+        let generation = context.serving();
+        refuse(&generation, &wide);
+        let cancel = generation.stops.lock()[&shop].clone();
+        generation.retire(&wide.kind, &cancel);
+        drop(first);
+        assert!(!context.reap(Instant::now()));
+        let _next = context.join(&request, &resolved, &[]);
+        assert!(
+            generation.stops.lock().contains_key(&wide),
+            "previous refusal kept"
+        );
+        context.end();
+    }
+
+    /// Unknown optional resources still have to stop holding a span
+    /// shut when the known list filled a late subscriber's entire queue.
+    #[tokio::test]
+    async fn a_reader_with_a_full_snapshot_gets_discoverys_unserved_answer() {
+        let feeds = feeds().lingering(LINGER, PAGE_IDLE, 2);
+        let context = feeds.context_for("prod", client().await);
+        let _other = context.join(&ask(None, Binding::Page), &[deployments()], &[]);
+        let slot = whole(&deployments().0);
+        list(
+            &context.serving(),
+            &slot,
+            vec![deployment("shop", "web", "1")],
+        );
+        let missing = ["httproutes", "grpcroutes", "gateways"].map(|plural| KindKey {
+            group: "gateway.networking.k8s.io".into(),
+            plural: plural.into(),
+        });
+        let mut request = ask(None, Binding::Session);
+        request.kinds.extend(missing.iter().cloned());
+        let mut reader = context.join(&request, &[deployments()], &missing);
+        let mut seen = drain(&mut reader);
+        for _ in 0..3 {
+            context.reap(Instant::now());
+            seen.extend(drain(&mut reader));
+        }
+        assert!(seen
+            .iter()
+            .any(|u| matches!(u, Update::Whole { objects, .. } if names(objects) == ["web"])));
+        for kind in missing {
+            assert!(seen.iter().any(|u| matches!(u, Update::State { slot, state: FeedState::Unserved } if slot.kind == kind)));
+        }
+        context.end();
+    }
+
+    /// A generation can lose its final kind when a page leaves, with
+    /// nobody remaining to complete another cutover for that kind.
+    #[tokio::test]
+    async fn cutover_finishes_when_the_previous_clients_last_kind_is_reaped() {
+        let feeds = feeds().lingering(Duration::ZERO, PAGE_IDLE, QUEUE);
+        let context = feeds.context_for("prod", client().await);
+        let mut reading = context.join(&ask(None, Binding::Session), &[deployments()], &[]);
+        let pod = ApiResource::erase::<Pod>(&());
+        let mut page = ask(None, Binding::Page);
+        page.kinds = vec![key_of(&pod)];
+        let leaving = context.join(&page, &[(key_of(&pod), (pod, true))], &[]);
+        let old = context.serving();
+        feeds.client_replaced("prod", Some(client().await));
+        let current = context.newest();
+        list(
+            &current,
+            &whole(&deployments().0),
+            vec![deployment("shop", "web", "2")],
+        );
+        assert!(!old.stop.is_cancelled());
+        drain(&mut reading);
+        drop(leaving);
+        assert!(!context.reap(Instant::now()));
+        assert!(old.stop.is_cancelled());
+        assert_eq!(context.serving().id(), current.id());
+        assert!(drain(&mut reading)
+            .iter()
+            .any(|update| matches!(update, Update::HandedOver)));
+        context.end();
+    }
+
+    /// If C finishes before B, B can never serve another kind or keep
+    /// consuming a watch slot after A has been retired.
+    #[tokio::test]
+    async fn cutover_retires_a_middle_client_overtaken_by_the_newest() {
+        let feeds = feeds();
+        let context = feeds.context_for("prod", client().await);
+        let mut sub = context.join(&ask(None, Binding::Session), &[deployments()], &[]);
+        let slot = whole(&deployments().0);
+        list(
+            &context.serving(),
+            &slot,
+            vec![deployment("shop", "old", "1")],
+        );
+        feeds.client_replaced("prod", Some(client().await));
+        let middle = context.newest();
+        feeds.client_replaced("prod", Some(client().await));
+        let latest = context.newest();
+        drain(&mut sub);
+        list(&latest, &slot, vec![deployment("shop", "current", "3")]);
+        list(&middle, &slot, vec![deployment("shop", "middle", "2")]);
+        assert!(middle.stop.is_cancelled());
+        assert_eq!(context.serving().id(), latest.id());
+        let received = drain(&mut sub);
+        assert!(received
+            .iter()
+            .any(|update| matches!(update, Update::HandedOver)));
+        let lists: Vec<_> = received
+            .iter()
+            .filter_map(|u| match u {
+                Update::Whole { objects, .. } => Some(names(objects)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(lists, [vec!["current"]]);
+        context.end();
     }
 
     /// A renewed client reads every kind again; the old one serves until the
@@ -4167,6 +4849,63 @@ mod tests {
         let ended = tokio::time::timeout(Duration::from_secs(2), sub.updates.recv()).await;
         assert!(matches!(ended, Ok(None)), "{ended:?}");
         assert!(feeds.context("prod").is_none());
+    }
+
+    /// A page can expire before its owner drops its lease. The session
+    /// keeps the kind, but no longer needs the page's namespace.
+    #[tokio::test]
+    async fn a_lost_reader_on_timeout_releases_its_own_namespace() {
+        lose_reader(false).await;
+    }
+
+    /// The receiver can close while its lease is still held by another
+    /// task. Its last watch must end even when that lease never drops.
+    #[tokio::test]
+    async fn a_lost_reader_on_channel_close_releases_its_own_namespace() {
+        lose_reader(true).await;
+    }
+
+    async fn lose_reader(closed: bool) {
+        let feeds = feeds();
+        let context = feeds.context_for("prod", client().await);
+        let _session = context.join(
+            &ask(Some(vec!["billing"]), Binding::Session),
+            &[deployments()],
+            &[],
+        );
+        let page = context.join(
+            &ask(Some(vec!["shop"]), Binding::Page),
+            &[deployments()],
+            &[],
+        );
+        let generation = context.serving();
+        let wide = whole(&deployments().0);
+        let local = |ns: &str| SlotKey {
+            kind: wide.kind.clone(),
+            namespace: Some(ns.into()),
+        };
+        let shop = local("shop");
+        let billing = local("billing");
+        refuse(&generation, &wide);
+        let stopped = generation.stops.lock()[&shop].clone();
+        let held = generation.stops.lock()[&billing].clone();
+        if closed {
+            drop(page.updates);
+            generation.failed(&shop, "gone".into(), &stopped);
+            tokio::time::timeout(Duration::from_secs(2), stopped.cancelled())
+                .await
+                .expect("closed reader released");
+        } else {
+            assert!(!context.reap(Instant::now() + PAGE_IDLE + Duration::from_secs(1)));
+        }
+        assert!(
+            stopped.is_cancelled() && !generation.holds(&shop),
+            "shop still watched"
+        );
+        assert!(!held.is_cancelled() && generation.holds(&billing));
+        drop(page.lease);
+        assert!(generation.holds(&billing));
+        context.end();
     }
 
     /// The last subscriber leaving lets the kind linger, then stops its
@@ -4268,7 +5007,12 @@ mod tests {
         );
         let generation = context.serving();
         let kind = deployments().0;
-        SlotHost::refused(&generation, &whole(&kind), "forbidden".to_string(), None);
+        SlotHost::refused(
+            &generation,
+            &whole(&kind),
+            "forbidden".to_string(),
+            &CancellationToken::new(),
+        );
         let slot = |namespace: &str| SlotKey {
             kind: kind.clone(),
             namespace: Some(namespace.to_string()),
@@ -4315,7 +5059,12 @@ mod tests {
         );
         let generation = context.serving();
         let kind = deployments().0;
-        SlotHost::refused(&generation, &whole(&kind), "forbidden".to_string(), None);
+        SlotHost::refused(
+            &generation,
+            &whole(&kind),
+            "forbidden".to_string(),
+            &CancellationToken::new(),
+        );
         let slot = |namespace: &str| SlotKey {
             kind: kind.clone(),
             namespace: Some(namespace.to_string()),
@@ -4788,6 +5537,43 @@ mod tests {
             seen.push(update);
         }
         seen
+    }
+
+    /// A scope change can require a private list while the queue is
+    /// full. The new namespace is still listing until that list answers.
+    #[tokio::test]
+    async fn a_reader_with_a_full_queue_still_learns_its_private_list_is_pending() {
+        let feeds = feeds().lingering(LINGER, PAGE_IDLE, 4);
+        let context = feeds.context_for("prod", client().await);
+        let slot = slot_of("", "configmaps");
+        let maps = (
+            slot.kind.clone(),
+            (ApiResource::erase::<ConfigMap>(&()), true),
+        );
+        let mut reader = context.join(&config_maps_of(&context), &[maps], &[]);
+        let generation = context.serving();
+        list(&generation, &slot, vec![config_map("app", "1")]);
+        assert!(drain(&mut reader)
+            .iter()
+            .any(|u| matches!(u, Update::Whole { .. })));
+        for version in ["2", "3", "4", "5"] {
+            apply(&generation, &slot, config_map("app", version));
+        }
+        reader.lease.rescope(Some(vec!["payments".into()]));
+        let mut seen = drain(&mut reader);
+        context.reap(Instant::now());
+        seen.extend(drain(&mut reader));
+        assert!(
+            seen.iter().any(|u| matches!(
+                u,
+                Update::State {
+                    state: FeedState::Syncing,
+                    ..
+                }
+            )),
+            "private list never reported as pending"
+        );
+        context.end();
     }
 
     /// A `ConfigMap` is kept by nobody between changes, so a reader joining

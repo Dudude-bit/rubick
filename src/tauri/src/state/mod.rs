@@ -42,12 +42,23 @@ pub struct Here<'a> {
 }
 
 impl Here<'_> {
+    pub(crate) fn observe_cluster(&self, uid: &str) -> Result<()> {
+        let _lifecycle = self.state.cluster_lifecycle.lock();
+        self.state.observe_cluster(&self.context, &self.client, uid)
+    }
+
     pub(crate) fn check_client(&self) -> Result<()> {
         if self.state.still_holds(&self.context, &self.client) {
             Ok(())
         } else {
             Err(crate::error::Error::NotConnected(self.context.clone()))
         }
+    }
+
+    pub(crate) fn hold_client(&self) -> Result<parking_lot::MutexGuard<'_, ()>> {
+        let lifecycle = self.state.cluster_lifecycle.lock();
+        self.check_client()?;
+        Ok(lifecycle)
     }
 
     /// See [`AppState::served`].
@@ -183,6 +194,7 @@ pub struct AppState {
     /// so a release cannot tear down the context a focus has just made
     /// current, and a superseded connect cannot land after the newer one.
     pub cluster_lifecycle: Arc<parking_lot::Mutex<()>>,
+    pub(crate) way_out: Arc<tokio::sync::OnceCell<()>>,
 
     /// Active debug operations (ephemeral container/debug pod creation)
     pub debug_operations: DashMap<String, crate::commands::debug::DebugOperation>,
@@ -265,7 +277,8 @@ impl AppState {
             event_tx,
             auth_sessions: DashMap::new(),
             connect_generation: AtomicU64::new(0),
-            cluster_lifecycle: Arc::new(parking_lot::Mutex::new(())),
+            cluster_lifecycle: Arc::default(),
+            way_out: Arc::default(),
             debug_operations: DashMap::new(),
             perf: Arc::new(perf::PerfCounters::default()),
             replies: parts::Replies::default(),
@@ -534,11 +547,47 @@ impl AppState {
         let context = self.get_current_context().ok_or_else(|| {
             crate::error::Error::Internal(crate::error::messages::NO_CLUSTER.to_string())
         })?;
+        self.here_for(context)
+    }
+
+    pub(crate) fn here_for(&self, context: String) -> Result<Here<'_>> {
         Ok(Here {
             client: self.client_of(&context)?,
             context,
             state: self,
         })
+    }
+
+    /// Called under `cluster_lifecycle` as soon as either reader sees a UID.
+    /// Discovery and account checks can still be waiting for their answers.
+    pub(crate) fn observe_cluster(
+        &self,
+        context: &str,
+        client: &Arc<kube::Client>,
+        uid: &str,
+    ) -> Result<()> {
+        let window = self.sessions.contains_key(context);
+        if !self
+            .client_manager
+            .observed_cluster(context, client, uid, window)?
+        {
+            return Ok(());
+        }
+        let previous = self.sessions.remove(context).map(|(_, session)| session);
+        if let Some(session) = &previous {
+            session.released.cancel();
+        }
+        self.renew_manager.forget(context);
+        self.client_manager.set_credential_deadline(context, None);
+        self.client_manager.served().forget(context);
+        self.client_replaced(context);
+        if let Some(session) = previous {
+            self.emit(AppEvent::ClusterReplaced {
+                context: context.to_owned(),
+                session_id: session.id,
+            });
+        }
+        Err(crate::error::Error::NotConnected(context.to_owned()))
     }
 
     /// A context's client was replaced or let go: a connect, a disconnect,
@@ -547,26 +596,33 @@ impl AppState {
     /// overview's watches and the ownership index hold the client itself; a
     /// metrics refusal was an answer to its credentials.
     pub fn client_replaced(&self, context: &str) {
-        self.let_go_of_client(context);
+        let connection = self.timeline.client_replaced(context);
+        self.let_go_of_client(context, Some(connection));
         self.audit.forget(context);
-        self.timeline.client_replaced(context);
     }
 
     /// A credential renewal: the same cluster under a new token. What was
     /// read of it and holds no client, the releases Audit decoded, is kept,
     /// or every renewal would fetch each release Secret again.
     pub fn client_renewed(&self, context: &str) {
-        self.let_go_of_client(context);
+        if let Some(session) = self.sessions.get(context) {
+            self.client_manager
+                .continue_session(context, session.cluster_uid.clone());
+        }
+        self.let_go_of_client(context, None);
         self.audit.renewed(context);
     }
 
-    fn let_go_of_client(&self, context: &str) {
+    fn let_go_of_client(&self, context: &str, connection: Option<crate::feeds::Connection>) {
         self.replies.forget(context);
         self.overview_cache.forget(context);
         self.ownership.forget(context);
         self.search_manager.forget(context);
-        self.feeds
-            .client_replaced(context, self.client_of(context).ok().map(|c| (*c).clone()));
+        let client = self.client_of(context).ok().map(|c| (*c).clone());
+        if client.is_none() {
+            self.timeline.disconnect(context);
+        }
+        self.feeds.replace(context, client, connection);
         self.metrics_unserved.forget_refusals(context);
     }
 
@@ -580,6 +636,7 @@ impl AppState {
         let session = Session {
             id: Uuid::new_v4().to_string(),
             context: info.context.clone(),
+            cluster_uid: self.client_manager.session_uid(&info.context),
             released: tokio_util::sync::CancellationToken::new(),
             connected_at: chrono::Utc::now(),
             info: info.clone(),

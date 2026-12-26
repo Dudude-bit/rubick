@@ -134,6 +134,63 @@ async function armed(client?: QueryClient) {
 }
 
 describe("a rollout being watched", () => {
+  /** After a delayed Apply, the first event can already be the answer or belong to a newer workload. */
+  it.each([
+    ["original", 7, "payments rolled out"],
+    [
+      "replacement",
+      7,
+      "payments was replaced before its rollout could be confirmed",
+    ],
+    [
+      "original",
+      8,
+      "payments changed again before its rollout could be confirmed",
+    ],
+  ] as const)(
+    "notifies once for applied UID %s at generation %d",
+    async (uid, generation, title) => {
+      const watch: Watch = {
+        ...rollout(),
+        after: {
+          action: "apply",
+          replicas: null,
+          generationBefore: null,
+          askedAt: Date.now() - 70_000,
+          applied: { uid: "original", generation: 7 },
+        },
+      };
+      useTellMeWhenStore.setState({ watches: [watch] });
+      const hook = await armed();
+      try {
+        const resource = {
+          ...deployment(3),
+          uid,
+          generation,
+          observedGeneration: generation,
+        };
+        act(() =>
+          emit("resource-event", {
+            stream_id: "stream-1",
+            changes: [
+              { op: "applied", resource },
+              { op: "applied", resource },
+            ],
+            error: null,
+          })
+        );
+        expect(notifyMock).toHaveBeenCalledExactlyOnceWith(
+          expect.objectContaining({ title })
+        );
+        expect(commands.unsubscribeResourceWatch).toHaveBeenCalledWith(
+          "stream-1"
+        );
+      } finally {
+        hook.unmount();
+      }
+    }
+  );
+
   /** Twenty-two watch events are one rollout; a notification per event is the alerting this feature exists to not be. */
   it("gives exactly one notification for a rollout of twenty-two events", async () => {
     useTellMeWhenStore.setState({ watches: [rollout()] });
@@ -1035,6 +1092,69 @@ describe("questions the cluster does not answer through a watch", () => {
     expect(toastMock.mock.calls[0][0].action).toBeUndefined();
     hook.unmount();
   });
+
+  /** The window and the desktop both receive the drain's context, including in a batch. */
+  it.each([false, true])(
+    "masks a signed context in drain notifications, batched %s",
+    async (batch) => {
+      const context = "https://demo.invalid/shop?signature=example";
+      const expected =
+        "https://demo.invalid/shop?signature=… · node-7 is drained";
+      useTellMeWhenStore.setState({
+        watches: [
+          { ...drainWatch(), context },
+          ...(batch
+            ? [
+                {
+                  ...drainWatch(),
+                  context: "second",
+                  id: "another",
+                  sessionId: "d2",
+                },
+              ]
+            : []),
+        ],
+      });
+      const hook = await mounted();
+      try {
+        act(() => {
+          for (const id of batch ? ["d1", "d2"] : ["d1"])
+            emit("drain-finished", {
+              drain_id: id,
+              node: "node-7",
+              outcome: "drained",
+              report: { refused: [] },
+              message: null,
+            });
+        });
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(10_000);
+        });
+        const words = batch
+          ? expected + "\nsecond · node-7 is drained"
+          : expected;
+        expect
+          .soft(notifyMock)
+          .toHaveBeenCalledWith(
+            expect.objectContaining(batch ? { body: words } : { title: words })
+          );
+        expect
+          .soft(toastMock)
+          .toHaveBeenCalledWith(
+            expect.objectContaining(
+              batch ? { description: words } : { title: words }
+            )
+          );
+        expect(
+          useTellMeWhenStore
+            .getState()
+            .watches.find((watch) => watch.id === "w-drain")?.context
+        ).toBe(context);
+      } finally {
+        hook.unmount();
+      }
+    }
+  );
 
   /** A batch can include two nodes of the same name on different clusters. */
   it("names each drain's own cluster in a mixed notification", async () => {

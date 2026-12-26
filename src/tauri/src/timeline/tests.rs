@@ -1,6 +1,6 @@
 use serde_json::{json, Value};
 
-use super::project::{changed, digest, followed, moves, snapshot, Snapshot, ROW_FIELDS};
+use super::project::{changed, followed, moves, snapshot, Snapshot, ROW_FIELDS};
 use super::spans::{HEARTBEAT_MISSED_MS, HEARTBEAT_MS};
 use super::store::{Store, MAX_CHANGES, MAX_NORMAL, PAGE_BYTES, PAGE_ROWS};
 use super::*;
@@ -869,6 +869,8 @@ fn mode_of(path: &std::path::Path) -> u32 {
 #[cfg(unix)]
 #[test]
 fn kept_files_are_private_and_hold_no_value_and_no_digest() {
+    use super::project::digest;
+
     let root = tempfile::tempdir().unwrap();
     let (timelines, _rx) = holder(Some(root.path().to_path_buf()), true);
     let cluster = timelines.cluster("kind");
@@ -905,6 +907,3579 @@ fn kept_files_are_private_and_hold_no_value_and_no_digest() {
     }
 }
 
+/// A temporarily inaccessible directory conceals the numbering of
+/// earlier clients. Appending from one would vouch for both histories.
+#[test]
+fn an_unreadable_directory_does_not_reuse_the_previous_clusters_numbers() {
+    let root = tempfile::tempdir().unwrap();
+    let open = || holder(Some(root.path().to_path_buf()), true).0;
+    let first = open();
+    let cluster = first.cluster("kind");
+    cluster.seen_cluster("uid-a".into());
+    cluster.change(change(
+        "old",
+        ClusterTimeline::now() - 1000,
+        "Deployment",
+        None,
+        "a",
+    ));
+    first.flush();
+
+    let dir = disk::dir_of(root.path(), "kind");
+    let aside = root.path().join("aside");
+    std::fs::rename(&dir, &aside).unwrap();
+    std::fs::write(&dir, b"not a directory").unwrap();
+    let next = open();
+    let cluster = next.cluster("kind");
+    cluster.seen_cluster("uid-b".into());
+    std::fs::remove_file(&dir).unwrap();
+    std::fs::rename(&aside, &dir).unwrap();
+    recorded(&cluster, "new");
+    next.flush();
+    let restored = open().cluster("kind");
+    restored.seen_cluster("uid-b".into());
+    assert!(!placed(&restored.page(&query(Show::All)))
+        .0
+        .contains(&"old".into()));
+    assert!(matches!(
+        cluster.page(&query(Show::All)).keeping,
+        Keeping::Failed { .. }
+    ));
+    next.clear().unwrap();
+    recorded(&cluster, "safe");
+    next.flush();
+    let current = cluster.page(&query(Show::All));
+    assert_eq!(current.unreadable, 0);
+    assert_eq!(current.keeping, Keeping::Kept);
+    let restored = open().cluster("kind");
+    restored.seen_cluster("uid-b".into());
+    assert_eq!(
+        placed(&restored.page(&query(Show::All))),
+        (vec!["safe".into()], vec![])
+    );
+}
+
+/// Reading the same future event must not give its segment another week on every restart.
+#[test]
+fn the_storage_deadline_is_local_even_when_the_event_says_9999() {
+    for class in ["Normal", "Warning"] {
+        let root = tempfile::tempdir().unwrap();
+        let now = ClusterTimeline::now();
+        let dir = root.path();
+        let mut future = series_row(event("future", class, 1, LAST_SECOND_OF_9999));
+        future.seq = 1;
+        let mut near = series_row(event("fast", class, 1, now + 600_000));
+        near.seq = 2;
+        let mut times = disk::Journal::default();
+        disk::write(
+            dir,
+            &disk::Pending {
+                rows: vec![future, near],
+                ..Default::default()
+            },
+            Some(&disk::State::default()),
+            now,
+            &mut times,
+        )
+        .unwrap();
+        let segment = dir.join(if class == "Normal" {
+            "normal-000001.jsonl"
+        } else {
+            "warnings-000001.jsonl"
+        });
+        for elapsed in [0, KEEP_FOR_MS / 2, KEEP_FOR_MS + 120_000] {
+            let loaded = disk::load(dir, now + elapsed);
+            assert_eq!(loaded.rows.len(), 2);
+            assert_eq!(loaded.rows[0].at, LAST_SECOND_OF_9999);
+            assert!(loaded.blocked.is_none());
+            assert!(segment_ms(&segment) <= now + 600_000);
+            times = loaded.journal;
+        }
+        let expired = now + KEEP_FOR_MS + 600_001;
+        let loaded = disk::load(dir, expired);
+        assert!(
+            loaded.rows.is_empty(),
+            "a cluster clock cannot pin a segment"
+        );
+        assert_eq!(loaded.unreadable, 0);
+        disk::write(
+            dir,
+            &disk::Pending::default(),
+            Some(&disk::State::default()),
+            expired,
+            &mut times,
+        )
+        .unwrap();
+        assert!(!segment.exists());
+    }
+}
+
+/// A fresh open of a legacy file used to raise its mtime into the next millennium.
+#[test]
+fn legacy_future_timestamps_do_not_advance_the_retention_origin() {
+    for inherited in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        let now = ClusterTimeline::now();
+        let path = event_segment(dir, LAST_SECOND_OF_9999);
+        if inherited {
+            std::fs::File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(2_147_483_647))
+                .unwrap();
+        }
+        disk::SET_TIME_AS.set(Some(Err(std::io::ErrorKind::PermissionDenied)));
+        for elapsed in [0, KEEP_FOR_MS / 3, KEEP_FOR_MS / 2, KEEP_FOR_MS] {
+            let loaded = disk::load(dir, now + elapsed);
+            assert_eq!(loaded.rows.len(), 1);
+            assert_eq!(loaded.rows[0].at, LAST_SECOND_OF_9999);
+        }
+        let later = now + KEEP_FOR_MS + 3_600_000;
+        let mut expired = disk::load(dir, later);
+        assert!(
+            expired.rows.is_empty(),
+            "inherited future mtime: {inherited}"
+        );
+        assert_eq!(expired.unreadable, 0);
+        disk::write(
+            dir,
+            &disk::Pending::default(),
+            Some(&disk::State::default()),
+            later,
+            &mut expired.journal,
+        )
+        .unwrap();
+        assert!(!path.exists());
+    }
+}
+
+/// An old event in a segment that is still being appended to must not become young again.
+#[test]
+fn a_new_append_does_not_restore_an_expired_future_event_or_reuse_its_number() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    let now = ClusterTimeline::now();
+    let mut times = disk::Journal::default();
+    for (id, at, seq, written) in [
+        ("far", LAST_SECOND_OF_9999, 7, now),
+        ("recent", now + KEEP_FOR_MS / 2, 8, now + KEEP_FOR_MS / 2),
+    ] {
+        let mut row = series_row(event(id, "Warning", 1, at));
+        row.seq = seq;
+        disk::write(
+            dir,
+            &disk::Pending {
+                rows: vec![row],
+                ..Default::default()
+            },
+            Some(&disk::State::default()),
+            written,
+            &mut times,
+        )
+        .unwrap();
+    }
+    let later = now + KEEP_FOR_MS + 3_600_000;
+    let loaded = disk::load(dir, later);
+    assert_eq!(
+        loaded
+            .rows
+            .iter()
+            .map(|row| row.id.as_str())
+            .collect::<Vec<_>>(),
+        ["recent"]
+    );
+    assert_eq!(loaded.rows[0].seq, 8);
+    assert_eq!(loaded.unreadable, 0);
+}
+
+fn skip_entry(path: Option<&std::path::Path>) {
+    disk::FAILED_ENTRY.with(|slot| *slot.borrow_mut() = path.map(std::path::Path::to_path_buf));
+}
+
+/// A state write can fail after all three classes reached disk. The last row has another owner.
+#[test]
+fn an_append_without_its_new_state_cannot_follow_a_context_to_another_cluster() {
+    for isolated in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let open = || holder(Some(root.path().to_path_buf()), true).0;
+        let dir = disk::dir_of(root.path(), "kind");
+        {
+            let timelines = open();
+            let cluster = timelines.cluster("kind");
+            cluster.seen_cluster("uid-a".into());
+            recorded(&cluster, "before");
+            timelines.flush();
+            if isolated {
+                skip_entry(Some(&dir.join("changes-000001.jsonl")));
+                recorded(&cluster, "split");
+                timelines.flush();
+                skip_entry(None);
+            }
+            let active = if isolated {
+                dir.join("recovered-000001")
+            } else {
+                dir.clone()
+            };
+            let state = active.join("state.json");
+            let prior = std::fs::read(&state).unwrap();
+            let now = ClusterTimeline::now();
+            recorded(&cluster, "after");
+            cluster.event(event("alert", "Warning", 1, now), now);
+            cluster.event(event("notice", "Normal", 1, now), now);
+            timelines.client_replaced("kind");
+            cluster.handed_over();
+            cluster.not_identified("unavailable".into());
+            recorded(&cluster, "unrelated");
+            disk::FAIL_FINAL_STATE.set(true);
+            timelines.flush();
+            assert!(matches!(
+                cluster.page(&query(Show::All)).keeping,
+                Keeping::Failed { .. }
+            ));
+            assert_eq!(std::fs::read(&state).unwrap(), prior);
+            assert!(std::fs::read_to_string(active.join("changes-000001.jsonl"))
+                .unwrap()
+                .contains("after"));
+        }
+        let restored = open();
+        let cluster = restored.cluster("kind");
+        cluster.seen_cluster("uid-b".into());
+        let expected = vec!["unrelated".to_owned()];
+        assert_eq!(
+            placed(&cluster.page(&query(Show::All))),
+            (vec![], expected.clone())
+        );
+        recorded(&cluster, "new-b");
+        restored.flush();
+        let again = open().cluster("kind");
+        again.seen_cluster("uid-b".into());
+        assert_eq!(
+            placed(&again.page(&query(Show::All))),
+            (vec!["new-b".into()], expected)
+        );
+    }
+}
+
+/// A missing or unreadable first state cannot make a row ownerless or fabricate watched time.
+#[test]
+fn a_row_can_vouch_for_itself_after_the_first_state_write_fails() {
+    for broken in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let open = || holder(Some(root.path().to_path_buf()), true).0;
+        let dir = disk::dir_of(root.path(), "kind");
+        {
+            let first = open();
+            let cluster = first.cluster("kind");
+            cluster.seen_cluster("uid-a".into());
+            cluster.spans(|spans, at| spans.begin(Source::Meta, at, Cover::default()));
+            recorded(&cluster, "mine");
+            disk::FAIL_FINAL_STATE.set(true);
+            first.flush();
+            assert!(!dir.join("state.json").exists());
+        }
+        if broken {
+            std::fs::write(dir.join("state.json"), b"broken").unwrap();
+        }
+        let same = open().cluster("kind");
+        same.seen_cluster("uid-a".into());
+        let page = same.page(&query(Show::All));
+        assert_eq!(placed(&page), (vec!["mine".into()], vec![]));
+        assert_eq!(page.unreadable, usize::from(broken));
+        assert!(page.spans.meta.is_empty());
+        let other = open().cluster("kind");
+        other.seen_cluster("uid-b".into());
+        assert!(other.page(&query(Show::All)).rows.is_empty());
+    }
+}
+
+/// Only the matching recording may inherit a UID read after the previous state was saved.
+#[test]
+fn a_late_uid_in_an_uncommitted_tail_does_not_adopt_a_neighbour() {
+    let root = tempfile::tempdir().unwrap();
+    let open = || holder(Some(root.path().to_path_buf()), true).0;
+    {
+        let first = open();
+        let cluster = first.cluster("kind");
+        cluster.not_identified("unavailable".into());
+        recorded(&cluster, "other");
+        first.client_replaced("kind");
+        cluster.handed_over();
+        cluster.not_identified("unavailable".into());
+        recorded(&cluster, "before");
+        first.flush();
+        cluster.seen_cluster("uid-a".into());
+        recorded(&cluster, "confirmed");
+        disk::FAIL_FINAL_STATE.set(true);
+        first.flush();
+    }
+    let restored = open().cluster("kind");
+    restored.seen_cluster("uid-a".into());
+    assert_eq!(
+        placed(&restored.page(&query(Show::All))),
+        (
+            vec!["before".into(), "confirmed".into()],
+            vec!["other".into()]
+        )
+    );
+    let other = open().cluster("kind");
+    other.seen_cluster("uid-b".into());
+    assert_eq!(
+        placed(&other.page(&query(Show::All))),
+        (vec![], vec!["other".into()])
+    );
+}
+
+/// A missing journal is empty. A journal we could not open has no usable size.
+#[test]
+fn a_failed_storage_count_is_not_reported_as_an_empty_journal() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("timeline");
+    let timelines = holder(Some(path.clone()), true).0;
+    let empty = timelines.kept().unwrap();
+    assert_eq!((empty.bytes, empty.clusters), (0, 0));
+    std::fs::write(&path, b"inaccessible").unwrap();
+    assert!(timelines.kept().is_err());
+}
+
+/// A valid first directory must not hide a failure in a recovery directory or one of its entries.
+#[test]
+fn settings_never_shows_a_partial_recovery_size() {
+    let root = tempfile::tempdir().unwrap();
+    let timelines = holder(Some(root.path().to_path_buf()), true).0;
+    let dir = disk::dir_of(root.path(), "kind");
+    let cluster = timelines.cluster("kind");
+    recorded(&cluster, "before");
+    timelines.flush();
+    let first = dir.join("changes-000001.jsonl");
+    skip_entry(Some(&first));
+    recorded(&cluster, "after");
+    timelines.flush();
+    skip_entry(None);
+    let recovery = dir.join("recovered-000001");
+    let tail = recovery.join("changes-000001.jsonl");
+    assert!(tail.is_file());
+    let full = timelines.kept().unwrap();
+    for missing in [&dir, &first, &recovery, &tail] {
+        skip_entry(Some(missing));
+        let answer = timelines.kept();
+        skip_entry(None);
+        assert!(answer.is_err(), "omitted {missing:?}");
+    }
+    let again = timelines.kept().unwrap();
+    assert_eq!(again.bytes, full.bytes);
+    assert_eq!(again.clusters, 1);
+    timelines.clear().unwrap();
+    assert_eq!(timelines.kept().unwrap().bytes, 0);
+}
+
+/// A partial scan seals a set for new appends, but not for expiry of its verified neighbours.
+#[test]
+fn a_partial_set_expires_verified_segments_and_rechecks_the_missing_one_in_place() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    let now = ClusterTimeline::now();
+    let old = now - KEEP_FOR_MS - 60_000;
+    let stamp = |path: &std::path::Path| {
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(
+                std::time::UNIX_EPOCH + std::time::Duration::from_millis(old.try_into().unwrap()),
+            )
+            .unwrap();
+    };
+    let expired = dir.join("changes-000001.jsonl");
+    let mut row = change("expired", old, "Deployment", None, "api");
+    row.seq = 1;
+    std::fs::write(
+        &expired,
+        format!("{}\n", serde_json::to_string(&row).unwrap()),
+    )
+    .unwrap();
+    stamp(&expired);
+    let broken = dir.join("changes-000002.jsonl");
+    std::fs::write(&broken, b"{broken\n").unwrap();
+    stamp(&broken);
+    let hidden = dir.join("warnings-000001.jsonl");
+    let mut warning = series_row(event("late", "Warning", 1, old));
+    warning.seq = 3;
+    std::fs::write(
+        &hidden,
+        format!("{}\n", serde_json::to_string(&warning).unwrap()),
+    )
+    .unwrap();
+    stamp(&hidden);
+    let current = event_segment(dir, old + 300_000);
+    stamp(&current);
+    let current_bytes = std::fs::read(&current).unwrap();
+    skip_entry(Some(&hidden));
+    let mut loaded = disk::load(dir, now);
+    assert!(loaded.blocked.is_some());
+    let tick = |journal: &mut disk::Journal| {
+        disk::write(
+            dir,
+            &disk::Pending::default(),
+            Some(&disk::State::default()),
+            now,
+            journal,
+        )
+        .unwrap()
+    };
+    tick(&mut loaded.journal);
+    assert!(!expired.exists());
+    assert!(hidden.exists());
+    assert_eq!(std::fs::read(&broken).unwrap(), b"{broken\n");
+    assert_eq!(std::fs::read(&current).unwrap(), current_bytes);
+    skip_entry(None);
+    tick(&mut loaded.journal);
+    assert!(!hidden.exists());
+    assert_eq!(std::fs::read(&broken).unwrap(), b"{broken\n");
+    assert_eq!(std::fs::read(&current).unwrap(), current_bytes);
+    assert_eq!(segment_ms(&current), old);
+}
+
+/// Old binaries could leave a row with no recording between two otherwise continuous witnesses.
+#[test]
+fn an_unlabelled_hole_between_owned_rows_stays_unplaced() {
+    let root = tempfile::tempdir().unwrap();
+    let open = || holder(Some(root.path().to_path_buf()), true).0;
+    let dir = disk::dir_of(root.path(), "kind");
+    let path = dir.join("changes-000001.jsonl");
+    {
+        let timelines = open();
+        let cluster = timelines.cluster("kind");
+        cluster.seen_cluster("uid-a".into());
+        recorded(&cluster, "before");
+        timelines.flush();
+        for id in ["first", "unknown", "last"] {
+            recorded(&cluster, id);
+        }
+        disk::FAIL_FINAL_STATE.set(true);
+        timelines.flush();
+    }
+    let text = std::fs::read_to_string(&path).unwrap();
+    let mut mixed = String::new();
+    for line in text.lines() {
+        let mut row: Value = serde_json::from_str(line).unwrap();
+        if row["id"] == "unknown" {
+            row.as_object_mut().unwrap().remove("origin");
+        }
+        mixed.push_str(&row.to_string());
+        mixed.push('\n');
+    }
+    std::fs::write(&path, mixed).unwrap();
+    let other = open().cluster("kind");
+    other.seen_cluster("uid-b".into());
+    assert_eq!(
+        placed(&other.page(&query(Show::All))),
+        (vec![], vec!["unknown".into()])
+    );
+}
+
+/// A recovered file with an inherited future mtime must not stay pinned by an earlier failed read.
+#[test]
+fn a_repaired_file_is_rechecked_before_the_next_session() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    let base = ClusterTimeline::now();
+    let now = base + KEEP_FOR_MS + 86_400_000;
+    let path = event_segment(dir, base);
+    let mut good: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    good["recordedAt"] = json!(base);
+    let replace = |data: &str| {
+        std::fs::write(&path, data).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(2_147_483_647))
+            .unwrap();
+    };
+    replace("{broken\n");
+    let mut partial = disk::load(dir, now);
+    assert_eq!(partial.unreadable, 1);
+    let tick = |journal: &mut disk::Journal| {
+        disk::write(
+            dir,
+            &disk::Pending::default(),
+            Some(&disk::State::default()),
+            now,
+            journal,
+        )
+        .unwrap();
+    };
+    tick(&mut partial.journal);
+    assert_eq!(std::fs::read(&path).unwrap(), b"{broken\n");
+    replace(&format!("{good}\n"));
+    tick(&mut partial.journal);
+    assert!(!path.exists());
+}
+
+/// Removing an expired segment also ends the lifetime of its temporary date.
+#[test]
+fn an_expired_segment_does_not_leave_its_deferred_date_behind() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    let base = ClusterTimeline::now();
+    let day = 86_400_000;
+    let path = future_legacy_pair(dir, base);
+    let sibling = dir.join("changes-000001.jsonl");
+    std::fs::write(&sibling, b"").unwrap();
+    skip_entry(Some(&sibling));
+    let mut loaded = disk::load(dir, base + 6 * day);
+    let dates = dir.join("recovered-times-v1");
+    assert_eq!(std::fs::read_dir(&dates).unwrap().count(), 2);
+    disk::write(
+        dir,
+        &disk::Pending::default(),
+        Some(&disk::State::default()),
+        base + 14 * day,
+        &mut loaded.journal,
+    )
+    .unwrap();
+    skip_entry(None);
+    assert!(!path.exists());
+    assert_eq!(std::fs::read_dir(&dates).unwrap().count(), 1);
+}
+
+/// A registered segment that cannot be measured cannot be treated as unrelated and free.
+#[test]
+fn a_segment_replaced_by_a_directory_is_not_silently_removed_from_the_size() {
+    let root = tempfile::tempdir().unwrap();
+    let timelines = holder(Some(root.path().to_path_buf()), true).0;
+    let dir = disk::dir_of(root.path(), "kind");
+    let cluster = timelines.cluster("kind");
+    recorded(&cluster, "first");
+    timelines.flush();
+    let path = dir.join("changes-000001.jsonl");
+    let aside = root.path().join("aside");
+    let size = timelines.kept().unwrap().bytes;
+    std::fs::rename(&path, &aside).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    assert!(timelines.kept().is_err());
+    std::fs::remove_dir(&path).unwrap();
+    std::fs::rename(&aside, &path).unwrap();
+    assert_eq!(timelines.kept().unwrap().bytes, size);
+}
+
+/// A hidden tail can contain a newer sequence than the last successful state write.
+#[test]
+fn a_bad_entry_keeps_the_other_segments_and_reserves_numbers_when_the_tail_returns() {
+    let root = tempfile::tempdir().unwrap();
+    let open = || holder(Some(root.path().to_path_buf()), true).0;
+    let now = ClusterTimeline::now();
+    let dir = disk::dir_of(root.path(), "kind");
+    let hidden = dir.join("warnings-000001.jsonl");
+    {
+        let first = open();
+        let cluster = first.cluster("kind");
+        cluster.seen_cluster("uid-a".into());
+        recorded(&cluster, "");
+        first.flush();
+    }
+    let mut unseen = series_row(event("unplaced", "Warning", 1, now));
+    unseen.seq = 2;
+    crate::config::private_file::append(
+        &hidden,
+        format!("{}\n", serde_json::to_string(&unseen).unwrap()).as_bytes(),
+    )
+    .unwrap();
+    let originals = [
+        dir.join("state.json"),
+        dir.join("changes-000001.jsonl"),
+        hidden.clone(),
+    ]
+    .map(|path| (std::fs::read(&path).unwrap(), path));
+    skip_entry(Some(&hidden));
+    assert!(disk::write(
+        &dir,
+        &disk::Pending::default(),
+        Some(&disk::State::default()),
+        now,
+        &mut disk::Journal::default()
+    )
+    .is_err());
+    for id in ["", "again"] {
+        let timelines = open();
+        let cluster = timelines.cluster("kind");
+        cluster.seen_cluster("uid-a".into());
+        let page = cluster.page(&query(Show::All));
+        assert_eq!(page.unreadable, 1);
+        assert!(placed(&page).0.contains(&"c1".to_string()));
+        if id == "again" {
+            assert!(placed(&page).0.contains(&"c2".to_string()));
+        }
+        recorded(&cluster, id);
+        timelines.flush();
+        assert_eq!(cluster.page(&query(Show::All)).keeping, Keeping::Kept);
+        for (bytes, path) in &originals {
+            assert_eq!(std::fs::read(path).unwrap(), *bytes);
+        }
+        skip_entry(None);
+        assert_eq!(timelines.kept().unwrap().clusters, 1);
+        skip_entry(Some(&hidden));
+    }
+    skip_entry(None);
+    for _ in 0..2 {
+        let timelines = open();
+        let cluster = timelines.cluster("kind");
+        cluster.seen_cluster("uid-a".into());
+        let page = cluster.page(&query(Show::All));
+        assert_eq!(page.unreadable, 0);
+        assert_eq!(
+            placed(&page),
+            (
+                vec!["again".into(), "c1".into(), "c3".into()],
+                vec!["unplaced".into()]
+            )
+        );
+        let mut seq: Vec<_> = page.rows.iter().map(|row| row.seq).collect();
+        seq.sort_unstable();
+        assert_eq!(seq, [1, 2, 3, 4]);
+        timelines.flush();
+    }
+}
+
+/// A directory fault between loading and flushing must not drop the rows taken by that flush.
+#[test]
+fn an_entry_failure_at_flush_preserves_the_new_batch_across_restart() {
+    let root = tempfile::tempdir().unwrap();
+    let open = || holder(Some(root.path().to_path_buf()), true).0;
+    let dir = disk::dir_of(root.path(), "kind");
+    let timelines = open();
+    let cluster = timelines.cluster("kind");
+    cluster.seen_cluster("uid-a".into());
+    recorded(&cluster, "before");
+    timelines.flush();
+    let first = dir.join("changes-000001.jsonl");
+    let original = std::fs::read(&first).unwrap();
+    skip_entry(Some(&first));
+    recorded(&cluster, "during");
+    timelines.flush();
+    assert_eq!(std::fs::read(&first).unwrap(), original);
+    skip_entry(None);
+    recorded(&cluster, "after");
+    timelines.flush();
+    let restored = open().cluster("kind");
+    restored.seen_cluster("uid-a".into());
+    assert_eq!(
+        placed(&restored.page(&query(Show::All))).0,
+        ["after", "before", "during"]
+    );
+}
+
+/// Old known rows cannot reappear when an isolated writer sees B, then A again.
+#[test]
+fn an_isolated_journal_remembers_a_uid_turn_and_never_saves_private_rows() {
+    let root = tempfile::tempdir().unwrap();
+    let open = || holder(Some(root.path().to_path_buf()), true).0;
+    let now = ClusterTimeline::now();
+    let dir = disk::dir_of(root.path(), "kind");
+    {
+        let timelines = open();
+        let cluster = timelines.cluster("kind");
+        cluster.not_identified("unavailable".into());
+        recorded(&cluster, "unknown");
+        timelines.client_replaced("kind");
+        cluster.handed_over();
+        cluster.seen_cluster("uid-a".into());
+        recorded(&cluster, "old-a");
+        cluster.event(event("hidden-a", "Warning", 1, now), now);
+        timelines.flush();
+    }
+    skip_entry(Some(&dir.join("warnings-000001.jsonl")));
+    {
+        let timelines = open();
+        let cluster = timelines.cluster("kind");
+        cluster.seen_cluster("uid-b".into());
+        recorded(&cluster, "old-b");
+        timelines.flush();
+        timelines.set_keep(false);
+        recorded(&cluster, "off");
+        timelines.flush();
+        timelines.set_keep(true);
+        timelines.client_replaced("kind");
+        cluster.handed_over();
+        cluster.seen_cluster("uid-a".into());
+        recorded(&cluster, "new-a");
+        timelines.flush();
+    }
+    skip_entry(None);
+    for _ in 0..2 {
+        let timelines = open();
+        let cluster = timelines.cluster("kind");
+        cluster.seen_cluster("uid-a".into());
+        assert_eq!(
+            placed(&cluster.page(&query(Show::All))),
+            (vec!["new-a".into()], vec!["unknown".into()])
+        );
+        timelines.flush();
+    }
+}
+
+/// Clear removes all sets and revokes an in-flight batch even if the primary set was unreadable.
+#[test]
+fn clearing_a_partly_read_journal_discards_its_isolated_rows_too() {
+    let root = tempfile::tempdir().unwrap();
+    let open = || holder(Some(root.path().to_path_buf()), true).0;
+    let dir = disk::dir_of(root.path(), "kind");
+    let first = open();
+    recorded(&first.cluster("kind"), "before");
+    first.flush();
+    skip_entry(Some(&dir.join("changes-000001.jsonl")));
+    let next = open();
+    let cluster = next.cluster("kind");
+    recorded(&cluster, "isolated");
+    next.flush();
+    assert!(disk::load(&dir, ClusterTimeline::now())
+        .rows
+        .iter()
+        .any(|r| r.id == "isolated"));
+    recorded(&cluster, "in-flight");
+    let taken = Timelines::take(&cluster, true);
+    next.clear().unwrap();
+    next.write(&cluster, true, taken);
+    skip_entry(None);
+    recorded(&cluster, "after");
+    next.flush();
+    let page = open().cluster("kind").page(&query(Show::All));
+    assert_eq!(page.rows.len(), 1);
+    assert_eq!(page.rows[0].id, "after");
+    assert_eq!(page.unreadable, 0);
+    assert_eq!(page.keeping, Keeping::Kept);
+}
+
+/// A bad file in one class cannot hide good changes or grant access through a foreign link.
+#[cfg(unix)]
+#[test]
+fn a_segment_link_does_not_hide_other_classes_or_receive_their_writes() {
+    let root = tempfile::tempdir().unwrap();
+    let open = || holder(Some(root.path().to_path_buf()), true).0;
+    let dir = disk::dir_of(root.path(), "kind");
+    let first = open();
+    recorded(&first.cluster("kind"), "before");
+    first.flush();
+    let outside = root.path().join("outside");
+    std::fs::write(&outside, b"private outside data\n").unwrap();
+    let stamp = segment_ms(&outside);
+    let link = dir.join("warnings-000001.jsonl");
+    std::os::unix::fs::symlink(&outside, &link).unwrap();
+    let next = open();
+    let cluster = next.cluster("kind");
+    let page = cluster.page(&query(Show::All));
+    assert_eq!(page.unreadable, 1);
+    assert_eq!(page.rows.len(), 1);
+    assert_eq!(page.rows[0].id, "before");
+    cluster.event(
+        event("new", "Warning", 1, ClusterTimeline::now()),
+        ClusterTimeline::now(),
+    );
+    next.flush();
+    assert_eq!(std::fs::read(&outside).unwrap(), b"private outside data\n");
+    assert_eq!(segment_ms(&outside), stamp);
+    assert!(link.is_symlink());
+    std::fs::remove_file(&link).unwrap();
+    let restored = open().cluster("kind");
+    assert_eq!(restored.page(&query(Show::All)).rows.len(), 2);
+}
+
+/// Sealing the primary journal must not grant an extra set of segments to a busy class.
+#[test]
+fn the_class_bound_applies_to_the_combined_recovered_journal() {
+    let root = tempfile::tempdir().unwrap();
+    let open = || holder(Some(root.path().to_path_buf()), true).0;
+    let dir = disk::dir_of(root.path(), "kind");
+    let now = ClusterTimeline::now();
+    for n in 1..=4 {
+        let mut row = series_row(event(&format!("old-{n}"), "Warning", 1, now));
+        row.seq = n;
+        crate::config::private_file::dir(&dir).unwrap();
+        crate::config::private_file::write(
+            &dir.join(format!("warnings-{n:06}.jsonl")),
+            format!("{}\n", serde_json::to_string(&row).unwrap()).as_bytes(),
+        )
+        .unwrap();
+    }
+    let hidden = dir.join("changes-000001.jsonl");
+    std::fs::write(&hidden, b"").unwrap();
+    skip_entry(Some(&hidden));
+    let isolated = open();
+    isolated
+        .cluster("kind")
+        .event(event("new", "Warning", 1, now), now);
+    isolated.flush();
+    assert!(!dir.join("warnings-000001.jsonl").exists());
+    skip_entry(None);
+    let repaired = open();
+    let cluster = repaired.cluster("kind");
+    recorded(&cluster, "tick");
+    repaired.flush();
+    let loaded = disk::load(&dir, now);
+    assert!(loaded.let_go.warnings.is_some());
+    let mut ids: Vec<_> = loaded
+        .rows
+        .iter()
+        .filter(|row| matches!(row.what, RowSays::Event { .. }))
+        .map(|row| row.id.as_str())
+        .collect();
+    ids.sort_unstable();
+    assert_eq!(ids, ["new", "old-2", "old-3", "old-4"]);
+}
+
+/// Appending another event used to change the only local time available for a legacy row.
+#[test]
+fn appending_to_a_legacy_future_segment_cannot_renew_its_deadline() {
+    let dir = tempfile::tempdir().unwrap();
+    let now = ClusterTimeline::now();
+    let older = event_segment(dir.path(), LAST_SECOND_OF_9999);
+    let local = now - KEEP_FOR_MS + 60_000;
+    std::fs::File::options()
+        .write(true)
+        .open(&older)
+        .unwrap()
+        .set_modified(
+            std::time::UNIX_EPOCH + std::time::Duration::from_millis(local.try_into().unwrap()),
+        )
+        .unwrap();
+    let mut loaded = disk::load(dir.path(), now);
+    assert_eq!(loaded.rows.len(), 1);
+    let mut fresh = series_row(event("fresh", "Normal", 1, now));
+    fresh.seq = 2;
+    disk::write(
+        dir.path(),
+        &disk::Pending {
+            rows: vec![fresh],
+            ..Default::default()
+        },
+        Some(&disk::State::default()),
+        now,
+        &mut loaded.journal,
+    )
+    .unwrap();
+    let restored = disk::load(dir.path(), now + 3_600_000);
+    assert_eq!(
+        restored
+            .rows
+            .iter()
+            .map(|row| row.id.as_str())
+            .collect::<Vec<_>>(),
+        ["fresh"]
+    );
+}
+
+/// A file can round down even a modest lead. The reader keeps the event and restores local time.
+#[test]
+fn a_clipped_clock_within_the_allowance_keeps_the_original_file_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let now = ClusterTimeline::now();
+    let path = event_segment(dir.path(), now + 600_000);
+    set_segment_ms(&path, now);
+    let before = segment_ms(&path);
+    disk::SET_TIME_AS.set(Some(Ok(
+        std::time::UNIX_EPOCH + std::time::Duration::from_secs(10)
+    )));
+    let loaded = disk::load(dir.path(), now);
+    assert!(loaded.blocked.is_none());
+    assert_eq!(loaded.rows.len(), 1);
+    assert_eq!(loaded.rows[0].at, now + 600_000);
+    assert_eq!(segment_ms(&path), before);
+}
+
+/// A future row may be absent from the returned rows while its number still exists on disk.
+#[test]
+fn an_expired_skewed_row_keeps_its_number_reserved() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = disk::dir_of(root.path(), "kind");
+    let now = ClusterTimeline::now();
+    let old = now - KEEP_FOR_MS - 3_600_000;
+    let mut far = series_row(event("old", "Normal", 1, LAST_SECOND_OF_9999));
+    far.seq = 41;
+    disk::write(
+        &dir,
+        &disk::Pending {
+            rows: vec![far],
+            ..Default::default()
+        },
+        Some(&disk::State::default()),
+        old,
+        &mut disk::Journal::default(),
+    )
+    .unwrap();
+    let timelines = holder(Some(root.path().to_path_buf()), true).0;
+    let cluster = timelines.cluster("kind");
+    assert!(cluster.page(&query(Show::All)).rows.is_empty());
+    recorded(&cluster, "after");
+    let page = cluster.page(&query(Show::All));
+    assert_eq!(page.rows[0].seq, 42);
+    assert_eq!(page.rows[0].id, "after");
+}
+
+/// A turn already committed in the first set must not discard the new cluster a second time.
+#[test]
+fn an_earlier_uid_turn_never_retires_the_cluster_recorded_after_it() {
+    let root = tempfile::tempdir().unwrap();
+    let open = || holder(Some(root.path().to_path_buf()), true).0;
+    let dir = disk::dir_of(root.path(), "kind");
+    let timelines = open();
+    let cluster = timelines.cluster("kind");
+    cluster.seen_cluster("uid-a".into());
+    recorded(&cluster, "old-a");
+    timelines.flush();
+    timelines.client_replaced("kind");
+    cluster.handed_over();
+    cluster.seen_cluster("uid-b".into());
+    recorded(&cluster, "same-b");
+    timelines.flush();
+    skip_entry(Some(&dir.join("changes-000001.jsonl")));
+    recorded(&cluster, "new-b");
+    timelines.flush();
+    skip_entry(None);
+    let restored = open().cluster("kind");
+    restored.seen_cluster("uid-b".into());
+    assert_eq!(
+        placed(&restored.page(&query(Show::All))),
+        (vec!["new-b".into(), "same-b".into()], vec![])
+    );
+}
+
+/// An isolated writer starts with the range already seen before its first flush.
+#[test]
+fn the_first_recovery_flush_preserves_the_observed_interval() {
+    let root = tempfile::tempdir().unwrap();
+    let open = || holder(Some(root.path().to_path_buf()), true).0;
+    let dir = disk::dir_of(root.path(), "kind");
+    let first = open();
+    recorded(&first.cluster("kind"), "old");
+    first.flush();
+    skip_entry(Some(&dir.join("changes-000001.jsonl")));
+    let next = open();
+    let cluster = next.cluster("kind");
+    cluster.seen_cluster("uid-a".into());
+    let start = cluster.spans(|spans, at| {
+        spans.begin(Source::Followed, at, Cover::default());
+        at
+    });
+    recorded(&cluster, "new");
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    cluster.spans(SpanSets::heartbeat);
+    next.flush();
+    skip_entry(None);
+    for _ in 0..2 {
+        let timelines = open();
+        let cluster = timelines.cluster("kind");
+        cluster.seen_cluster("uid-a".into());
+        let page = cluster.page(&query(Show::All));
+        assert_eq!(page.spans.followed.len(), 1);
+        assert_eq!(page.spans.followed[0].from, start);
+        assert!(page.spans.followed[0].seen_at > start);
+        timelines.flush();
+    }
+}
+
+/// Switching off must drop earlier identified rows without saving anything recorded while off.
+#[test]
+fn a_turn_while_off_never_copies_session_rows_to_the_recovered_set() {
+    let root = tempfile::tempdir().unwrap();
+    let open = || holder(Some(root.path().to_path_buf()), true).0;
+    let dir = disk::dir_of(root.path(), "kind");
+    let first = open();
+    let cluster = first.cluster("kind");
+    cluster.seen_cluster("uid-a".into());
+    recorded(&cluster, "old");
+    first.flush();
+    skip_entry(Some(&dir.join("changes-000001.jsonl")));
+    let second = open();
+    let cluster = second.cluster("kind");
+    cluster.seen_cluster("uid-a".into());
+    recorded(&cluster, "also-old");
+    second.flush();
+    second.set_keep(false);
+    second.client_replaced("kind");
+    cluster.handed_over();
+    cluster.seen_cluster("uid-b".into());
+    recorded(&cluster, "private");
+    second.flush();
+    assert_eq!(cluster.page(&query(Show::All)).keeping, Keeping::Off);
+    skip_entry(None);
+    let restored = open().cluster("kind");
+    restored.seen_cluster("uid-a".into());
+    let page = restored.page(&query(Show::All));
+    assert_eq!(page.unreadable, 0);
+    assert!(page.rows.is_empty(), "{:?}", page.rows);
+}
+
+/// An unreadable second set must not hide the first or reuse its own sequence numbers.
+#[test]
+fn a_second_isolated_set_recovers_independently_and_in_order() {
+    let root = tempfile::tempdir().unwrap();
+    let open = || holder(Some(root.path().to_path_buf()), true).0;
+    let dir = disk::dir_of(root.path(), "kind");
+    let first = open();
+    let cluster = first.cluster("kind");
+    cluster.seen_cluster("uid-a".into());
+    recorded(&cluster, "");
+    first.flush();
+    for hidden in [
+        dir.join("changes-000001.jsonl"),
+        dir.join("recovered-000001/changes-000001.jsonl"),
+    ] {
+        skip_entry(Some(&hidden));
+        let next = open();
+        let cluster = next.cluster("kind");
+        cluster.seen_cluster("uid-a".into());
+        recorded(&cluster, "");
+        next.flush();
+        assert_eq!(cluster.page(&query(Show::All)).keeping, Keeping::Kept);
+    }
+    skip_entry(None);
+    for _ in 0..2 {
+        let restored = open();
+        let cluster = restored.cluster("kind");
+        cluster.seen_cluster("uid-a".into());
+        let page = cluster.page(&query(Show::All));
+        assert_eq!(page.unreadable, 0);
+        assert_eq!(placed(&page).0, ["c1", "c2", "c3"]);
+        assert_eq!(page.newest, 3);
+        restored.flush();
+    }
+    assert!(!dir.join("recovered-000003").exists());
+}
+
+/// A pre-existing folder with the expected name need not be one of our recovery sets.
+#[test]
+fn an_unmarked_recovery_folder_is_never_read_or_written_and_cannot_hide_a_later_set() {
+    let root = tempfile::tempdir().unwrap();
+    let open = || holder(Some(root.path().to_path_buf()), true).0;
+    let dir = disk::dir_of(root.path(), "kind");
+    let other = dir.join("recovered-000001");
+    std::fs::create_dir_all(&other).unwrap();
+    let foreign = event_segment(&other, ClusterTimeline::now());
+    let saved = std::fs::read(&foreign).unwrap();
+    let first = open();
+    let cluster = first.cluster("kind");
+    let page = cluster.page(&query(Show::All));
+    assert!(
+        page.rows.is_empty(),
+        "a lookalike's rows must never reach the page"
+    );
+    assert_eq!(page.unreadable, 1);
+    cluster.seen_cluster("uid-a".into());
+    recorded(&cluster, "own");
+    first.flush();
+    assert_eq!(std::fs::read(&foreign).unwrap(), saved);
+    assert_eq!(std::fs::read_dir(&other).unwrap().count(), 1);
+    std::fs::rename(&other, root.path().join("aside")).unwrap();
+    let restored = open().cluster("kind");
+    restored.seen_cluster("uid-a".into());
+    let page = restored.page(&query(Show::All));
+    assert_eq!(page.unreadable, 0);
+    assert_eq!(placed(&page).0, ["own"]);
+}
+
+/// A link masking one set must not prevent recovery of a later healthy set or touch the link's target.
+#[cfg(unix)]
+#[test]
+fn a_link_at_a_recovery_path_cannot_capture_or_block_new_rows() {
+    let root = tempfile::tempdir().unwrap();
+    let open = || holder(Some(root.path().to_path_buf()), true).0;
+    let dir = disk::dir_of(root.path(), "kind");
+    let outside = root.path().join("private");
+    let link = dir.join("recovered-000001");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    std::os::unix::fs::symlink(&outside, &link).unwrap();
+    let timelines = open();
+    let cluster = timelines.cluster("kind");
+    recorded(&cluster, "safe");
+    timelines.flush();
+    assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
+    assert!(link.is_symlink());
+    assert_eq!(cluster.page(&query(Show::All)).keeping, Keeping::Kept);
+    let next = open();
+    let page = next.cluster("kind").page(&query(Show::All));
+    assert_eq!(page.unreadable, 1);
+    assert_eq!(page.rows[0].id, "safe");
+    let bytes = next.kept().unwrap().bytes;
+    std::fs::remove_file(&link).unwrap();
+    let restored = open();
+    assert_eq!(restored.kept().unwrap().bytes, bytes);
+    let cluster = restored.cluster("kind");
+    assert_eq!(cluster.page(&query(Show::All)).rows[0].id, "safe");
+    recorded(&cluster, "more");
+    restored.flush();
+    let page = open().cluster("kind").page(&query(Show::All));
+    assert_eq!(page.rows.len(), 2);
+    assert_eq!(page.unreadable, 0);
+}
+
+/// The creation date of a legacy segment tells when it started, not when it was last appended to.
+#[test]
+fn an_old_file_with_future_mtime_keeps_todays_legacy_event_only_for_its_week() {
+    let dir = tempfile::tempdir().unwrap();
+    let now = ClusterTimeline::now() + KEEP_FOR_MS + 86_400_000;
+    let path = event_segment(dir.path(), LAST_SECOND_OF_9999);
+    let mut fresh = series_row(event("today", "Normal", 1, now));
+    fresh.seq = 2;
+    crate::config::private_file::append(
+        &path,
+        format!("{}\n", serde_json::to_string(&fresh).unwrap()).as_bytes(),
+    )
+    .unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(2_147_483_647))
+        .unwrap();
+    let initial: Vec<Value> = std::fs::read_to_string(&path)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let mut repaired = None;
+    for at in [now, now + KEEP_FOR_MS / 2, now + KEEP_FOR_MS] {
+        let mut loaded = disk::load(dir.path(), at);
+        assert!(loaded.blocked.is_none());
+        assert_eq!(loaded.unreadable, 0);
+        assert_eq!(loaded.rows, [fresh.clone()]);
+        assert_eq!(segment_ms(&path), now, "the rollback reader only has mtime");
+        disk::write(
+            dir.path(),
+            &disk::Pending::default(),
+            Some(&disk::State::default()),
+            at,
+            &mut loaded.journal,
+        )
+        .unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        if let Some(previous) = &repaired {
+            assert_eq!(previous, &text);
+        } else {
+            let rows: Vec<Value> = text
+                .lines()
+                .map(|line| {
+                    let mut row: Value = serde_json::from_str(line).unwrap();
+                    let stamp = row.as_object_mut().unwrap().remove("recordedAt").unwrap();
+                    assert!(stamp.as_i64().is_some_and(|at| at <= now));
+                    row
+                })
+                .collect();
+            assert_eq!(rows, initial);
+            repaired = Some(text);
+        }
+    }
+    let later = now + KEEP_FOR_MS + 3_600_000;
+    let mut expired = disk::load(dir.path(), later);
+    assert!(expired.rows.is_empty());
+    disk::write(
+        dir.path(),
+        &disk::Pending::default(),
+        Some(&disk::State::default()),
+        later,
+        &mut expired.journal,
+    )
+    .unwrap();
+    assert!(!path.exists());
+}
+
+/// The first flush need not coincide with a heartbeat. The next one confirms time on both sides.
+#[test]
+fn a_split_after_the_last_heartbeat_keeps_the_whole_observed_interval() {
+    let root = tempfile::tempdir().unwrap();
+    let open = || holder(Some(root.path().to_path_buf()), true).0;
+    let dir = disk::dir_of(root.path(), "kind");
+    let timelines = open();
+    let cluster = timelines.cluster("kind");
+    cluster.seen_cluster("uid-a".into());
+    let start = cluster.spans(|spans, at| {
+        spans.begin(Source::Followed, at, Cover::default());
+        spans.begin(Source::Meta, at, Cover::default());
+        at
+    });
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    recorded(&cluster, "before");
+    timelines.flush();
+    skip_entry(Some(&dir.join("changes-000001.jsonl")));
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    let end = cluster.spans(|spans, at| {
+        spans.heartbeat(at);
+        at
+    });
+    timelines.flush();
+    skip_entry(None);
+    for _ in 0..2 {
+        let restored = open();
+        let cluster = restored.cluster("kind");
+        cluster.seen_cluster("uid-a".into());
+        let page = cluster.page(&query(Show::All));
+        for spans in [page.spans.followed, page.spans.meta] {
+            assert_eq!(spans.len(), 1, "{spans:?}");
+            assert_eq!(
+                (spans[0].from, spans[0].seen_at, spans[0].to),
+                (start, end, Some(end))
+            );
+        }
+        restored.flush();
+    }
+}
+
+/// A later UID confirms only this connection's earlier part, including a split with no newer row.
+#[test]
+fn a_late_confirmation_survives_a_split_without_adopting_an_unrelated_session() {
+    for with_tail in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        let open = || holder(Some(root.path().to_path_buf()), true).0;
+        let dir = disk::dir_of(root.path(), "kind");
+        let timelines = open();
+        let cluster = timelines.cluster("kind");
+        cluster.not_identified("unavailable".into());
+        recorded(&cluster, "other");
+        timelines.client_replaced("kind");
+        cluster.handed_over();
+        cluster.not_identified("unavailable".into());
+        recorded(&cluster, "x");
+        timelines.flush();
+        cluster.seen_cluster("uid-a".into());
+        if with_tail {
+            recorded(&cluster, "y");
+        }
+        skip_entry(Some(&dir.join("changes-000001.jsonl")));
+        timelines.flush();
+        let expected: Vec<String> = if with_tail {
+            vec!["x".into(), "y".into()]
+        } else {
+            vec!["x".into()]
+        };
+        assert_eq!(
+            placed(&cluster.page(&query(Show::All))),
+            (expected.clone(), vec!["other".into()])
+        );
+        skip_entry(None);
+        for _ in 0..2 {
+            let restored = open();
+            let cluster = restored.cluster("kind");
+            cluster.seen_cluster("uid-a".into());
+            assert_eq!(
+                placed(&cluster.page(&query(Show::All))),
+                (expected.clone(), vec!["other".into()])
+            );
+            restored.flush();
+        }
+        let restored = open();
+        let cluster = restored.cluster("kind");
+        cluster.seen_cluster("uid-b".into());
+        assert_eq!(
+            placed(&cluster.page(&query(Show::All))),
+            (vec![], vec!["other".into()])
+        );
+        restored.flush();
+        assert!(!disk::load(&dir, ClusterTimeline::now())
+            .rows
+            .iter()
+            .any(|r| r.id == "x"));
+    }
+}
+
+/// A cleared cluster must not leave the old connection drawn as watched and quiet.
+#[test]
+fn removing_another_cluster_while_off_also_retires_its_observations() {
+    for isolated in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let open = || holder(Some(root.path().to_path_buf()), true).0;
+        let dir = disk::dir_of(root.path(), "kind");
+        if isolated {
+            let first = open();
+            let cluster = first.cluster("kind");
+            cluster.seen_cluster("uid-a".into());
+            recorded(&cluster, "old-a");
+            first.flush();
+            skip_entry(Some(&dir.join("changes-000001.jsonl")));
+        }
+        let timeline = open();
+        let cluster = timeline.cluster("kind");
+        cluster.seen_cluster("uid-a".into());
+        cluster.spans(|spans, at| {
+            spans.begin(Source::Followed, at, Cover::default());
+            spans.begin(Source::Meta, at, Cover::default());
+        });
+        recorded(&cluster, "also-old");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        cluster.spans(SpanSets::heartbeat);
+        timeline.flush();
+        timeline.set_keep(false);
+        timeline.client_replaced("kind");
+        cluster.handed_over();
+        cluster.seen_cluster("private-uid-b".into());
+        cluster.spans(|spans, at| spans.begin(Source::Meta, at, Cover::default()));
+        recorded(&cluster, "private-row");
+        timeline.flush();
+        skip_entry(None);
+        let state_path = if isolated {
+            dir.join("recovered-000001/state.json")
+        } else {
+            dir.join("state.json")
+        };
+        let raw = std::fs::read_to_string(&state_path).unwrap();
+        assert!(!raw.contains("private-uid-b"));
+        assert!(!raw.contains("private-row"));
+        for _ in 0..2 {
+            let restored = open();
+            let cluster = restored.cluster("kind");
+            cluster.seen_cluster("uid-a".into());
+            let page = cluster.page(&query(Show::All));
+            assert!(page.rows.is_empty());
+            assert!(
+                page.spans.followed.is_empty(),
+                "isolated={isolated}: {:?}",
+                page.spans
+            );
+            assert!(page.spans.meta.is_empty());
+            assert_eq!(page.unreadable, 0);
+            restored.flush();
+        }
+        assert!(!raw.contains("uid-a"), "{raw}");
+    }
+}
+
+/// X was confirmed in the new set. Switching owners before the old file returns revokes X too.
+#[test]
+fn the_earlier_part_cannot_return_as_unplaced_after_its_confirmation_was_revoked() {
+    let root = tempfile::tempdir().unwrap();
+    let open = || holder(Some(root.path().to_path_buf()), true).0;
+    let dir = disk::dir_of(root.path(), "kind");
+    let timelines = open();
+    let cluster = timelines.cluster("kind");
+    cluster.not_identified("unavailable".into());
+    recorded(&cluster, "unrelated");
+    timelines.client_replaced("kind");
+    cluster.handed_over();
+    cluster.not_identified("unavailable".into());
+    recorded(&cluster, "old-x");
+    timelines.flush();
+    skip_entry(Some(&dir.join("changes-000001.jsonl")));
+    cluster.seen_cluster("uid-a".into());
+    recorded(&cluster, "old-y");
+    timelines.flush();
+    timelines.client_replaced("kind");
+    cluster.handed_over();
+    cluster.seen_cluster("uid-b".into());
+    recorded(&cluster, "new-b");
+    timelines.flush();
+    skip_entry(None);
+    for _ in 0..2 {
+        let restored = open();
+        let cluster = restored.cluster("kind");
+        cluster.seen_cluster("uid-b".into());
+        let page = cluster.page(&query(Show::All));
+        assert_eq!(
+            placed(&page),
+            (vec!["new-b".into()], vec!["unrelated".into()])
+        );
+        restored.flush();
+    }
+}
+
+/// Restoring the beginning of a continuous watch must not fill a real interruption.
+#[test]
+fn an_actual_interruption_survives_a_split_and_two_reopens() {
+    let root = tempfile::tempdir().unwrap();
+    let open = || holder(Some(root.path().to_path_buf()), true).0;
+    let dir = disk::dir_of(root.path(), "kind");
+    let timelines = open();
+    let cluster = timelines.cluster("kind");
+    cluster.seen_cluster("uid-a".into());
+    cluster.spans(|spans, at| spans.begin(Source::Followed, at, Cover::default()));
+    recorded(&cluster, "before");
+    let stop = cluster.spans(|spans, at| {
+        spans.end(Source::Followed, at);
+        at
+    });
+    timelines.flush();
+    skip_entry(Some(&dir.join("changes-000001.jsonl")));
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    let resume = cluster.spans(|spans, at| {
+        spans.begin(Source::Followed, at, Cover::default());
+        at
+    });
+    recorded(&cluster, "after");
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    cluster.spans(SpanSets::heartbeat);
+    timelines.flush();
+    skip_entry(None);
+    for _ in 0..2 {
+        let restored = open();
+        let cluster = restored.cluster("kind");
+        cluster.seen_cluster("uid-a".into());
+        let spans = cluster.page(&query(Show::All)).spans.followed;
+        assert_eq!(spans.len(), 2, "{spans:?}");
+        assert_eq!(spans[0].to, Some(stop));
+        assert_eq!(spans[1].from, resume);
+        assert!(stop < resume);
+        restored.flush();
+    }
+}
+
+/// Revocation and confirmation can both happen between writer ticks.
+#[test]
+fn an_unflushed_uid_confirmation_is_still_revoked_while_the_file_is_hidden() {
+    for (keep, fail) in [(true, false), (false, false), (true, true)] {
+        let root = tempfile::tempdir().unwrap();
+        let open = || holder(Some(root.path().to_path_buf()), true).0;
+        let dir = disk::dir_of(root.path(), "kind");
+        let timelines = open();
+        let cluster = timelines.cluster("kind");
+        cluster.not_identified("unavailable".into());
+        recorded(&cluster, "unrelated");
+        timelines.client_replaced("kind");
+        cluster.handed_over();
+        cluster.not_identified("unavailable".into());
+        recorded(&cluster, "x");
+        timelines.flush();
+        skip_entry(Some(&dir.join("changes-000001.jsonl")));
+        cluster.seen_cluster("uid-a".into());
+        recorded(&cluster, "y");
+        if !keep {
+            timelines.set_keep(false);
+        }
+        timelines.client_replaced("kind");
+        cluster.handed_over();
+        cluster.seen_cluster("uid-b".into());
+        recorded(&cluster, "new-b");
+        disk::FAIL_FINAL_STATE.set(fail);
+        timelines.flush();
+        if fail {
+            assert!(matches!(
+                cluster.page(&query(Show::All)).keeping,
+                Keeping::Failed { .. }
+            ));
+        }
+        skip_entry(None);
+        for _ in 0..2 {
+            let restored = open();
+            let cluster = restored.cluster("kind");
+            cluster.seen_cluster("uid-b".into());
+            let expected: Vec<String> = if keep { vec!["new-b".into()] } else { vec![] };
+            assert_eq!(
+                placed(&cluster.page(&query(Show::All))),
+                (expected, vec!["unrelated".into()])
+            );
+            restored.flush();
+        }
+    }
+}
+
+/// A later split must carry a confirmation recovered from another class even when that file vanishes.
+#[test]
+fn an_older_recovered_confirmation_is_still_revocable_after_a_second_split() {
+    for fail in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let open = || holder(Some(root.path().to_path_buf()), true).0;
+        let dir = disk::dir_of(root.path(), "kind");
+        {
+            let timelines = open();
+            let cluster = timelines.cluster("kind");
+            cluster.not_identified("unavailable".into());
+            recorded(&cluster, "unrelated");
+            timelines.client_replaced("kind");
+            cluster.handed_over();
+            cluster.not_identified("unavailable".into());
+            recorded(&cluster, "before");
+            timelines.flush();
+            cluster.seen_cluster("uid-a".into());
+            let now = ClusterTimeline::now();
+            cluster.event(event("proof", "Warning", 1, now), now);
+            disk::FAIL_FINAL_STATE.set(true);
+            timelines.flush();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        {
+            let same = open();
+            let cluster = same.cluster("kind");
+            cluster.seen_cluster("uid-a".into());
+            assert_eq!(
+                placed(&cluster.page(&query(Show::All))),
+                (
+                    vec!["before".into(), "proof".into()],
+                    vec!["unrelated".into()]
+                )
+            );
+            skip_entry(Some(&dir.join("warnings-000001.jsonl")));
+            disk::FAIL_FINAL_STATE.set(fail);
+            same.flush();
+        }
+        let other = open();
+        let cluster = other.cluster("kind");
+        cluster.seen_cluster("uid-b".into());
+        recorded(&cluster, "new-b");
+        other.flush();
+        skip_entry(None);
+        let fresh = open().cluster("kind");
+        fresh.seen_cluster("uid-b".into());
+        assert_eq!(
+            placed(&fresh.page(&query(Show::All))),
+            (vec!["new-b".into()], vec!["unrelated".into()]),
+            "failed checkpoint={fail}"
+        );
+    }
+}
+
+/// A missing current UID cannot withdraw a recovered row's confirmed owner.
+#[test]
+fn an_unknown_identity_does_not_discard_a_recovered_owner_during_a_split() {
+    recover_before_identification(false);
+}
+
+/// A stale state may still name A while its surviving rows belong to B.
+#[test]
+fn a_stale_identity_does_not_discard_a_recovered_owner_during_a_split() {
+    recover_before_identification(true);
+}
+
+fn recover_before_identification(stale: bool) {
+    for uid in ["uid-b", "uid-c"] {
+        for keep in [true, false] {
+            let root = tempfile::tempdir().unwrap();
+            let open = || holder(Some(root.path().to_path_buf()), true).0;
+            let dir = disk::dir_of(root.path(), "kind");
+            {
+                let first = open();
+                let cluster = first.cluster("kind");
+                if stale {
+                    cluster.seen_cluster("uid-a".into());
+                    recorded(&cluster, "old-a");
+                    first.flush();
+                }
+                cluster.seen_cluster("uid-b".into());
+                recorded(&cluster, "mine-b");
+                disk::FAIL_FINAL_STATE.set(true);
+                first.flush();
+            }
+            {
+                let unsettled = open();
+                let cluster = unsettled.cluster("kind");
+                cluster.not_identified("unavailable".into());
+                assert_eq!(
+                    placed(&cluster.page(&query(Show::All))),
+                    (vec![], vec!["mine-b".into()])
+                );
+                skip_entry(Some(&dir.join("changes-000001.jsonl")));
+                unsettled.flush();
+                skip_entry(None);
+            }
+            let expected: Vec<String> = if uid == "uid-b" {
+                vec!["mine-b".into()]
+            } else {
+                vec![]
+            };
+            for _ in 0..2 {
+                let current = open();
+                current.set_keep(keep);
+                let cluster = current.cluster("kind");
+                cluster.seen_cluster(uid.into());
+                assert_eq!(
+                    placed(&cluster.page(&query(Show::All))),
+                    (expected.clone(), vec![]),
+                    "uid={uid}, keep={keep}, stale={stale}"
+                );
+                current.flush();
+            }
+        }
+    }
+}
+
+/// A failed checkpoint must retry without waiting for a row that may never arrive.
+#[test]
+fn an_unwritten_confirmation_retries_even_while_nothing_is_recorded() {
+    retry_confirmation(false);
+}
+
+/// A newly appended row cannot be the only trace of a retried confirmation.
+#[test]
+fn an_unwritten_confirmation_is_durable_before_the_next_append() {
+    retry_confirmation(true);
+}
+
+fn retry_confirmation(with_row: bool) {
+    let root = tempfile::tempdir().unwrap();
+    let open = || holder(Some(root.path().to_path_buf()), true).0;
+    let dir = disk::dir_of(root.path(), "kind");
+    {
+        let first = open();
+        let cluster = first.cluster("kind");
+        cluster.not_identified("unavailable".into());
+        recorded(&cluster, "unknown");
+        first.flush();
+        cluster.seen_cluster("uid-a".into());
+        let now = ClusterTimeline::now();
+        cluster.event(event("proof", "Warning", 1, now), now);
+        disk::FAIL_FINAL_STATE.set(true);
+        first.flush();
+    }
+    {
+        let same = open();
+        let cluster = same.cluster("kind");
+        cluster.seen_cluster("uid-a".into());
+        skip_entry(Some(&dir.join("warnings-000001.jsonl")));
+        disk::FAIL_CHECKPOINT.set(true);
+        same.flush();
+        assert!(matches!(
+            cluster.page(&query(Show::All)).keeping,
+            Keeping::Failed { .. }
+        ));
+        if with_row {
+            recorded(&cluster, "another-a");
+            disk::FAIL_FINAL_STATE.set(true);
+        }
+        same.flush();
+        if !with_row {
+            assert_eq!(cluster.page(&query(Show::All)).keeping, Keeping::Kept);
+        }
+    }
+    let next = open();
+    let cluster = next.cluster("kind");
+    cluster.seen_cluster("uid-b".into());
+    let remaining = cluster.page(&query(Show::All));
+    skip_entry(None);
+    assert!(remaining.rows.is_empty(), "{:?}", placed(&remaining));
+}
+
+/// A real turn to B cannot leave A's identity beside an appended B row, even across a second split.
+#[test]
+fn a_hidden_new_owner_survives_the_next_identification_even_without_a_final_state() {
+    for mode in ["on", "off-then-on", "first", "unknown"] {
+        let root = tempfile::tempdir().unwrap();
+        let open = || holder(Some(root.path().to_path_buf()), true).0;
+        let dir = disk::dir_of(root.path(), "kind");
+        {
+            let timelines = open();
+            let cluster = timelines.cluster("kind");
+            if mode != "first" {
+                if mode == "unknown" {
+                    cluster.not_identified("unavailable".into());
+                } else {
+                    cluster.seen_cluster("uid-a".into());
+                }
+                recorded(&cluster, "before");
+                timelines.flush();
+                timelines.client_replaced("kind");
+                cluster.handed_over();
+            }
+            if mode == "off-then-on" {
+                timelines.set_keep(false);
+            }
+            cluster.seen_cluster("uid-b".into());
+            if mode == "off-then-on" {
+                recorded(&cluster, "private-b");
+                timelines.flush();
+                assert!(!std::fs::read_to_string(dir.join("state.json"))
+                    .unwrap()
+                    .contains("uid-b"));
+                timelines.set_keep(true);
+            }
+            recorded(&cluster, "mine-b");
+            disk::FAIL_FINAL_STATE.set(true);
+            timelines.flush();
+            assert!(matches!(
+                cluster.page(&query(Show::All)).keeping,
+                Keeping::Failed { .. }
+            ));
+        }
+        skip_entry(Some(&dir.join("changes-000001.jsonl")));
+        {
+            let same = open();
+            let cluster = same.cluster("kind");
+            cluster.seen_cluster("uid-b".into());
+            recorded(&cluster, "new-b");
+            same.flush();
+        }
+        skip_entry(None);
+        for _ in 0..2 {
+            let same = open();
+            let cluster = same.cluster("kind");
+            cluster.seen_cluster("uid-b".into());
+            let unknown = if mode == "unknown" {
+                vec!["before".into()]
+            } else {
+                vec![]
+            };
+            assert_eq!(
+                placed(&cluster.page(&query(Show::All))),
+                (vec!["mine-b".into(), "new-b".into()], unknown),
+                "{mode}"
+            );
+            same.flush();
+        }
+    }
+}
+
+/// A failed checkpoint precedes every append. Retry that packet exactly once unless the user revokes it.
+#[test]
+fn the_unappended_packet_survives_a_checkpoint_failure_until_it_is_revoked() {
+    for action in ["retry", "switch", "clear", "off", "toggle"] {
+        let root = tempfile::tempdir().unwrap();
+        let open = || holder(Some(root.path().to_path_buf()), true).0;
+        let dir = disk::dir_of(root.path(), "kind");
+        let timelines = open();
+        let cluster = timelines.cluster("kind");
+        cluster.not_identified("unavailable".into());
+        recorded(&cluster, "old-a");
+        timelines.flush();
+        cluster.seen_cluster("uid-a".into());
+        recorded(&cluster, "queued-a");
+        skip_entry(Some(&dir.join("changes-000001.jsonl")));
+        disk::FAIL_CHECKPOINT.set(true);
+        timelines.flush();
+        skip_entry(None);
+        assert!(matches!(
+            cluster.page(&query(Show::All)).keeping,
+            Keeping::Failed { .. }
+        ));
+        assert!(!dir.join("recovered-000001/changes-000001.jsonl").exists());
+        let uid = if action == "switch" { "uid-b" } else { "uid-a" };
+        match action {
+            "switch" => {
+                cluster.seen_cluster(uid.into());
+            }
+            "clear" => timelines.clear().unwrap(),
+            "off" | "toggle" => {
+                timelines.set_keep(false);
+                recorded(&cluster, "private");
+                if action == "off" {
+                    timelines.flush();
+                }
+                timelines.set_keep(true);
+            }
+            _ => {}
+        }
+        timelines.flush();
+        recorded(&cluster, "next");
+        timelines.flush();
+        let restored = open().cluster("kind");
+        restored.seen_cluster(uid.into());
+        let (actual, unknown) = placed(&restored.page(&query(Show::All)));
+        let expected = match action {
+            "retry" => vec!["next", "old-a", "queued-a"],
+            "off" | "toggle" => vec!["next", "old-a"],
+            _ => vec!["next"],
+        };
+        assert_eq!(actual, expected, "{action}");
+        assert!(unknown.is_empty(), "{action}: {unknown:?}");
+    }
+}
+
+/// A failed final state must not let the next split reuse a number already appended to a hidden file.
+#[test]
+fn a_turn_keeps_its_appended_rows_when_the_same_writer_then_splits() {
+    for with_row in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        let open = || holder(Some(root.path().to_path_buf()), true).0;
+        let dir = disk::dir_of(root.path(), "kind");
+        let timelines = open();
+        let cluster = timelines.cluster("kind");
+        cluster.seen_cluster("uid-a".into());
+        recorded(&cluster, "old-a");
+        timelines.flush();
+        cluster.seen_cluster("uid-b".into());
+        recorded(&cluster, "mine-b");
+        disk::FAIL_FINAL_STATE.set(true);
+        timelines.flush();
+        assert!(matches!(
+            cluster.page(&query(Show::All)).keeping,
+            Keeping::Failed { .. }
+        ));
+        skip_entry(Some(&dir.join("changes-000001.jsonl")));
+        if with_row {
+            recorded(&cluster, "new-b");
+        }
+        timelines.flush();
+        skip_entry(None);
+        assert!(dir.join("recovered-000001").is_dir());
+        for _ in 0..2 {
+            let same = open();
+            let cluster = same.cluster("kind");
+            cluster.seen_cluster("uid-b".into());
+            let expected = if with_row {
+                vec!["mine-b".into(), "new-b".into()]
+            } else {
+                vec!["mine-b".into()]
+            };
+            assert_eq!(placed(&cluster.page(&query(Show::All))), (expected, vec![]));
+            same.flush();
+        }
+    }
+}
+
+/// Refusing to create the very first file cannot lose the packet or reserve its numbers.
+#[test]
+fn the_first_open_failure_retries_every_class_on_the_next_idle_tick() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = disk::dir_of(root.path(), "kind");
+    let timelines = holder(Some(root.path().to_path_buf()), true).0;
+    let cluster = timelines.cluster("kind");
+    cluster.seen_cluster("uid-a".into());
+    let now = ClusterTimeline::now();
+    recorded(&cluster, "change");
+    cluster.event(event("warning", "Warning", 1, now), now);
+    cluster.event(event("normal", "Normal", 1, now), now);
+    let path = dir.join("changes-000001.jsonl");
+    crate::config::private_file::OMIT_CREATE_FOR
+        .with(|slot| *slot.borrow_mut() = Some(path.clone()));
+    timelines.flush();
+    crate::config::private_file::OMIT_CREATE_FOR.with(|slot| *slot.borrow_mut() = None);
+    assert!(!path.exists());
+    assert!(matches!(
+        cluster.page(&query(Show::All)).keeping,
+        Keeping::Failed { .. }
+    ));
+    let high = cluster.publishing.lock().high;
+    timelines.flush();
+    assert_eq!(cluster.page(&query(Show::All)).keeping, Keeping::Kept);
+    let restored = holder(Some(root.path().to_path_buf()), true)
+        .0
+        .cluster("kind");
+    restored.seen_cluster("uid-a".into());
+    assert_eq!(
+        placed(&restored.page(&query(Show::All))),
+        (
+            vec!["change".into(), "normal".into(), "warning".into()],
+            vec![]
+        )
+    );
+    assert_eq!(high, 0);
+    assert!(cluster.inner.lock().unkept.is_empty());
+    assert_eq!(disk::load(&dir, now).rows.len(), 3);
+    #[cfg(unix)]
+    assert_eq!(mode_of(&path), 0o600);
+}
+
+/// A later open error cannot turn an already written class into a replayable packet.
+#[test]
+fn failing_to_open_the_second_class_preserves_the_first_without_replaying_it() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = disk::dir_of(root.path(), "kind");
+    let timelines = holder(Some(root.path().to_path_buf()), true).0;
+    let cluster = timelines.cluster("kind");
+    cluster.seen_cluster("uid-a".into());
+    let now = ClusterTimeline::now();
+    recorded(&cluster, "written");
+    cluster.event(event("not-written", "Warning", 1, now), now);
+    let path = dir.join("warnings-000001.jsonl");
+    crate::config::private_file::OMIT_CREATE_FOR
+        .with(|slot| *slot.borrow_mut() = Some(path.clone()));
+    timelines.flush();
+    crate::config::private_file::OMIT_CREATE_FOR.with(|slot| *slot.borrow_mut() = None);
+    assert!(matches!(
+        cluster.page(&query(Show::All)).keeping,
+        Keeping::Failed { .. }
+    ));
+    assert!(!path.exists());
+    assert_eq!(cluster.publishing.lock().high, 2);
+    assert!(!cluster.inner.lock().unkept.is_empty());
+    timelines.flush();
+    recorded(&cluster, "after");
+    timelines.flush();
+    let saved = disk::load(&dir, now);
+    assert_eq!(
+        saved
+            .rows
+            .iter()
+            .map(|r| (r.seq, r.id.as_str()))
+            .collect::<Vec<_>>(),
+        [(1, "written"), (3, "after")]
+    );
+    assert_eq!(saved.unreadable, 0);
+}
+
+/// An old checkpoint may be followed by a fresh row through exactly the same connection.
+#[test]
+fn a_fresh_uncommitted_change_keeps_its_owner_after_a_week_without_a_flush() {
+    resumed_tail(true, false, None);
+}
+
+/// A cluster clock in year 9999 cannot change the local lifetime of either append.
+#[test]
+fn a_fresh_uncommitted_event_keeps_its_owner_but_the_older_skewed_event_still_expires() {
+    resumed_tail(true, true, None);
+}
+
+/// More than one append may survive without a single successful state write.
+#[test]
+fn a_tail_with_no_prior_checkpoint_uses_its_last_local_time_without_claiming_the_gap() {
+    resumed_tail(false, true, None);
+}
+
+/// Proof for the recovered suffix must not vouch for a week of the earlier recording.
+#[test]
+fn a_split_after_recovering_a_recent_row_never_extends_the_earlier_observation() {
+    resumed_tail(true, false, Some("changes-000001.jsonl"));
+}
+
+/// A recovered event's local clock cannot keep an earlier skewed event or its old range alive.
+#[test]
+fn a_split_after_recovering_a_skewed_event_never_revives_the_old_range() {
+    resumed_tail(true, true, Some("normal-000001.jsonl"));
+}
+
+fn resumed_tail(checkpoint: bool, skew: bool, hide: Option<&str>) {
+    let root = tempfile::tempdir().unwrap();
+    let dir = disk::dir_of(root.path(), "kind");
+    let open = || holder(Some(root.path().to_path_buf()), true).0;
+    let now = ClusterTimeline::now();
+    let old = now - KEEP_FOR_MS - 86_400_000;
+    {
+        let first = open();
+        let cluster = first.cluster("kind");
+        cluster.seen_cluster("uid-a".into());
+        cluster.change(change("old", old, "Pod", None, "api"));
+        if checkpoint && skew {
+            cluster.event(event("expired", "Normal", 1, LAST_SECOND_OF_9999), old);
+        }
+        let mut initial = Timelines::take(&cluster, true);
+        initial.now = old;
+        let range = initial.state.as_mut().unwrap().lineages.last_mut().unwrap();
+        range.from = old - 1000;
+        range.to = old;
+        disk::FAIL_FINAL_STATE.set(!checkpoint);
+        first.write(&cluster, true, initial);
+        assert_eq!(dir.join("state.json").exists(), checkpoint);
+        if skew {
+            cluster.event(event("fresh", "Normal", 1, LAST_SECOND_OF_9999), now);
+        } else {
+            recorded(&cluster, "fresh");
+        }
+        disk::FAIL_FINAL_STATE.set(true);
+        first.flush();
+        assert!(matches!(
+            cluster.page(&query(Show::All)).keeping,
+            Keeping::Failed { .. }
+        ));
+    }
+    let recovered = disk::load(&dir, ClusterTimeline::now());
+    assert_eq!(recovered.unreadable, 0);
+    assert!(!recovered
+        .lineages
+        .iter()
+        .any(|r| r.from < now - 86_400_000 && r.to >= now - 86_400_000));
+    let expected = (vec!["fresh".into()], vec![]);
+    for pass in 0..2 {
+        let same = open();
+        let cluster = same.cluster("kind");
+        cluster.seen_cluster("uid-a".into());
+        assert_eq!(placed(&cluster.page(&query(Show::All))), expected);
+        let hidden = hide.filter(|_| pass == 0).map(|name| dir.join(name));
+        skip_entry(hidden.as_deref());
+        same.flush();
+        skip_entry(None);
+        let page = cluster.page(&query(Show::All));
+        if hide.is_some() {
+            assert!(dir.join("recovered-000001/state.json").is_file());
+            let joined = disk::load(&dir, ClusterTimeline::now());
+            assert_eq!(joined.unreadable, 0);
+            assert!(!joined
+                .lineages
+                .iter()
+                .any(|r| r.from < now - 86_400_000 && r.to >= now - 86_400_000));
+            assert!(!page.vouched.iter().any(|r| r.first == 1));
+        }
+        assert_eq!(placed(&page), expected);
+        assert!(page.spans.meta.is_empty() && page.spans.followed.is_empty());
+    }
+    if skew {
+        let later = disk::load(&dir, now + KEEP_FOR_MS + 3_600_000);
+        assert!(!later
+            .rows
+            .iter()
+            .any(|row| row.id == "fresh" || row.id == "expired"));
+    }
+    let other = open();
+    let cluster = other.cluster("kind");
+    cluster.seen_cluster("uid-b".into());
+    recorded(&cluster, "new-b");
+    other.flush();
+    let again = open().cluster("kind");
+    again.seen_cluster("uid-b".into());
+    assert_eq!(
+        placed(&again.page(&query(Show::All))),
+        (vec!["new-b".into()], vec![])
+    );
+    assert!(!disk::load(&dir, now)
+        .rows
+        .iter()
+        .any(|row| row.id == "fresh"));
+}
+
+/// A second class may never have reached the file. The first cannot be appended twice.
+#[test]
+fn a_failure_after_the_first_append_blocks_replay_and_marks_the_observation_gap() {
+    let root = tempfile::tempdir().unwrap();
+    let open = || holder(Some(root.path().to_path_buf()), true).0;
+    let timelines = open();
+    let cluster = timelines.cluster("kind");
+    cluster.seen_cluster("uid-a".into());
+    recorded(&cluster, "before");
+    timelines.flush();
+    recorded(&cluster, "first");
+    let now = ClusterTimeline::now();
+    cluster.event(event("lost", "Warning", 1, now), now);
+    disk::FAIL_AFTER_APPEND.set(true);
+    timelines.flush();
+    assert!(matches!(
+        cluster.page(&query(Show::All)).keeping,
+        Keeping::Failed { .. }
+    ));
+    assert!(!cluster.inner.lock().unkept.is_empty());
+    assert_eq!(cluster.publishing.lock().high, 3);
+    timelines.flush();
+    recorded(&cluster, "after");
+    timelines.flush();
+    let again = open().cluster("kind");
+    again.seen_cluster("uid-a".into());
+    assert_eq!(
+        placed(&again.page(&query(Show::All))),
+        (
+            vec!["after".into(), "before".into(), "first".into()],
+            vec![]
+        )
+    );
+}
+
+/// A short write can leave half an object in a file this same writer still holds.
+#[test]
+fn the_next_row_is_not_glued_to_a_torn_json_record() {
+    cut_last_append(false);
+}
+
+/// A complete JSON object can be read but is not a boundary for the next append.
+#[test]
+fn a_complete_object_without_a_newline_survives_the_next_append() {
+    cut_last_append(true);
+}
+
+fn cut_last_append(full: bool) {
+    for restart in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let open = || holder(Some(root.path().to_path_buf()), true).0;
+        let path = disk::dir_of(root.path(), "kind").join("changes-000001.jsonl");
+        let first = open();
+        let cluster = first.cluster("kind");
+        cluster.seen_cluster("uid-a".into());
+        recorded(&cluster, "before");
+        first.flush();
+        recorded(&cluster, "cut");
+        disk::CUT_APPEND.set(Some(full));
+        first.flush();
+        assert!(matches!(
+            cluster.page(&query(Show::All)).keeping,
+            Keeping::Failed { .. }
+        ));
+        let original = std::fs::read(&path).unwrap();
+        assert!(!original.ends_with(b"\n"));
+        let next = if restart { open() } else { first };
+        let cluster = next.cluster("kind");
+        cluster.seen_cluster("uid-a".into());
+        recorded(&cluster, "after");
+        next.flush();
+        let restored = open().cluster("kind");
+        restored.seen_cluster("uid-a".into());
+        let page = restored.page(&query(Show::All));
+        let expected = if full {
+            vec!["after".into(), "before".into(), "cut".into()]
+        } else {
+            vec!["after".into(), "before".into()]
+        };
+        assert_eq!(placed(&page), (expected, vec![]), "restart={restart}");
+        assert_eq!(page.unreadable, usize::from(!full));
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+    }
+}
+
+/// A long outage must not turn a bounded store into an unbounded retry queue.
+#[test]
+fn failed_packets_keep_the_newest_rows_per_class_and_report_every_eviction() {
+    let root = tempfile::tempdir().unwrap();
+    let open = || holder(Some(root.path().to_path_buf()), true).0;
+    let dir = disk::dir_of(root.path(), "kind");
+    let timelines = open();
+    let cluster = timelines.cluster("kind");
+    cluster.seen_cluster("uid-a".into());
+    std::fs::write(&dir, b"unavailable").unwrap();
+    let base = ClusterTimeline::now() - 1000;
+    disk::RETRY_CAPS.set(Some([2, 1, 1]));
+    for (id, delta) in [("c3", 3), ("c1", 1), ("c2", 2)] {
+        cluster.change(change(id, base + delta, "Pod", None, "api"));
+    }
+    for (id, class, delta) in [
+        ("w2", "Warning", 2),
+        ("w1", "Warning", 1),
+        ("n1", "Normal", 1),
+        ("n2", "Normal", 2),
+    ] {
+        cluster.event(event(id, class, 1, base + delta), base + delta);
+    }
+    timelines.flush();
+    assert!(matches!(
+        cluster.page(&query(Show::All)).keeping,
+        Keeping::Failed { .. }
+    ));
+    cluster.change(change("c4", base + 4, "Pod", None, "api"));
+    timelines.flush();
+    assert!(matches!(
+        cluster.page(&query(Show::All)).keeping,
+        Keeping::Failed { .. }
+    ));
+    std::fs::rename(&dir, root.path().join("moved")).unwrap();
+    for id in ["fresh-1", "fresh-2", "fresh-3"] {
+        recorded(&cluster, id);
+    }
+    timelines.flush();
+    disk::RETRY_CAPS.set(None);
+    let restored = open().cluster("kind");
+    restored.seen_cluster("uid-a".into());
+    let page = restored.page(&query(Show::All));
+    let (actual, unknown) = placed(&page);
+    assert_eq!(
+        actual,
+        ["c3", "c4", "fresh-1", "fresh-2", "fresh-3", "n2", "w2"]
+    );
+    assert!(unknown.is_empty());
+    assert_eq!(page.let_go.changes.unwrap().before, base + 2);
+    assert_eq!(page.let_go.warnings.unwrap().before, base + 1);
+    assert_eq!(page.let_go.normal.unwrap().before, base + 1);
+    assert!(!cluster.inner.lock().unkept.is_empty());
+}
+
+/// Repeating one event during an outage cannot evict an independent warning.
+#[test]
+fn the_retry_budget_counts_a_series_once_within_its_recording() {
+    retry_series(4);
+}
+
+/// A correction may move an event backwards. Its newest version is the last one received.
+#[test]
+fn a_retry_keeps_the_corrected_count_even_when_its_timestamp_moves_backwards() {
+    retry_series(1);
+}
+
+fn retry_series(corrected: i64) {
+    let root = tempfile::tempdir().unwrap();
+    let dir = disk::dir_of(root.path(), "kind");
+    let timelines = holder(Some(root.path().to_path_buf()), true).0;
+    let cluster = timelines.cluster("kind");
+    cluster.seen_cluster("uid-a".into());
+    std::fs::write(&dir, b"unavailable").unwrap();
+    let base = ClusterTimeline::now() - 1000;
+    disk::RETRY_CAPS.set(Some([2, 2, 2]));
+    cluster.event(event("w1", "Warning", 1, base + 2), base + 2);
+    cluster.event(event("w2", "Warning", 1, base + 3), base + 3);
+    timelines.flush();
+    cluster.event(event("w2", "Warning", 2, base + corrected), base + 4);
+    timelines.flush();
+    assert!(matches!(
+        cluster.page(&query(Show::All)).keeping,
+        Keeping::Failed { .. }
+    ));
+    std::fs::rename(&dir, root.path().join("moved")).unwrap();
+    timelines.flush();
+    disk::RETRY_CAPS.set(None);
+    let restored = holder(Some(root.path().to_path_buf()), true)
+        .0
+        .cluster("kind");
+    restored.seen_cluster("uid-a".into());
+    let page = restored.page(&query(Show::All));
+    assert_eq!(placed(&page), (vec!["w1".into(), "w2".into()], vec![]));
+    let row = page.rows.iter().find(|r| r.id == "w2").unwrap();
+    assert!(matches!(&row.what, RowSays::Event { event } if event.count == Some(2)));
+    assert_eq!(row.at, base + corrected);
+    assert_eq!(page.let_go.warnings, None);
+    assert!(cluster.inner.lock().unkept.is_empty());
+}
+
+/// A later connection's confirmation can still be revoked while the unplaced event stays.
+#[test]
+fn a_retry_never_merges_the_same_event_id_from_two_recordings() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = disk::dir_of(root.path(), "kind");
+    let timelines = holder(Some(root.path().to_path_buf()), true).0;
+    let cluster = timelines.cluster("kind");
+    cluster.not_identified("unavailable".into());
+    std::fs::write(&dir, b"unavailable").unwrap();
+    let base = ClusterTimeline::now() - 1000;
+    disk::RETRY_CAPS.set(Some([2, 2, 2]));
+    cluster.event(event("shared", "Warning", 1, base), base);
+    timelines.flush();
+    timelines.client_replaced("kind");
+    cluster.handed_over();
+    cluster.seen_cluster("uid-a".into());
+    cluster.event(event("shared", "Warning", 2, base + 1), base + 1);
+    timelines.flush();
+    cluster.seen_cluster("uid-b".into());
+    std::fs::rename(&dir, root.path().join("moved")).unwrap();
+    timelines.flush();
+    disk::RETRY_CAPS.set(None);
+    let restored = holder(Some(root.path().to_path_buf()), true)
+        .0
+        .cluster("kind");
+    restored.seen_cluster("uid-b".into());
+    let page = restored.page(&query(Show::All));
+    assert_eq!(placed(&page), (vec![], vec!["shared".into()]));
+    assert!(matches!(&page.rows[0].what, RowSays::Event { event } if event.count == Some(1)));
+}
+
+/// A tail the writer cannot read must not cost the remaining classes of an already started batch.
+#[cfg(unix)]
+#[test]
+fn a_write_only_tail_is_reported_and_the_next_event_starts_its_own_segment() {
+    use std::os::unix::fs::PermissionsExt;
+    for changes in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        let open = || holder(Some(root.path().to_path_buf()), true).0;
+        let dir = disk::dir_of(root.path(), "kind");
+        let path = dir.join("normal-000001.jsonl");
+        let base = ClusterTimeline::now() - 1000;
+        let first = open();
+        let cluster = first.cluster("kind");
+        cluster.seen_cluster("uid-a".into());
+        cluster.event(event("before", "Normal", 1, base), base);
+        first.flush();
+        let original = std::fs::read(&path).unwrap();
+        let permissions = std::fs::metadata(&path).unwrap().permissions();
+        let next = open();
+        let cluster = next.cluster("kind");
+        cluster.seen_cluster("uid-a".into());
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o200)).unwrap();
+        if changes {
+            recorded(&cluster, "change");
+        }
+        cluster.event(event("after", "Normal", 1, base + 1), base + 1);
+        next.flush();
+        std::fs::set_permissions(&path, permissions).unwrap();
+        let restored = open().cluster("kind");
+        restored.seen_cluster("uid-a".into());
+        let page = restored.page(&query(Show::All));
+        let mut expected = vec!["after".into(), "before".into()];
+        if changes {
+            expected.push("change".into());
+        }
+        assert_eq!(placed(&page), (expected, vec![]), "changes={changes}");
+        assert_eq!(page.unreadable, 0);
+        assert!(dir.join("normal-000002.jsonl").is_file());
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        let current = cluster.page(&query(Show::All));
+        assert_eq!(current.keeping, Keeping::Kept);
+        assert_eq!(current.unreadable, 1);
+        assert!(cluster.inner.lock().unkept.is_empty());
+    }
+}
+
+/// A correction older than the window removes the previous version without saving its text.
+#[test]
+fn an_expired_correction_retires_the_saved_warning() {
+    correct_outside_window("Warning", "Warning", false);
+}
+
+/// Losing the directory must not turn an expired correction into a forgotten update.
+#[test]
+fn an_expired_correction_still_retires_the_saved_warning_after_a_retry() {
+    correct_outside_window("Warning", "Warning", true);
+}
+
+/// The superseded version may be in the other class's file.
+#[test]
+fn an_expired_correction_retires_the_other_event_class() {
+    for (before, after) in [("Warning", "Normal"), ("Normal", "Warning")] {
+        correct_outside_window(before, after, false);
+    }
+}
+
+/// A class change and a storage outage must agree with the live series.
+#[test]
+fn an_expired_correction_retires_the_other_event_class_after_a_retry() {
+    for (before, after) in [("Warning", "Normal"), ("Normal", "Warning")] {
+        correct_outside_window(before, after, true);
+    }
+}
+
+fn correct_outside_window(before: &str, after: &str, outage: bool) {
+    let root = tempfile::tempdir().unwrap();
+    let open = || holder(Some(root.path().to_path_buf()), true).0;
+    let dir = disk::dir_of(root.path(), "kind");
+    let held = root.path().join("held");
+    let first = open();
+    let cluster = first.cluster("kind");
+    cluster.seen_cluster("uid-a".into());
+    let now = ClusterTimeline::now();
+    let edge = now - KEEP_FOR_MS;
+    cluster.event(event("peer", before, 1, now), now);
+    cluster.event(event("corrected", before, 1, edge + 60_000), now);
+    first.flush();
+    let saved = open().cluster("kind");
+    saved.seen_cluster("uid-a".into());
+    assert_eq!(
+        placed(&saved.page(&query(Show::All))),
+        (vec!["corrected".into(), "peer".into()], vec![])
+    );
+    if outage {
+        std::fs::rename(&dir, &held).unwrap();
+        std::fs::write(&dir, b"unavailable").unwrap();
+    }
+    let mut correction = event("corrected", after, 2, edge - 60_000);
+    correction.message = Some("already-expired-update".into());
+    cluster.event(correction, now);
+    let expected = (vec!["peer".into()], vec![]);
+    assert_eq!(placed(&cluster.page(&query(Show::All))), expected);
+    first.flush();
+    if outage {
+        assert!(matches!(
+            cluster.page(&query(Show::All)).keeping,
+            Keeping::Failed { .. }
+        ));
+        std::fs::rename(&dir, root.path().join("moved")).unwrap();
+        std::fs::rename(&held, &dir).unwrap();
+        first.flush();
+    }
+    assert_eq!(cluster.page(&query(Show::All)).keeping, Keeping::Kept);
+    for _ in 0..2 {
+        let restored = open();
+        let cluster = restored.cluster("kind");
+        cluster.seen_cluster("uid-a".into());
+        let page = cluster.page(&query(Show::All));
+        assert_eq!(
+            placed(&page),
+            expected,
+            "{before} to {after}, outage={outage}"
+        );
+        assert_eq!(page.unreadable, 0);
+        assert_eq!(page.let_go, LetGoes::default());
+        restored.flush();
+    }
+    for entry in std::fs::read_dir(&dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_file() {
+            assert!(!std::fs::read_to_string(path)
+                .unwrap()
+                .contains("already-expired-update"));
+        }
+    }
+}
+
+/// The client can identify the cluster after its first event, even after the first flush.
+#[test]
+fn the_same_connection_can_confirm_a_correction_after_the_event_expires() {
+    for tick in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        let open = || holder(Some(root.path().to_path_buf()), true).0;
+        let now = ClusterTimeline::now();
+        let first = open();
+        let cluster = first.cluster("kind");
+        cluster.seen_cluster("uid-a".into());
+        cluster.event(event("w", "Warning", 1, now), now);
+        cluster.event(event("peer", "Warning", 1, now), now);
+        first.flush();
+        let next = open();
+        let cluster = next.cluster("kind");
+        cluster.event(event("w", "Normal", 2, now - KEEP_FOR_MS - 1000), now);
+        if tick {
+            next.flush();
+        }
+        cluster.seen_cluster("uid-a".into());
+        next.flush();
+        let restored = open().cluster("kind");
+        restored.seen_cluster("uid-a".into());
+        assert_eq!(
+            placed(&restored.page(&query(Show::All))),
+            (vec!["peer".into()], vec![]),
+            "tick={tick}"
+        );
+    }
+}
+
+/// An upgrade can leave a confirmed recording without the newer per-connection ID.
+#[test]
+fn an_expired_update_also_retires_a_pre_upgrade_version_on_the_same_cluster() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = disk::dir_of(root.path(), "kind");
+    let open = || holder(Some(root.path().to_path_buf()), true).0;
+    let now = ClusterTimeline::now();
+    let first = open();
+    let cluster = first.cluster("kind");
+    cluster.seen_cluster("uid-a".into());
+    cluster.event(event("legacy", "Warning", 1, now), now);
+    cluster.event(event("peer", "Warning", 1, now), now);
+    first.flush();
+    let state = dir.join("state.json");
+    let mut value: Value = serde_json::from_slice(&std::fs::read(&state).unwrap()).unwrap();
+    for line in value["lineages"].as_array_mut().unwrap() {
+        line.as_object_mut().unwrap().remove("recording");
+    }
+    std::fs::write(&state, value.to_string()).unwrap();
+    let segment = dir.join("warnings-000001.jsonl");
+    let mut old = String::new();
+    for line in std::fs::read_to_string(&segment).unwrap().lines() {
+        let mut row: Value = serde_json::from_str(line).unwrap();
+        row.as_object_mut().unwrap().remove("origin");
+        old.push_str(&row.to_string());
+        old.push('\n');
+    }
+    std::fs::write(&segment, old).unwrap();
+    let next = open();
+    let cluster = next.cluster("kind");
+    cluster.seen_cluster("uid-a".into());
+    cluster.event(event("legacy", "Normal", 2, now - KEEP_FOR_MS - 1000), now);
+    next.flush();
+    let restored = open().cluster("kind");
+    restored.seen_cluster("uid-a".into());
+    assert_eq!(
+        placed(&restored.page(&query(Show::All))),
+        (vec!["peer".into()], vec![])
+    );
+}
+
+/// A different connection can never confirm an unknown client's correction.
+#[test]
+fn a_new_connection_cannot_apply_someone_elses_unconfirmed_correction() {
+    let root = tempfile::tempdir().unwrap();
+    let open = || holder(Some(root.path().to_path_buf()), true).0;
+    let now = ClusterTimeline::now();
+    let first = open();
+    let cluster = first.cluster("kind");
+    cluster.seen_cluster("uid-a".into());
+    cluster.event(event("w", "Warning", 1, now), now);
+    first.flush();
+    let next = open();
+    let cluster = next.cluster("kind");
+    cluster.not_identified("unavailable".into());
+    cluster.event(event("w", "Normal", 2, now - KEEP_FOR_MS - 1000), now);
+    next.flush();
+    next.client_replaced("kind");
+    cluster.handed_over();
+    cluster.seen_cluster("uid-a".into());
+    next.flush();
+    let restored = open().cluster("kind");
+    restored.seen_cluster("uid-a".into());
+    assert_eq!(
+        placed(&restored.page(&query(Show::All))),
+        (vec!["w".into()], vec![])
+    );
+}
+
+/// Corrections to a series never saved must not leave the private Event ID in state.
+#[test]
+fn no_correction_is_written_for_an_event_seen_only_with_saving_off() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = disk::dir_of(root.path(), "kind");
+    let timelines = holder(Some(root.path().to_path_buf()), true).0;
+    let cluster = timelines.cluster("kind");
+    let now = ClusterTimeline::now();
+    cluster.seen_cluster("uid-a".into());
+    recorded(&cluster, "before");
+    timelines.flush();
+    timelines.set_keep(false);
+    cluster.event(event("private-id", "Warning", 1, now), now);
+    timelines.set_keep(true);
+    recorded(&cluster, "after");
+    timelines.flush();
+    cluster.event(
+        event("private-id", "Normal", 2, now - KEEP_FOR_MS - 1000),
+        now,
+    );
+    timelines.flush();
+    let text = std::fs::read_to_string(dir.join("state.json")).unwrap();
+    assert!(!text.contains("private-id"));
+    assert!(!dir.join("normal-000001.jsonl").exists());
+    assert!(!dir.join("warnings-000001.jsonl").exists());
+}
+
+/// Repeatedly correcting fresh events while storage is down cannot create an unbounded index.
+#[test]
+fn unsaved_event_versions_do_not_leave_any_correction_after_a_retry() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = disk::dir_of(root.path(), "kind");
+    let timelines = holder(Some(root.path().to_path_buf()), true).0;
+    let cluster = timelines.cluster("kind");
+    let now = ClusterTimeline::now();
+    cluster.seen_cluster("uid-a".into());
+    std::fs::write(&dir, b"unavailable").unwrap();
+    for uid in ["only-a", "only-b"] {
+        cluster.event(event(uid, "Warning", 1, now), now);
+        timelines.flush();
+        cluster.event(event(uid, "Warning", 2, now - KEEP_FOR_MS - 1000), now);
+        timelines.flush();
+    }
+    std::fs::rename(&dir, root.path().join("moved")).unwrap();
+    recorded(&cluster, "saved");
+    timelines.flush();
+    let text = std::fs::read_to_string(dir.join("state.json")).unwrap();
+    assert!(!text.contains("only-a") && !text.contains("only-b"));
+    assert!(!dir.join("warnings-000001.jsonl").exists());
+    let saved = disk::load(&dir, now);
+    assert_eq!(
+        saved.rows.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+        ["saved"]
+    );
+}
+
+/// The last short-lived version cannot let the first, longer-lived version return.
+#[test]
+fn successive_corrections_keep_the_longest_deadline_across_classes() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = disk::dir_of(root.path(), "kind");
+    let timelines = holder(Some(root.path().to_path_buf()), true).0;
+    let cluster = timelines.cluster("kind");
+    let now = ClusterTimeline::now();
+    let day = 86_400_000;
+    cluster.seen_cluster("uid-a".into());
+    cluster.event(event("peer", "Normal", 1, now), now);
+    for (count, class, age) in [
+        (1, "Warning", 0),
+        (2, "Normal", 2),
+        (3, "Warning", 3),
+        (4, "Normal", 8),
+    ] {
+        cluster.event(event("many", class, count, now - age * day), now);
+        timelines.flush();
+    }
+    let saved = disk::load(&dir, now + 6 * day);
+    assert_eq!(saved.unreadable, 0);
+    assert_eq!(
+        saved.rows.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+        ["peer"]
+    );
+}
+
+/// A first correction may be the only evidence for a new client's confirmed identity.
+#[test]
+fn the_correction_checkpoint_survives_a_failed_final_state() {
+    failed_correction_state(false, false);
+}
+
+/// A recovered set may lose its final state before the corrected row is readable again.
+#[test]
+fn a_correction_reaches_the_checkpoint_before_a_split_appends() {
+    failed_correction_state(true, false);
+}
+
+/// Learning the UID can be the only change after the first correction reached disk.
+#[test]
+fn a_late_correction_confirmation_is_durable_before_the_next_row() {
+    failed_correction_state(false, true);
+}
+
+fn failed_correction_state(split: bool, late: bool) {
+    let root = tempfile::tempdir().unwrap();
+    let dir = disk::dir_of(root.path(), "kind");
+    let open = || holder(Some(root.path().to_path_buf()), true).0;
+    let now = ClusterTimeline::now();
+    let first = open();
+    let cluster = first.cluster("kind");
+    cluster.seen_cluster("uid-a".into());
+    cluster.event(event("old", "Warning", 1, now), now);
+    cluster.event(event("peer", "Warning", 1, now), now);
+    first.flush();
+    let second = open();
+    let cluster = second.cluster("kind");
+    cluster.event(event("old", "Normal", 2, now - KEEP_FOR_MS - 1000), now);
+    if late {
+        second.flush();
+    }
+    cluster.seen_cluster("uid-a".into());
+    if split {
+        skip_entry(Some(&dir.join("warnings-000001.jsonl")));
+    }
+    recorded(&cluster, "new");
+    disk::FAIL_FINAL_STATE.set(true);
+    second.flush();
+    skip_entry(None);
+    assert!(matches!(
+        cluster.page(&query(Show::All)).keeping,
+        Keeping::Failed { .. }
+    ));
+    let restored = open().cluster("kind");
+    restored.seen_cluster("uid-a".into());
+    let page = restored.page(&query(Show::All));
+    assert_eq!(placed(&page), (vec!["new".into(), "peer".into()], vec![]));
+    assert_eq!(page.unreadable, 0);
+}
+
+/// An already expired event with no previous version never creates an event segment.
+#[test]
+fn a_new_expired_event_leaves_neither_a_segment_nor_an_id_on_disk() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = disk::dir_of(root.path(), "kind");
+    let timelines = holder(Some(root.path().to_path_buf()), true).0;
+    let cluster = timelines.cluster("kind");
+    cluster.seen_cluster("uid-a".into());
+    let now = ClusterTimeline::now();
+    cluster.event(
+        event("not-retained", "Normal", 1, now - KEEP_FOR_MS - 1000),
+        now,
+    );
+    timelines.flush();
+    assert_eq!(cluster.page(&query(Show::All)).keeping, Keeping::Kept);
+    assert!(!dir.join("normal-000001.jsonl").exists());
+    assert!(!std::fs::read_to_string(dir.join("state.json"))
+        .unwrap()
+        .contains("not-retained"));
+}
+
+/// The earlier set may receive proof only from a later recovery, after its rows were decoded.
+#[test]
+fn an_earlier_correction_reaches_the_owner_proved_by_a_later_recovery() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = disk::dir_of(root.path(), "kind");
+    let open = || holder(Some(root.path().to_path_buf()), true).0;
+    let now = ClusterTimeline::now();
+    let first = open();
+    let cluster = first.cluster("kind");
+    cluster.seen_cluster("uid-a".into());
+    cluster.event(event("w", "Warning", 1, now), now);
+    cluster.event(event("peer", "Warning", 1, now), now);
+    first.flush();
+    let next = open();
+    let cluster = next.cluster("kind");
+    cluster.event(event("w", "Normal", 2, now - KEEP_FOR_MS - 1000), now);
+    next.flush();
+    cluster.seen_cluster("uid-a".into());
+    skip_entry(Some(&dir.join("warnings-000001.jsonl")));
+    next.flush();
+    skip_entry(None);
+    assert!(dir.join("recovered-000001/state.json").is_file());
+    for _ in 0..2 {
+        let restored = open();
+        let cluster = restored.cluster("kind");
+        cluster.seen_cluster("uid-a".into());
+        let page = cluster.page(&query(Show::All));
+        assert_eq!(placed(&page), (vec!["peer".into()], vec![]));
+        assert_eq!(page.unreadable, 0);
+        restored.flush();
+    }
+}
+
+/// A different connection's appended row cannot prove who made an expired correction.
+#[test]
+fn a_correction_is_confirmed_even_when_only_another_connection_appends() {
+    let root = tempfile::tempdir().unwrap();
+    let open = || holder(Some(root.path().to_path_buf()), true).0;
+    let now = ClusterTimeline::now();
+    let first = open();
+    let cluster = first.cluster("kind");
+    cluster.seen_cluster("uid-a".into());
+    cluster.event(event("old", "Warning", 1, now), now);
+    cluster.event(event("peer", "Warning", 1, now), now);
+    first.flush();
+    let next = open();
+    let cluster = next.cluster("kind");
+    cluster.seen_cluster("uid-a".into());
+    recorded(&cluster, "new");
+    next.client_replaced("kind");
+    cluster.handed_over();
+    cluster.seen_cluster("uid-a".into());
+    cluster.event(event("old", "Normal", 2, now - KEEP_FOR_MS - 1000), now);
+    disk::FAIL_FINAL_STATE.set(true);
+    next.flush();
+    assert!(matches!(
+        cluster.page(&query(Show::All)).keeping,
+        Keeping::Failed { .. }
+    ));
+    let restored = open().cluster("kind");
+    restored.seen_cluster("uid-a".into());
+    let page = restored.page(&query(Show::All));
+    assert_eq!(placed(&page), (vec!["new".into(), "peer".into()], vec![]));
+    assert_eq!(page.unreadable, 0);
+}
+
+/// The first successful flush after a week cannot revive expired rows or a far-ahead event.
+#[test]
+fn an_expired_retry_never_reaches_a_new_segment() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = disk::dir_of(root.path(), "kind");
+    let timelines = holder(Some(root.path().to_path_buf()), true).0;
+    let cluster = timelines.cluster("kind");
+    cluster.seen_cluster("uid-a".into());
+    std::fs::write(&dir, b"unavailable").unwrap();
+    let old = ClusterTimeline::now() - KEEP_FOR_MS - 86_400_000;
+    cluster.change(change("expired", old, "Pod", None, "api"));
+    cluster.event(event("future", "Normal", 1, LAST_SECOND_OF_9999), old);
+    let mut packet = Timelines::take(&cluster, true);
+    packet.now = old;
+    packet.since = old - 100;
+    timelines.write(&cluster, true, packet);
+    assert!(matches!(
+        cluster.page(&query(Show::All)).keeping,
+        Keeping::Failed { .. }
+    ));
+    std::fs::rename(&dir, root.path().join("moved")).unwrap();
+    recorded(&cluster, "fresh");
+    timelines.flush();
+    let saved = disk::load(&dir, ClusterTimeline::now());
+    assert_eq!(
+        saved.rows.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+        ["fresh"]
+    );
+    assert_eq!(saved.unreadable, 0);
+    assert!(!dir.join("normal-000001.jsonl").exists());
+    assert_eq!(saved.let_go, LetGoes::default());
+}
+
+/// Time spent waiting for storage must not restart a skewed event's retention clock.
+#[test]
+fn a_retry_keeps_the_first_local_observation_time() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = disk::dir_of(root.path(), "kind");
+    let timelines = holder(Some(root.path().to_path_buf()), true).0;
+    let cluster = timelines.cluster("kind");
+    cluster.seen_cluster("uid-a".into());
+    std::fs::write(&dir, b"unavailable").unwrap();
+    let first = ClusterTimeline::now() - 86_400_000;
+    cluster.event(event("future", "Warning", 1, LAST_SECOND_OF_9999), first);
+    let mut packet = Timelines::take(&cluster, true);
+    packet.now = first;
+    packet.since = first - 100;
+    timelines.write(&cluster, true, packet);
+    timelines.flush();
+    std::fs::rename(&dir, root.path().join("moved")).unwrap();
+    timelines.flush();
+    let saved = disk::load(&dir, ClusterTimeline::now());
+    assert_eq!(saved.rows.len(), 1);
+    assert_eq!(saved.rows[0].at, LAST_SECOND_OF_9999);
+    let text = std::fs::read_to_string(dir.join("warnings-000001.jsonl")).unwrap();
+    let written: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(written["recordedAt"], first);
+    assert!(disk::load(&dir, first + KEEP_FOR_MS + 3_600_000)
+        .rows
+        .is_empty());
+}
+
+/// Creating the isolated directory can fail before the first checkpoint or append.
+#[cfg(unix)]
+#[test]
+fn a_failed_recovery_directory_creation_retries_the_packet_on_an_idle_tick() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().unwrap();
+    let open = || holder(Some(root.path().to_path_buf()), true).0;
+    let dir = disk::dir_of(root.path(), "kind");
+    let timelines = open();
+    let cluster = timelines.cluster("kind");
+    cluster.seen_cluster("uid-a".into());
+    recorded(&cluster, "old-a");
+    timelines.flush();
+    recorded(&cluster, "queued-a");
+    skip_entry(Some(&dir.join("changes-000001.jsonl")));
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+    timelines.flush();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    skip_entry(None);
+    assert!(matches!(
+        cluster.page(&query(Show::All)).keeping,
+        Keeping::Failed { .. }
+    ));
+    timelines.flush();
+    assert_eq!(cluster.page(&query(Show::All)).keeping, Keeping::Kept);
+    let same = open().cluster("kind");
+    same.seen_cluster("uid-a".into());
+    assert_eq!(
+        placed(&same.page(&query(Show::All))),
+        (vec!["old-a".into(), "queued-a".into()], vec![])
+    );
+}
+
+fn future_legacy_pair(dir: &std::path::Path, base: i64) -> std::path::PathBuf {
+    let day = 86_400_000;
+    let path = event_segment(dir, base + 9 * day);
+    let mut near = series_row(event("near", "Normal", 1, base + 6 * day));
+    near.seq = 2;
+    crate::config::private_file::append(
+        &path,
+        format!("{}\n", serde_json::to_string(&near).unwrap()).as_bytes(),
+    )
+    .unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(2_147_483_647))
+        .unwrap();
+    path
+}
+
+/// A cluster date that becomes plausible later cannot start a second retention window.
+#[test]
+fn a_legacy_event_stays_expired_when_the_local_clock_catches_up_to_it() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    let base = ClusterTimeline::now();
+    let day = 86_400_000;
+    let path = future_legacy_pair(dir, base);
+    let initial = disk::load(dir, base + 6 * day);
+    assert_eq!(initial.rows.len(), 2);
+    assert_eq!(initial.rows[0].at, base + 9 * day);
+    assert_eq!(initial.rows[1].at, base + 6 * day);
+    let stable = std::fs::read(&path).unwrap();
+    for elapsed in [8, 9, 10, 13] {
+        let now = base + elapsed * day;
+        let mut current = disk::load(dir, now);
+        assert!(current.blocked.is_none());
+        assert_eq!(current.unreadable, 0);
+        let ids: Vec<_> = current.rows.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids, ["near"], "day {elapsed}");
+        disk::write(
+            dir,
+            &disk::Pending::default(),
+            Some(&disk::State::default()),
+            now,
+            &mut current.journal,
+        )
+        .unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), stable);
+    }
+    let now = base + 14 * day;
+    let mut expired = disk::load(dir, now);
+    assert!(expired.rows.is_empty());
+    disk::write(
+        dir,
+        &disk::Pending::default(),
+        Some(&disk::State::default()),
+        now,
+        &mut expired.journal,
+    )
+    .unwrap();
+    assert!(!path.exists());
+}
+
+/// Keeping off or an incomplete directory must never cause a legacy file to be rewritten.
+#[test]
+fn a_legacy_repair_respects_disabled_keeping_and_incomplete_reads() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = disk::dir_of(root.path(), "kind");
+    crate::config::private_file::dir(&dir).unwrap();
+    let base = ClusterTimeline::now();
+    let path = future_legacy_pair(&dir, base);
+    let saved = std::fs::read(&path).unwrap();
+    let stamp = segment_ms(&path);
+    let off = holder(Some(root.path().to_path_buf()), false).0;
+    let page = off.cluster("kind").page(&query(Show::All));
+    assert_eq!(page.keeping, Keeping::Off);
+    off.flush();
+    let uncertain = disk::load_for(&dir, base + 8 * 86_400_000, false);
+    assert!(uncertain.unreadable > 0);
+    assert!(!uncertain.rows.iter().any(|r| r.id == "near"));
+    assert!(!dir.join("recovered-times-v1").exists());
+    assert_eq!(std::fs::read(&path).unwrap(), saved);
+    assert_eq!(segment_ms(&path), stamp);
+    let hidden = dir.join("changes-000001.jsonl");
+    std::fs::write(&hidden, b"").unwrap();
+    skip_entry(Some(&hidden));
+    let partial = disk::load(&dir, base + 6 * 86_400_000);
+    assert!(partial.blocked.is_some());
+    assert!(partial.unreadable > 0);
+    assert_eq!(std::fs::read(&path).unwrap(), saved);
+    assert_eq!(segment_ms(&path), stamp);
+    skip_entry(None);
+    crate::config::private_file::append(&path, b"{broken\n").unwrap();
+    let broken = std::fs::read(&path).unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(2_147_483_647))
+        .unwrap();
+    assert!(disk::load(&dir, base + 6 * 86_400_000).unreadable > 0);
+    assert_eq!(std::fs::read(&path).unwrap(), broken);
+}
+
+/// A temporary inability to migrate cannot buy an already expired event another week.
+#[test]
+fn the_first_legacy_observation_survives_a_read_only_segment() {
+    delayed_repair(false, 6);
+}
+
+/// Losing a neighbouring directory entry must not let late events return on a complete read.
+#[test]
+fn the_first_legacy_observation_survives_a_missing_neighbour() {
+    delayed_repair(true, 6);
+}
+
+/// The first saved date already vouches for near, even if the original segment is read-only.
+#[test]
+fn a_read_only_segment_keeps_its_recent_append_on_the_first_read() {
+    delayed_repair(false, 8);
+}
+
+/// The fallback date is useful immediately, before the next complete directory scan.
+#[test]
+fn a_missing_neighbour_keeps_the_recent_append_on_the_first_read() {
+    delayed_repair(true, 8);
+}
+
+fn delayed_repair(hidden: bool, first_day: i64) {
+    let root = tempfile::tempdir().unwrap();
+    let dir = disk::dir_of(root.path(), "kind");
+    crate::config::private_file::dir(&dir).unwrap();
+    let base = ClusterTimeline::now();
+    let day = 86_400_000;
+    let path = future_legacy_pair(&dir, base);
+    let original = std::fs::read(&path).unwrap();
+    let sibling = dir.join("changes-000001.jsonl");
+    let writable = std::fs::metadata(&path).unwrap().permissions();
+    if hidden {
+        std::fs::write(&sibling, b"").unwrap();
+        skip_entry(Some(&sibling));
+    } else {
+        let mut permissions = writable.clone();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&path, permissions).unwrap();
+    }
+    for (elapsed, name) in [(6, "six"), (8, "eight")] {
+        if elapsed < first_day {
+            continue;
+        }
+        let now = base + elapsed * day;
+        let mut held = disk::load(&dir, now);
+        assert!(held.blocked.is_some());
+        assert_eq!(held.unreadable, usize::from(hidden));
+        assert_eq!(held.rows.iter().any(|r| r.id == "late"), elapsed == 6);
+        assert!(
+            held.rows.iter().any(|r| r.id == "near"),
+            "first_day={first_day}, hidden={hidden}"
+        );
+        let repeat = disk::load(&dir, now);
+        assert_eq!(repeat.rows, held.rows);
+        let mut row = series_row(event(name, "Normal", 1, now));
+        row.seq = held.journal.high + 1;
+        disk::write(
+            &dir,
+            &disk::Pending {
+                rows: vec![row],
+                ..Default::default()
+            },
+            Some(&disk::State::default()),
+            now,
+            &mut held.journal,
+        )
+        .unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+    }
+    if hidden {
+        skip_entry(None);
+    } else {
+        std::fs::set_permissions(&path, writable).unwrap();
+    }
+    let off = disk::load_for(&dir, base + 9 * day, false);
+    assert_eq!(off.unreadable, 0);
+    assert!(off.rows.iter().any(|r| r.id == "near"));
+    assert!(!off.rows.iter().any(|r| r.id == "late"));
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+    for elapsed in [9, 10, 13] {
+        let repaired = disk::load(&dir, base + elapsed * day);
+        assert!(repaired.blocked.is_none());
+        assert_eq!(repaired.unreadable, 0);
+        let ids: Vec<_> = repaired.rows.iter().map(|r| r.id.as_str()).collect();
+        let expected = if first_day == 6 {
+            vec!["near", "six", "eight"]
+        } else {
+            vec!["near", "eight"]
+        };
+        assert_eq!(ids, expected, "hidden={hidden}, day {elapsed}");
+    }
+    assert_eq!(
+        std::fs::read_dir(dir.join("recovered-times-v1"))
+            .unwrap()
+            .count(),
+        1
+    );
+    let text = std::fs::read_to_string(&path).unwrap();
+    let late: Value = serde_json::from_str(text.lines().next().unwrap()).unwrap();
+    assert!(late["recordedAt"]
+        .as_i64()
+        .is_some_and(|at| at <= base + 600_000));
+    let timelines = holder(Some(root.path().to_path_buf()), true).0;
+    timelines.clear().unwrap();
+    assert!(!dir.exists());
+}
+
+/// A stale recovery path must not hold up a switch between two fully dated journals.
+#[test]
+fn replacing_a_cluster_with_stamped_rows_does_not_need_legacy_dates() {
+    for isolated in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let open = || holder(Some(root.path().to_path_buf()), true).0;
+        let dir = disk::dir_of(root.path(), "kind");
+        let before = open();
+        let old = before.cluster("kind");
+        old.seen_cluster("uid-a".into());
+        let now = ClusterTimeline::now();
+        old.event(event("old-a", "Normal", 1, now), now);
+        before.flush();
+        if isolated {
+            skip_entry(Some(&dir.join("normal-000001.jsonl")));
+            recorded(&old, "also-old");
+            before.flush();
+            skip_entry(None);
+        }
+        let obstruction = dir.join("recovered-times-v1");
+        std::fs::write(&obstruction, b"unrelated").unwrap();
+        let next = open();
+        let cluster = next.cluster("kind");
+        cluster.seen_cluster("uid-b".into());
+        cluster.event(event("new-b", "Normal", 1, now), now);
+        next.flush();
+        let after = cluster.page(&query(Show::All));
+        assert_eq!(after.keeping, Keeping::Kept, "isolated={isolated}");
+        assert_eq!(after.unreadable, 0);
+        let reopened = open().cluster("kind");
+        reopened.seen_cluster("uid-b".into());
+        assert_eq!(
+            placed(&reopened.page(&query(Show::All))),
+            (vec!["new-b".into()], vec![])
+        );
+        assert_eq!(std::fs::read(&obstruction).unwrap(), b"unrelated");
+    }
+}
+
+/// A missing date store matters only if an actual rewrite keeps a legacy row.
+#[test]
+fn dropping_nothing_or_the_last_legacy_row_ignores_unusable_dates() {
+    for remove in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        let now = ClusterTimeline::now();
+        let path = event_segment(dir, now);
+        let saved = std::fs::read(&path).unwrap();
+        let mut current = disk::load(dir, now);
+        let obstruction = dir.join("recovered-times-v1");
+        std::fs::create_dir(&obstruction).unwrap();
+        std::fs::write(obstruction.join("unrelated.json"), b"foreign").unwrap();
+        let seq = if remove { 1 } else { 2 };
+        let pending = disk::Pending {
+            drop: vec![disk::Revocation {
+                range: (seq, seq),
+                recording: None,
+            }],
+            ..Default::default()
+        };
+        disk::write(dir, &pending, None, now, &mut current.journal).unwrap();
+        let remaining = std::fs::read(&path).unwrap();
+        assert_eq!(remaining, if remove { vec![] } else { saved });
+        assert_eq!(
+            std::fs::read(obstruction.join("unrelated.json")).unwrap(),
+            b"foreign"
+        );
+    }
+}
+
+/// The segment is already durable when removal of its old date fails. Keep the new rows too.
+#[cfg(unix)]
+#[test]
+fn a_refused_date_cleanup_keeps_recording_without_inventing_a_gap() {
+    use std::os::unix::fs::PermissionsExt;
+    for isolated in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        let base = ClusterTimeline::now();
+        let day = 86_400_000;
+        future_legacy_pair(dir, base);
+        let sibling = dir.join("changes-000001.jsonl");
+        std::fs::write(&sibling, b"").unwrap();
+        skip_entry(Some(&sibling));
+        let mut first = disk::load(dir, base + 6 * day);
+        assert!(first.unreadable > 0);
+        if isolated {
+            disk::write(
+                dir,
+                &disk::Pending::default(),
+                Some(&disk::State::default()),
+                base + 6 * day,
+                &mut first.journal,
+            )
+            .unwrap();
+        }
+        skip_entry(None);
+        let now = base + 9 * day;
+        let mut held = disk::load_for(dir, now, false);
+        assert_eq!(held.rows.len(), 1);
+        let folder = dir.join("recovered-times-v1");
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let mut next = series_row(event("new", "Normal", 1, now));
+        next.seq = 3;
+        let pending = disk::Pending {
+            rows: vec![next],
+            drop: vec![disk::Revocation {
+                range: (2, 2),
+                recording: None,
+            }],
+            ..Default::default()
+        };
+        let result = disk::write(
+            dir,
+            &pending,
+            Some(&disk::State::default()),
+            now,
+            &mut held.journal,
+        );
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o700)).unwrap();
+        result.unwrap();
+        assert_eq!(held.journal.missed, 0, "isolated={isolated}");
+        let after = disk::load(dir, now);
+        assert_eq!(after.rows.len(), 1);
+        assert_eq!(after.rows[0].id, "new");
+    }
+}
+
+/// A redundant marker left on a read-only volume says nothing about the completeness of the read.
+#[cfg(unix)]
+#[test]
+fn the_first_successful_repair_does_not_count_an_unremoved_date_as_a_read_gap() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    let now = ClusterTimeline::now();
+    let day = 86_400_000;
+    future_legacy_pair(dir, now);
+    let sibling = dir.join("changes-000001.jsonl");
+    std::fs::write(&sibling, b"").unwrap();
+    skip_entry(Some(&sibling));
+    assert_eq!(disk::load(dir, now + 6 * day).unreadable, 1);
+    skip_entry(None);
+    let dates = dir.join("recovered-times-v1");
+    std::fs::set_permissions(&dates, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let saved = disk::load(dir, now + 9 * day);
+    std::fs::set_permissions(&dates, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(saved.unreadable, 0);
+    assert!(saved.blocked.is_none());
+    assert_eq!(saved.rows.len(), 1);
+    assert_eq!(saved.rows[0].id, "near");
+}
+
+/// If yesterday's date disappears between load and flush, today's row still reaches disk.
+#[test]
+fn losing_a_saved_date_between_load_and_flush_keeps_the_new_batch() {
+    for isolated in [false, true] {
+        interrupted_retirement(isolated, true);
+    }
+}
+
+/// Append must not give an existing read-only segment its owner's write bit back.
+#[test]
+fn an_append_leaves_a_now_read_only_tail_untouched() {
+    let dir = tempfile::tempdir().unwrap();
+    let now = ClusterTimeline::now();
+    let mut held = series_row(event("held", "Normal", 1, now));
+    held.seq = 1;
+    let mut new = series_row(event("new", "Normal", 1, now));
+    new.seq = 2;
+    let write = |row, journal: &mut disk::Journal| {
+        disk::write(
+            dir.path(),
+            &disk::Pending {
+                rows: vec![row],
+                ..Default::default()
+            },
+            Some(&disk::State::default()),
+            now,
+            journal,
+        )
+    };
+    write(held, &mut disk::Journal::default()).unwrap();
+    let mut loaded = disk::load(dir.path(), now);
+    let path = dir.path().join("normal-000001.jsonl");
+    let bytes = std::fs::read(&path).unwrap();
+    let writable = std::fs::metadata(&path).unwrap().permissions();
+    let mut permissions = writable.clone();
+    permissions.set_readonly(true);
+    std::fs::set_permissions(&path, permissions).unwrap();
+    let result = write(new, &mut loaded.journal);
+    let kept_read_only = std::fs::metadata(&path).unwrap().permissions().readonly();
+    std::fs::set_permissions(&path, writable).unwrap();
+    result.unwrap();
+    assert!(kept_read_only);
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    assert!(dir.path().join("normal-000002.jsonl").is_file());
+    let saved = disk::load(dir.path(), now);
+    let ids: Vec<_> = saved.rows.iter().map(|r| r.id.as_str()).collect();
+    assert_eq!(ids, ["held", "new"]);
+    assert_eq!(saved.unreadable, 0);
+}
+
+/// Read-only inputs must not be overwritten through a writable parent directory.
+#[test]
+fn losing_write_access_to_a_segment_after_load_keeps_the_new_batch() {
+    for isolated in [false, true] {
+        interrupted_retirement(isolated, false);
+    }
+}
+
+fn interrupted_retirement(isolated: bool, broken_date: bool) {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    let base = ClusterTimeline::now();
+    let day = 86_400_000;
+    let path = future_legacy_pair(dir, base);
+    let original = std::fs::read(&path).unwrap();
+    let sibling = dir.join("changes-000001.jsonl");
+    std::fs::write(&sibling, b"").unwrap();
+    skip_entry(Some(&sibling));
+    let mut first = disk::load(dir, base + 6 * day);
+    if isolated {
+        disk::write(
+            dir,
+            &disk::Pending::default(),
+            Some(&disk::State::default()),
+            base + 6 * day,
+            &mut first.journal,
+        )
+        .unwrap();
+    }
+    skip_entry(None);
+    let now = base + 9 * day;
+    let mut held = disk::load_for(dir, now, false);
+    assert_eq!(held.rows.len(), 1);
+    assert_eq!(held.rows[0].id, "near");
+    let date = std::fs::read_dir(dir.join("recovered-times-v1"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|p| p.extension().is_some_and(|ext| ext == "json"))
+        .unwrap();
+    let valid = std::fs::read(&date).unwrap();
+    let writable = std::fs::metadata(&path).unwrap().permissions();
+    if broken_date {
+        std::fs::write(&date, b"broken").unwrap();
+    } else {
+        let mut permissions = writable.clone();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&path, permissions).unwrap();
+    }
+    let mut next = series_row(event("new", "Normal", 1, now));
+    next.seq = 3;
+    let pending = disk::Pending {
+        rows: vec![next],
+        drop: vec![disk::Revocation {
+            range: (2, 2),
+            recording: None,
+        }],
+        ..Default::default()
+    };
+    let written = disk::write(
+        dir,
+        &pending,
+        Some(&disk::State::default()),
+        now,
+        &mut held.journal,
+    );
+    if !broken_date {
+        std::fs::set_permissions(&path, writable).unwrap();
+    }
+    written.unwrap();
+    let delayed = disk::load_for(dir, now, false);
+    assert_eq!(delayed.rows.iter().filter(|r| r.id == "new").count(), 1);
+    if broken_date {
+        assert!(delayed.unreadable > 0);
+        std::fs::write(&date, &valid).unwrap();
+    }
+    assert!(
+        std::fs::read(&path).unwrap() == original,
+        "the source segment was overwritten"
+    );
+    for _ in 0..2 {
+        let mut restored = disk::load(dir, now);
+        assert_eq!(restored.unreadable, 0);
+        let ids: Vec<_> = restored.rows.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            ["new"],
+            "isolated={isolated}, broken_date={broken_date}"
+        );
+        disk::write(
+            dir,
+            &disk::Pending::default(),
+            Some(&disk::State::default()),
+            now,
+            &mut restored.journal,
+        )
+        .unwrap();
+    }
+}
+
+/// A damaged state in an older set must not veto a new cluster or preserve its predecessor's spans.
+#[test]
+fn failed_state_retirement_preserves_the_next_clusters_rows_and_privacy() {
+    for isolated in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let open = || holder(Some(root.path().to_path_buf()), true).0;
+        let dir = disk::dir_of(root.path(), "kind");
+        let first = open();
+        let old = first.cluster("kind");
+        old.seen_cluster("uid-a".into());
+        old.spans(|spans, at| spans.begin(Source::Meta, at, Cover::default()));
+        recorded(&old, "old-a");
+        first.flush();
+        if isolated {
+            skip_entry(Some(&dir.join("changes-000001.jsonl")));
+            recorded(&old, "old-tail");
+            first.flush();
+            skip_entry(None);
+        }
+        let state = dir.join("state.json");
+        let valid = std::fs::read(&state).unwrap();
+        let second = open();
+        let cluster = second.cluster("kind");
+        if !isolated {
+            second.set_keep(false);
+        }
+        std::fs::write(&state, b"broken").unwrap();
+        cluster.seen_cluster("uid-b".into());
+        if !isolated {
+            recorded(&cluster, "private-b");
+            second.flush();
+            assert_eq!(cluster.page(&query(Show::All)).keeping, Keeping::Off);
+            second.set_keep(true);
+        }
+        recorded(&cluster, "new-b");
+        second.flush();
+        assert_eq!(cluster.page(&query(Show::All)).keeping, Keeping::Kept);
+        assert_eq!(std::fs::read(&state).unwrap(), b"broken");
+        std::fs::write(&state, &valid).unwrap();
+        for _ in 0..2 {
+            let restored = open();
+            let cluster = restored.cluster("kind");
+            cluster.seen_cluster("uid-b".into());
+            let page = cluster.page(&query(Show::All));
+            assert_eq!(placed(&page), (vec!["new-b".into()], vec![]));
+            assert!(page.spans.meta.is_empty());
+            restored.flush();
+        }
+    }
+}
+
+/// Removing one cluster's neighbour cannot change another event's first retention date.
+#[test]
+fn removing_a_neighbour_while_off_keeps_a_deferred_expiry() {
+    for isolated in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        let base = ClusterTimeline::now();
+        let day = 86_400_000;
+        let path = future_legacy_pair(dir, base);
+        let sibling = dir.join("changes-000001.jsonl");
+        std::fs::write(&sibling, b"").unwrap();
+        skip_entry(Some(&sibling));
+        let mut first = disk::load(dir, base + 6 * day);
+        assert!(first.unreadable > 0);
+        assert_eq!(first.rows.len(), 2);
+        if isolated {
+            disk::write(
+                dir,
+                &disk::Pending::default(),
+                Some(&disk::State::default()),
+                base + 6 * day,
+                &mut first.journal,
+            )
+            .unwrap();
+        }
+        let expired = disk::load(dir, base + 8 * day);
+        skip_entry(None);
+        assert!(!expired.rows.iter().any(|r| r.id == "late"));
+        let now = base + 9 * day;
+        let mut off = disk::load_for(dir, now, false);
+        assert_eq!(off.rows.len(), 1);
+        assert_eq!(off.rows[0].id, "near");
+        let drop = disk::Pending {
+            drop: vec![disk::Revocation {
+                range: (2, 2),
+                recording: None,
+            }],
+            ..Default::default()
+        };
+        disk::write(dir, &drop, None, now, &mut off.journal).unwrap();
+        let restored = disk::load_for(dir, now, false);
+        assert_eq!(restored.unreadable, 0);
+        assert!(
+            restored.rows.is_empty(),
+            "isolated={isolated}: {:?}",
+            restored.rows
+        );
+        let kept = std::fs::read_to_string(path).unwrap();
+        assert!(!kept.contains("near"));
+        let late: Value = serde_json::from_str(kept.lines().next().unwrap()).unwrap();
+        assert!(late["recordedAt"]
+            .as_i64()
+            .is_some_and(|at| at <= base + 600_000));
+    }
+}
+
+/// A file name can be reused while the previous segment is still awaiting repair.
+#[test]
+fn a_saved_retention_date_only_applies_to_the_bytes_first_seen() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    let base = ClusterTimeline::now();
+    let day = 86_400_000;
+    let path = future_legacy_pair(dir, base);
+    let sibling = dir.join("changes-000001.jsonl");
+    std::fs::write(&sibling, b"").unwrap();
+    skip_entry(Some(&sibling));
+    let first = disk::load(dir, base + 6 * day);
+    skip_entry(None);
+    assert!(first.unreadable > 0);
+    let original = std::fs::read_to_string(&path).unwrap();
+    let replace = |text: &str| {
+        std::fs::write(&path, text).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(2_147_483_647))
+            .unwrap();
+    };
+    replace(&original.replace("late", "replacement"));
+    let next = disk::load(dir, base + 9 * day);
+    assert!(next.blocked.is_none());
+    assert!(next.rows.iter().any(|r| r.id == "replacement"));
+    replace(&original);
+    let restored = disk::load(dir, base + 10 * day);
+    assert!(restored.blocked.is_none());
+    assert_eq!(restored.rows.len(), 1);
+    assert_eq!(restored.rows[0].id, "near");
+}
+
+/// Losing the saved first date must not let an uncertain row silently restart its week.
+#[test]
+fn an_unreadable_first_date_keeps_the_input_and_reports_the_gap() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = disk::dir_of(root.path(), "kind");
+    crate::config::private_file::dir(&dir).unwrap();
+    let base = ClusterTimeline::now();
+    let day = 86_400_000;
+    let path = future_legacy_pair(&dir, base);
+    let sibling = dir.join("changes-000001.jsonl");
+    std::fs::write(&sibling, b"").unwrap();
+    let original = std::fs::read(&path).unwrap();
+    skip_entry(Some(&sibling));
+    let first = disk::load(&dir, base + 6 * day);
+    skip_entry(None);
+    assert!(first.unreadable > 0);
+    let folder = dir.join("recovered-times-v1");
+    let marker = std::fs::read_dir(&folder)
+        .unwrap()
+        .map(|f| f.unwrap().path())
+        .find(|f| f.extension().is_some_and(|ext| ext == "json"))
+        .unwrap();
+    #[cfg(unix)]
+    {
+        assert_eq!(mode_of(&folder), 0o700);
+        assert_eq!(mode_of(&marker), 0o600);
+    }
+    let prior = std::fs::read_to_string(&marker).unwrap();
+    assert!(!prior.contains("late"));
+    assert!(!prior.contains("near"));
+    let size = disk::measure(root.path()).unwrap().0;
+    assert_eq!(size, (original.len() + prior.len()) as u64);
+    std::fs::write(&marker, b"broken").unwrap();
+    let uncertain = disk::load(&dir, base + 9 * day);
+    assert!(uncertain.blocked.is_some());
+    assert!(uncertain.unreadable > 0);
+    assert!(!uncertain.rows.iter().any(|r| r.id == "late"));
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+    assert_eq!(std::fs::read(&marker).unwrap(), b"broken");
+    let timelines = holder(Some(root.path().to_path_buf()), true).0;
+    timelines.clear().unwrap();
+    assert!(!folder.exists());
+}
+
+/// If the migration cannot be made durable, a later read cannot silently give a row a new age.
+#[cfg(unix)]
+#[test]
+fn a_read_only_legacy_segment_keeps_its_bytes_and_reports_an_ambiguous_age() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    let base = ClusterTimeline::now();
+    let path = future_legacy_pair(dir, base);
+    let saved = std::fs::read(&path).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o400)).unwrap();
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let seen = disk::load(dir, base + 9 * 86_400_000);
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(!dir.join("recovered-times-v1").exists());
+    let intact = std::fs::read(&path).unwrap();
+    let mode = mode_of(&path);
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(intact, saved);
+    assert_eq!(mode, 0o400);
+    assert!(seen.blocked.is_some());
+    assert!(seen.unreadable > 0);
+    assert!(!seen.rows.iter().any(|r| r.id == "late"));
+}
+
+/// A first read cannot repopulate the in-memory history while Clear is
+/// removing a cluster not yet visible to its cache walk.
+#[test]
+fn a_cold_read_waits_for_the_clear_in_progress() {
+    let root = tempfile::tempdir().unwrap();
+    let first = holder(Some(root.path().to_path_buf()), true).0;
+    recorded(&first.cluster("kind"), "old");
+    first.flush();
+    let again = holder(Some(root.path().to_path_buf()), true).0;
+    let clearing = again.io.lock();
+    let (started, reading) = std::sync::mpsc::channel();
+    let (published, rows) = std::sync::mpsc::channel();
+    let reader = again.clone();
+    let thread = std::thread::spawn(move || {
+        started.send(()).unwrap();
+        published.send(reader.cluster("kind")).unwrap();
+    });
+    reading.recv().unwrap();
+    let early = rows.recv_timeout(std::time::Duration::from_millis(100));
+    disk::clear(root.path()).unwrap();
+    drop(clearing);
+    let loaded = early.unwrap_or_else(|_| {
+        rows.recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap()
+    });
+    thread.join().unwrap();
+    assert!(loaded.page(&query(Show::All)).rows.is_empty());
+    assert!(again
+        .cluster("kind")
+        .page(&query(Show::All))
+        .rows
+        .is_empty());
+}
+
+/// Closing the app between writer ticks must persist the last row,
+/// without waiting for a background tick that can no longer run.
+#[tokio::test]
+async fn a_normal_quit_saves_the_last_changes() {
+    let root = tempfile::tempdir().unwrap();
+    let mut state = crate::state::AppState::new().unwrap();
+    state.timeline = holder(Some(root.path().to_path_buf()), true).0;
+    let cluster = state.timeline.cluster("kind");
+    cluster.seen_cluster("uid-a".into());
+    recorded(&cluster, "last");
+    crate::quit::WayOut::of(&state).take().await;
+    let restored = holder(Some(root.path().to_path_buf()), true)
+        .0
+        .cluster("kind");
+    restored.seen_cluster("uid-a".into());
+    assert_eq!(
+        placed(&restored.page(&query(Show::All))),
+        (vec!["last".into()], vec![])
+    );
+}
+
+/// The signal handler has already waited for persistence. The window's
+/// exit callback must return immediately, even when the disk is busy.
+#[tokio::test]
+async fn a_second_exit_callback_does_not_wait_for_the_disk_again() {
+    let mut state = crate::state::AppState::new().unwrap();
+    state.timeline = holder(None, false).0;
+    state.timeline.cluster("kind");
+    crate::quit::WayOut::of(&state).take().await;
+    let second = crate::quit::WayOut::of(&state);
+    let _busy = state.timeline.io.lock();
+    assert!(futures::FutureExt::now_or_never(second.take()).is_some());
+}
+
 /// Yesterday's rows are there after a restart, and the span that was open
 /// ends where the app last ran. Fails if either is lost or the span runs on.
 #[test]
@@ -921,7 +4496,9 @@ fn a_restart_reads_back_the_rows_and_ends_the_open_span() {
         timelines.flush();
     }
     let (timelines, _rx) = holder(Some(root.path().to_path_buf()), true);
-    let page = timelines.cluster("kind").page(&query(Show::All));
+    let cluster = timelines.cluster("kind");
+    assert!(!cluster.seen_cluster("uid-a".into()));
+    let page = cluster.page(&query(Show::All));
     assert_eq!(page.rows.len(), 2);
     assert_eq!(page.unreadable, 0);
     let span = &page.spans.followed[0];
@@ -1115,6 +4692,29 @@ fn rows_held_when_the_cluster_could_not_be_settled_are_said_to_be() {
     assert_eq!(cluster.page(&query(Show::All)).identity, Identity::Known);
 }
 
+/// A reconnect and an inconclusive check can both precede the first
+/// row. The next connection must still see that uncertainty.
+#[test]
+fn an_empty_history_remembers_a_replacement_and_an_unsettled_check() {
+    let (timelines, _rx) = holder(None, false);
+    let cluster = timelines.cluster("kind");
+    cluster.seen_cluster("uid-a".into());
+    timelines.client_replaced("kind");
+    assert_eq!(cluster.inner.lock().checked, Identity::NotChecked);
+    cluster.unsettled();
+    assert_eq!(cluster.inner.lock().checked, Identity::Unsettled);
+    recorded(&cluster, "during");
+    cluster.handed_over();
+    assert_eq!(
+        cluster.page(&query(Show::All)).identity,
+        Identity::Unsettled
+    );
+    assert_eq!(
+        placed(&cluster.page(&query(Show::All))),
+        (vec![], vec!["during".into()])
+    );
+}
+
 /// Two follows met: one settled the cluster through the client held, the
 /// other's three reads each went through a client already replaced. Fails
 /// if the second call's failure turns that check into "perhaps another".
@@ -1242,6 +4842,487 @@ fn a_connection_that_could_not_read_leaves_the_read_ones_around_it_placed() {
     assert_eq!(placed(&cluster.page(&query(Show::All))), expected);
 }
 
+/// Event time comes from the cluster. A fast clock can keep a row in
+/// the window longer than the connection that recorded it.
+#[test]
+fn an_event_outliving_its_connection_stays_placed_after_a_restart() {
+    let root = tempfile::tempdir().unwrap();
+    let now = ClusterTimeline::now();
+    {
+        let (timelines, _rx) = holder(Some(root.path().to_path_buf()), true);
+        let cluster = timelines.cluster("kind");
+        cluster.seen_cluster("uid-a".into());
+        let ended = now - KEEP_FOR_MS - 60_000;
+        cluster.event(event("late", "Warning", 1, ended + 300_000), ended);
+        {
+            let mut inner = cluster.inner.lock();
+            inner.current.from = ended - 10_000;
+            inner.reconnected(ended);
+        }
+        cluster.seen_cluster("uid-a".into());
+        cluster.event(event("recent", "Warning", 1, now), now);
+        timelines.flush();
+        assert_eq!(
+            placed(&cluster.page(&query(Show::Warnings))),
+            (vec!["late".into(), "recent".into()], vec![])
+        );
+    }
+    let (timelines, _rx) = holder(Some(root.path().to_path_buf()), true);
+    let cluster = timelines.cluster("kind");
+    cluster.seen_cluster("uid-a".into());
+    timelines.flush();
+    assert_eq!(
+        placed(&cluster.page(&query(Show::Warnings))),
+        (vec!["late".into(), "recent".into()], vec![])
+    );
+    timelines.client_replaced("kind");
+    assert!(cluster.seen_cluster("uid-b".into()));
+    assert!(cluster.page(&query(Show::Warnings)).rows.is_empty());
+}
+
+fn backdated_events(root: &std::path::Path) -> Arc<Timelines> {
+    let (timelines, _rx) = holder(Some(root.to_owned()), true);
+    let cluster = timelines.cluster("kind");
+    let ended = ClusterTimeline::now() - KEEP_FOR_MS - 60_000;
+    cluster.seen_cluster("uid-a".into());
+    cluster.event(event("late", "Warning", 1, ended + 300_000), ended);
+    cluster.event(event("expired", "Normal", 1, ended), ended);
+    {
+        let mut inner = cluster.inner.lock();
+        inner.current.from = ended - 10_000;
+        inner.reconnected(ended);
+    }
+    timelines.flush();
+    let dir = disk::dir_of(root, "kind");
+    // The older writer kept this entire file until its next sweep.
+    let mut expired = series_row(event("expired", "Normal", 1, ended));
+    expired.seq = 2;
+    crate::config::private_file::write(
+        &dir.join("normal-000001.jsonl"),
+        format!("{}\n", serde_json::to_string(&expired).unwrap()).as_bytes(),
+    )
+    .unwrap();
+    let at = std::time::UNIX_EPOCH + std::time::Duration::from_millis(ended.try_into().unwrap());
+    for name in ["warnings-000001.jsonl", "normal-000001.jsonl"] {
+        std::fs::File::options()
+            .write(true)
+            .open(dir.join(name))
+            .unwrap()
+            .set_modified(at)
+            .unwrap();
+    }
+    timelines
+}
+
+fn set_segment_ms(path: &std::path::Path, at: i64) {
+    std::fs::File::options()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(
+            std::time::UNIX_EPOCH + std::time::Duration::from_millis(at.try_into().unwrap()),
+        )
+        .unwrap();
+}
+
+fn segment_ms(path: &std::path::Path) -> i64 {
+    std::fs::metadata(path)
+        .unwrap()
+        .modified()
+        .unwrap()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis()
+        .try_into()
+        .unwrap()
+}
+
+/// The previous release skips and removes a whole segment by its modification time.
+#[test]
+fn reopening_an_old_segment_protects_the_current_event_without_extending_observation() {
+    let root = tempfile::tempdir().unwrap();
+    drop(backdated_events(root.path()));
+    let dir = disk::dir_of(root.path(), "kind");
+    let warning = dir.join("warnings-000001.jsonl");
+    let expired = dir.join("normal-000001.jsonl");
+    let before = std::fs::read(dir.join("state.json")).unwrap();
+    let ended = segment_ms(&expired);
+    let loaded = disk::load(&dir, ClusterTimeline::now());
+    assert_eq!(loaded.rows.len(), 1);
+    assert_eq!(loaded.rows[0].id, "late");
+    assert_eq!(segment_ms(&warning), loaded.rows[0].at);
+    assert_eq!(segment_ms(&expired), ended);
+    assert_eq!(std::fs::read(dir.join("state.json")).unwrap(), before);
+}
+
+/// Appending to the same file resets its timestamp to this machine's clock.
+#[test]
+fn a_newer_event_keeps_both_classes_visible_after_an_older_append() {
+    let root = tempfile::tempdir().unwrap();
+    let timelines = holder(Some(root.path().to_path_buf()), true).0;
+    let cluster = timelines.cluster("kind");
+    let dir = disk::dir_of(root.path(), "kind");
+    let now = ClusterTimeline::now();
+    for at in [now + 600_000, now] {
+        for kind in ["Warning", "Normal"] {
+            cluster.event(event(&format!("{kind}-{at}"), kind, 1, at), now);
+        }
+        timelines.flush();
+        for name in ["warnings-000001.jsonl", "normal-000001.jsonl"] {
+            assert_eq!(segment_ms(&dir.join(name)), now + 600_000, "{name}");
+        }
+    }
+}
+
+/// Removing a different cluster's row replaces the file even with keeping off.
+#[test]
+fn rewriting_a_segment_dates_only_the_events_that_remain() {
+    let root = tempfile::tempdir().unwrap();
+    let now = ClusterTimeline::now();
+    let mut first = series_row(event("kept", "Normal", 1, now + 300_000));
+    first.seq = 1;
+    let mut second = series_row(event("removed", "Normal", 1, now + 600_000));
+    second.seq = 2;
+    let mut times = disk::Journal::default();
+    let mut pending = disk::Pending {
+        rows: vec![first, second],
+        ..Default::default()
+    };
+    disk::write(
+        root.path(),
+        &pending,
+        Some(&disk::State::default()),
+        now,
+        &mut times,
+    )
+    .unwrap();
+    pending.rows.clear();
+    pending.drop.push(disk::Revocation {
+        range: (2, 2),
+        recording: None,
+    });
+    disk::write(root.path(), &pending, None, now, &mut times).unwrap();
+    let segment = root.path().join("normal-000001.jsonl");
+    assert_eq!(segment_ms(&segment), now + 300_000);
+    let loaded = disk::load(root.path(), now);
+    assert_eq!(loaded.rows.len(), 1);
+    assert_eq!(loaded.rows[0].id, "kept");
+}
+
+/// A bad timestamp must neither mask a recoverable row nor pin the segment forever.
+#[test]
+fn an_invalid_event_instant_is_reported_without_hiding_its_neighbour() {
+    let root = tempfile::tempdir().unwrap();
+    let now = ClusterTimeline::now();
+    let good = series_row(event("ok", "Warning", 1, now + 600_000));
+    let mut bad = series_row(event("bad", "Warning", 1, now));
+    bad.at = i64::MAX;
+    let path = root.path().join("warnings-000001.jsonl");
+    std::fs::write(
+        &path,
+        format!(
+            "{}\n{}\n",
+            serde_json::to_string(&good).unwrap(),
+            serde_json::to_string(&bad).unwrap()
+        ),
+    )
+    .unwrap();
+    // A legacy row's ten minutes start at the file's mtime, which can lag the wall clock.
+    for (written, expected) in [(now - 1, now - 1), (now, now + 600_000)] {
+        set_segment_ms(&path, written);
+        let loaded = disk::load(root.path(), now);
+        assert_eq!(loaded.unreadable, 1);
+        assert_eq!(loaded.rows, std::slice::from_ref(&good));
+        assert_eq!(segment_ms(&path), expected);
+    }
+}
+
+/// A malformed instant must fail before it can pin an otherwise valid segment.
+#[test]
+fn an_unrepresentable_event_time_is_not_appended() {
+    let dir = tempfile::tempdir().unwrap();
+    let now = ClusterTimeline::now();
+    let mut row = series_row(event("bad", "Warning", 1, now));
+    row.at = i64::MAX;
+    let pending = disk::Pending {
+        rows: vec![row],
+        ..Default::default()
+    };
+    let result = disk::write(
+        dir.path(),
+        &pending,
+        Some(&disk::State::default()),
+        now,
+        &mut disk::Journal::default(),
+    );
+    assert!(result.is_err());
+    assert!(!dir.path().join("warnings-000001.jsonl").exists());
+}
+
+/// Reopening the repaired file must not bring its expired rows back into the window.
+#[test]
+fn a_current_event_does_not_revive_its_expired_neighbour_on_the_second_open() {
+    let root = tempfile::tempdir().unwrap();
+    let now = ClusterTimeline::now();
+    let mut late = series_row(event("late", "Normal", 1, now - KEEP_FOR_MS + 300_000));
+    late.seq = 1;
+    let mut old = series_row(event("expired", "Normal", 1, now - KEEP_FOR_MS - 300_000));
+    old.seq = 2;
+    let path = root.path().join("normal-000001.jsonl");
+    std::fs::write(
+        &path,
+        format!(
+            "{}\n{}\n",
+            serde_json::to_string(&late).unwrap(),
+            serde_json::to_string(&old).unwrap()
+        ),
+    )
+    .unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(
+            std::time::UNIX_EPOCH + std::time::Duration::from_millis(old.at.try_into().unwrap()),
+        )
+        .unwrap();
+    for _ in 0..2 {
+        let loaded = disk::load(root.path(), now);
+        let mut store = Store::default();
+        store.restore(loaded.rows, loaded.let_go, now);
+        assert!(store.holds(&late));
+        assert!(!store.holds(&old));
+        assert_eq!(
+            store.newest(),
+            old.seq,
+            "do not reuse a number still on disk"
+        );
+        assert_eq!(segment_ms(&path), late.at);
+    }
+}
+
+const LAST_SECOND_OF_9999: i64 = 253_402_300_799_000;
+
+fn event_segment(dir: &std::path::Path, at: i64) -> std::path::PathBuf {
+    let path = dir.join("normal-000001.jsonl");
+    let mut row = series_row(event("late", "Normal", 1, at));
+    row.seq = 1;
+    std::fs::write(&path, format!("{}\n", serde_json::to_string(&row).unwrap())).unwrap();
+    path
+}
+
+/// An appendable file may still refuse an explicit timestamp, including the last second of 9999.
+#[test]
+fn a_refused_timestamp_does_not_stop_later_writes_or_the_next_session() {
+    disk::SET_TIME_AS.set(Some(Err(std::io::ErrorKind::PermissionDenied)));
+    let root = tempfile::tempdir().unwrap();
+    let now = ClusterTimeline::now();
+    let open = || holder(Some(root.path().to_path_buf()), true).0;
+    for (step, id) in ["far", "after", "restart"].into_iter().enumerate() {
+        let timelines = open();
+        let cluster = timelines.cluster("kind");
+        cluster.seen_cluster("uid-a".into());
+        let at = if step == 0 { LAST_SECOND_OF_9999 } else { now };
+        cluster.event(event(id, "Warning", 1, at), now);
+        recorded(&cluster, &format!("change-{step}"));
+        timelines.flush();
+        assert_eq!(cluster.page(&query(Show::All)).keeping, Keeping::Kept);
+        let saved = disk::load(&disk::dir_of(root.path(), "kind"), now);
+        assert!(saved.blocked.is_none());
+        assert_eq!(saved.unreadable, 0);
+        assert_eq!(saved.rows.len(), 2 * (step + 1));
+        assert!(saved.rows.iter().any(|row| row.id == id));
+        assert_eq!(saved.identity.as_deref(), Some("uid-a"));
+    }
+}
+
+/// A filesystem that reports success but clips the date cannot decide whether a row is current.
+#[test]
+fn a_clipped_timestamp_keeps_an_old_segment_until_its_last_event_expires() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    let now = ClusterTimeline::now();
+    let path = event_segment(dir, LAST_SECOND_OF_9999);
+    let before = segment_ms(&path);
+    let clipped = std::time::UNIX_EPOCH + std::time::Duration::from_secs(2_147_483_647);
+    disk::SET_TIME_AS.set(Some(Ok(clipped)));
+    let later = now + KEEP_FOR_MS + 60_000;
+    let mut loaded = disk::load(dir, later);
+    assert!(loaded.blocked.is_none());
+    assert_eq!(loaded.unreadable, 0);
+    assert_eq!(loaded.rows.len(), 1);
+    assert_eq!(loaded.rows[0].at, LAST_SECOND_OF_9999);
+    assert_eq!(segment_ms(&path), before);
+    let flush = |now, times: &mut disk::Journal| {
+        disk::write(
+            dir,
+            &disk::Pending::default(),
+            Some(&disk::State::default()),
+            now,
+            times,
+        )
+        .unwrap()
+    };
+    flush(later, &mut loaded.journal);
+    assert!(path.exists());
+    assert_eq!(disk::load(dir, later).rows.len(), 1);
+    let loss = flush(LAST_SECOND_OF_9999 + KEEP_FOR_MS + 1, &mut loaded.journal);
+    assert!(!path.exists());
+    assert!(loss.normal.is_none());
+}
+
+/// A failed verification after a successful set cannot block the next append.
+#[test]
+fn an_unreadable_timestamp_after_repair_preserves_the_original_date_and_the_next_row() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    let now = ClusterTimeline::now();
+    let path = event_segment(dir, now + 600_000);
+    set_segment_ms(&path, now);
+    let before = segment_ms(&path);
+    disk::FAIL_TIME_CHECK.set(true);
+    let mut loaded = disk::load(dir, now);
+    assert!(loaded.blocked.is_none());
+    assert_eq!(loaded.unreadable, 0);
+    assert_eq!(segment_ms(&path), before);
+    let mut next = series_row(event("next", "Normal", 1, now));
+    next.seq = 2;
+    let pending = disk::Pending {
+        rows: vec![next],
+        ..Default::default()
+    };
+    disk::write(
+        dir,
+        &pending,
+        Some(&disk::State::default()),
+        now,
+        &mut loaded.journal,
+    )
+    .unwrap();
+    let saved = disk::load(dir, now);
+    assert!(saved.blocked.is_none());
+    assert_eq!(
+        saved
+            .rows
+            .iter()
+            .map(|row| row.id.as_str())
+            .collect::<Vec<_>>(),
+        ["late", "next"]
+    );
+}
+
+/// Dropping another cluster's rows must finish even when the remaining timestamp is out of range.
+#[test]
+fn an_unsupported_timestamp_does_not_abort_removal_of_another_clusters_rows() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    let now = ClusterTimeline::now();
+    let path = event_segment(dir, LAST_SECOND_OF_9999);
+    let mut discarded = series_row(event("other", "Normal", 1, now));
+    discarded.seq = 2;
+    crate::config::private_file::append(
+        &path,
+        format!("{}\n", serde_json::to_string(&discarded).unwrap()).as_bytes(),
+    )
+    .unwrap();
+    disk::SET_TIME_AS.set(Some(Err(std::io::ErrorKind::Unsupported)));
+    let mut times = disk::Journal::default();
+    let pending = disk::Pending {
+        drop: vec![disk::Revocation {
+            range: (2, 2),
+            recording: None,
+        }],
+        ..Default::default()
+    };
+    disk::write(dir, &pending, None, now, &mut times).unwrap();
+    assert_eq!(disk::last_event(&times, &path), Some(LAST_SECOND_OF_9999));
+    let saved = disk::load(dir, now);
+    assert!(saved.blocked.is_none());
+    assert_eq!(saved.unreadable, 0);
+    assert_eq!(saved.rows.len(), 1);
+    assert_eq!(saved.rows[0].id, "late");
+}
+
+/// A read-only disk can return the event but cannot make a rollback safe.
+#[cfg(unix)]
+#[test]
+fn a_file_reopened_for_append_after_failed_timestamp_repair_can_still_record() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().unwrap();
+    drop(backdated_events(root.path()));
+    let dir = disk::dir_of(root.path(), "kind");
+    let path = dir.join("warnings-000001.jsonl");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o400)).unwrap();
+    let timelines = holder(Some(root.path().to_path_buf()), true).0;
+    let cluster = timelines.cluster("kind");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    cluster.seen_cluster("uid-a".into());
+    let page = cluster.page(&query(Show::Warnings));
+    assert_eq!(placed(&page).0, ["late"]);
+    assert_eq!(page.unreadable, 0);
+    assert_eq!(page.keeping, Keeping::Kept);
+    let now = ClusterTimeline::now();
+    cluster.event(event("next", "Warning", 1, now), now);
+    timelines.flush();
+    let saved = disk::load(&dir, now);
+    assert!(saved.blocked.is_none());
+    assert!(saved.rows.iter().any(|row| row.id == "next"));
+}
+
+/// Opening a timeline must never change a file outside it through a segment symlink.
+#[cfg(unix)]
+#[test]
+fn a_link_in_place_of_an_event_segment_cannot_redate_an_unrelated_file() {
+    let root = tempfile::tempdir().unwrap();
+    let now = ClusterTimeline::now();
+    let outside = root.path().join("outside");
+    let dir = root.path().join("journal");
+    std::fs::create_dir(&dir).unwrap();
+    let row = series_row(event("late", "Warning", 1, now + 600_000));
+    std::fs::write(&outside, serde_json::to_vec(&row).unwrap()).unwrap();
+    set_segment_ms(&outside, now);
+    let before = segment_ms(&outside);
+    std::os::unix::fs::symlink(&outside, dir.join("warnings-000001.jsonl")).unwrap();
+    let loaded = disk::load(&dir, now);
+    assert!(loaded.blocked.is_some());
+    assert_eq!(segment_ms(&outside), before);
+}
+
+/// A single event in an old segment may still be in the requested week.
+#[test]
+fn old_event_files_are_read_by_their_rows_time() {
+    let root = tempfile::tempdir().unwrap();
+    drop(backdated_events(root.path()));
+    let (again, _rx) = holder(Some(root.path().to_path_buf()), true);
+    let cluster = again.cluster("kind");
+    cluster.seen_cluster("uid-a".into());
+    assert_eq!(
+        placed(&cluster.page(&query(Show::All))),
+        (vec!["late".into()], vec![])
+    );
+    again.flush();
+    assert!(disk::dir_of(root.path(), "kind")
+        .join("warnings-000001.jsonl")
+        .exists());
+}
+
+/// Pruning during an unrelated write cannot discard a later event in
+/// a segment that has not been appended to for a week.
+#[test]
+fn a_flush_keeps_an_old_segment_only_while_an_event_still_reaches_the_window() {
+    let root = tempfile::tempdir().unwrap();
+    let timelines = backdated_events(root.path());
+    let dir = disk::dir_of(root.path(), "kind");
+    let warning = dir.join("warnings-000001.jsonl");
+    let latest = segment_ms(&warning) + 300_000;
+    std::fs::write(dir.join("warnings-000002.jsonl"), b"").unwrap();
+    recorded(&timelines.cluster("kind"), "change");
+    timelines.flush();
+    assert!(warning.exists());
+    assert_eq!(segment_ms(&warning), latest);
+    assert!(!dir.join("normal-000001.jsonl").exists());
+}
+
 /// Another cluster under the name: what was read to be the old one goes,
 /// and what no read placed stays. Fails if the old cluster's rows outlive
 /// the turn, or the unplaced ones are let go or called the new one's.
@@ -1310,7 +5391,6 @@ fn a_row_recorded_while_keeping_was_off_is_not_kept_when_the_cluster_turns() {
         cluster.handed_over();
         cluster.not_identified("forbidden".into());
         recorded(&cluster, "off-row");
-        timelines.flush();
         timelines.set_keep(true);
         timelines.client_replaced("kind");
         cluster.handed_over();
@@ -1323,38 +5403,79 @@ fn a_row_recorded_while_keeping_was_off_is_not_kept_when_the_cluster_turns() {
     assert!(ids.is_empty(), "kept {ids:?}");
 }
 
-/// The turn to another cluster wiped the files and queued what was kept to
-/// be written again; the wipe failed once, and the retry wiped without the
-/// rows. Fails if a row kept and not the old cluster's is lost to a write
-/// that failed once.
-#[cfg(unix)]
+/// A failed rewrite must retry removing A, even with keeping off, and
+/// leave the cluster we could not identify alone.
 #[test]
 fn rows_kept_survive_a_turn_whose_first_write_fails() {
-    use std::os::unix::fs::PermissionsExt;
-    let root = tempfile::tempdir().unwrap();
-    {
+    for keep in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        {
+            let (timelines, _rx) = holder(Some(root.path().to_path_buf()), true);
+            let cluster = timelines.cluster("kind");
+            cluster.not_identified("forbidden".into());
+            recorded(&cluster, "kept");
+            timelines.client_replaced("kind");
+            cluster.handed_over();
+            cluster.seen_cluster("uid-a".into());
+            recorded(&cluster, "a-row");
+            timelines.flush();
+            timelines.set_keep(keep);
+            timelines.client_replaced("kind");
+            cluster.handed_over();
+            let dir = disk::dir_of(root.path(), "kind");
+            let aside = root.path().join("aside");
+            std::fs::rename(&dir, &aside).unwrap();
+            std::fs::write(&dir, b"not a directory").unwrap();
+            assert!(cluster.seen_cluster("uid-b".into()));
+            timelines.flush();
+            assert!(
+                matches!(
+                    cluster.page(&query(Show::All)).keeping,
+                    Keeping::Failed { .. }
+                ),
+                "keep={keep}"
+            );
+            std::fs::remove_file(&dir).unwrap();
+            std::fs::rename(&aside, &dir).unwrap();
+            timelines.flush();
+        }
         let (timelines, _rx) = holder(Some(root.path().to_path_buf()), true);
-        let cluster = timelines.cluster("kind");
-        cluster.not_identified("forbidden".into());
-        recorded(&cluster, "kept");
-        timelines.client_replaced("kind");
-        cluster.handed_over();
-        cluster.seen_cluster("uid-a".into());
-        recorded(&cluster, "a-row");
-        timelines.flush();
-        timelines.client_replaced("kind");
-        cluster.handed_over();
-        let dir = disk::dir_of(root.path(), "kind");
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
-        assert!(cluster.seen_cluster("uid-b".into()));
-        timelines.flush();
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
-        timelines.flush();
+        let page = timelines.cluster("kind").page(&query(Show::All));
+        let ids: Vec<&str> = page.rows.iter().map(|row| row.id.as_str()).collect();
+        assert_eq!(ids, ["kept"], "keep={keep}");
     }
+}
+
+/// A flush prepared for A must not publish that snapshot after B was
+/// identified. Its unplaced rows still belong on disk.
+#[test]
+fn a_turn_before_the_flush_writes_keeps_only_the_unplaced_and_new_rows() {
+    let root = tempfile::tempdir().unwrap();
     let (timelines, _rx) = holder(Some(root.path().to_path_buf()), true);
-    let page = timelines.cluster("kind").page(&query(Show::All));
-    let ids: Vec<&str> = page.rows.iter().map(|row| row.id.as_str()).collect();
-    assert_eq!(ids, ["kept"]);
+    let cluster = timelines.cluster("kind");
+    recorded(&cluster, "unplaced");
+    timelines.client_replaced("kind");
+    cluster.handed_over();
+    cluster.seen_cluster("uid-a".into());
+    recorded(&cluster, "old");
+    let taken = Timelines::take(&cluster, true);
+    timelines.client_replaced("kind");
+    cluster.handed_over();
+    assert!(cluster.seen_cluster("uid-b".into()));
+    recorded(&cluster, "new");
+    timelines.write(&cluster, true, taken);
+    let dir = disk::dir_of(root.path(), "kind");
+    let before_retry = disk::load(&dir, ClusterTimeline::now());
+    assert!(!before_retry.rows.iter().any(|row| row.id == "old"));
+    assert_ne!(before_retry.identity.as_deref(), Some("uid-a"));
+    timelines.flush();
+    let (again, _rx) = holder(Some(root.path().to_path_buf()), true);
+    let restored = again.cluster("kind");
+    assert!(!restored.seen_cluster("uid-b".into()));
+    assert_eq!(
+        placed(&restored.page(&query(Show::All))),
+        (vec!["new".into()], vec!["unplaced".into()])
+    );
 }
 
 /// The new client's watches take over one kind at a time, and until they
@@ -1391,6 +5512,35 @@ fn rows_recorded_before_the_watches_are_handed_over_are_not_another_clusters() {
     }
 }
 
+/// The same UID confirms the handover even if the namespace read
+/// finished last, but a second reconnect must not inherit that check.
+#[test]
+fn a_late_identity_check_vouches_only_for_its_own_handover() {
+    let (timelines, _rx) = holder(None, false);
+    for (context, replace_again) in [("same", false), ("again", true)] {
+        let cluster = timelines.cluster(context);
+        cluster.seen_cluster("uid-a".into());
+        timelines.client_replaced(context);
+        recorded(&cluster, "during");
+        cluster.handed_over();
+        if replace_again {
+            timelines.client_replaced(context);
+            cluster.handed_over();
+        }
+        cluster.seen_cluster("uid-a".into());
+        let (sure, unsure) = placed(&cluster.page(&query(Show::All)));
+        let expected = vec!["during".to_owned()];
+        assert_eq!(
+            (sure, unsure),
+            if replace_again {
+                (vec![], expected)
+            } else {
+                (expected, vec![])
+            }
+        );
+    }
+}
+
 /// Two answers of one epoch, one asked before a reconnect: the window could
 /// not tell which said the later word on which rows are this cluster's.
 /// Fails if a reconnect, a handover or a check leaves the attribution where
@@ -1421,24 +5571,36 @@ fn the_word_on_which_rows_are_this_clusters_moves_with_every_change_to_it() {
 #[test]
 fn a_kept_file_without_a_word_of_its_connections_vouches_for_nothing() {
     let root = tempfile::tempdir().unwrap();
-    {
+    let last_start = {
         let (timelines, _rx) = holder(Some(root.path().to_path_buf()), true);
         let cluster = timelines.cluster("kind");
         cluster.seen_cluster("uid-a".into());
         recorded(&cluster, "one");
-        cluster.spans(|spans, now| spans.begin(Source::Followed, now, Cover::default()));
+        let start = cluster.spans(|spans, now| {
+            spans.begin(Source::Followed, now, Cover::default());
+            now
+        });
         timelines.flush();
-    }
-    let path = disk::dir_of(root.path(), "kind").join("state.json");
+        start
+    };
+    let dir = disk::dir_of(root.path(), "kind");
+    let segment = dir.join("changes-000001.jsonl");
+    let mut legacy: Value = serde_json::from_slice(&std::fs::read(&segment).unwrap()).unwrap();
+    legacy.as_object_mut().unwrap().remove("origin");
+    std::fs::write(&segment, format!("{legacy}\n")).unwrap();
+    let path = dir.join("state.json");
     let written: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-    let read_back = |state: &Value| {
+    let read_back = |state: &Value, same_millisecond: bool| {
         std::fs::write(&path, serde_json::to_vec(state).unwrap()).unwrap();
         let (timelines, _rx) = holder(Some(root.path().to_path_buf()), true);
         let cluster = timelines.cluster("kind");
         cluster.seen_cluster("uid-a".into());
+        if same_millisecond {
+            cluster.inner.lock().current.from = last_start;
+        }
         cluster.page(&query(Show::All))
     };
-    let page = read_back(&written);
+    let page = read_back(&written, false);
     assert_eq!(placed(&page), (vec!["one".to_string()], vec![]));
     assert_eq!(page.spans.followed.len(), 1);
     let mut without = written.clone();
@@ -1446,10 +5608,12 @@ fn a_kept_file_without_a_word_of_its_connections_vouches_for_nothing() {
     let mut garbled = written.clone();
     garbled["lineages"] = json!("garbled");
     for state in [without, garbled] {
-        let page = read_back(&state);
-        assert_eq!(placed(&page), (vec![], vec!["one".to_string()]));
-        assert!(page.spans.followed.is_empty());
-        assert_eq!(page.unreadable, 0);
+        for same_millisecond in [true, false] {
+            let page = read_back(&state, same_millisecond);
+            assert_eq!(placed(&page), (vec![], vec!["one".to_string()]));
+            assert!(page.spans.followed.is_empty());
+            assert_eq!(page.unreadable, 0);
+        }
     }
 }
 
@@ -1518,7 +5682,6 @@ fn a_replaced_client_is_told_to_the_window() {
     timelines.flush();
     while rx.try_recv().is_ok() {}
     timelines.client_replaced("kind");
-    cluster.handed_over();
     timelines.flush();
     assert!(matches!(
         rx.try_recv(),
@@ -1542,7 +5705,32 @@ fn with_keeping_off_nothing_is_written() {
     timelines.flush();
     assert!(!disk::dir_of(root.path(), "kind").exists());
     assert_eq!(cluster.page(&query(Show::All)).keeping, Keeping::Off);
-    assert_eq!(timelines.kept().bytes, 0);
+    assert_eq!(timelines.kept().unwrap().bytes, 0);
+}
+
+/// Enabling keeping before the next tick must not retroactively save a
+/// private row or present that part of the span as a quiet interval.
+#[test]
+fn enabling_keeping_before_a_flush_does_not_save_the_previous_rows_or_their_span() {
+    let root = tempfile::tempdir().unwrap();
+    let (timelines, _rx) = holder(Some(root.path().to_path_buf()), false);
+    let cluster = timelines.cluster("kind");
+    cluster.seen_cluster("uid-a".into());
+    cluster.spans(|spans, now| spans.begin(Source::Followed, now, Cover::default()));
+    let private = ClusterTimeline::now();
+    recorded(&cluster, "off");
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    timelines.set_keep(true);
+    recorded(&cluster, "on");
+    cluster.spans(SpanSets::heartbeat);
+    timelines.flush();
+    let (again, _rx) = holder(Some(root.path().to_path_buf()), true);
+    let restored = again.cluster("kind");
+    restored.seen_cluster("uid-a".into());
+    let page = restored.page(&query(Show::All));
+    assert_eq!(placed(&page), (vec!["on".into()], vec![]));
+    assert!(!page.spans.followed.is_empty());
+    assert!(page.spans.followed.iter().all(|span| span.from > private));
 }
 
 /// Keeping off from ten to eleven, then on again: the rows of that hour were
@@ -1555,6 +5743,7 @@ fn a_stretch_whose_rows_were_not_kept_is_not_written_as_watched() {
     let pause = || std::thread::sleep(std::time::Duration::from_millis(5));
     let (timelines, _rx) = holder(Some(root.path().to_path_buf()), false);
     let cluster = timelines.cluster("kind");
+    cluster.seen_cluster("uid-a".into());
     cluster.spans(|spans, now| spans.begin(Source::Followed, now, Cover::default()));
     pause();
     let recorded = ClusterTimeline::now();
@@ -1567,7 +5756,10 @@ fn a_stretch_whose_rows_were_not_kept_is_not_written_as_watched() {
     timelines.set_keep(true);
     timelines.flush();
     let (again, _rx) = holder(Some(root.path().to_path_buf()), true);
-    let read = again.cluster("kind").page(&query(Show::All));
+    let restored = again.cluster("kind");
+    restored.seen_cluster("uid-a".into());
+    let read = restored.page(&query(Show::All));
+    assert!(!read.spans.followed.is_empty());
     assert!(read.rows.is_empty());
     assert!(
         read.spans
@@ -1698,31 +5890,43 @@ fn rows_kept_before_are_said_to_be_unchecked_where_the_cluster_could_not_be_read
         let (timelines, _rx) = holder(Some(root.path().to_path_buf()), true);
         let cluster = timelines.cluster("kind");
         cluster.seen_cluster("uid-a".into());
-        cluster.change(change(
-            "1",
-            ClusterTimeline::now(),
-            "Deployment",
-            Some("shop"),
-            "api",
-        ));
+        recorded(&cluster, "old");
+        cluster.spans(|spans, now| spans.begin(Source::Followed, now, Cover::default()));
         timelines.flush();
     }
     let (timelines, _rx) = holder(Some(root.path().to_path_buf()), true);
     let cluster = timelines.cluster("kind");
+    // Two connections can meet in the same millisecond.
+    {
+        let mut inner = cluster.inner.lock();
+        inner.current.from = inner.earlier.followed[0].seen_at;
+    }
+    let before = cluster.page(&query(Show::All));
+    assert_eq!(placed(&before), (vec![], vec!["old".into()]));
+    assert!(before.spans.followed.is_empty());
     assert_eq!(
         cluster.page(&query(Show::All)).identity,
         Identity::NotChecked
     );
     cluster.not_identified("forbidden".into());
+    recorded(&cluster, "current");
+    let page = cluster.page(&query(Show::All));
     assert_eq!(
-        cluster.page(&query(Show::All)).identity,
+        page.identity,
         Identity::Unknown {
             message: "forbidden".into()
         }
     );
+    assert_eq!(placed(&page), (vec!["current".into()], vec!["old".into()]));
+    assert!(page.spans.followed.is_empty());
     assert!(!cluster.seen_cluster("uid-a".into()));
     let page = cluster.page(&query(Show::All));
-    assert_eq!((page.rows.len(), page.identity), (1, Identity::Known));
+    assert_eq!(page.identity, Identity::Known);
+    assert_eq!(
+        placed(&page),
+        (vec!["current".into(), "old".into()], vec![])
+    );
+    assert_eq!(page.spans.followed.len(), 1);
     let fresh = timelines.cluster("never-kept");
     assert_eq!(fresh.page(&query(Show::All)).identity, Identity::Known);
 }
@@ -1757,6 +5961,33 @@ fn the_window_is_told_once_a_flush_for_a_cluster_that_recorded() {
     assert!(told[0].contains("\"context\":\"kind\""));
 }
 
+/// Removing A from a segment must not leave A's fast clock as the
+/// loss boundary when the remaining rows of B rotate out.
+#[test]
+fn a_previous_clusters_future_event_does_not_date_the_next_clusters_eviction() {
+    let root = tempfile::tempdir().unwrap();
+    let timelines = holder(Some(root.path().to_path_buf()), true).0;
+    let cluster = timelines.cluster("kind");
+    let now = ClusterTimeline::now();
+    cluster.seen_cluster("uid-a".into());
+    cluster.event(event("future", "Warning", 1, now + 86_400_000), now);
+    timelines.flush();
+    timelines.client_replaced("kind");
+    cluster.handed_over();
+    cluster.event(event("current", "Warning", 1, now + 60_000), now);
+    timelines.flush();
+    cluster.seen_cluster("uid-b".into());
+    timelines.flush();
+    let dir = disk::dir_of(root.path(), "kind");
+    for n in 2..=5 {
+        std::fs::write(dir.join(format!("warnings-{n:06}.jsonl")), b"").unwrap();
+    }
+    recorded(&cluster, "rotate");
+    timelines.flush();
+    let restored = disk::load(&dir, now);
+    assert_eq!(restored.let_go.warnings.unwrap().before, now + 60_000);
+}
+
 /// The size bound goes by whole segments, oldest first, and says what went.
 #[test]
 fn segments_past_their_count_go_oldest_first_and_are_said() {
@@ -1772,6 +6003,7 @@ fn segments_past_their_count_go_oldest_first_and_are_said() {
         &disk::Pending::default(),
         Some(&state),
         ClusterTimeline::now(),
+        &mut disk::Journal::default(),
     )
     .unwrap();
     assert!(!dir.join("changes-000001.jsonl").exists());
@@ -1912,6 +6144,64 @@ mod recording {
         Slot {
             kind: kind.into(),
             namespace: namespace.map(str::to_string),
+        }
+    }
+
+    /// Identifying B after the initial refusal must not shut watches
+    /// already reading B. An unchanged slot will not reopen its span.
+    #[test]
+    fn identifying_a_new_cluster_keeps_its_live_coverage_and_interruption() {
+        for blind in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            {
+                let (timelines, _rx) = holder(Some(root.path().to_path_buf()), true);
+                let cluster = timelines.cluster("kind");
+                cluster.seen_cluster("uid-a".into());
+                recorded(&cluster, "old");
+                cluster.spans(|spans, now| {
+                    spans.begin(
+                        Source::Followed,
+                        now - 5_000,
+                        Cover {
+                            kinds: vec!["Secret".into()],
+                            ..Cover::default()
+                        },
+                    );
+                });
+                timelines.flush();
+            }
+            let (timelines, _rx) = holder(Some(root.path().to_path_buf()), true);
+            let cluster = timelines.cluster("kind");
+            cluster.not_identified("forbidden".into());
+            let mut recorder = Recorder::new(cluster.clone());
+            let deployment = slot("Deployment", None);
+            recorder.state(Source::Followed, deployment.clone(), SlotState::Live, None);
+            recorder.state(
+                Source::Meta,
+                slot("jobs.batch", None),
+                SlotState::Live,
+                None,
+            );
+            recorded(&cluster, "current");
+            if blind {
+                recorder.interrupted(&deployment, None, Some("offline"));
+                recorder.state(Source::Followed, deployment, SlotState::Blind, None);
+            }
+            assert!(cluster.seen_cluster("uid-b".into()));
+            recorder.heartbeat();
+            let page = cluster.page(&query(Show::All));
+            assert_eq!(placed(&page), (vec!["current".into()], vec![]));
+            assert!(page.spans.open(Source::Meta));
+            assert_eq!(page.spans.open(Source::Followed), !blind);
+            assert!(page
+                .spans
+                .followed
+                .iter()
+                .all(|span| span.kinds == ["Deployment"]));
+            assert_eq!(
+                page.down.map(|issue| issue.kind),
+                blind.then(|| "Deployment".to_string())
+            );
         }
     }
 
@@ -2445,7 +6735,7 @@ mod following {
                 feed(&mut recorder, update);
             }
         };
-        generation.refused(&wide, "forbidden".into(), None);
+        generation.refused(&wide, "forbidden".into(), &token);
         assert_eq!(read(&shop), AfterEvent::Continue);
         receive();
         let open = cluster.page(&query(Show::All));
@@ -2455,7 +6745,7 @@ mod following {
             let client = answering(|_, _| failure(500, "unexpected")).await.0;
             feeds.client_replaced("kind", Some(client));
             let new = feeds.context("kind").unwrap().newest();
-            new.refused(&wide, "new refusal".into(), None);
+            new.refused(&wide, "new refusal".into(), &token);
             Some(new)
         } else {
             sub.lease.retry_failed();
@@ -2467,7 +6757,7 @@ mod following {
             );
             send(&wide, kube::runtime::watcher::Event::Init);
             if refusal {
-                generation.refused(&wide, "forbidden".into(), None);
+                generation.refused(&wide, "forbidden".into(), &token);
             }
             None
         };
@@ -2731,6 +7021,158 @@ mod following {
             "involvedObject": {"kind": "Pod", "name": "api-1", "namespace": "shop"},
             "count": count, "lastTimestamp": chrono::Utc::now().to_rfc3339(),
         }))
+    }
+
+    /// Reconnecting to the same UID can still compare the two lists.
+    /// A different cluster gets a baseline, never a cross-cluster diff.
+    #[test]
+    fn only_a_confirmed_return_to_the_same_cluster_compares_the_handover() {
+        for (uid, changes) in [("uid-a", 1), ("uid-b", 0)] {
+            let (timelines, cluster, mut recorder) = setup();
+            cluster.seen_cluster("uid-a".into());
+            feed(&mut recorder, whole(Whole::Fresh, vec![api("nginx:1")]));
+            let next = timelines.client_replaced("kind");
+            cluster.seen_cluster(uid.into());
+            assert!(recorder.accepts(next));
+            feed(&mut recorder, whole(Whole::Handover, vec![api("nginx:2")]));
+            let page = cluster.page(&query(Show::Changes));
+            assert_eq!(page.rows.len(), changes, "{uid}");
+            if changes == 1 {
+                assert!(matches!(page.rows[0].what, RowSays::Changed { .. }));
+                assert!(page.rows[0].at_relist);
+            }
+        }
+    }
+
+    /// A late subscriber can inherit the previous client's Event list
+    /// and live changes while the replacement is still listing.
+    #[tokio::test]
+    async fn a_late_follower_never_confirms_the_previous_clients_events() {
+        handoff(64, false).await;
+    }
+
+    /// The one-off handover marker cannot be relied on when the snapshot
+    /// fills the queue. The next relist alone must restore placement.
+    #[tokio::test]
+    async fn a_full_queue_recovers_placement_from_the_next_list() {
+        handoff(2, false).await;
+    }
+
+    /// A queued list and marker for B may be read only after C connects.
+    #[tokio::test]
+    async fn two_replacements_before_the_queue_drains_leave_only_the_last_client_confirmed() {
+        handoff(64, true).await;
+    }
+
+    async fn handoff(capacity: usize, twice: bool) {
+        use crate::client::served::test_server::{answering, failure};
+        use crate::feeds::Feeds;
+        use crate::ownership::slots::SlotHost;
+        use kube::runtime::watcher::Event;
+        use tokio::sync::Semaphore;
+        use tokio_util::sync::CancellationToken;
+
+        let (timelines, cluster, _recorder) = setup();
+        let feeds = Feeds::new((Arc::new(Semaphore::new(0)), Arc::new(Semaphore::new(0))))
+            .lingering(
+                std::time::Duration::from_secs(60),
+                std::time::Duration::from_secs(60),
+                capacity,
+            );
+        let client = answering(|_, _| failure(500, "unexpected")).await.0;
+        let events = slot("", "events");
+        let mut ask = follow::ask(None);
+        ask.kinds = vec![events.kind.clone()];
+        let mut other = ask.clone();
+        if !twice && capacity > 2 {
+            // The page's other watch will still be handing over when we read.
+            other.kinds.push(kind("apps", "deployments"));
+        }
+        let _other = feeds.joined("kind", client.clone(), &other);
+        let context = feeds.context("kind").unwrap();
+        let old = context.serving();
+        let resource =
+            kube::discovery::ApiResource::erase::<k8s_openapi::api::core::v1::Event>(&());
+        let stop = CancellationToken::new();
+        let send = |generation: &crate::feeds::Generation, event| {
+            generation.saw(&events, &resource, event, &stop);
+        };
+        let list = |generation: &crate::feeds::Generation, id| {
+            send(generation, Event::Init);
+            send(generation, Event::InitApply((*core_event(id, 1)).clone()));
+            send(generation, Event::InitDone);
+        };
+        cluster.seen_cluster("uid-a".into());
+        list(&old, "old");
+        let reconnect = || {
+            let connection = timelines.client_replaced("kind");
+            feeds.replace("kind", Some(client.clone()), Some(connection));
+        };
+        reconnect();
+        assert!(cluster.seen_cluster("uid-b".into()));
+        timelines.follow("kind".into(), feeds.joined("kind", client.clone(), &ask));
+        send(&old, Event::Apply((*core_event("old-live", 1)).clone()));
+        if twice {
+            list(&context.newest(), "middle");
+            reconnect();
+            assert!(cluster.seen_cluster("uid-c".into()));
+        }
+        let new = context.newest();
+        list(&new, "new");
+        let drain = || async {
+            let drained = new.retry();
+            assert!(timelines.tell("kind", follow::Control::Retry));
+            tokio::time::timeout(std::time::Duration::from_secs(2), drained)
+                .await
+                .unwrap();
+        };
+        drain().await;
+        send(&new, Event::Apply((*core_event("new-live", 1)).clone()));
+        drain().await;
+        let page = cluster.page(&query(Show::Warnings));
+        assert_eq!(
+            placed(&page),
+            (vec!["new".into(), "new-live".into()], vec![])
+        );
+        feeds.client_replaced("kind", None);
+    }
+
+    /// Replacing the subscription while a list is being projected must
+    /// prevent its last row and teardown from affecting the new follower.
+    #[tokio::test]
+    async fn a_cancelled_recorder_cannot_write_or_close_its_successors_span() {
+        use crate::client::served::test_server::{answering, failure};
+        use crate::feeds::Feeds;
+        use tokio::sync::Semaphore;
+
+        let (timelines, cluster, _) = setup();
+        let feeds = Feeds::new((Arc::new(Semaphore::new(0)), Arc::new(Semaphore::new(0))));
+        let client = answering(|_, _| failure(500, "unexpected")).await.0;
+        let mut ask = follow::ask(None);
+        ask.kinds = vec![slot("", "events").kind];
+        let subscribe =
+            || timelines.follow("kind".into(), feeds.joined("kind", client.clone(), &ask));
+        subscribe();
+        let mut old = Recorder::new(cluster.clone());
+        subscribe();
+        let mut current = Recorder::new(cluster.clone());
+        let add = |recorder: &mut Recorder, id| {
+            feed(
+                recorder,
+                Update::Applied {
+                    slot: slot("", "events"),
+                    object: core_event(id, 1),
+                },
+            );
+        };
+        add(&mut current, "current");
+        cluster.spans(|spans, now| spans.begin(Source::Followed, now, Cover::default()));
+        add(&mut old, "cancelled");
+        old.stop();
+        let page = cluster.page(&query(Show::Warnings));
+        assert_eq!(placed(&page), (vec!["current".into()], vec![]));
+        assert!(page.spans.open(Source::Followed));
+        feeds.client_replaced("kind", None);
     }
 
     /// Each series is one row, its repeats replace it, and the cluster

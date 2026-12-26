@@ -1,7 +1,7 @@
-//! Application preferences — theme, YAML editor history, recent items,
+//! Application preferences — theme, recent items,
 //! updater settings, cluster preferences, and the trivial `AppInfo` command.
 
-use crate::config::{ClusterPreferences, RecentItem, UpdaterConfig, YamlHistoryEntry};
+use crate::config::{ClusterPreferences, RecentItem, UpdaterConfig};
 use crate::error::Result;
 use serde::{Deserialize, Serialize};
 
@@ -69,61 +69,6 @@ pub async fn save_theme_config(theme: ThemeConfig) -> Result<()> {
         config.theme.accent_color = theme.accent_color;
         config.theme.font_size = theme.font_size;
         config.theme.compact = theme.compact;
-    })
-    .await
-}
-
-// ============================================================================
-// YAML editor history
-// ============================================================================
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct YamlHistoryEntryDto {
-    pub timestamp: i64,
-    pub content: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub label: Option<String>,
-}
-
-#[tauri::command]
-pub async fn get_yaml_history(resource_key: String) -> Result<Vec<YamlHistoryEntryDto>> {
-    read_config(move |config| {
-        config
-            .yaml_editor
-            .history
-            .get(&resource_key)
-            .map(|entries| {
-                entries
-                    .iter()
-                    .map(|e| YamlHistoryEntryDto {
-                        timestamp: e.timestamp,
-                        content: e.content.clone(),
-                        label: e.label.clone(),
-                    })
-                    .collect()
-            })
-            .unwrap_or_default()
-    })
-    .await
-}
-
-#[tauri::command]
-pub async fn add_yaml_history_entry(
-    resource_key: String,
-    entry: YamlHistoryEntryDto,
-) -> Result<()> {
-    let history_entry = YamlHistoryEntry {
-        timestamp: entry.timestamp,
-        content: entry.content,
-        label: entry.label,
-    };
-
-    with_config(move |config| {
-        let entries = config.yaml_editor.history.entry(resource_key).or_default();
-        // Add to front, limit to 20 entries
-        entries.insert(0, history_entry);
-        entries.truncate(20);
     })
     .await
 }

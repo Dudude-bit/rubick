@@ -3,16 +3,18 @@ import {
   failureOrigin,
   knownOrigin,
   type Origin,
+  type OwnerCheck,
 } from "@/lib/command-origin";
 import { withoutCredentials } from "@/lib/redact";
 import { toast } from "@/components/ui/use-toast";
 import { translate } from "@/i18n";
 import { errorToShow, isUnanswered } from "@/lib/error-utils";
-import { shownPath } from "@/lib/hide-paths";
+import { shownError, shownPath } from "@/lib/hide-paths";
 import { writeToastsHeld } from "@/lib/write-hold";
 import { currentLocale } from "@/stores/localeStore";
-import { useClusterStore, waitForKubeconfig } from "@/stores/clusterStore";
-import { recordWriteFailure } from "@/stores/writeLogStore";
+import { recordWriteFailure, writeConfirmation } from "@/stores/writeLogStore";
+import type { YamlSubject } from "@/generated/types";
+import { appliedAddress } from "@/lib/apply-error";
 
 export function writeTitle(title: string, origin: Origin | null) {
   const label = shownPath(withoutCredentials(title));
@@ -21,42 +23,51 @@ export function writeTitle(title: string, origin: Origin | null) {
       title: label,
     });
   return origin.context && origin.context !== commandOrigin().context
-    ? `${shownPath(origin.context)} · ${label}`
+    ? `${shownPath(withoutCredentials(origin.context))} · ${label}`
     : label;
 }
 
 export function toastWriteResult(
   title: string,
   origin: Origin | null,
-  props: Pick<Parameters<typeof toast>[0], "description" | "variant">
+  props: Pick<
+    Parameters<typeof toast>[0],
+    "description" | "variant" | "refused"
+  >
 ) {
   const label = writeTitle(title, origin);
-  if (
-    !origin?.context ||
-    !useClusterStore.getState().checkingEntries.includes(origin.context)
-  ) {
-    toast({ ...props, title: label });
-    return;
+  const controller = new AbortController();
+  const check = origin && writeConfirmation(origin, controller.signal, settle);
+  if (!origin || !check) {
+    return toast({ ...props, title: label });
   }
   const notice = toast({
     ...props,
+    onDismiss: () => controller.abort(),
     title: translate(currentLocale(), "action", "unconfirmedClusterWrite", {
       title: label,
     }),
   });
-  void waitForKubeconfig(origin.context).then(() => {
+  function settle(owner: OwnerCheck) {
+    if (!origin || controller.signal.aborted) return;
+    if (owner === "unknown" && knownOrigin(origin)) return;
     notice.update({
       id: notice.id,
-      title: writeTitle(title, knownOrigin(origin)),
+      title: writeTitle(
+        title,
+        owner === "previous" ? null : knownOrigin(origin)
+      ),
     });
-  });
+  }
+  void check.then(settle);
+  return notice;
 }
 
 /** A failure on screen: our title, then the server's words without our framing. */
 export function toastError(title: string, error: unknown) {
   return toast({
     title,
-    description: shownPath(errorToShow(error)),
+    ...shownError(error),
     variant: "destructive",
   });
 }
@@ -66,23 +77,37 @@ export function toastError(title: string, error: unknown) {
  * answered. Not a failure, so not drawn as one, and `true` so the caller
  * does not go on to call it one.
  */
-export function toastedUnanswered(error: unknown, action?: string): boolean {
+export function toastedUnanswered(
+  error: unknown,
+  action?: string,
+  subject?: YamlSubject,
+  onNotice?: (dismiss: () => void) => void
+): boolean {
   if (!isUnanswered(error)) return false;
   const locale = currentLocale();
-  recordWriteFailure(
-    action ?? translate(locale, "action", "writeUnanswered"),
-    error
-  );
+  const title = translate(locale, "action", "writeUnanswered");
+  recordWriteFailure(action ?? title, error, subject);
   if (writeToastsHeld()) return true;
-  toastWriteResult(
-    translate(locale, "action", "writeUnanswered"),
+  const target = subject && appliedAddress(subject) ? subject : null;
+  const notice = toastWriteResult(
+    target
+      ? [title, action, `${target.kind} ${target.name}`, target.namespace]
+          .filter(Boolean)
+          .join(" · ")
+      : title,
     failureOrigin(error),
     {
-      description: translate(locale, "action", "writeUnansweredDetail", {
-        said: shownPath(errorToShow(error)),
-      }),
+      description: translate(
+        locale,
+        "action",
+        target ? "checkOriginalWrite" : "writeUnansweredDetail",
+        {
+          said: shownPath(errorToShow(error)),
+        }
+      ),
     }
   );
+  if (notice) onNotice?.(notice.dismiss);
   return true;
 }
 
@@ -90,12 +115,13 @@ export function toastedUnanswered(error: unknown, action?: string): boolean {
 export function toastWriteError(
   title: string,
   error: unknown,
-  action?: string
+  action?: string,
+  subject?: YamlSubject
 ) {
-  if (toastedUnanswered(error, action)) return;
+  if (toastedUnanswered(error, action, subject)) return;
   recordWriteFailure(title, error);
   toastWriteResult(title, failureOrigin(error), {
-    description: shownPath(errorToShow(error)),
+    ...shownError(error),
     variant: "destructive",
   });
 }

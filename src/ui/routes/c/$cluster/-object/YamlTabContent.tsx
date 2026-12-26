@@ -68,9 +68,17 @@ export function YamlTabContent({
   const failure = isYamlLoading ? (error ?? own.error) : null;
   const retry = onRetry ?? (() => own.refetch());
 
-  const handleFetchYaml = useCallback(() => {
-    return fetchResourceYaml(resourceKind ?? "", resourceName ?? "", namespace);
-  }, [resourceKind, resourceName, namespace]);
+  const handleFetchYaml = useCallback(
+    (editorId: string | null) => {
+      return fetchResourceYaml(
+        resourceKind ?? "",
+        resourceName ?? "",
+        namespace,
+        editorId
+      );
+    },
+    [resourceKind, resourceName, namespace]
+  );
 
   return (
     <section aria-label={title} className="flex h-full flex-col">

@@ -20,6 +20,7 @@ use tokio::sync::RwLock;
 
 pub mod clock;
 mod context;
+pub(crate) mod edits;
 mod floors;
 mod hedge;
 #[cfg(unix)]
@@ -646,14 +647,33 @@ pub(crate) type OidcSessions = HashMap<String, std::sync::Weak<Client>>;
 
 struct Connected {
     client: Arc<Client>,
+    binding: Binding,
     oidc: Option<BoundOidc>,
     source: Option<u64>,
     native: Option<crate::auth::NativeSession>,
 }
 
+// A renewal keeps the verified cluster but starts a private history of its own.
+enum Binding {
+    Active {
+        uid: Arc<std::sync::OnceLock<String>>,
+        editing: Option<Arc<edits::Editing>>,
+    },
+    // A standalone journal can rediscover its server, but cannot reuse an editor.
+    Unbound,
+    Reconnect,
+}
+
+impl Binding {
+    fn active(&self) -> bool {
+        matches!(self, Self::Active { .. })
+    }
+}
+
 impl Connected {
     fn matches(&self, loaded: &LoadedKubeconfig, context: &str, source: u64) -> bool {
-        self.source == Some(source)
+        self.binding.active()
+            && self.source == Some(source)
             && loaded.checked().is_ok_and(|file| {
                 self.oidc == loaded.bind_oidc(context, watch::oidc(file, context))
             })
@@ -759,15 +779,37 @@ fn client_with_deadline(config: Config, deadline: std::time::Duration) -> Result
 }
 
 fn client_with(
-    config: Config,
+    mut config: Config,
     deadline: std::time::Duration,
     hedge_after: std::time::Duration,
 ) -> Result<Client> {
+    use kube::client::ConfigExt;
+
+    // Keep kube's refreshable authentication, with a check between it and the transport.
+    let refresh =
+        if config.auth_info.token_file.is_some() || config.auth_info.auth_provider.is_some() {
+            let layer = config
+                .auth_layer()
+                .map_err(|e| Error::Connection(format!("Failed to create client: {e}")))?;
+            let user = &mut config.auth_info;
+            user.token_file = None;
+            user.auth_provider = None;
+            user.exec = None;
+            user.token = None;
+            user.username = None;
+            user.password = None;
+            layer
+        } else {
+            None
+        };
     let builder = kube::client::ClientBuilder::try_from(config)
         .map_err(|e| Error::Connection(format!("Failed to create client: {e}")))?;
     Ok(builder
-        // The retry clones the service under it, and kube's boxed stack cannot be cloned.
+        // Check after the queue as well as after authentication. The session can end during either wait.
+        .with_layer(&tower::ServiceBuilder::new().filter(edits::same_reader))
+        // Authentication and retries clone the service under them. Kube's boxed stack cannot be cloned.
         .with_layer(&tower::buffer::BufferLayer::new(1024))
+        .with_layer(&tower::ServiceBuilder::new().option_layer(refresh))
         .with_layer(&tower::retry::RetryLayer::new(
             send_again::SendAgain::default(),
         ))
@@ -882,7 +924,7 @@ impl K8sClientManager {
             .as_ref()
             .and_then(|file| watch::find_entry(file, context));
         if let Some(held) = self.clients.get(context) {
-            return current.is_none() || held.source != current;
+            return !held.binding.active() || current.is_none() || held.source != current;
         }
         loaded.starting.as_ref().is_some_and(|start| {
             start.context == context && latest(start.generation) && current != Some(start.source)
@@ -998,7 +1040,7 @@ impl K8sClientManager {
     ) -> Result<Option<crate::auth::NativeSession>> {
         self.clients
             .get(context)
-            .filter(|held| held.source == Some(source))
+            .filter(|held| held.binding.active() && held.source == Some(source))
             .map(|held| held.native.clone())
             .ok_or_else(|| Error::NotConnected(context.to_string()))
     }
@@ -1007,6 +1049,9 @@ impl K8sClientManager {
         let loaded = self.loaded.read().await;
         let mut file = loaded.checked()?.clone();
         if let Some(held) = self.clients.get(context) {
+            if !held.binding.active() {
+                return Err(Error::NotConnected(context.to_owned()));
+            }
             let stored = loaded.bind_oidc(context, watch::oidc(&file, context));
             if held.oidc != stored {
                 if held
@@ -1338,6 +1383,11 @@ impl K8sClientManager {
             context.to_string(),
             Connected {
                 client,
+                binding: Binding::Active {
+                    uid: Arc::default(),
+                    // A proxy chooses the upstream account after our last check.
+                    editing: proxy.is_none().then(|| Arc::new(edits::Editing::new())),
+                },
                 oidc,
                 source,
                 native,
@@ -1479,18 +1529,104 @@ impl K8sClientManager {
     }
 
     pub fn get_client(&self, context: &str) -> Option<Arc<Client>> {
-        self.clients.get(context).map(|c| c.client.clone())
+        // A retired entry only remembers that the window must reconnect.
+        self.clients
+            .get(context)
+            .filter(|held| !matches!(held.binding, Binding::Reconnect))
+            .map(|held| held.client.clone())
+    }
+
+    pub(crate) async fn fixed_editor_account(&self, context: &str, client: &Arc<Client>) -> bool {
+        let loaded = self.loaded.read().await;
+        let Ok(file) = loaded.checked() else {
+            return false;
+        };
+        let Some(held) = self.clients.get(context) else {
+            return false;
+        };
+        held.binding.active()
+            && Arc::ptr_eq(&held.client, client)
+            && matches!(self.path_of(context), Some(ConnectionPath::Direct))
+            && held.source.is_some()
+            && held.source == watch::find_entry(file, context)
+            && watch::user(file, context).is_some_and(|user| {
+                user.token_file.is_none() && user.exec.is_none() && user.auth_provider.is_none()
+            })
+    }
+
+    pub(crate) fn session_uid(&self, context: &str) -> Arc<std::sync::OnceLock<String>> {
+        self.clients
+            .get(context)
+            .and_then(|held| match &held.binding {
+                Binding::Active { uid, .. } => Some(uid.clone()),
+                _ => None,
+            })
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn continue_session(&self, context: &str, uid: Arc<std::sync::OnceLock<String>>) {
+        if let Some(mut held) = self.clients.get_mut(context) {
+            if let Binding::Active { uid: current, .. } = &mut held.binding {
+                *current = uid;
+            }
+        }
+    }
+
+    /// Only a live client can retire its binding, and it can do so only once.
+    pub(crate) fn observed_cluster(
+        &self,
+        context: &str,
+        client: &Arc<Client>,
+        uid: &str,
+        window: bool,
+    ) -> Result<bool> {
+        let offline = || Error::NotConnected(context.to_owned());
+        let mut held = self
+            .clients
+            .get_mut(context)
+            .filter(|held| Arc::ptr_eq(&held.client, client))
+            .ok_or_else(offline)?;
+        let Binding::Active { uid: current, .. } = &held.binding else {
+            return Err(offline());
+        };
+        if uid.trim().is_empty() || current.get_or_init(|| uid.to_owned()) == uid {
+            return Ok(false);
+        }
+        held.binding = if window {
+            Binding::Reconnect
+        } else {
+            Binding::Unbound
+        };
+        Ok(true)
+    }
+
+    pub(crate) fn editing(
+        &self,
+        context: &str,
+        client: &Arc<Client>,
+    ) -> Result<Arc<edits::Editing>> {
+        self.clients
+            .get(context)
+            .filter(|held| Arc::ptr_eq(&held.client, client))
+            .and_then(|held| match &held.binding {
+                Binding::Active { editing, .. } => editing.clone(),
+                _ => None,
+            })
+            .ok_or_else(|| Error::NotConnected(context.to_owned()))
     }
 
     pub(crate) fn still_holds(&self, context: &str, client: &Arc<Client>) -> bool {
-        self.clients
-            .get(context)
-            .is_some_and(|held| Arc::ptr_eq(&held.client, client))
+        self.get_client(context)
+            .is_some_and(|current| Arc::ptr_eq(&current, client))
     }
 
     /// Get list of connected contexts
     pub fn connected_contexts(&self) -> Vec<String> {
-        self.clients.iter().map(|r| r.key().clone()).collect()
+        self.clients
+            .iter()
+            .filter(|held| !matches!(held.binding, Binding::Reconnect))
+            .map(|r| r.key().clone())
+            .collect()
     }
 
     /// Remember when this context's credentials stop working, where the

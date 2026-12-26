@@ -472,8 +472,10 @@ fn main() {
             commands::settings::get_theme_config,
             commands::settings::save_theme_config,
             // YAML editor history
-            commands::settings::get_yaml_history,
-            commands::settings::add_yaml_history_entry,
+            commands::manifest::begin_yaml_edit,
+            commands::manifest::verify_yaml_edit,
+            commands::manifest::get_yaml_history,
+            commands::manifest::read_yaml_revision,
             // Recent items
             commands::settings::get_recent_items,
             commands::settings::add_recent_item,
@@ -996,7 +998,7 @@ mod tests {
     /// recording read while the cluster reads among them took the time.
     #[test]
     fn every_list_and_get_command_that_reads_the_cluster_is_timed() {
-        const NOT_THE_CLUSTER: [&str; 24] = [
+        const NOT_THE_CLUSTER: [&str; 23] = [
             "get_app_info",
             "get_cli_paths",
             "get_cluster_preferences",
@@ -1009,7 +1011,6 @@ mod tests {
             "get_recent_items",
             "get_theme_config",
             "get_updater_settings",
-            "get_yaml_history",
             "list_azure_profiles",
             "list_container_files",
             "list_context_bindings",

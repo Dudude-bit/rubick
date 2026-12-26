@@ -9,14 +9,16 @@ import { getApiVersion } from "@/lib/resource-registry";
 export function fetchResourceYaml(
   resourceKind: string,
   name: string,
-  namespace?: string | null
+  namespace?: string | null,
+  editorId: string | null = null
 ): Promise<string> {
   const apiVersion = getApiVersion(resourceKind);
   return commands.getManifest(
     resourceKind,
     apiVersion,
     name,
-    namespace || null
+    namespace || null,
+    editorId
   );
 }
 

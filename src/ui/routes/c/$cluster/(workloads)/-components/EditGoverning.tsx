@@ -21,7 +21,9 @@ export function EditGoverning({
         name: object.name,
       })}
       resourceKey={{ kind: object.kind, name: object.name, namespace }}
-      fetchYaml={() => fetchResourceYaml(object.kind, object.name, namespace)}
+      fetchYaml={(editorId) =>
+        fetchResourceYaml(object.kind, object.name, namespace, editorId)
+      }
       className="ml-1.5 h-5 px-1.5 text-caption"
     />
   );

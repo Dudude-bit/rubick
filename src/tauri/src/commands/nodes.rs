@@ -159,21 +159,20 @@ async fn schedule_on(
     unschedulable: bool,
 ) -> Result<()> {
     crate::validation::validate_dns_subdomain(name)?;
-    let (client, _) = node_session(state, context.to_owned(), session_id.to_owned())()
+    let (client, released) = node_session(state, context.to_owned(), session_id.to_owned())()
         .ok_or_else(|| Error::NotConnected(context.to_owned()))?;
-    let api: kube::Api<Node> = kube::Api::all(client);
+    let write = crate::client::edits::SessionWrite::new(&client, released);
+    let api: kube::Api<Node> = kube::Api::all(write.client.clone());
 
     let patch = serde_json::json!({
         "spec": { "unschedulable": unschedulable }
     });
 
-    api.patch(
-        name,
-        &kube::api::PatchParams::default(),
-        &kube::api::Patch::Merge(&patch),
-    )
-    .await?;
-
+    let params = kube::api::PatchParams::default();
+    let patch = kube::api::Patch::Merge(&patch);
+    write
+        .answer(context, api.patch(name, &params, &patch))
+        .await??;
     Ok(())
 }
 
@@ -308,6 +307,7 @@ mod tests {
         let calls = Calls::default();
         let heard = calls.clone();
         let service = tower::service_fn(move |request: Request<Body>| {
+            let request = crate::client::edits::same_reader(request).unwrap();
             let path = request.uri().path();
             let first = {
                 let mut called = heard.lock();
@@ -355,6 +355,378 @@ mod tests {
                 connected_through: crate::client::ConnectionPath::Direct,
             })
             .id
+    }
+
+    fn identify(state: &AppState, client: &Arc<kube::Client>, uid: &str) -> Option<bool> {
+        let mut namespace = Namespace::default();
+        namespace.metadata.uid = Some(uid.into());
+        let cluster = state.timeline.cluster("prod");
+        let _lifecycle = state.cluster_lifecycle.lock();
+        crate::commands::timeline::identify(state, "prod", client, &cluster, Ok(namespace))
+    }
+
+    /// There can be a long delay before the window receives the change and asks for a fresh connection.
+    #[tokio::test]
+    async fn a_replaced_cluster_is_offline_for_ordinary_views_before_the_window_reconnects() {
+        let state = AppState::new().unwrap();
+        let (first, _) = server(false);
+        state.client_manager.install("prod", first.clone(), None);
+        state.set_current_context(Some("prod".into()));
+        session(&state, "prod");
+        assert_eq!(identify(&state, &first, "A"), Some(false));
+        assert!(state.current_client().is_ok());
+        assert_eq!(identify(&state, &first, "B"), Some(true));
+        assert!(matches!(
+            state.current_client(),
+            Err(Error::NotConnected(_))
+        ));
+        assert!(state.client_manager.get_client("prod").is_none());
+        assert!(!state.still_holds("prod", &first));
+        assert!(state.client_manager.connected_contexts().is_empty());
+        let (next, _) = server(false);
+        state.client_manager.install("prod", next.clone(), None);
+        session(&state, "prod");
+        assert!(Arc::ptr_eq(&state.current_client().unwrap(), &next));
+        assert_eq!(state.client_manager.connected_contexts(), ["prod"]);
+    }
+
+    /// A namesake behind the same client cannot receive a drain even if the gate is still held.
+    #[tokio::test]
+    async fn a_cluster_uid_change_cancels_the_unsubscribed_drain_of_a_parked_session() {
+        let state = AppState::new().unwrap();
+        let mut events = state.subscribe();
+        let (handle, calls) = starting(&state, false);
+        let client = state.client_of("prod").unwrap();
+        let parked = state.sessions.get("prod").unwrap().clone();
+        state.set_current_context(Some("other".into()));
+        assert_eq!(identify(&state, &client, "A"), Some(false));
+        assert_eq!(identify(&state, &client, "B"), Some(true));
+        let _ = state.drain_manager.mark_subscribed(&handle.drain_id);
+        let mut notices = Vec::new();
+        let outcome = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let event = events.recv().await.unwrap();
+                if event.channel() == "cluster-replaced" {
+                    notices.push(serde_json::to_value(&event).unwrap());
+                }
+                if let AppEvent::DrainFinished {
+                    drain_id, outcome, ..
+                } = event
+                {
+                    assert_eq!(drain_id, handle.drain_id);
+                    break outcome;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert!(
+            calls.lock().is_empty(),
+            "cordon was sent after the UID changed"
+        );
+        assert_eq!(outcome, DrainOutcome::Cancelled);
+        assert!(parked.released.is_cancelled());
+        assert!(!state.sessions.contains_key("prod"));
+        assert_eq!(state.get_current_context().as_deref(), Some("other"));
+        assert_eq!(
+            notices,
+            [
+                serde_json::json!({"channel":"cluster-replaced","context":"prod","session_id":parked.id})
+            ]
+        );
+    }
+
+    /// A renewal on A is allowed. B revokes both buttons and a late answer from A cannot revoke B.
+    #[tokio::test]
+    async fn a_cluster_uid_change_survives_renewal_and_allows_a_real_reconnect() {
+        let state = AppState::new().unwrap();
+        let (first, _) = server(false);
+        state.client_manager.install("prod", first.clone(), None);
+        let old = session(&state, "prod");
+        assert_eq!(identify(&state, &first, "A"), Some(false));
+        let (renewed, calls) = server(false);
+        state.client_manager.install("prod", renewed.clone(), None);
+        state.client_renewed("prod");
+        let deadline = crate::client::CredentialDeadline {
+            at: chrono::Utc::now() + chrono::Duration::minutes(10),
+            entry: 7,
+        };
+        state
+            .client_manager
+            .set_credential_deadline("prod", Some(deadline));
+        schedule_on(&state, "prod", &old, "node-1", true)
+            .await
+            .unwrap();
+        assert_eq!(calls.lock().len(), 1);
+        assert_eq!(identify(&state, &renewed, "B"), Some(true));
+        assert!(state.client_manager.credential_deadline("prod").is_none());
+        for cordon in [true, false] {
+            assert!(matches!(
+                schedule_on(&state, "prod", &old, "node-1", cordon).await,
+                Err(Error::NotConnected(_))
+            ));
+        }
+        assert_eq!(calls.lock().len(), 1);
+        let (fresh, writes) = server(false);
+        state.client_manager.install("prod", fresh.clone(), None);
+        state.client_replaced("prod");
+        let new = session(&state, "prod");
+        assert_ne!(old, new);
+        assert_eq!(identify(&state, &renewed, "A"), None);
+        assert_eq!(identify(&state, &fresh, "B"), Some(false));
+        schedule_on(&state, "prod", &new, "node-1", false)
+            .await
+            .unwrap();
+        assert_eq!(writes.lock().len(), 1);
+    }
+
+    /// Renewing the same cluster leaves a subscribed operation free to use its new token.
+    #[tokio::test]
+    async fn a_cluster_uid_change_is_not_inferred_from_renewal_an_empty_uid_or_an_old_client() {
+        let state = AppState::new().unwrap();
+        let (handle, first) = starting(&state, false);
+        let old = state.client_of("prod").unwrap();
+        let mut events = state.subscribe();
+        assert_eq!(identify(&state, &old, "A"), Some(false));
+        let (renewed, current) = server(false);
+        state.client_manager.install("prod", renewed.clone(), None);
+        state.client_renewed("prod");
+        assert_eq!(identify(&state, &old, "B"), None);
+        assert_eq!(identify(&state, &renewed, ""), Some(false));
+        assert_eq!(identify(&state, &renewed, "A"), Some(false));
+        state
+            .drain_manager
+            .mark_subscribed(&handle.drain_id)
+            .unwrap();
+        let (outcome, _) = finished(&mut events, &handle.drain_id).await;
+        assert_eq!(outcome, DrainOutcome::Drained);
+        assert!(first.lock().is_empty());
+        assert_eq!(current.lock().len(), 2);
+    }
+
+    /// A patch already answered by the old API must not be reported as a lost reply.
+    #[tokio::test]
+    async fn scheduling_keeps_the_original_answer_when_the_session_ends() {
+        for cordon in [true, false] {
+            for refused in [true, false] {
+                let state = AppState::new().unwrap();
+                let id = session(&state, "prod");
+                let release = state.sessions.get("prod").unwrap().released.clone();
+                let (client, calls) = server_with(false, move |_| {
+                    release.cancel();
+                    refused.then_some((403, r#"{"apiVersion":"v1","kind":"Status","status":"Failure","reason":"Forbidden","message":"forbidden","code":403}"#))
+                });
+                state.client_manager.install("prod", client, None);
+                let result = schedule_on(&state, "prod", &id, "node-1", cordon).await;
+                assert_eq!(*calls.lock(), ["/api/v1/nodes/node-1"]);
+                if refused {
+                    assert!(result.unwrap_err().is_refusal());
+                } else {
+                    result.unwrap();
+                }
+            }
+        }
+    }
+
+    /// The released session may still have a client, but nothing has left the machine.
+    #[tokio::test]
+    async fn scheduling_after_release_is_not_an_uncertain_write() {
+        let state = AppState::new().unwrap();
+        let id = session(&state, "prod");
+        let (client, calls) = server(false);
+        state.client_manager.install("prod", client, None);
+        state.sessions.get("prod").unwrap().released.cancel();
+        for cordon in [true, false] {
+            assert!(matches!(
+                schedule_on(&state, "prod", &id, "node-1", cordon).await,
+                Err(Error::NotConnected(_))
+            ));
+        }
+        assert!(calls.lock().is_empty());
+    }
+
+    /// A credential refresh may still be waiting when the next session takes the name.
+    #[tokio::test]
+    async fn scheduling_stops_at_transport_if_the_session_ends_during_refresh() {
+        use http::{Request, Response};
+        use kube::client::Body;
+        let state = AppState::new().unwrap();
+        let id = session(&state, "prod");
+        let release = state.sessions.get("prod").unwrap().released.clone();
+        let calls = Calls::default();
+        let heard = calls.clone();
+        let service = tower::service_fn(move |request: Request<Body>| {
+            let heard = heard.clone();
+            release.cancel();
+            async move {
+                let allowed = crate::client::edits::same_reader(request)?;
+                heard.lock().push(allowed.uri().path().to_owned());
+                Ok::<_, tower::BoxError>(Response::new(Body::from(
+                    br#"{"metadata":{"name":"node-1"}}"#.to_vec(),
+                )))
+            }
+        });
+        state
+            .client_manager
+            .install("prod", Arc::new(kube::Client::new(service, "n")), None);
+        let result = schedule_on(&state, "prod", &id, "node-1", true).await;
+        assert!(calls.lock().is_empty(), "old session reached the transport");
+        assert!(matches!(result, Err(Error::NotConnected(_))), "{result:?}");
+    }
+
+    /// Dropping an operation while credentials are still refreshing cannot leave an unknown write.
+    #[tokio::test]
+    async fn scheduling_waiting_for_transport_is_not_an_uncertain_write() {
+        use http::{Request, Response};
+        use kube::client::Body;
+        let state = AppState::new().unwrap();
+        let id = session(&state, "prod");
+        let release = state.sessions.get("prod").unwrap().released.clone();
+        let service = tower::service_fn(move |request: Request<Body>| {
+            let release = release.clone();
+            async move {
+                release.cancel();
+                std::future::pending::<()>().await;
+                let _ = crate::client::edits::same_reader(request)?;
+                Ok::<_, tower::BoxError>(Response::new(Body::empty()))
+            }
+        });
+        state
+            .client_manager
+            .install("prod", Arc::new(kube::Client::new(service, "n")), None);
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            schedule_on(&state, "prod", &id, "node-1", false),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(result, Err(Error::NotConnected(_))), "{result:?}");
+    }
+
+    /// A failed refresh never reached the node. Asking the operator to verify that patch is wrong.
+    #[tokio::test]
+    async fn scheduling_waiting_for_transport_preserves_a_local_failure() {
+        failed_refresh(false).await;
+    }
+
+    /// The client deadline includes the queue, where the cluster has not received a PATCH.
+    #[tokio::test]
+    async fn scheduling_waiting_for_transport_does_not_blame_the_cluster_for_a_local_deadline() {
+        failed_refresh(true).await;
+    }
+
+    async fn failed_refresh(timeout: bool) {
+        use http::{Request, Response};
+        use kube::client::Body;
+        let state = AppState::new().unwrap();
+        let id = session(&state, "prod");
+        let service = tower::service_fn(move |_: Request<Body>| async move {
+            let cause: tower::BoxError = if timeout {
+                Box::new(tower::timeout::error::Elapsed::new())
+            } else {
+                Box::new(std::io::Error::other("refresh unavailable"))
+            };
+            Err::<Response<Body>, _>(cause)
+        });
+        state
+            .client_manager
+            .install("prod", Arc::new(kube::Client::new(service, "n")), None);
+        let error = schedule_on(&state, "prod", &id, "node-1", true)
+            .await
+            .unwrap_err();
+        let reason = if timeout {
+            tower::timeout::error::Elapsed::new().to_string()
+        } else {
+            "refresh unavailable".into()
+        };
+        assert!(error.said().contains(&reason), "{error:?}");
+        assert!(!error.said().contains("READ_DEADLINE"));
+        assert!(!error.is_unanswered(), "{error:?}");
+    }
+
+    /// A reconnect cannot shorten the API's time to confirm or refuse a dispatched node change.
+    #[tokio::test(start_paused = true)]
+    async fn scheduling_waits_for_a_late_answer_on_the_original_session() {
+        use http::{Request, Response};
+        use kube::client::Body;
+        for cordon in [true, false] {
+            for refused in [true, false] {
+                let state = AppState::new().unwrap();
+                let id = session(&state, "prod");
+                let release = state.sessions.get("prod").unwrap().released.clone();
+                let service = tower::service_fn(move |request: Request<Body>| {
+                    let release = release.clone();
+                    async move {
+                        let sent = crate::client::edits::same_reader(request)?;
+                        assert_eq!(sent.uri().path(), "/api/v1/nodes/node-1");
+                        release.cancel();
+                        tokio::time::sleep(crate::client::READ_DEADLINE / 2).await;
+                        let (code, body) = if refused {
+                            (
+                                403,
+                                r#"{"status":"Failure","reason":"Forbidden","message":"forbidden","code":403}"#,
+                            )
+                        } else {
+                            (200, r#"{"metadata":{"name":"node-1"}}"#)
+                        };
+                        Ok::<_, tower::BoxError>(
+                            Response::builder()
+                                .status(code)
+                                .body(Body::from(body.as_bytes().to_vec()))
+                                .unwrap(),
+                        )
+                    }
+                });
+                state.client_manager.install(
+                    "prod",
+                    Arc::new(kube::Client::new(service, "n")),
+                    None,
+                );
+                let answer = schedule_on(&state, "prod", &id, "node-1", cordon).await;
+                if refused {
+                    assert!(answer.unwrap_err().is_refusal());
+                } else {
+                    answer.unwrap();
+                }
+            }
+        }
+    }
+
+    /// Once the patch left the process, cancellation cannot say whether the server stored it.
+    #[tokio::test(start_paused = true)]
+    async fn a_cluster_uid_change_interrupts_a_cordon_with_an_unknown_outcome() {
+        use http::{Request, Response};
+        use kube::client::Body;
+        let state = AppState::new().unwrap();
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let seen = entered.clone();
+        let service = tower::service_fn(move |request: Request<Body>| {
+            let request = crate::client::edits::same_reader(request).unwrap();
+            assert_eq!(request.uri().path(), "/api/v1/nodes/node-1");
+            let seen = seen.clone();
+            async move {
+                seen.notify_one();
+                std::future::pending::<std::result::Result<Response<Body>, std::convert::Infallible>>().await
+            }
+        });
+        let client = Arc::new(kube::Client::new(service, "n"));
+        state.client_manager.install("prod", client.clone(), None);
+        let id = session(&state, "prod");
+        identify(&state, &client, "A");
+        let request = schedule_on(&state, "prod", &id, "node-1", true);
+        let change = async {
+            entered.notified().await;
+            identify(&state, &client, "B");
+        };
+        let started = tokio::time::Instant::now();
+        let (answer, ()) = tokio::time::timeout(
+            crate::client::READ_DEADLINE + Duration::from_secs(2),
+            async { tokio::join!(request, change) },
+        )
+        .await
+        .expect("a new cluster must release the old request");
+        assert!(started.elapsed() >= crate::client::READ_DEADLINE);
+        assert!(answer.unwrap_err().is_unanswered());
     }
 
     /// Either button can be clicked before a same-name reconnect and reach Rust after it.

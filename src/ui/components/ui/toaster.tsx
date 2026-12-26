@@ -9,11 +9,14 @@ import {
 import { useToast } from "@/components/ui/use-toast";
 import { useShownPath } from "@/lib/hide-paths";
 import { useT } from "@/i18n/useT";
+import { useActivityPanelStore } from "@/stores/activityPanelStore";
 
 export function Toaster() {
   const t = useT();
   const { toasts } = useToast();
+  const activityOpen = useActivityPanelStore((s) => s.open);
   const show = useShownPath();
+  const showRefusal = useShownPath(true);
 
   return (
     <ToastProvider>
@@ -21,6 +24,7 @@ export function Toaster() {
         id,
         title,
         description,
+        refused,
         webAddress,
         action,
         ...props
@@ -36,7 +40,9 @@ export function Toaster() {
               {description && (
                 <ToastDescription>
                   {typeof description === "string"
-                    ? show(description, webAddress)
+                    ? refused
+                      ? showRefusal(description)
+                      : show(description, webAddress)
                     : description}
                 </ToastDescription>
               )}
@@ -46,7 +52,11 @@ export function Toaster() {
           </Toast>
         );
       })}
-      <ToastViewport />
+      <ToastViewport
+        className={
+          activityOpen ? "top-auto bottom-6 lg:right-auto lg:left-0" : undefined
+        }
+      />
     </ToastProvider>
   );
 }

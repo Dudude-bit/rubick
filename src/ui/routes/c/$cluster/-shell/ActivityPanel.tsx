@@ -22,7 +22,7 @@ import { PortForwardsTab } from "./activity/PortForwardsTab";
 import { TerminalsTab } from "./activity/TerminalsTab";
 import { WatchingTab } from "./activity/WatchingTab";
 import { WritesTab } from "./activity/WritesTab";
-import { useWriteLog } from "@/stores/writeLogStore";
+import { useWriteLog, writesFor } from "@/stores/writeLogStore";
 import { isOpen } from "@/lib/tell-me-when";
 import { useClusterStore } from "@/stores/clusterStore";
 import { useWatchesFor } from "@/stores/tellMeWhenStore";
@@ -53,7 +53,7 @@ export function ActivityPanel() {
   const setTab = useActivityPanelStore((state) => state.openOn);
   const currentContext = useClusterStore((state) => state.currentContext);
   const unseen = useActivityPanelStore((state) =>
-    state.unseenContext === currentContext ? state.unseen : null
+    state.unseen.get(currentContext)
   );
 
   // IMPORTANT: every Zustand selector here returns a *raw* slice
@@ -68,6 +68,7 @@ export function ActivityPanel() {
   const terminalSessions = useTerminalSessionStore(heardSessions);
   const watches = useWatchesFor(currentContext);
   const writeRecords = useWriteLog((state) => state.records);
+  const pendingWrites = useWriteLog((state) => state.pending);
 
   const counts: Record<TabId, number> = {
     ports: portForwardSessions.length,
@@ -75,8 +76,7 @@ export function ActivityPanel() {
     // is a process in somebody's container.
     terminals: terminalSessions.length,
     watching: watches.filter(isOpen).length,
-    writes: writeRecords.filter((record) => record.context === currentContext)
-      .length,
+    writes: writesFor(currentContext, writeRecords, pendingWrites).length,
   };
 
   const totalActive = counts.ports + counts.terminals + counts.watching;
@@ -109,7 +109,7 @@ export function ActivityPanel() {
 
       {/* The sheet itself is the elevation; everything inside it is back
           on the flat rules — hairlines and alignment, no inner panels. */}
-      <SheetContent className="flex w-[400px] flex-col gap-0 p-0 sm:w-[460px]">
+      <SheetContent className="flex w-[400px] max-w-full flex-col gap-0 p-0 sm:w-[460px]">
         <SheetHeader className="flex-none px-3 py-2">
           <SheetTitle>{t("activity", "title")}</SheetTitle>
         </SheetHeader>
@@ -117,7 +117,7 @@ export function ActivityPanel() {
         <div
           role="tablist"
           aria-label={t("activity", "title")}
-          className="flex flex-none items-center gap-1 overflow-x-auto border-b border-hair px-2 pb-1.5"
+          className="grid flex-none grid-cols-2 items-center gap-1 border-b border-hair px-2 pb-1.5 sm:flex sm:flex-wrap"
         >
           {TABS.map((item) => {
             const selected = tab === item.id;

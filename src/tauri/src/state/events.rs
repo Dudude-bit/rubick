@@ -392,6 +392,9 @@ pub enum AppEvent {
     /// The kubeconfig changed on disk, and these contexts' entries with it:
     /// a server, a CA or credentials. Another cluster may be behind a name.
     KubeconfigChanged { changed: Vec<String>, revision: u64 },
+    /// The same endpoint now serves another cluster. Name the released session
+    /// so a delayed event cannot disconnect a newer sign-in.
+    ClusterReplaced { context: String, session_id: String },
     /// Auth terminal session created (for interactive exec auth)
     AuthTerminalSessionCreated {
         auth_session_id: String,
@@ -549,6 +552,7 @@ impl AppEvent {
             AppEvent::AuthFlowCancelled { .. } => "auth-flow-cancelled",
             AppEvent::CredentialsRenewed { .. } => "credentials-renewed",
             AppEvent::KubeconfigChanged { .. } => "kubeconfig-changed",
+            AppEvent::ClusterReplaced { .. } => "cluster-replaced",
             AppEvent::AuthTerminalSessionCreated { .. } => "auth-terminal-session-created",
             AppEvent::DrainProgress { .. } => "drain-progress",
             AppEvent::DrainFinished { .. } => "drain-finished",
@@ -796,6 +800,10 @@ mod tests {
                 changed: vec!["kind-rubick".into()],
                 revision: 1,
             },
+            AppEvent::ClusterReplaced {
+                context: "kind-rubick".into(),
+                session_id: "old-session".into(),
+            },
         ]
     }
 
@@ -834,6 +842,7 @@ mod tests {
             AppEvent::HubbleFlowsEnded { .. } => 30,
             AppEvent::TimelineChanged { .. } => 31,
             AppEvent::KubeconfigChanged { .. } => 32,
+            AppEvent::ClusterReplaced { .. } => 33,
         }
     }
 
@@ -842,7 +851,7 @@ mod tests {
     fn every_variant_has_a_sample() {
         let mut seen: Vec<usize> = every_variant().iter().map(sample_index).collect();
         seen.sort_unstable();
-        assert_eq!(seen, (0..=32).collect::<Vec<_>>());
+        assert_eq!(seen, (0..=33).collect::<Vec<_>>());
     }
 
     /// Every `AppEvent` payload must be a flat object — no `type`

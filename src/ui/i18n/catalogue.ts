@@ -884,8 +884,16 @@ export const en = {
     restored: "Restored",
     contentRestoredFromHistory: "Content restored from history.",
     unsavedChanges: "Unsaved Changes",
+    yamlProxyDraft:
+      "Local draft. Rubick cannot verify which account {proxy} will use. Copy your edits and connect directly to apply them or view your history.",
+    yamlUnverifiedDraft:
+      "Local draft. SelfSubjectReview could not confirm your account. Copy your edits and reopen after the check succeeds to apply changes or view your history. {error}",
     yamlCheckingConnection:
       "Checking whether this manifest still belongs to the current connection…",
+    yamlVerificationFailed:
+      "Could not verify this manifest’s connection. {error}",
+    yamlOpeningChanged:
+      "The connection changed while the manifest was loading. Open it again.",
     discardYamlChanges: "Discard unsaved YAML changes?",
     discardYamlBody:
       "This draft is only in this window. Copy your edits before closing if you want to keep them.",
@@ -904,13 +912,15 @@ export const en = {
     applyChangesQuestion: "Apply Changes?",
     applyManifestConfirm:
       "This will apply the manifest to your Kubernetes cluster. Make sure you have reviewed the changes.",
-    dryRunFromServer:
-      "What the cluster would store, against what it holds now. Asked of the server without applying.",
+    dryRunFromServer: "Server preview. No changes were applied.",
     dryRunAsking: "Asking the cluster what would change…",
+    dryRunInvalid: "Fix the manifest before applying it. {error}",
+    dryRunAccount:
+      "Could not verify the account that would apply this manifest. {error}",
     dryRunFailed:
-      "The cluster did not answer the dry run ({error}); this is the editor's own diff.",
+      "Preview unavailable ({error}). This diff shows only your edits.",
     dryRunFailedNoDiff:
-      "The cluster did not answer the dry run ({error}), so what applying would change is unknown.",
+      "Preview unavailable ({error}), so what applying would change is unknown.",
     replicasMovedUnderEditor:
       "The replica count on the cluster has moved to {now} since this manifest was read. Applying sets it to {set}.",
     dryRunCreated: "would be created",
@@ -919,9 +929,11 @@ export const en = {
     dryRunLiveUnread:
       "is accepted, but the current object could not be read, so whether anything changes is unknown",
     dryRunUnanswered:
-      "got no answer from the cluster, so this is the editor's own diff and the apply is not blocked",
+      "got no answer from the cluster. What applying would change is unknown.",
     dryRunRefused: "is refused, and a real apply would be refused the same way",
-    changesToBeApplied: "Changes to be applied:",
+    dryRunLocalEdits: "Your edits to the file",
+    dryRunAgainstLive: "Draft compared with the current object",
+    dryRunNoEdits: "No local edits to compare.",
     filterApplications: "Filter applications",
     filterByNameProjectRepoObject: "Filter by name, project, repo or object",
     openInArgoCd: "Open {name} in Argo CD",
@@ -1458,18 +1470,33 @@ export const en = {
       "Not available in this session: it reaches the cluster through kubectl proxy, which refuses every exec and attach request whatever your access allows.",
     validationPassed: "Validation passed",
     applySucceeded: "Apply succeeded",
+    applyPartial: "Only some documents were applied",
     applyFailed: "Apply failed",
     applyUnanswered: "The cluster did not answer",
-    historyUnread: "Could not read the edit history",
+    historyThisConnection:
+      "Saved history is unavailable. New revisions stay on this connection only.",
+    historyNotSaved: "This edit could not be saved to history.",
+    historySavedTemporary: "This edit was saved only for this connection.",
+    historyTemporaryRevision: "This connection only",
+    historyApplied: "Applied",
+    historyRestoring: "Restoring revision…",
+    historyRevisionUnread: "Could not restore this revision",
+    historyReadFailed: "Could not read the edit history. {error}",
     typeNamePlaceholder: "Type the name to confirm",
     applyDocApplied: "{id} applied",
     applyDocRefused: "{id} refused: {said}",
+    applyDocUnverified:
+      "{id} not sent. Could not verify the connection. {said}",
     applyDocUnanswered:
       "{id} got no answer ({said}). It may have been applied: check the object before applying again.",
     applyDocNotSent: "{id} not sent",
     writeRefusedLead: "The cluster refused it:",
     writeFailedLead: "It did not go through:",
     writeUnanswered: "The cluster did not answer",
+    checkOriginalWrite:
+      "The change may have gone through. Check the object on the original connection before trying again. {said}",
+    rolloutNotTracked:
+      "No rollout watch for {id}. The cluster did not report a UID and generation.",
     previousClusterWrite: "Previous cluster · {title}",
     unconfirmedClusterWrite: "Cluster unconfirmed · {title}",
     writeUnansweredDetail:
@@ -1880,6 +1907,10 @@ export const en = {
     writesEmptyHint:
       "A change that was refused, failed or went unanswered stays here after its message is gone.",
     clearWrites: "Clear",
+    clearPreviousWrites: "Clear previous writes",
+    previousConnections: "Previous connections",
+    clusterUnconfirmed: "Cluster unconfirmed",
+    checkWriteConnection: "Check connection again",
     active: "{n} active",
   },
   checks: {
@@ -3598,6 +3629,35 @@ export const en = {
     actionReloadExplained:
       "Re-reads postgresql.conf and pg_hba without restarting, by stamping cnpg.io/reloadedAt on the Cluster.",
     actionBackup: "Backup now",
+    checkPreviousBackup: "Check previous Backup",
+    backupLookUp: "Check for Backup",
+    backupNotListed:
+      "This Backup was not in the latest list. The original request may still complete.",
+    backupListUnread:
+      "Could not read the Backups in this namespace. No request was sent. Check again before retrying.",
+    backupClusterUnread:
+      "Could not read the Cluster. No request was sent. Check again before retrying.",
+    backupAccessUnknown:
+      "Could not verify permission to create a Backup in this namespace. No request was sent.",
+    backupObserved:
+      "A previous check found Backup {name} in namespace {namespace}. Check its current status on the original connection {context} before starting another backup.",
+    backupCheckFailed:
+      "Rubick could not verify the Backup, Cluster or permission to create a Backup. No request was sent. Check again before retrying.",
+    backupTargetChanged:
+      "The original Cluster or backup method is no longer available. No request was sent. Refresh the list before trying again.",
+    backupCreateDenied:
+      "The cluster does not allow you to create a Backup in this namespace. No request was sent.",
+    backupUnconfirmed:
+      "The previous request got no reply. Check for Backup {name} in namespace {namespace} on the original connection {context}. It may still appear.",
+    backupFound: "I found this Backup",
+    backupFinishCheck: "Finish checking without retrying",
+    backupMethodGone:
+      "{method} is no longer available. Confirm the outcome before starting another backup.",
+    backupChecked:
+      "I couldn't find this Backup. Retry with the same name and method.",
+    backupSameMethod: "To retry the original request, select {method}.",
+    backupListed:
+      "The previous request got no reply. The list already contains Backup {name} in namespace {namespace}. Check its status on the original connection {context} before starting another backup.",
     actionBackupExplained:
       "Creates a Backup object for this cluster with method {method}, which the cluster's spec configures. The operator runs it and writes the outcome on that object.",
     noBackupMethod:
@@ -3732,10 +3792,17 @@ export const en = {
       "Twelve is the most one cluster gets. Pick one to stop watching, or keep all of them and skip this one.",
     keepAll: "Keep all",
     swap: "Stop that one, watch this",
+    pendingTarget: "Start watching {name}?",
+    watchNotStarted:
+      "Could not confirm the connection. No watch was started for {name}.",
     saysRolledOut: "{name} rolled out",
     saysAlreadyRolledOut:
       "{name} was already rolled out: no rollout is under way",
     saysRolloutStalled: "{name} rollout stalled",
+    saysRolloutReplaced:
+      "{name} was replaced before its rollout could be confirmed",
+    saysRolloutSuperseded:
+      "{name} changed again before its rollout could be confirmed",
     saysRolloutPaused:
       "{name} is paused and will not roll out until it is resumed",
     saysReady: "{name} is ready",

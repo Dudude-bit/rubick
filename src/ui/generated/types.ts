@@ -1884,6 +1884,29 @@ export interface BinaryLocation {
   path: string | null;
 }
 
+export interface YamlRevisionPage {
+  content: string;
+  next: number | null;
+}
+
+export interface YamlHistory {
+  entries: YamlRevision[];
+  temporary: boolean;
+}
+
+export interface YamlRevision {
+  timestamp: number;
+  temporary: boolean;
+  label?: string;
+}
+
+export interface YamlSubject {
+  group: string;
+  kind: string;
+  namespace: string | null;
+  name: string;
+}
+
 export interface ObjectMetadata {
   uid: string | null;
   labels: Record<string, string>;
@@ -1903,11 +1926,20 @@ export interface DryRunDocument {
 
 export interface Applied {
   documents: AppliedDocument[];
+  history?: HistoryWrite;
 }
 
 export interface AppliedDocument {
   id: string;
+  subject: YamlSubject;
+  revision: AppliedRevision | null;
   outcome: ApplyOutcome;
+}
+
+export interface AppliedRevision {
+  uid: string;
+  generation: number;
+  requestedAt: number;
 }
 
 export interface ManifestResult {
@@ -1978,7 +2010,7 @@ export interface Kept {
 }
 
 export interface Following {
-  anotherCluster: boolean;
+  anotherCluster: string | null;
 }
 
 export interface TimelinePage {
@@ -2731,12 +2763,6 @@ export interface RecentItem {
   timestamp: number;
 }
 
-export interface YamlHistoryEntryDto {
-  timestamp: number;
-  content: string;
-  label?: string;
-}
-
 export interface ThemeConfig {
   theme: string;
   accentColor: string;
@@ -3278,6 +3304,7 @@ export type AppEvent =
     }
   | { channel: "credentials-renewed"; context: string }
   | { channel: "kubeconfig-changed"; changed: string[]; revision: number }
+  | { channel: "cluster-replaced"; context: string; session_id: string }
   | {
       channel: "auth-terminal-session-created";
       auth_session_id: string;
@@ -4078,15 +4105,22 @@ export type DryRunOutcome =
   | { says: "created" }
   | { says: "configured" }
   | { says: "unchanged" }
-  | { says: "liveUnread"; said: string }
-  | { says: "refused"; said: string }
+  | { says: "liveUnread"; code: string; said: string }
+  | { says: "refused"; code: string; said: string }
   | { says: "unanswered"; said: string };
+
+export type HistoryWrite = "saved" | "temporary" | "failed";
 
 export type ApplyOutcome =
   | { says: "applied" }
+  | { says: "unverified"; code: string; said: string }
   | { says: "refused"; code: string; said: string }
   | { says: "unanswered"; said: string }
   | { says: "notSent" };
+
+export type ApplySource =
+  | { via: "editor"; id: string }
+  | { via: "create"; context: string; id: string; uid: string };
 
 export type TerminalState =
   | "idle"

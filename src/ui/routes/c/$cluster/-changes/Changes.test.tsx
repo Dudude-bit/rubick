@@ -170,7 +170,7 @@ beforeEach(() => {
     command === "timeline_read"
       ? answer((args as { query: TimelineQuery }).query)
       : command === "timeline_follow"
-        ? { anotherCluster: false }
+        ? { anotherCluster: null }
         : undefined
   );
   unlaid = layOutVirtualLists();

@@ -11,13 +11,14 @@ import { useToast } from "@/components/ui/use-toast";
 import { ReasonedAction } from "@/components/object/detail-blocks";
 import { useEditDenied } from "@/lib/access";
 import { errorToShow } from "@/lib/error-utils";
+import { useClusterStore } from "@/stores/clusterStore";
 import { useYamlEditorStore, type ResourceKey } from "@/stores/yamlEditorStore";
 import { useT } from "@/i18n/useT";
 
 interface YamlEditorActionProps {
   title: string;
   resourceKey: ResourceKey;
-  fetchYaml: () => Promise<string>;
+  fetchYaml: (editorId: string | null) => Promise<string>;
   menuLabel?: string;
   readOnly?: boolean;
   className?: string;
@@ -61,7 +62,10 @@ const editorLabel = (
 export function YamlEditorAction(props: YamlEditorActionProps) {
   const t = useT();
   const { open, opening } = useOpenEditor(props);
-  const denied = useEditDenied(props.readOnly ? null : props.resourceKey);
+  const local = useClusterStore((s) => s.connectedThrough === "kubectl_proxy");
+  const denied = useEditDenied(
+    props.readOnly || local ? null : props.resourceKey
+  );
   return (
     <ReasonedAction
       label={editorLabel(t, props)}

@@ -12,6 +12,7 @@ use serde_json::Value;
 use super::project::{changed, followed, snapshot, Followed, Snapshot};
 use super::spans::{Cover, Source};
 use super::{ClusterTimeline, RowSays, TimelineRow};
+use crate::feeds::Connection;
 use crate::resources::EventInfo;
 
 /// Where one watch reads a kind: the whole cluster, or one namespace.
@@ -106,6 +107,8 @@ pub struct Named {
 
 pub struct Recorder {
     timeline: Arc<ClusterTimeline>,
+    follower: u64,
+    connection: Connection,
     objects: HashMap<(&'static str, &'static str, Option<String>), Objects>,
     named: HashMap<String, Named>,
     slots: BTreeMap<(Source, Slot), SlotState>,
@@ -132,14 +135,49 @@ fn now() -> i64 {
 impl Recorder {
     #[must_use]
     pub fn new(timeline: Arc<ClusterTimeline>) -> Self {
+        let (follower, connection) = {
+            let inner = timeline.inner.lock();
+            (inner.follower, inner.connection)
+        };
         Self {
             timeline,
+            follower,
+            connection,
             objects: HashMap::new(),
             named: HashMap::new(),
             slots: BTreeMap::new(),
             listed: BTreeMap::new(),
             scope: Rescoped::Not,
         }
+    }
+
+    // A long list can still be projecting objects during a reconnect or a
+    // tab change. Check again under the lock that assigns the row number.
+    fn writing(&self) -> Option<parking_lot::MutexGuard<'_, super::Inner>> {
+        let inner = self.timeline.inner.lock();
+        (inner.follower == self.follower && inner.connection == self.connection).then_some(inner)
+    }
+
+    pub(super) fn accepts(&mut self, connection: Connection) -> bool {
+        let mut inner = self.timeline.inner.lock();
+        if inner.follower != self.follower || inner.connection != connection {
+            return false;
+        }
+        let same = inner.handed_over();
+        drop(inner);
+        if connection != self.connection {
+            if same != Some(self.connection) {
+                self.objects.clear();
+            }
+            self.connection = connection;
+            self.named.clear();
+            self.listed.clear();
+            self.slots.retain(|(source, slot), state| {
+                *state = SlotState::Listing;
+                *source == Source::Followed && slot.namespace.is_none()
+            });
+        }
+        true
     }
 
     fn row(followed: &Followed, key: &Key, what: RowSays) -> TimelineRow {
@@ -159,7 +197,9 @@ impl Recorder {
     fn record(&self, mut row: TimelineRow, at_relist: bool) {
         row.at = now();
         row.at_relist = at_relist;
-        self.timeline.change(row);
+        if let Some(mut inner) = self.writing() {
+            inner.change(row);
+        }
     }
 
     fn slot_objects(&mut self, followed: &'static Followed, slot: Option<&str>) -> &mut Objects {
@@ -209,6 +249,12 @@ impl Recorder {
         } else {
             BTreeSet::new()
         };
+        let first = first
+            || !self.objects.contains_key(&(
+                followed.kind,
+                followed.group,
+                slot.map(str::to_string),
+            ));
         let objects = self.slot_objects(followed, slot);
         if first && fallbacks.is_empty() {
             objects.seen = fresh;
@@ -299,7 +345,10 @@ impl Recorder {
 
     /// One of the cluster's events, new or repeated.
     pub fn event(&self, event: &k8s_openapi::api::core::v1::Event) {
-        self.timeline.event(EventInfo::from(event), now());
+        let event = EventInfo::from(event);
+        if let Some(mut inner) = self.writing() {
+            inner.event(event, now());
+        }
     }
 
     fn named_row(item: &Named, what: RowSays) -> TimelineRow {
@@ -360,7 +409,9 @@ impl Recorder {
         if !self.held(Source::Followed, slot, SlotState::Blind) {
             return;
         }
-        let mut inner = self.timeline.inner.lock();
+        let Some(mut inner) = self.writing() else {
+            return;
+        };
         inner
             .down
             .entry(slot.clone())
@@ -441,8 +492,10 @@ impl Recorder {
 
     fn settle(&mut self, source: Source, was: Option<&Cover>, since: Option<i64>) {
         let now = self.cover(source);
+        let Some(mut inner) = self.writing() else {
+            return;
+        };
         if source == Source::Followed {
-            let mut inner = self.timeline.inner.lock();
             let before = inner.down.len();
             inner.down.retain(|slot, _| {
                 matches!(
@@ -457,7 +510,7 @@ impl Recorder {
         if was == now.as_ref() {
             return;
         }
-        self.timeline.spans(|spans, at| match now {
+        inner.spans(|spans, at| match now {
             None => spans.end(source, since.map_or(at, |since| since.min(at))),
             Some(cover) => spans.begin(source, at, cover),
         });
@@ -537,7 +590,9 @@ impl Recorder {
 
     /// Still watching: the open spans are stamped alive.
     pub fn heartbeat(&self) {
-        self.timeline.spans(super::spans::SpanSets::heartbeat);
+        if let Some(mut inner) = self.writing() {
+            inner.spans(super::spans::SpanSets::heartbeat);
+        }
     }
 
     /// A slot no longer read: it holds nothing shut, and what it held is a
@@ -583,22 +638,16 @@ impl Recorder {
         self.listed.clear();
         self.slots.retain(|(source, _), _| *source != Source::Meta);
         self.named.clear();
-        self.timeline
-            .spans(|spans, now| spans.end(Source::Meta, now));
-    }
-
-    /// Every watch is the new client's: see [`ClusterTimeline::handed_over`].
-    pub fn handed_over(&self) {
-        self.timeline.handed_over();
+        if let Some(mut inner) = self.writing() {
+            inner.spans(|spans, now| spans.end(Source::Meta, now));
+        }
     }
 
     /// The watches stopped: every span ends now.
     pub fn stop(&mut self) {
         self.slots.clear();
-        self.timeline.inner.lock().down.clear();
-        self.timeline.spans(|spans, now| {
-            spans.end(Source::Followed, now);
-            spans.end(Source::Meta, now);
-        });
+        if let Some(mut inner) = self.writing() {
+            inner.stop_recording();
+        }
     }
 }

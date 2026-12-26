@@ -10,6 +10,7 @@ import type {
   TimelineQuery,
   TimelineRow,
 } from "@/generated/types";
+import { queryKeys } from "@/lib/query-keys";
 import { forgetChannels } from "@/lib/events";
 import { useClusterStore } from "@/stores/clusterStore";
 import {
@@ -17,6 +18,7 @@ import {
   useTimeline,
   useTimelineFollow,
   useTimelineHold,
+  useWatchAgain,
   withNewer,
 } from "./useTimeline";
 import { persistedByName } from "@/lib/kept-by-name";
@@ -80,6 +82,19 @@ describe("one surface reading the timeline", () => {
   let answers: (TimelinePage | Promise<TimelinePage> | Error)[] = [];
   /** What the backend's rows are numbered under when nothing else is queued. */
   let epochNow = 0;
+  let anotherCluster: string | null = null;
+  const allRows = queryKeys.timeline("prod", null, [], WIDE, "all");
+  const answerWithoutReset = async (
+    client: QueryClient,
+    answer: () => void
+  ) => {
+    const reset = vi.spyOn(client, "resetQueries");
+    await act(async () => answer());
+    expect(reset).not.toHaveBeenCalled();
+    expect(
+      client.getQueryData<TimelinePage>(allRows)?.rows.map((entry) => entry.id)
+    ).toEqual(["new"]);
+  };
   const fresh = () =>
     new QueryClient({ defaultOptions: { queries: { retry: false } } });
   const wrapperOf =
@@ -108,12 +123,14 @@ describe("one surface reading the timeline", () => {
     asked = [];
     answers = [];
     epochNow = 0;
+    anotherCluster = null;
     useClusterStore.setState({ currentContext: "prod", isConnected: true });
     vi.mocked(listen).mockImplementation(async (event, handler) => {
       if (event === "timeline-changed") announce = handler as typeof announce;
       return () => {};
     });
     vi.mocked(invoke).mockImplementation(async (command, args) => {
+      if (command === "timeline_follow") return { anotherCluster };
       if (command !== "timeline_read") return undefined;
       asked.push((args as { query: TimelineQuery }).query);
       const next = answers.shift();
@@ -295,10 +312,11 @@ describe("one surface reading the timeline", () => {
    * the new cluster's rows.
    */
   it("lays in no answer asked of rows that have since started over", async () => {
+    const client = fresh();
     answers = [page([row("b", 20), row("a", 10)], { more: true })];
     const { result } = renderHook(
       () => useTimeline({ windowMs: WIDE, show: "all" }),
-      { wrapper: wrapperOf(fresh()) }
+      { wrapper: wrapperOf(client) }
     );
     await waitFor(() => expect(result.current.readFrom).toBe(10));
     await settled();
@@ -314,10 +332,7 @@ describe("one surface reading the timeline", () => {
     await waitFor(() =>
       expect(result.current.rows.map((each) => each.id)).toEqual(["new"])
     );
-    await act(async () => {
-      older(page([row("old", 5)]));
-      await new Promise((settle) => setTimeout(settle, 50));
-    });
+    await answerWithoutReset(client, () => older(page([row("old", 5)])));
     expect(result.current.rows.map((each) => each.id)).toEqual(["new"]);
   });
 
@@ -328,10 +343,11 @@ describe("one surface reading the timeline", () => {
    * answer is laid into rows of another numbering.
    */
   it("lays in no catch-up answered after the rows started over", async () => {
+    const client = fresh();
     answers = [page([row("b", 20), row("a", 10)], { more: true })];
     const { result } = renderHook(
       () => useTimeline({ windowMs: WIDE, show: "all" }),
-      { wrapper: wrapperOf(fresh()) }
+      { wrapper: wrapperOf(client) }
     );
     await waitFor(() => expect(result.current.readFrom).toBe(10));
     await settled();
@@ -348,10 +364,9 @@ describe("one surface reading the timeline", () => {
     await waitFor(() =>
       expect(result.current.rows.map((each) => each.id)).toEqual(["new"])
     );
-    await act(async () => {
-      late(page([row("old", 40, 99)], { newest: 99 }));
-      await new Promise((settle) => setTimeout(settle, 50));
-    });
+    await answerWithoutReset(client, () =>
+      late(page([row("old", 40, 99)], { newest: 99 }))
+    );
     expect(result.current.rows.map((each) => each.id)).toEqual(["new"]);
   });
 
@@ -362,10 +377,11 @@ describe("one surface reading the timeline", () => {
    * of rows read again since drops what was read.
    */
   it("keeps the rows read again when an earlier catch-up finds them started over", async () => {
+    const client = fresh();
     answers = [page([row("a", 10)])];
     const { result, rerender } = renderHook(
       ({ windowMs }) => useTimeline({ windowMs, show: "all" }),
-      { wrapper: wrapperOf(fresh()), initialProps: { windowMs: WIDE } }
+      { wrapper: wrapperOf(client), initialProps: { windowMs: WIDE } }
     );
     await waitFor(() => expect(result.current.rows).toHaveLength(1));
     await settled();
@@ -381,10 +397,7 @@ describe("one surface reading the timeline", () => {
     await waitFor(() =>
       expect(result.current.rows.map((each) => each.id)).toEqual(["new"])
     );
-    await act(async () => {
-      late(page([], { epoch: 1 }));
-      await new Promise((settle) => setTimeout(settle, 50));
-    });
+    await answerWithoutReset(client, () => late(page([], { epoch: 1 })));
     expect(result.current.rows.map((each) => each.id)).toEqual(["new"]);
   });
 
@@ -394,10 +407,11 @@ describe("one surface reading the timeline", () => {
    * that answer drops the rows read since.
    */
   it("keeps the rows read again when an older page finds them started over", async () => {
+    const client = fresh();
     answers = [page([row("b", 20), row("a", 10)], { more: true })];
     const { result } = renderHook(
       () => useTimeline({ windowMs: WIDE, show: "all" }),
-      { wrapper: wrapperOf(fresh()) }
+      { wrapper: wrapperOf(client) }
     );
     await waitFor(() => expect(result.current.readFrom).toBe(10));
     await settled();
@@ -413,10 +427,9 @@ describe("one surface reading the timeline", () => {
     await waitFor(() =>
       expect(result.current.rows.map((each) => each.id)).toEqual(["new"])
     );
-    await act(async () => {
-      older(page([row("x", 5)], { epoch: 1 }));
-      await new Promise((settle) => setTimeout(settle, 50));
-    });
+    await answerWithoutReset(client, () =>
+      older(page([row("x", 5)], { epoch: 1 }))
+    );
     expect(result.current.rows.map((each) => each.id)).toEqual(["new"]);
   });
 
@@ -463,30 +476,462 @@ describe("one surface reading the timeline", () => {
    * which rows a read placed.
    */
   it("keeps the later word on which rows a read placed when an older answer lands last", async () => {
+    const client = fresh();
     const before = [{ first: 0, last: null }];
     const after = [{ first: 5, last: null }];
+    const spans = {
+      followed: [
+        {
+          from: 1,
+          seenAt: 10,
+          to: null,
+          unwatched: [],
+          unwatchedIn: [],
+          scope: [],
+          kinds: ["Deployment"],
+        },
+      ],
+      meta: [],
+    };
+    const placement = {
+      attribution: 2,
+      identity: { says: "unknown", message: "UID unavailable" } as const,
+      vouched: after,
+      spans: { followed: [], meta: [] },
+    };
     answers = [page([row("a", 10, 3)], { vouched: before, attribution: 1 })];
     const { result } = renderHook(
       () => [
         useTimeline({ windowMs: WIDE, show: "all" }),
         useTimeline({ windowMs: WIDE, show: "all" }),
       ],
-      { wrapper: wrapperOf(fresh()) }
+      { wrapper: wrapperOf(client) }
     );
     await waitFor(() => expect(result.current[0].rows).toHaveLength(1));
     await waitFor(() => expect(asked.length).toBeGreaterThanOrEqual(3));
     let late: (page: TimelinePage) => void = () => {};
     answers = [
       new Promise((resolve) => (late = resolve)),
-      page([], { newest: 3, vouched: after, attribution: 2 }),
+      page([], { newest: 3, ...placement }),
     ];
     told("prod");
     await waitFor(() => expect(result.current[0].vouched).toEqual(after));
     await act(async () => {
-      late(page([], { newest: 3, vouched: before, attribution: 1 }));
-      await new Promise((settle) => setTimeout(settle, 50));
+      late(
+        page([row("late", 12, 4)], {
+          newest: 4,
+          vouched: before,
+          attribution: 1,
+          spans,
+        })
+      );
     });
-    expect(result.current[0].vouched).toEqual(after);
+    await waitFor(() => expect(result.current[0].rows[0].id).toBe("late"));
+    expect(client.getQueryData(allRows)).toMatchObject(placement);
+    expect(result.current[0]).toMatchObject(placement);
+  });
+
+  /** Scrolling across a reconnect cannot confirm the older rows with a retired connection's range. */
+  it("takes the new placement and coverage from an older page", async () => {
+    answers = [page([row("a", 10)], { more: true })];
+    const { result } = renderHook(
+      () => useTimeline({ windowMs: WIDE, show: "all" }),
+      { wrapper: wrapperOf(fresh()) }
+    );
+    await settled();
+    const placement = {
+      epoch: 0,
+      attribution: 1,
+      identity: { says: "unsettled" } as const,
+      vouched: [{ first: 20, last: null }],
+      spans: {
+        followed: [
+          {
+            from: 15,
+            seenAt: 16,
+            to: null,
+            unwatched: [],
+            unwatchedIn: [],
+            scope: [],
+            kinds: ["Deployment"],
+          },
+        ],
+        meta: [],
+      },
+    };
+    answers = [page([row("old", 5)], placement)];
+    act(() => result.current.loadOlder());
+    await waitFor(() =>
+      expect(result.current.rows.map((r) => r.id)).toEqual(["a", "old"])
+    );
+    expect(result.current).toMatchObject(placement);
+  });
+
+  /** A full read triggered by overflow may finish after a scroll already saw a new connection. */
+  it("keeps the newer coverage when the first page refetch answers after a scroll", async () => {
+    const client = fresh();
+    answers = [page([row("first", 10)], { more: true })];
+    const { result } = renderHook(
+      () => useTimeline({ windowMs: WIDE, show: "all" }),
+      { wrapper: wrapperOf(client) }
+    );
+    await settled();
+    let first: (page: TimelinePage) => void = () => {};
+    answers = [
+      page([], { more: true }),
+      new Promise((resolve) => (first = resolve)),
+    ];
+    told("prod");
+    await waitFor(() => expect(asked).toHaveLength(4));
+    const current = {
+      attribution: 2,
+      vouched: [],
+      identity: { says: "unsettled" } as const,
+    };
+    answers = [page([row("older", 5)], { ...current, newest: 30 })];
+    act(() => result.current.loadOlder());
+    await waitFor(() => expect(result.current.attribution).toBe(2));
+    await act(async () =>
+      first(page([row("new", 30)], { attribution: 1, more: true }))
+    );
+    await waitFor(() => expect(result.current.rows[0]?.id).toBe("new"));
+    expect(result.current).toMatchObject(current);
+  });
+
+  /** A second listener may advance the cursor while overflow is still rereading the first page. */
+  it("does not roll the cursor or the newest row back on a late full page", async () => {
+    const client = fresh();
+    answers = [page([row("first", 10)])];
+    const { result } = renderHook(
+      () => [
+        useTimeline({ windowMs: WIDE, show: "all" }),
+        useTimeline({ windowMs: WIDE, show: "all" }),
+      ],
+      { wrapper: wrapperOf(client) }
+    );
+    await waitFor(() => expect(asked).toHaveLength(3));
+    let first: (page: TimelinePage) => void = () => {};
+    answers = [
+      page([], { more: true, newest: 20 }),
+      page([row("newest", 30)], { attribution: 2, vouched: [] }),
+      new Promise((resolve) => (first = resolve)),
+    ];
+    told("prod");
+    await waitFor(() => expect(result.current[0].rows[0].id).toBe("newest"));
+    expect(asked[5]).toMatchObject({ after: null, before: null });
+    await act(async () => first(page([row("late", 20)], { attribution: 1 })));
+    const held = client.getQueryData<TimelinePage>(allRows);
+    expect(held?.newest).toBe(30);
+    expect(held?.rows[0].id).toBe("newest");
+    expect(held?.vouched).toEqual([]);
+  });
+
+  /** A page requested before a reconnect must not reopen that connection's range. */
+  it("keeps a more recent placement when an older page lands last", async () => {
+    answers = [page([row("a", 10)], { more: true })];
+    const { result } = renderHook(
+      () => useTimeline({ windowMs: WIDE, show: "all" }),
+      { wrapper: wrapperOf(fresh()) }
+    );
+    await settled();
+    let older: (page: TimelinePage) => void = () => {};
+    answers = [new Promise((resolve) => (older = resolve))];
+    act(() => result.current.loadOlder());
+    const changed = {
+      attribution: 2,
+      vouched: [],
+      identity: { says: "unsettled" } as const,
+    };
+    answers = [page([], changed)];
+    told("prod");
+    await waitFor(() => expect(result.current.attribution).toBe(2));
+    await act(async () => older(page([row("old", 5)], { attribution: 1 })));
+    await waitFor(() => expect(result.current.rows[1]?.id).toBe("old"));
+    expect(result.current).toMatchObject(changed);
+  });
+
+  /** Returning to a cached window must not let an earlier reader overwrite fresh retention data. */
+  it("ignores an answer from a closed window after it reopens", async () => {
+    const client = fresh();
+    answers = [page([row("first", 10)])];
+    const { result, rerender } = renderHook(
+      ({ windowMs }) => useTimeline({ windowMs, show: "all" }),
+      { wrapper: wrapperOf(client), initialProps: { windowMs: WIDE } }
+    );
+    await settled();
+    let late: (page: TimelinePage) => void = () => {};
+    answers = [new Promise((resolve) => (late = resolve))];
+    told("prod");
+    await waitFor(() => expect(asked).toHaveLength(3));
+    rerender({ windowMs: WIDE - 1 });
+    await waitFor(() => expect(asked).toHaveLength(5));
+    answers = [page([], { newest: 10, keeping: { says: "off" } })];
+    rerender({ windowMs: WIDE });
+    await waitFor(() => expect(result.current.keeping?.says).toBe("off"));
+    await act(async () =>
+      late(page([], { newest: 10, keeping: { says: "kept" } }))
+    );
+    expect(client.getQueryData<TimelinePage>(allRows)?.keeping.says).toBe(
+      "off"
+    );
+  });
+
+  /** A late "more" could refetch just the first page and discard older rows already read after a clear. */
+  it("ignores more from an epoch the reader has left", async () => {
+    const client = fresh();
+    answers = [page([row("old", 10)], { more: true })];
+    const { result } = renderHook(
+      () => useTimeline({ windowMs: WIDE, show: "all" }),
+      { wrapper: wrapperOf(client) }
+    );
+    await settled();
+    let late: (page: TimelinePage) => void = () => {};
+    answers = [new Promise((resolve) => (late = resolve))];
+    told("prod");
+    await waitFor(() => expect(asked).toHaveLength(3));
+    epochNow = 1;
+    answers = [page([], { epoch: 1 }), page([row("new", 30, 3)], { epoch: 1 })];
+    act(() => result.current.loadOlder());
+    await waitFor(() => expect(result.current.rows[0]?.id).toBe("new"));
+    const invalidate = vi.spyOn(client, "invalidateQueries");
+    await act(async () => late(page([], { more: true })));
+    expect(invalidate).not.toHaveBeenCalled();
+    expect(result.current.rows[0]?.id).toBe("new");
+  });
+
+  /** A refused first page leaves no cursor. New activity is still a chance to read it. */
+  it("retries a failed first page on news", async () => {
+    answers = [new Error("first page unavailable")];
+    const { result } = renderHook(
+      () => useTimeline({ windowMs: WIDE, show: "all" }),
+      { wrapper: wrapperOf(fresh()) }
+    );
+    await waitFor(() =>
+      expect(result.current.error?.message).toContain("first page unavailable")
+    );
+    answers = [page([row("recovered", 10)])];
+    told("prod");
+    await waitFor(() => expect(result.current.rows[0]?.id).toBe("recovered"));
+    expect(asked[1].after).toBeNull();
+    expect(result.current.error).toBeNull();
+  });
+
+  /** Switching windows must not bring back revoked rows while their replacement is in flight. */
+  it("remembers a newer epoch across reads of the same context only", async () => {
+    const client = fresh();
+    const old = page([row("revoked", 5)], { epoch: 1 });
+    const staging = page([row("other", 5)], { epoch: 1 });
+    client.setQueryData(
+      queryKeys.timeline("prod", null, [], WIDE, "changes"),
+      old
+    );
+    client.setQueryData(
+      queryKeys.timeline("staging", null, [], WIDE, "changes"),
+      staging
+    );
+    epochNow = 1;
+    answers = [old];
+    const { result, rerender } = renderHook(
+      ({ show }: { show: "all" | "changes" }) =>
+        useTimeline({ windowMs: WIDE, show }),
+      {
+        initialProps: { show: "all" as "all" | "changes" },
+        wrapper: wrapperOf(client),
+      }
+    );
+    await settled();
+    expect(result.current.rows[0]?.id).toBe("revoked");
+    epochNow = 2;
+    let deliver!: (answer: TimelinePage) => void;
+    const pending = new Promise<TimelinePage>((resolve) => {
+      deliver = resolve;
+    });
+    answers = [page([], { epoch: 2 }), pending, pending];
+    told("prod");
+    await waitFor(() => expect(result.current.isPending).toBe(true));
+    expect(result.current.epoch).toBe(2);
+    rerender({ show: "changes" });
+    expect(result.current.rows).toHaveLength(0);
+    expect(result.current.read).toBe(false);
+    expect(result.current.identity).toBeUndefined();
+    expect(result.current.spans).toBeUndefined();
+    expect(result.current.epoch).toBe(2);
+    await waitFor(() =>
+      expect(asked.at(-1)).toMatchObject({ show: "changes", after: null })
+    );
+    await act(async () => deliver(page([row("fresh", 8)], { epoch: 2 })));
+    await waitFor(() => expect(result.current.rows[0]?.id).toBe("fresh"));
+    epochNow = 1;
+    act(() => useClusterStore.setState({ currentContext: "staging" }));
+    expect(result.current.rows[0]?.id).toBe("other");
+  });
+
+  /** A confirmed UID change invalidates every page, even if the replacement read fails. */
+  it("drops the old cluster and ignores late older rows when Watch again confirms a new UID", async () => {
+    const client = fresh();
+    epochNow = 1;
+    answers = [page([row("revoked", 9)], { epoch: 1, more: true })];
+    const { result } = renderHook(
+      () => ({
+        timeline: useTimeline({ windowMs: WIDE, show: "all" }),
+        again: useWatchAgain(),
+      }),
+      { wrapper: wrapperOf(client) }
+    );
+    await settled();
+    expect(result.current.timeline.rows[0]?.id).toBe("revoked");
+    await act(async () => {
+      await result.current.again.mutateAsync();
+    });
+    expect(asked).toHaveLength(2);
+    expect(result.current.timeline.rows[0]?.id).toBe("revoked");
+    anotherCluster = "prod";
+    let deliver!: (answer: TimelinePage) => void;
+    answers = [
+      new Promise((resolve) => {
+        deliver = resolve;
+      }),
+    ];
+    act(() => result.current.timeline.loadOlder());
+    await waitFor(() => expect(deliver).toBeDefined());
+    answers = [new Error("replacement unavailable")];
+    await act(async () => {
+      await result.current.again.mutateAsync();
+    });
+    await waitFor(() => expect(result.current.timeline.rows).toHaveLength(0));
+    await waitFor(() =>
+      expect(result.current.timeline.error?.message).toContain(
+        "replacement unavailable"
+      )
+    );
+    expect(result.current.timeline.read).toBe(false);
+    expect(result.current.timeline.vouched).toBeUndefined();
+    await act(async () => deliver(page([row("late", 4)], { epoch: 1 })));
+    expect(client.getQueryData<TimelinePage>(allRows)?.rows).toBeUndefined();
+    expect(result.current.timeline.error?.message).toContain(
+      "replacement unavailable"
+    );
+    epochNow = 2;
+    answers = [page([row("fresh", 3)], { epoch: 2 })];
+    told("prod");
+    await waitFor(() =>
+      expect(result.current.timeline.rows[0]?.id).toBe("fresh")
+    );
+  });
+
+  /** A first page begun before a UID change can land after the new page. */
+  it("never revives a first page in flight at the confirmation of another cluster", async () => {
+    const client = fresh();
+    anotherCluster = "prod";
+    let deliver!: (answer: TimelinePage) => void;
+    epochNow = 2;
+    answers = [
+      new Promise((resolve) => {
+        deliver = resolve;
+      }),
+      page([row("fresh", 2)], { epoch: 2 }),
+    ];
+    const { result } = renderHook(
+      () => ({
+        timeline: useTimeline({ windowMs: WIDE, show: "all" }),
+        again: useWatchAgain(),
+      }),
+      { wrapper: wrapperOf(client) }
+    );
+    await waitFor(() => expect(asked).toHaveLength(1));
+    await act(async () => {
+      await result.current.again.mutateAsync();
+    });
+    await waitFor(() =>
+      expect(result.current.timeline.rows[0]?.id).toBe("fresh")
+    );
+    await act(async () => deliver(page([row("revoked", 8)], { epoch: 1 })));
+    expect(result.current.timeline.rows.map((r) => r.id)).toEqual(["fresh"]);
+  });
+
+  /** A delayed confirmation need not advance the backend epoch if a current page arrived first. */
+  it.each([
+    { source: "catch-up", failed: false },
+    { source: "catch-up", failed: true },
+    { source: "older page", failed: false },
+    { source: "older page", failed: true },
+  ])(
+    "ignores a late $source after re-reading the same fresh epoch (failed: $failed)",
+    async ({ source, failed }) => {
+      const client = fresh();
+      anotherCluster = "prod";
+      epochNow = 2;
+      const current = page([row("fresh", 9)], { epoch: 2, more: true });
+      answers = [current];
+      const { result, rerender } = renderHook(
+        () => ({
+          timeline: useTimeline({ windowMs: WIDE, show: "all" }),
+          again: useWatchAgain(),
+        }),
+        { wrapper: wrapperOf(client) }
+      );
+      await settled();
+      let deliver!: () => void;
+      answers = [
+        new Promise((resolve, reject) => {
+          deliver = () =>
+            failed
+              ? reject(new Error("stale failure"))
+              : resolve(
+                  page([row("stale", source === "older page" ? 5 : 10)], {
+                    epoch: 2,
+                  })
+                );
+        }),
+      ];
+      if (source === "catch-up") told("prod");
+      else act(() => result.current.timeline.loadOlder());
+      await waitFor(() => expect(asked).toHaveLength(3));
+      answers = [current];
+      await act(async () => {
+        await result.current.again.mutateAsync();
+      });
+      await waitFor(() =>
+        expect(asked[3]).toMatchObject({ after: null, before: null })
+      );
+      await waitFor(() =>
+        expect(result.current.timeline.rows[0]?.id).toBe("fresh")
+      );
+      await act(async () => deliver());
+      rerender();
+      expect(
+        client.getQueryData<TimelinePage>(allRows)?.rows.map((row) => row.id)
+      ).toEqual(["fresh"]);
+      expect(result.current.timeline.epoch).toBe(2);
+      expect(result.current.timeline.error).toBeNull();
+      expect(result.current.timeline.olderError).toBeNull();
+    }
+  );
+
+  /** A second answer about a new epoch can recover a failed reset, but cannot interrupt a pending one. */
+  it("starts over when the new epoch's first page already failed", async () => {
+    answers = [page([row("old", 10)], { more: true })];
+    const { result } = renderHook(
+      () => useTimeline({ windowMs: WIDE, show: "all" }),
+      { wrapper: wrapperOf(fresh()) }
+    );
+    await settled();
+    let older: (page: TimelinePage) => void = () => {};
+    epochNow = 1;
+    answers = [
+      new Promise((resolve) => (older = resolve)),
+      page([], { epoch: 1 }),
+      new Error("reset failed"),
+    ];
+    act(() => result.current.loadOlder());
+    told("prod");
+    await waitFor(() =>
+      expect(result.current.error?.message).toContain("reset failed")
+    );
+    answers = [page([row("recovered", 30)], { epoch: 1 })];
+    await act(async () => older(page([], { epoch: 1 })));
+    await waitFor(() => expect(result.current.rows[0]?.id).toBe("recovered"));
+    expect(result.current.error).toBeNull();
   });
 
   /**
@@ -830,6 +1275,71 @@ describe("a timeline on screen", () => {
 });
 
 describe("the cluster on screen", () => {
+  /** A UID change can be reported only once, even if the request outlives its tab. */
+  it.each([false, true])(
+    "forgets the name the backend identified even after switching tabs (retry %s)",
+    async (retry) => {
+      useClusterStore.setState({
+        currentContext: "visible",
+        isConnected: true,
+        namespaceScope: [],
+      });
+      let deliver!: () => void;
+      vi.mocked(invoke).mockImplementation(async (command, args) => {
+        if (command !== "timeline_follow") return undefined;
+        if ((args as { retry: boolean }).retry !== retry)
+          return { anotherCluster: null };
+        return new Promise((resolve) => {
+          deliver = () => resolve({ anotherCluster: "reused" });
+        });
+      });
+      const forgotten = vi.fn();
+      const off = persistedByName(forgotten);
+      forgotten.mockClear();
+      const client = new QueryClient();
+      const pinned = queryKeys.timeline(
+        "reused",
+        null,
+        ["shop"],
+        WIDE,
+        "changes"
+      );
+      const other = queryKeys.timeline("other", null, [], WIDE, "all");
+      client.setQueryData(pinned, page([row("revoked", 8)], { epoch: 1 }));
+      client.setQueryData(other, page([row("other", 7)], { epoch: 1 }));
+      const { result, unmount } = renderHook(
+        () => {
+          useTimelineFollow();
+          return useWatchAgain();
+        },
+        {
+          wrapper: ({ children }: { children: ReactNode }) => (
+            <QueryClientProvider client={client}>
+              {children}
+            </QueryClientProvider>
+          ),
+        }
+      );
+      try {
+        if (retry) act(() => result.current.mutate());
+        await waitFor(() => expect(deliver).toBeDefined());
+        unmount();
+        useClusterStore.setState({ currentContext: "other" });
+        await act(async () => deliver());
+        await waitFor(() =>
+          expect(forgotten).toHaveBeenCalledExactlyOnceWith("reused")
+        );
+        expect(client.getQueryData(pinned)).toBeUndefined();
+        expect(client.getQueryData<TimelinePage>(other)?.rows[0]?.id).toBe(
+          "other"
+        );
+      } finally {
+        off();
+        client.clear();
+      }
+    }
+  );
+
   /**
    * The timeline records the cluster on screen, in the window's namespaces
    * where the cluster refuses a kind across it. Fails if a connect is not
@@ -846,11 +1356,17 @@ describe("the cluster on screen", () => {
     vi.mocked(invoke).mockImplementation(async (command, args) => {
       if (command !== "timeline_follow") return undefined;
       asked.push(args);
-      return { anotherCluster: true };
+      return { anotherCluster: "prod" };
     });
     const forgotten: string[] = [];
     const off = persistedByName((context) => forgotten.push(context));
-    renderHook(() => useTimelineFollow());
+    forgotten.length = 0;
+    const client = new QueryClient();
+    renderHook(() => useTimelineFollow(), {
+      wrapper: ({ children }: { children: ReactNode }) => (
+        <QueryClientProvider client={client}>{children}</QueryClientProvider>
+      ),
+    });
     await waitFor(() => expect(forgotten).toEqual(["prod"]));
     expect(asked).toEqual([{ scope: ["shop"], retry: false }]);
     off();

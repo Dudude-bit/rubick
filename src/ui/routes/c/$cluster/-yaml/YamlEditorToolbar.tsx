@@ -37,7 +37,7 @@ export interface YamlEditorToolbarProps {
   onCopy?: () => void;
   onReset?: () => void;
   onToggleDiff?: () => void;
-  onRestoreHistory?: (timestamp: number) => void;
+  onRestoreHistory?: (timestamp: number, temporary: boolean) => void;
 }
 
 export function YamlEditorToolbar({
@@ -66,6 +66,7 @@ export function YamlEditorToolbar({
               variant="outline"
               size="sm"
               onClick={onFormat}
+              aria-label={t("action", "formatYaml")}
               disabled={disabled}
             >
               <AlignLeft className="h-4 w-4" />
@@ -99,6 +100,7 @@ export function YamlEditorToolbar({
               variant="outline"
               size="sm"
               onClick={onReset}
+              aria-label={t("action", "resetToOriginal")}
               disabled={disabled || !hasChanges}
             >
               <RotateCcw className="h-4 w-4" />
@@ -115,6 +117,7 @@ export function YamlEditorToolbar({
               variant={isDiffMode ? "secondary" : "outline"}
               size="sm"
               onClick={onToggleDiff}
+              aria-label={t("action", "toggleDiffView")}
               disabled={disabled}
             >
               <GitCompare className="h-4 w-4" />
@@ -140,17 +143,28 @@ export function YamlEditorToolbar({
               {t("action", "recentChanges")}
             </DropdownMenuLabel>
             <DropdownMenuSeparator />
-            {history.slice(0, 10).map((entry) => (
+            {history.map((entry) => (
               <DropdownMenuItem
-                key={entry.timestamp}
-                onClick={() => onRestoreHistory?.(entry.timestamp)}
+                key={`${entry.timestamp}:${entry.temporary}`}
+                onClick={() =>
+                  onRestoreHistory?.(entry.timestamp, entry.temporary)
+                }
               >
                 <div className="flex flex-col">
                   <span className="text-xs text-fg-mut">
                     {formatWhen(entry.timestamp)}
                   </span>
                   {entry.label && (
-                    <span className="text-xs">{entry.label}</span>
+                    <span className="text-xs">
+                      {entry.label === "Applied"
+                        ? t("action", "historyApplied")
+                        : entry.label}
+                    </span>
+                  )}
+                  {entry.temporary && (
+                    <span className="text-xs text-warn">
+                      {t("action", "historyTemporaryRevision")}
+                    </span>
                   )}
                 </div>
               </DropdownMenuItem>

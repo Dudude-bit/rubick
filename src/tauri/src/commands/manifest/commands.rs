@@ -8,7 +8,8 @@ use tauri::State;
 
 use super::parse::{api_resource_for, is_cluster_scoped, parse_all_documents};
 use super::{
-    Applied, AppliedDocument, ApplyOutcome, DryRun, DryRunDocument, DryRunOutcome, ManifestResult,
+    Applied, AppliedDocument, ApplyOutcome, ApplySource, DryRun, DryRunDocument, DryRunOutcome,
+    ManifestResult,
 };
 
 /// Validate a Kubernetes manifest (parse and check structure).
@@ -49,49 +50,340 @@ pub async fn validate_manifest(
 pub async fn apply_manifest(
     manifest: String,
     namespace: Option<String>,
+    source: ApplySource,
     state: State<'_, AppState>,
 ) -> Result<Applied> {
-    apply_of(&state, &manifest, namespace.as_deref()).await
+    apply_of(
+        &state,
+        &manifest,
+        namespace.as_deref(),
+        &Submission::Request(source),
+    )
+    .await
+}
+
+enum Submission {
+    Request(ApplySource),
+    // Exercise per-document dispatch and cancellation without granting raw PATCH over IPC.
+    #[cfg(test)]
+    Session {
+        context: String,
+        id: String,
+    },
+}
+
+const CNPG_API: &str = "postgresql.cnpg.io/v1";
+
+fn backup_target_changed() -> Error {
+    Error::InvalidInput("CloudNativePG Backup".into())
+}
+
+struct Backup {
+    namespace: String,
+    cluster: String,
+    name: String,
+    method: String,
+    plugin: Option<String>,
+}
+
+impl Backup {
+    fn read(manifest: &str, namespace: Option<&str>) -> Result<Self> {
+        let input: serde_json::Value =
+            serde_yaml::from_str(manifest).map_err(|_| backup_target_changed())?;
+        let field = |key| {
+            input
+                .pointer(key)
+                .and_then(|v| v.as_str())
+                .map(str::to_owned)
+                .ok_or_else(backup_target_changed)
+        };
+        let namespace = namespace.ok_or_else(backup_target_changed)?.to_owned();
+        let name = field("/metadata/name")?;
+        let cluster = field("/spec/cluster/name")?;
+        let method = field("/spec/method")?;
+        crate::validation::validate_dns_label(&namespace)?;
+        crate::validation::validate_dns_subdomain(&cluster)?;
+        crate::validation::validate_dns_subdomain(&name)?;
+        let (prefix, stamp) = name.rsplit_once('-').ok_or_else(backup_target_changed)?;
+        if !cluster.starts_with(prefix)
+            || (prefix != cluster
+                && crate::validation::validate_dns_label(&format!("{cluster}-{stamp}")).is_ok())
+            || stamp.len() != 18
+            || !stamp.bytes().enumerate().all(|(i, c)| {
+                if i == 8 {
+                    c == b't'
+                } else {
+                    c.is_ascii_digit()
+                }
+            })
+        {
+            return Err(backup_target_changed());
+        }
+        let plugin = match method.as_str() {
+            "barmanObjectStore" | "volumeSnapshot" => None,
+            "plugin" => {
+                let name = field("/spec/pluginConfiguration/name")?;
+                crate::validation::validate_dns_subdomain(&name)?;
+                Some(name)
+            }
+            _ => return Err(backup_target_changed()),
+        };
+        let request = Self {
+            namespace,
+            cluster,
+            name,
+            method,
+            plugin,
+        };
+        if input != request.object() {
+            return Err(backup_target_changed());
+        }
+        Ok(request)
+    }
+
+    fn object(&self) -> serde_json::Value {
+        let mut object = serde_json::json!({
+            "apiVersion": CNPG_API, "kind": "Backup",
+            "metadata": {"name":self.name,"namespace":self.namespace},
+            "spec":{"cluster":{"name":self.cluster},"method":self.method}
+        });
+        if let Some(plugin) = &self.plugin {
+            object["spec"]["pluginConfiguration"] = serde_json::json!({"name":plugin});
+        }
+        object
+    }
+
+    fn available(&self, parent: &kube::core::DynamicObject, uid: &str) -> bool {
+        let meta = &parent.metadata;
+        let spec = &parent.data["spec"];
+        let status = &parent.data["status"];
+        let asleep = "cnpg.io/hibernation";
+        if meta.uid.as_deref() != Some(uid)
+            || meta.name.as_ref() != Some(&self.cluster)
+            || meta.namespace.as_ref() != Some(&self.namespace)
+            || meta.deletion_timestamp.is_some()
+            || meta
+                .annotations
+                .as_ref()
+                .and_then(|m| m.get(asleep))
+                .is_some_and(|s| s == "on")
+            || status["phase"] == "Cluster is hibernated"
+            || status["conditions"].as_array().is_some_and(|rows| {
+                rows.iter()
+                    .any(|c| c["type"] == asleep && c["status"] == "True")
+            })
+        {
+            return false;
+        }
+        match &self.plugin {
+            Some(plugin) => spec["plugins"].as_array().is_some_and(|plugins| {
+                plugins
+                    .iter()
+                    .any(|p| p["name"].as_str() == Some(plugin) && p["enabled"] != false)
+            }),
+            None => !spec["backup"][&self.method].is_null(),
+        }
+    }
+
+    async fn documents(
+        &self,
+        here: &crate::state::Here<'_>,
+        uid: &str,
+        released: &tokio_util::sync::CancellationToken,
+    ) -> Result<Vec<super::parse::ParsedManifest>> {
+        if uid.trim().is_empty() {
+            return Err(backup_target_changed());
+        }
+        // Build the sole POST body here. A caller's YAML never reaches create.
+        let docs = parse_all_documents(&self.object().to_string())?;
+        let ctx = ResourceContext::held(&here.client, Some(self.namespace.clone()), true)?;
+        let api = ctx.dynamic_api_for_resource(&api_resource_for("Cluster", CNPG_API), false);
+        let params = kube::api::ListParams::default()
+            .fields(&format!("metadata.name={}", self.cluster))
+            .limit(1);
+        let parents = tokio::select! {
+            biased;
+            () = released.cancelled() => return Err(Error::NotConnected(here.context.clone())),
+            answer = api.list(&params) => answer.map_err(|error| {
+                let error = Error::from(error);
+                // No Backup has been submitted when this read times out.
+                if error.is_unanswered() { Error::Connection(error.said()) } else { error }
+            })?,
+        };
+        if !matches!(parents.items.as_slice(), [parent] if self.available(parent, uid)) {
+            return Err(backup_target_changed());
+        }
+        Ok(docs)
+    }
 }
 
 /// Every document in turn, stopping at the first that did not go in: the
 /// ones before it are stored, and the answer has to say so.
-async fn apply_of(state: &AppState, manifest: &str, namespace: Option<&str>) -> Result<Applied> {
-    let parsed_docs = parse_all_documents(manifest)?;
+async fn apply_of(
+    state: &AppState,
+    manifest: &str,
+    namespace: Option<&str>,
+    source: &Submission,
+) -> Result<Applied> {
+    let (here, released) = {
+        let _lifecycle = state.cluster_lifecycle.lock();
+        let here = state.here()?;
+        let session = match source {
+            Submission::Request(ApplySource::Editor { .. }) => None,
+            Submission::Request(ApplySource::Create { context, id, .. }) => Some((context, id)),
+            #[cfg(test)]
+            Submission::Session { context, id } => Some((context, id)),
+        };
+        let released = session
+            .map(|(context, id)| {
+                state
+                    .sessions
+                    .get(context)
+                    .filter(|held| context == &here.context && &held.id == id)
+                    .map(|session| session.released.clone())
+                    .ok_or_else(|| Error::NotConnected(context.clone()))
+            })
+            .transpose()?;
+        (here, released)
+    };
+    let mut edits = None;
+    let mut stored = Vec::new();
+    let parsed_docs = match (source, &released) {
+        (Submission::Request(ApplySource::Create { uid, .. }), Some(token)) => {
+            Backup::read(manifest, namespace)?
+                .documents(&here, uid, token)
+                .await?
+        }
+        (Submission::Request(ApplySource::Create { .. }), None) => {
+            return Err(backup_target_changed())
+        }
+        _ => parse_all_documents(manifest)?,
+    };
     let patch_params = PatchParams::apply("k8s-gui").force();
     let mut documents = Vec::new();
     let mut stopped = false;
     // Once, for every document: read again after the first one's wait, the
     // rest of a manifest went to whichever cluster the window was on by then.
-    let client = state.current_client()?;
+    let client = here.client.as_ref();
 
     for parsed in parsed_docs {
         let ns = parsed.effective_namespace(namespace);
+        let mut verified = None;
+        let mut revision = None;
         let outcome = if stopped {
             ApplyOutcome::NotSent
         } else {
-            let sent = async {
-                let ctx = ResourceContext::held(&client, Some(ns.clone()), true)?;
-                let api = ctx.dynamic_api_for_resource(
-                    &parsed.api_resource,
-                    is_cluster_scoped(&parsed.api_resource.kind),
-                );
-                let patch = Patch::Apply(&parsed.object);
-                applied_of(api.patch(&parsed.name(), &patch_params, &patch).await)
-            };
+            let sent =
+                async {
+                    if let Submission::Request(ApplySource::Editor { id }) = source {
+                        match super::history::editor(state, &here, id).await {
+                            Ok(editor) => verified = Some(editor),
+                            Err(
+                                error @ (Error::CredentialsExpired(_) | Error::NotConnected(_)),
+                            ) if documents.is_empty() => return Err(error),
+                            Err(error) => {
+                                return Ok(ApplyOutcome::Unverified {
+                                    code: error.code().to_string(),
+                                    said: shown(&error),
+                                })
+                            }
+                        }
+                    }
+                    let session = released.as_ref().map(|token| {
+                        crate::client::edits::SessionWrite::new(client, token.clone())
+                    });
+                    let sender = match (&verified, &session) {
+                        (Some(editor), None) => &editor.requests.client,
+                        (None, Some(write)) => &write.client,
+                        _ => return Err(Error::NotConnected(here.context.clone())),
+                    };
+                    let ctx = ResourceContext::held(sender, Some(ns.clone()), true)?;
+                    let api = ctx.dynamic_api_for_resource(
+                        &parsed.api_resource,
+                        is_cluster_scoped(&parsed.api_resource.kind),
+                    );
+                    let requested_at = chrono::Utc::now().timestamp_millis();
+                    let send = async {
+                        if matches!(source, Submission::Request(ApplySource::Create { .. })) {
+                            api.create(&kube::api::PostParams::default(), &parsed.object)
+                                .await
+                        } else {
+                            api.patch(&parsed.name(), &patch_params, &Patch::Apply(&parsed.object))
+                                .await
+                        }
+                    };
+                    let dispatched = if let Some(write) = &session {
+                        write.answer(&here.context, send).await
+                    } else {
+                        match send.await {
+                            Err(e) if crate::client::edits::blocked(&e) => {
+                                Err(Error::NotConnected(here.context.clone()))
+                            }
+                            reply => Ok(reply),
+                        }
+                    };
+                    let answer = match dispatched {
+                        Ok(reply) => reply,
+                        Err(error) if documents.is_empty() => return Err(error),
+                        Err(error) => {
+                            return Ok(ApplyOutcome::Unverified {
+                                code: error.code().to_string(),
+                                said: shown(&error),
+                            })
+                        }
+                    };
+                    if let Ok(object) = &answer {
+                        let meta = &object.metadata;
+                        revision = meta
+                            .uid
+                            .as_ref()
+                            .filter(|uid| !uid.trim().is_empty())
+                            .zip(meta.generation.filter(|&generation| generation > 0))
+                            .map(|(uid, generation)| super::AppliedRevision {
+                                uid: uid.clone(),
+                                generation,
+                                requested_at,
+                            });
+                    }
+                    applied_of(answer)
+                };
             match sent.await {
                 Ok(outcome) => outcome,
                 Err(error) => cut_short(error, documents.len())?,
             }
         };
         stopped = outcome != ApplyOutcome::Applied;
+        let subject = super::history::YamlSubject::applied(&parsed, ns.clone());
+        if let Some(editor) = verified.filter(|_| !stopped) {
+            edits = Some(editor.with_prefix(edits));
+            stored.push((subject.clone(), super::history::accepted_at()));
+        }
         documents.push(AppliedDocument {
             id: parsed.format_id(&ns, "").trim_end().to_string(),
+            subject,
+            revision,
             outcome,
         });
     }
 
-    Ok(Applied { documents })
+    // A history write failure cannot turn an accepted Kubernetes write into a retry.
+    let history = if let Some(edits) = edits {
+        Some(
+            super::history::record(
+                state,
+                &here,
+                edits,
+                manifest.to_owned(),
+                documents.len(),
+                stored,
+            )
+            .await
+            .unwrap_or(super::HistoryWrite::Failed),
+        )
+    } else {
+        None
+    };
+    Ok(Applied { documents, history })
 }
 
 /// The answer for a document the command itself failed on: the session
@@ -140,13 +432,13 @@ enum Live {
     /// Could not be read. Not the same as absent: a 403 here drawn as
     /// "would be created" tells a person they are about to make something
     /// that already exists.
-    Unread(String),
+    Unread(Error),
 }
 
 /// How the dry run itself ended when it did not end in an object.
 enum NoAnswer {
     /// The server read the manifest and said no: a 4xx with a `Status`.
-    Refused(String),
+    Refused(Error),
     /// The server was never really asked, or never answered.
     Unanswered(String),
 }
@@ -161,7 +453,7 @@ enum NoAnswer {
 fn live_failure(err: kube::Error) -> Live {
     match err {
         kube::Error::Api(status) if status.code == 404 => Live::Absent,
-        other => Live::Unread(shown(&Error::from(other))),
+        other => Live::Unread(Error::from(other)),
     }
 }
 
@@ -230,7 +522,7 @@ fn would_of(
 fn no_answer(err: kube::Error) -> NoAnswer {
     let (refused, error) = answered_no(err);
     if refused {
-        NoAnswer::Refused(shown(&error))
+        NoAnswer::Refused(error)
     } else {
         NoAnswer::Unanswered(shown(&error))
     }
@@ -281,9 +573,15 @@ fn classify(
     same: bool,
 ) -> DryRunOutcome {
     match (live, would) {
-        (_, Err(NoAnswer::Refused(said))) => DryRunOutcome::Refused { said: said.clone() },
+        (_, Err(NoAnswer::Refused(error))) => DryRunOutcome::Refused {
+            code: error.code().to_string(),
+            said: shown(error),
+        },
         (_, Err(NoAnswer::Unanswered(said))) => DryRunOutcome::Unanswered { said: said.clone() },
-        (Live::Unread(said), Ok(_)) => DryRunOutcome::LiveUnread { said: said.clone() },
+        (Live::Unread(error), Ok(_)) => DryRunOutcome::LiveUnread {
+            code: error.code().to_string(),
+            said: shown(error),
+        },
         (Live::Absent, Ok(_)) => DryRunOutcome::Created,
         (Live::Present(_), Ok(_)) if same => DryRunOutcome::Unchanged,
         (Live::Present(_), Ok(_)) => DryRunOutcome::Configured,
@@ -300,19 +598,26 @@ fn classify(
 pub async fn dry_run_manifest(
     manifest: String,
     namespace: Option<String>,
+    editor_id: String,
     state: State<'_, AppState>,
 ) -> Result<DryRun> {
-    let client = state.current_client()?;
-    // One client for the whole manifest, unlike `apply_manifest` which
-    // re-reads it per document. The loop here is bounded by the documents
-    // in one buffer and two requests each, and a token that expires inside
-    // it does not go unnoticed: `session_over` turns the 401 into a failed
-    // command, which is what puts the sign-in screen up.
-    dry_run_of((*client).clone(), &manifest, namespace.as_deref()).await
+    dry_run_for_editor(&state, &manifest, namespace.as_deref(), &editor_id).await
 }
 
-/// The same answer, for callers that already hold a client — the live
-/// harness in `tests/live_dry_run.rs` runs against this.
+pub(super) async fn dry_run_for_editor(
+    state: &AppState,
+    manifest: &str,
+    namespace: Option<&str>,
+    editor_id: &str,
+) -> Result<DryRun> {
+    let parsed = parse_all_documents(manifest)?;
+    let here = state.here()?;
+    let editor = super::history::editor(state, &here, editor_id).await?;
+    let answer = preview_documents(editor.requests.client.clone(), parsed, namespace).await;
+    editor.requests.check(&here.context)?;
+    answer
+}
+
 /// The parameters that make this a preview and not an apply.
 ///
 /// Its own function so a test can hold `dry_run` on it: written inline, the
@@ -327,7 +632,14 @@ pub async fn dry_run_of(
     manifest: &str,
     namespace: Option<&str>,
 ) -> Result<DryRun> {
-    let parsed_docs = parse_all_documents(manifest)?;
+    preview_documents(client, parse_all_documents(manifest)?, namespace).await
+}
+
+async fn preview_documents(
+    client: kube::Client,
+    parsed_docs: Vec<super::parse::ParsedManifest>,
+    namespace: Option<&str>,
+) -> Result<DryRun> {
     let patch_params = preview_params();
     let mut documents = Vec::new();
 
@@ -378,13 +690,21 @@ pub async fn get_manifest(
     api_version: String,
     name: String,
     namespace: Option<String>,
+    editor_id: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<String> {
     crate::validation::validate_path_segment(&name)?;
     crate::client::clock::timed(
         &state.perf,
         "getManifest",
-        manifest_of(&state, &kind, &api_version, &name, namespace),
+        manifest_of(
+            &state,
+            &kind,
+            &api_version,
+            &name,
+            namespace,
+            editor_id.as_deref(),
+        ),
     )
     .await
 }
@@ -407,6 +727,8 @@ impl Served {
         kind: &str,
         api_version: &str,
         namespace: Option<String>,
+        here: &crate::state::Here<'_>,
+        editor: Option<&super::history::Editor>,
     ) -> Result<Self> {
         let gateway = api_version.starts_with("gateway.networking.k8s.io/");
         let api_resource = if gateway {
@@ -415,7 +737,9 @@ impl Served {
             api_resource_for(kind, api_version)
         };
         let ns = namespace.unwrap_or_else(|| "default".to_string());
-        let ctx = ResourceContext::for_command(state, Some(ns))?;
+        here.check_client()?;
+        let client = editor.map_or(here.client.as_ref(), |e| &e.requests.client);
+        let ctx = ResourceContext::held(client, Some(ns), true)?;
         let api =
             ctx.dynamic_api_for_resource(&api_resource, is_cluster_scoped(&api_resource.kind));
         Ok(Self { api, gateway })
@@ -436,9 +760,20 @@ async fn manifest_of(
     api_version: &str,
     name: &str,
     namespace: Option<String>,
+    editor_id: Option<&str>,
 ) -> Result<String> {
-    let served = Served::at(state, kind, api_version, namespace).await?;
-    let resource = served.answered(state, served.api.get(name).await)?;
+    let here = state.here()?;
+    let editor = match editor_id {
+        Some(id) => Some(super::history::editor(state, &here, id).await?),
+        None => None,
+    };
+    let served = Served::at(state, kind, api_version, namespace, &here, editor.as_ref()).await?;
+    let answer = served.api.get(name).await;
+    if let Some(editor) = editor {
+        editor.requests.check(&here.context)?;
+    }
+    let resource = served.answered(state, answer)?;
+    here.check_client()?;
 
     // Every detail page's YAML tab comes through here, Secrets included, and
     // base64 is not a control: `tls.key` in a manifest is one `base64 -d`
@@ -468,7 +803,8 @@ pub async fn get_object_metadata(
 ) -> Result<ObjectMetadata> {
     crate::validation::validate_dns_subdomain(&name)?;
     crate::client::clock::timed(&state.perf, "getObjectMetadata", async {
-        let served = Served::at(&state, &kind, &api_version, namespace).await?;
+        let here = state.here()?;
+        let served = Served::at(&state, &kind, &api_version, namespace, &here, None).await?;
         let meta = served
             .answered(&state, served.api.get_metadata(&name).await)?
             .metadata;
@@ -556,10 +892,18 @@ mod dry_run_tests {
         // beside the reader's own language.
         let elapsed: tower::BoxError = Box::new(tower::timeout::error::Elapsed::new());
         match live_failure(kube::Error::Service(elapsed)) {
-            Live::Unread(said) => assert!(
-                !said.starts_with("READ_DEADLINE:"),
-                "a wire marker is not a sentence: {said}"
-            ),
+            unread @ Live::Unread(_) => {
+                let DryRunOutcome::LiveUnread { said, code } =
+                    classify(&unread, &Ok(String::new()), false)
+                else {
+                    panic!("a timed-out read is unread");
+                };
+                assert_eq!(code, "READ_DEADLINE");
+                assert!(
+                    !said.starts_with("READ_DEADLINE:"),
+                    "a wire marker is not a sentence: {said}"
+                );
+            }
             _ => panic!("a timed-out read is unread"),
         }
     }
@@ -706,6 +1050,31 @@ mod dry_run_tests {
     }
     use super::*;
 
+    fn preview_failure(code: u16, message: &str) -> kube::Error {
+        kube::Error::Api(Box::new(kube::core::Status {
+            code,
+            message: message.into(),
+            ..Default::default()
+        }))
+    }
+
+    /// The preview must distinguish an RBAC denial from a rejected document or an unread backend.
+    #[test]
+    fn preview_reports_the_code_of_the_failed_read_or_patch() {
+        for (code, expected) in [(403, "PERMISSION_DENIED"), (422, "KUBE_API_ERROR")] {
+            let read = live_failure(preview_failure(code, "same diagnostic"));
+            let refused = no_answer(preview_failure(code, "same diagnostic"));
+            for outcome in [
+                classify(&read, &Ok("object".into()), false),
+                classify(&Live::Absent, &Err(refused), false),
+            ] {
+                let wire = serde_json::to_value(outcome).unwrap();
+                assert_eq!(wire["code"], expected, "{wire}");
+                assert!(wire["said"].as_str().unwrap().contains("same diagnostic"));
+            }
+        }
+    }
+
     /// The two answers with no current object mean opposite things, and a
     /// dry run that drew a refused read as "would be created" would tell a
     /// person they are about to make something that already exists.
@@ -718,11 +1087,12 @@ mod dry_run_tests {
         );
         assert_eq!(
             classify(
-                &Live::Unread("deployments is forbidden".into()),
+                &live_failure(preview_failure(403, "deployments is forbidden")),
                 &accepted,
                 false
             ),
             DryRunOutcome::LiveUnread {
+                code: "PERMISSION_DENIED".into(),
                 said: "deployments is forbidden".into()
             }
         );
@@ -779,15 +1149,19 @@ mod dry_run_tests {
     /// apply would be refused the same way, and nothing is worth diffing.
     #[test]
     fn a_refusal_wins_over_whatever_is_there() {
-        let refused = Err(NoAnswer::Refused("admission webhook denied it".to_string()));
+        let refused = Err(no_answer(preview_failure(
+            422,
+            "admission webhook denied it",
+        )));
         for live in [
             Live::Present("x".into()),
             Live::Absent,
-            Live::Unread("forbidden".into()),
+            live_failure(preview_failure(403, "forbidden")),
         ] {
             assert_eq!(
                 classify(&live, &refused, false),
                 DryRunOutcome::Refused {
+                    code: "KUBE_API_ERROR".into(),
                     said: "admission webhook denied it".into()
                 }
             );
@@ -799,7 +1173,7 @@ mod dry_run_tests {
 mod tests {
     use std::time::Duration;
 
-    use super::super::ApplyOutcome;
+    use super::super::{ApplyOutcome, ApplySource};
     use crate::client::served::test_server::{connected, failure, groups, resources};
     use crate::client::served::ServedIndex;
     use crate::error::Error;
@@ -905,6 +1279,927 @@ mod tests {
         }
     }
 
+    async fn changing_reader(
+        change_on: &'static str,
+    ) -> (
+        crate::state::AppState,
+        String,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        use kube::client::Body;
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        let state = crate::state::AppState::new().unwrap();
+        let sent = Arc::new(AtomicUsize::new(0));
+        let count = sent.clone();
+        let service = tower::ServiceBuilder::new()
+            .map_request(move |mut request: http::Request<Body>| {
+                let reader = if request.uri().path().ends_with(change_on) {
+                    "second"
+                } else {
+                    "first"
+                };
+                request.headers_mut().insert(
+                    http::header::AUTHORIZATION,
+                    http::HeaderValue::from_static(reader),
+                );
+                request
+            })
+            .filter(crate::client::edits::same_reader)
+            .service_fn(move |request: http::Request<Body>| {
+                let (code, body) = match request.uri().path() {
+                    "/api/v1/namespaces/kube-system" => failure(403, "Forbidden"),
+                    "/apis/authentication.k8s.io/v1/selfsubjectreviews" => (
+                        201,
+                        r#"{"status":{"userInfo":{"username":"first"}}}"#.into(),
+                    ),
+                    path if path.contains("/configmaps/") => {
+                        count.fetch_add(1, Ordering::SeqCst);
+                        (
+                            200,
+                            r#"{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"a"}}"#
+                                .into(),
+                        )
+                    }
+                    path => panic!("unexpected editor request {path}"),
+                };
+                std::future::ready(Ok::<_, tower::BoxError>(
+                    http::Response::builder()
+                        .status(code)
+                        .body(Body::from(body.into_bytes()))
+                        .unwrap(),
+                ))
+            });
+        state.client_manager.install(
+            "default",
+            Arc::new(kube::Client::new(service, "shop")),
+            None,
+        );
+        state.set_current_context(Some("default".into()));
+        let here = state.here().unwrap();
+        let id = super::super::history::current_editor(&state, &here)
+            .await
+            .unwrap()
+            .id;
+        (state, id, sent)
+    }
+
+    /// A refresh inside a single client may happen after review but before the write.
+    #[tokio::test]
+    async fn a_changed_request_identity_stops_the_patch_without_losing_an_accepted_prefix() {
+        use std::sync::atomic::Ordering;
+        for prefix in [0, 1] {
+            let (state, id, sent) = changing_reader(if prefix == 0 {
+                "/configmaps/a"
+            } else {
+                "/configmaps/b"
+            })
+            .await;
+            let applied =
+                super::apply_of(&state, TWO_CONFIGMAPS, Some("shop"), &editing(&id)).await;
+            assert_eq!(sent.load(Ordering::SeqCst), prefix);
+            if prefix == 0 {
+                assert!(matches!(applied, Err(Error::NotConnected(_))));
+            } else {
+                let reply = applied.unwrap();
+                assert_eq!(reply.documents[0].outcome, ApplyOutcome::Applied);
+                assert!(matches!(
+                    reply.history,
+                    Some(super::super::HistoryWrite::Temporary)
+                ));
+                assert!(
+                    matches!(&reply.documents[1].outcome, ApplyOutcome::Unverified { code, .. } if code == "NOT_CONNECTED")
+                );
+            }
+        }
+    }
+
+    /// Neither preview nor Reload may copy a different reader's data into an existing buffer.
+    #[tokio::test]
+    async fn a_changed_request_identity_stops_the_preview_and_reload() {
+        let (state, id, sent) = changing_reader("/configmaps/a").await;
+        let preview = super::dry_run_for_editor(&state, TWO_CONFIGMAPS, Some("shop"), &id).await;
+        let reload = super::manifest_of(
+            &state,
+            "ConfigMap",
+            "v1",
+            "a",
+            Some("shop".into()),
+            Some(&id),
+        )
+        .await;
+        assert_eq!(sent.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(matches!(preview, Err(Error::NotConnected(_))));
+        assert!(matches!(reload, Err(Error::NotConnected(_))));
+    }
+
+    /// A failed identity check before a PATCH cannot be a lost reply from that PATCH.
+    #[tokio::test]
+    async fn a_check_before_the_first_patch_never_reports_an_unanswered_write() {
+        a_check_before_patch(0).await;
+    }
+
+    /// A later check can stop the stream without losing the first object's successful result.
+    #[tokio::test]
+    async fn a_check_before_the_second_patch_reports_the_stored_prefix_and_what_was_not_sent() {
+        a_check_before_patch(1).await;
+    }
+
+    async fn a_check_before_patch(prefix: usize) {
+        let (state, hits) = connected(ServedIndex::default(), move |path, nth| {
+            if path.ends_with("/selfsubjectreviews") {
+                if nth > prefix + 1 {
+                    return failure(503, "ServiceUnavailable");
+                }
+                return (
+                    201,
+                    r#"{"status":{"userInfo":{"username":"editor"}}}"#.into(),
+                );
+            }
+            if path.ends_with("/configmaps/a") {
+                return (
+                    200,
+                    r#"{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"a"}}"#.into(),
+                );
+            }
+            failure(403, "Forbidden")
+        })
+        .await;
+        let here = state.here().unwrap();
+        state
+            .client_manager
+            .install(&here.context, here.client.clone(), None);
+        let here = state.here().unwrap();
+        let id = super::super::history::current_editor(&state, &here)
+            .await
+            .unwrap()
+            .id;
+        let result = super::apply_of(&state, TWO_CONFIGMAPS, Some("shop"), &editing(&id)).await;
+        let calls = hits.lock().unwrap();
+        assert_eq!(
+            calls
+                .get("/api/v1/namespaces/shop/configmaps/a")
+                .copied()
+                .unwrap_or_default(),
+            prefix
+        );
+        assert!(!calls.contains_key("/api/v1/namespaces/shop/configmaps/b"));
+        let reply = serde_json::to_value(result.unwrap()).unwrap();
+        let stopped = &reply["documents"][prefix]["outcome"];
+        assert_eq!(stopped["says"], "unverified");
+        assert_eq!(stopped["code"], "NO_ANSWER");
+        assert!(stopped["said"].as_str().is_some_and(|s| !s.is_empty()));
+        if prefix == 0 {
+            assert_eq!(reply["documents"][1]["outcome"]["says"], "notSent");
+            assert!(reply.get("history").is_none());
+        } else {
+            assert_eq!(reply["documents"][0]["outcome"]["says"], "applied");
+            assert_eq!(reply["history"], "temporary");
+        }
+    }
+
+    /// The client may leave while its first write is waiting for a reply.
+    #[tokio::test]
+    async fn an_accepted_write_does_not_claim_a_temporary_revision_on_a_retired_connection() {
+        use kube::client::Body;
+        use std::sync::Arc;
+        let state = Arc::new(crate::state::AppState::new().unwrap());
+        let owner = Arc::downgrade(&state);
+        let service = tower::service_fn(move |request: http::Request<Body>| {
+            let state = owner.upgrade().unwrap();
+            async move {
+                let (code, body) = match request.uri().path() {
+                    "/api/v1/namespaces/kube-system" => failure(403, "Forbidden"),
+                    p if p.ends_with("/selfsubjectreviews") => (
+                        201,
+                        r#"{"status":{"userInfo":{"username":"editor"}}}"#.into(),
+                    ),
+                    "/api/v1/namespaces/shop/configmaps/a" => {
+                        assert_eq!(request.method(), http::Method::PATCH);
+                        state
+                            .client_manager
+                            .install("default", state.here().unwrap().client, None);
+                        (
+                            200,
+                            r#"{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"a"}}"#
+                                .into(),
+                        )
+                    }
+                    path => panic!("unexpected request {path}"),
+                };
+                Ok::<_, std::convert::Infallible>(
+                    http::Response::builder()
+                        .status(code)
+                        .body(Body::from(body.into_bytes()))
+                        .unwrap(),
+                )
+            }
+        });
+        state.client_manager.install(
+            "default",
+            Arc::new(kube::Client::new(service, "shop")),
+            None,
+        );
+        state.set_current_context(Some("default".into()));
+        let here = state.here().unwrap();
+        let id = super::super::history::current_editor(&state, &here)
+            .await
+            .unwrap()
+            .id;
+        let applied = super::apply_of(&state, TWO_CONFIGMAPS, Some("shop"), &editing(&id))
+            .await
+            .unwrap();
+        assert_eq!(applied.documents[0].outcome, ApplyOutcome::Applied);
+        assert!(
+            matches!(&applied.documents[1].outcome, ApplyOutcome::Unverified { code, .. } if code == "NOT_CONNECTED")
+        );
+        assert!(matches!(
+            applied.history,
+            Some(super::super::HistoryWrite::Failed)
+        ));
+    }
+
+    /// Applying two renamed documents archives only what went in, on the client that sent it.
+    #[tokio::test]
+    async fn an_editor_records_the_accepted_prefix_and_cannot_apply_on_a_new_client() {
+        let (state, hits) = connected(ServedIndex::default(), |path, _| {
+            if path.ends_with("/selfsubjectreviews") {
+                (
+                    201,
+                    r#"{"status":{"userInfo":{"username":"editor"}}}"#.to_owned(),
+                )
+            } else if path.ends_with("/configmaps/a") {
+                (
+                    200,
+                    r#"{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"a"}}"#.to_owned(),
+                )
+            } else {
+                failure(403, "Forbidden")
+            }
+        })
+        .await;
+        let here = state.here().unwrap();
+        let held = state
+            .client_manager
+            .editing(&here.context, &here.client)
+            .unwrap();
+        let id = super::super::history::current_editor(&state, &here)
+            .await
+            .unwrap()
+            .id;
+        let applied = super::apply_of(&state, TWO_CONFIGMAPS, Some("shop"), &editing(&id))
+            .await
+            .unwrap();
+        assert_eq!(applied.documents[0].outcome, ApplyOutcome::Applied);
+        assert!(matches!(
+            applied.documents[1].outcome,
+            ApplyOutcome::Refused { .. }
+        ));
+        assert_eq!(
+            serde_json::to_value(&applied).unwrap()["history"],
+            "temporary"
+        );
+        let saved = held.temporary.lock().await;
+        assert_eq!(saved.len(), 1);
+        let only = &saved.values().next().unwrap()[0].content;
+        assert!(only.contains("name: a"));
+        assert!(!only.contains("name: b"));
+        drop(saved);
+        state
+            .client_manager
+            .install(&here.context, here.client.clone(), None);
+        let retried = super::apply_of(&state, TWO_CONFIGMAPS, Some("shop"), &editing(&id)).await;
+        assert!(matches!(retried, Err(crate::error::Error::NotConnected(_))));
+        let stale_read = super::manifest_of(
+            &state,
+            "ConfigMap",
+            "v1",
+            "a",
+            Some("shop".into()),
+            Some(&id),
+        )
+        .await;
+        assert!(matches!(
+            stale_read,
+            Err(crate::error::Error::NotConnected(_))
+        ));
+        assert_eq!(
+            hits.lock()
+                .unwrap()
+                .get("/api/v1/namespaces/shop/configmaps/a"),
+            Some(&1)
+        );
+    }
+
+    fn open_session(state: &crate::state::AppState) -> String {
+        state
+            .create_session(&crate::client::ClusterInfo {
+                context: "fake".into(),
+                session_id: None,
+                server_version: "1.31".into(),
+                platform: "linux/amd64".into(),
+                git_version: "v1.31.0".into(),
+                credentials_expire_at: None,
+                connected_through: crate::client::ConnectionPath::Direct,
+            })
+            .id
+    }
+
+    fn operator_session(id: String) -> super::Submission {
+        super::Submission::Session {
+            context: "fake".into(),
+            id,
+        }
+    }
+
+    fn editing(id: &str) -> super::Submission {
+        super::Submission::Request(ApplySource::Editor { id: id.into() })
+    }
+
+    /// An operator request can arrive after a new session took over the same context.
+    #[tokio::test]
+    async fn a_delayed_backup_never_patches_a_namesake_session() {
+        let (state, hits) = connected(ServedIndex::default(), |_, _| {
+            (200, r#"{"apiVersion":"postgresql.cnpg.io/v1","kind":"Backup","metadata":{"name":"pg"}}"#.to_owned())
+        }).await;
+        let old = open_session(&state);
+        let next = open_session(&state);
+        assert_ne!(old, next);
+        let yaml = "apiVersion: postgresql.cnpg.io/v1\nkind: Backup\nmetadata: {namespace: shop, name: pg}\nspec: {cluster: {name: orders}}\n";
+        let result = super::apply_of(&state, yaml, Some("shop"), &operator_session(old)).await;
+        assert!(matches!(result, Err(Error::NotConnected(_))), "{result:?}");
+        assert!(hits.lock().unwrap().is_empty());
+        let accepted = super::apply_of(&state, yaml, Some("shop"), &operator_session(next))
+            .await
+            .unwrap();
+        assert_eq!(accepted.documents[0].outcome, ApplyOutcome::Applied);
+        assert_eq!(hits.lock().unwrap().values().sum::<usize>(), 1);
+    }
+
+    /// A valid parked session is not permission to send its manifest through the active tab.
+    #[tokio::test]
+    async fn a_delayed_backup_never_takes_the_active_tabs_client() {
+        let (state, hits) =
+            connected(ServedIndex::default(), |_, _| failure(403, "Forbidden")).await;
+        let source = operator_session(open_session(&state));
+        state
+            .client_manager
+            .install("other", state.client_of("fake").unwrap(), None);
+        state.set_current_context(Some("other".into()));
+        let answer = super::apply_of(&state, TWO_CONFIGMAPS, Some("shop"), &source).await;
+        assert!(matches!(answer, Err(Error::NotConnected(_))), "{answer:?}");
+        assert!(hits.lock().unwrap().is_empty());
+    }
+
+    /// A session already released before the first send has no uncertain write to report.
+    #[tokio::test]
+    async fn a_delayed_backup_cancelled_before_patch_never_reports_an_unanswered_write() {
+        let (state, hits) =
+            connected(ServedIndex::default(), |_, _| failure(403, "Forbidden")).await;
+        let source = operator_session(open_session(&state));
+        state.sessions.get("fake").unwrap().released.cancel();
+        let answer = super::apply_of(&state, TWO_CONFIGMAPS, Some("shop"), &source).await;
+        assert!(matches!(answer, Err(Error::NotConnected(_))), "{answer:?}");
+        assert!(hits.lock().unwrap().is_empty());
+    }
+
+    /// A session closing as the first reply arrives must not erase the receipt or send the next patch.
+    #[tokio::test]
+    async fn applying_keeps_the_original_answer_when_the_session_ends() {
+        let gate = tokio_util::sync::CancellationToken::new();
+        let release = gate.clone();
+        let (state, hits) = connected(ServedIndex::default(), move |path, _| {
+            assert_eq!(path, "/api/v1/namespaces/shop/configmaps/a");
+            release.cancel();
+            (200, r#"{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"a","namespace":"shop"}}"#.to_owned())
+        }).await;
+        let source = operator_session(open_session(&state));
+        state.sessions.get_mut("fake").unwrap().released = gate;
+        let result = super::apply_of(&state, TWO_CONFIGMAPS, Some("shop"), &source)
+            .await
+            .unwrap();
+        assert_eq!(hits.lock().unwrap().values().sum::<usize>(), 1);
+        assert_eq!(result.documents[0].outcome, ApplyOutcome::Applied);
+        assert!(matches!(
+            result.documents[1].outcome,
+            ApplyOutcome::Unverified { .. }
+        ));
+    }
+
+    /// A receipt for an earlier document proves nothing about the next request still in the queue.
+    #[tokio::test]
+    async fn a_patch_waiting_for_transport_does_not_inherit_the_first_dispatch() {
+        queued_after_a_receipt(false).await;
+    }
+
+    /// A document that timed out locally must not report a missing answer from the API.
+    #[tokio::test]
+    async fn a_patch_waiting_for_transport_keeps_its_local_timeout_reason() {
+        queued_after_a_receipt(true).await;
+    }
+
+    async fn queued_after_a_receipt(timeout: bool) {
+        use http::{Request, Response};
+        use kube::client::Body;
+        use std::sync::Arc;
+        let state = crate::state::AppState::new().unwrap();
+        let source = operator_session(open_session(&state));
+        let release = state.sessions.get("fake").unwrap().released.clone();
+        let client = kube::Client::new(
+            tower::service_fn(move |request: Request<Body>| {
+                let release = release.clone();
+                async move {
+                    if request.uri().path().ends_with("/b") {
+                        if timeout {
+                            return Err::<_, tower::BoxError>(Box::new(
+                                tower::timeout::error::Elapsed::new(),
+                            ));
+                        }
+                        release.cancel();
+                        std::future::pending::<()>().await;
+                    }
+                    let allowed = crate::client::edits::same_reader(request)?;
+                    assert_eq!(allowed.uri().path(), "/api/v1/namespaces/shop/configmaps/a");
+                    Ok::<_, tower::BoxError>(Response::new(Body::from(
+                        br#"{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"a"}}"#
+                            .to_vec(),
+                    )))
+                }
+            }),
+            "shop",
+        );
+        state.client_manager.install("fake", Arc::new(client), None);
+        state.set_current_context(Some("fake".into()));
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            super::apply_of(&state, TWO_CONFIGMAPS, Some("shop"), &source),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(result.documents[0].outcome, ApplyOutcome::Applied);
+        let ApplyOutcome::Unverified { code, said } = &result.documents[1].outcome else {
+            panic!("{result:?}")
+        };
+        if timeout {
+            assert_eq!(code, "NETWORK_ERROR");
+            assert!(
+                said.contains(&tower::timeout::error::Elapsed::new().to_string()),
+                "{said}"
+            );
+        } else {
+            assert_eq!(code, "NOT_CONNECTED");
+        }
+        assert_eq!(result.documents[2].outcome, ApplyOutcome::NotSent);
+    }
+
+    const BACKUP: &str = "apiVersion: postgresql.cnpg.io/v1\nkind: Backup\nmetadata: {namespace: shop, name: orders-20261221t123456789}\nspec: {cluster: {name: orders}, method: barmanObjectStore}\n";
+
+    fn create_backup(id: String) -> super::Submission {
+        super::Submission::Request(
+            serde_json::from_value(serde_json::json!({
+                "via": "create", "context": "fake", "id": id, "uid":"orders-uid"
+            }))
+            .unwrap(),
+        )
+    }
+
+    /// Only a verified editor or a Backup with its expected Cluster UID can cross IPC.
+    #[test]
+    fn backup_input_requires_a_cluster_uid_and_never_grants_a_session_only_apply() {
+        for via in ["create", "session"] {
+            assert!(
+                serde_json::from_value::<ApplySource>(serde_json::json!({
+                    "via":via,"context":"fake","id":"original"
+                }))
+                .is_err(),
+                "{via}"
+            );
+        }
+    }
+
+    /// A Backup action accepts exactly one object at the same address as the confirmed namespace.
+    #[tokio::test]
+    async fn backup_input_rejects_unrelated_or_ambiguous_documents_before_any_request() {
+        let (state, hits) =
+            connected(ServedIndex::default(), |_, _| failure(403, "Forbidden")).await;
+        let source = create_backup(open_session(&state));
+        for (case, ns, text) in [
+            (
+                "kind",
+                Some("shop"),
+                BACKUP.replace("kind: Backup", "kind: Cluster"),
+            ),
+            ("version", Some("shop"), BACKUP.replace(".io/v1", ".io/v2")),
+            (
+                "group",
+                Some("shop"),
+                BACKUP.replace("postgresql.cnpg.io", "database.example.org"),
+            ),
+            ("multiple", Some("shop"), format!("{BACKUP}---\n{BACKUP}")),
+            ("namespace", Some("other"), BACKUP.to_owned()),
+            ("no namespace", None, BACKUP.to_owned()),
+            (
+                "no object namespace",
+                Some("shop"),
+                BACKUP.replace("namespace: shop, ", ""),
+            ),
+            (
+                "name",
+                Some("shop"),
+                BACKUP.replace("orders-2026", "inventory-2026"),
+            ),
+            (
+                "method",
+                Some("shop"),
+                BACKUP.replace("barmanObjectStore", "other"),
+            ),
+            (
+                "metadata",
+                Some("shop"),
+                BACKUP.replace("namespace: shop", "labels: {app: another}, namespace: shop"),
+            ),
+            (
+                "extra spec",
+                Some("shop"),
+                BACKUP.replace("method:", "extra: true, method:"),
+            ),
+            (
+                "plugin without name",
+                Some("shop"),
+                BACKUP.replace("barmanObjectStore", "plugin"),
+            ),
+            (
+                "status",
+                Some("shop"),
+                format!("{BACKUP}status: {{phase: stopped}}\n"),
+            ),
+        ] {
+            let result = super::apply_of(&state, &text, ns, &source).await;
+            assert!(
+                matches!(result, Err(Error::InvalidInput(_))),
+                "{case}: {result:?}"
+            );
+            assert!(hits.lock().unwrap().is_empty(), "{case}");
+        }
+    }
+
+    /// An old confirmation cannot be used when the current Cluster no longer offers the operation.
+    #[tokio::test]
+    async fn backup_input_checks_the_current_matching_cluster_before_posting() {
+        for (uid, method) in [
+            ("changed", "barmanObjectStore"),
+            ("orders-uid", "volumeSnapshot"),
+        ] {
+            let (state, hits) =
+                connected(ServedIndex::default(), move |path, _| {
+                    if path.starts_with("/apis/postgresql.cnpg.io/v1/namespaces/shop/clusters") {
+                        return (200, serde_json::json!({
+                        "apiVersion":"postgresql.cnpg.io/v1","kind":"ClusterList","metadata":{},
+                        "items":[{"apiVersion":"postgresql.cnpg.io/v1","kind":"Cluster",
+                            "metadata":{"name":"orders","namespace":"shop","uid":uid},
+                            "spec":{"backup":{(method):{}}}}]
+                    }).to_string());
+                    }
+                    failure(403, "Forbidden")
+                })
+                .await;
+            let source = create_backup(open_session(&state));
+            let result = super::apply_of(&state, BACKUP, Some("shop"), &source).await;
+            let seen = hits.lock().unwrap();
+            assert!(
+                seen.keys()
+                    .all(|p| p.starts_with("/apis/postgresql.cnpg.io/v1/namespaces/shop/clusters")),
+                "{seen:?}"
+            );
+            assert_eq!(seen.values().sum::<usize>(), 1);
+            assert!(matches!(result, Err(Error::InvalidInput(_))), "{result:?}");
+        }
+    }
+
+    const PARENT: &str = r#"{"apiVersion":"postgresql.cnpg.io/v1","kind":"ClusterList","metadata":{},"items":[{"apiVersion":"postgresql.cnpg.io/v1","kind":"Cluster","metadata":{"name":"orders","namespace":"shop","uid":"orders-uid"},"spec":{"backup":{"barmanObjectStore":{},"volumeSnapshot":{}},"plugins":[{"name":"barman-cloud.cloudnative-pg.io"}]}}]}"#;
+
+    fn parent_read(
+        request: &http::Request<kube::client::Body>,
+    ) -> Option<http::Response<kube::client::Body>> {
+        if request.method() != http::Method::GET {
+            return None;
+        }
+        assert_eq!(
+            request.uri().path(),
+            "/apis/postgresql.cnpg.io/v1/namespaces/shop/clusters"
+        );
+        let query = request.uri().query().unwrap();
+        assert!(
+            query.contains("fieldSelector=metadata.name%3Dorders") && query.contains("limit=1"),
+            "{query}"
+        );
+        Some(http::Response::new(kube::client::Body::from(
+            PARENT.as_bytes().to_vec(),
+        )))
+    }
+
+    /// Adding a timestamp may shorten the Backup name but never the reference to its parent.
+    #[test]
+    fn backup_input_accepts_a_shortened_label_for_a_long_cluster() {
+        let parent = format!("new-{}", "a".repeat(59));
+        let prefix = format!("new-{}", "a".repeat(40));
+        let text = BACKUP
+            .replace("orders-2026", &format!("{prefix}-2026"))
+            .replace("name: orders}", &format!("name: {parent}}}"));
+        let request = super::Backup::read(&text, Some("shop")).unwrap();
+        assert_eq!(request.cluster, parent);
+        assert_eq!(request.name, format!("{prefix}-20261221t123456789"));
+        assert!(
+            super::Backup::read(&BACKUP.replace("orders-2026", "ord-2026"), Some("shop")).is_err()
+        );
+    }
+
+    /// The admitted body contains only the requested method and the selected plugin.
+    #[test]
+    fn backup_input_builds_the_three_configured_methods_and_refuses_a_sleeping_parent() {
+        let doc = serde_json::from_str::<serde_json::Value>(PARENT).unwrap();
+        for method in ["barmanObjectStore", "volumeSnapshot", "plugin"] {
+            let mut input: serde_json::Value = serde_yaml::from_str(BACKUP).unwrap();
+            input["spec"]["method"] = method.into();
+            if method == "plugin" {
+                input["spec"]["pluginConfiguration"] =
+                    serde_json::json!({"name":"barman-cloud.cloudnative-pg.io"});
+            }
+            let request = super::Backup::read(&input.to_string(), Some("shop")).unwrap();
+            assert_eq!(request.object(), input);
+            let mut parent: kube::core::DynamicObject =
+                serde_json::from_value(doc["items"][0].clone()).unwrap();
+            assert!(request.available(&parent, "orders-uid"));
+            if method == "plugin" {
+                parent.data["spec"]["plugins"][0]["enabled"] = false.into();
+                assert!(!request.available(&parent, "orders-uid"));
+                parent.data["spec"]["plugins"][0]["enabled"] = true.into();
+            }
+            parent.data["status"] =
+                serde_json::json!({"conditions":[{"type":"cnpg.io/hibernation","status":"True"}]});
+            assert!(!request.available(&parent, "orders-uid"));
+            parent.data["status"] = serde_json::json!({"phase":"Cluster is hibernated"});
+            assert!(!request.available(&parent, "orders-uid"));
+            parent.data["status"] = serde_json::Value::Null;
+            parent.metadata.annotations =
+                Some([("cnpg.io/hibernation".into(), "on".into())].into());
+            assert!(!request.available(&parent, "orders-uid"));
+        }
+    }
+
+    /// A failed preflight has not sent a Backup, even when the API did not answer.
+    #[tokio::test]
+    async fn backup_input_separates_unreadable_parent_from_a_lost_post() {
+        for code in [403, 503] {
+            let (state, hits) = connected(ServedIndex::default(), move |_, _| {
+                failure(code, "Unavailable")
+            })
+            .await;
+            let source = create_backup(open_session(&state));
+            let error = super::apply_of(&state, BACKUP, Some("shop"), &source)
+                .await
+                .unwrap_err();
+            assert_eq!(error.is_refusal(), code == 403);
+            assert!(!error.is_unanswered());
+            assert!(hits
+                .lock()
+                .unwrap()
+                .keys()
+                .all(|p| p.starts_with("/apis/postgresql.cnpg.io/v1/namespaces/shop/clusters")));
+        }
+    }
+
+    /// Ending the session while checking the parent closes the gate before any POST.
+    #[tokio::test]
+    async fn backup_input_cannot_send_after_its_parent_read_loses_the_session() {
+        let gate = tokio_util::sync::CancellationToken::new();
+        let release = gate.clone();
+        let (state, hits) = connected(ServedIndex::default(), move |_, _| {
+            release.cancel();
+            (200, PARENT.into())
+        })
+        .await;
+        let source = create_backup(open_session(&state));
+        state.sessions.get_mut("fake").unwrap().released = gate;
+        let error = super::apply_of(&state, BACKUP, Some("shop"), &source)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, Error::NotConnected(_)));
+        assert_eq!(hits.lock().unwrap().values().sum::<usize>(), 1);
+    }
+
+    /// Changing sessions while a Backup is being stored must not turn its acknowledgement into a retry.
+    #[tokio::test(start_paused = true)]
+    async fn a_late_backup_confirmation_belongs_to_the_original_session() {
+        use http::{Request, Response};
+        use kube::client::Body;
+        use std::sync::Arc;
+        let state = crate::state::AppState::new().unwrap();
+        let source = create_backup(open_session(&state));
+        let release = state.sessions.get("fake").unwrap().released.clone();
+        let service = tower::service_fn(move |request: Request<Body>| {
+            let release = release.clone();
+            async move {
+                if let Some(response) = parent_read(&request) {
+                    return Ok(response);
+                }
+                let sent = crate::client::edits::same_reader(request)?;
+                assert_eq!(sent.method(), http::Method::POST);
+                assert_eq!(
+                    sent.uri().path(),
+                    "/apis/postgresql.cnpg.io/v1/namespaces/shop/backups"
+                );
+                release.cancel();
+                tokio::time::sleep(crate::client::READ_DEADLINE / 2).await;
+                Ok::<_,tower::BoxError>(Response::new(Body::from(
+                    br#"{"apiVersion":"postgresql.cnpg.io/v1","kind":"Backup","metadata":{"name":"orders-20261221t123456789","namespace":"shop"}}"#.to_vec(),
+                )))
+            }
+        });
+        state
+            .client_manager
+            .install("fake", Arc::new(kube::Client::new(service, "shop")), None);
+        state.set_current_context(Some("fake".into()));
+        let yaml = BACKUP;
+        let answer = super::apply_of(&state, yaml, Some("shop"), &source)
+            .await
+            .unwrap();
+        assert_eq!(answer.documents[0].outcome, ApplyOutcome::Applied);
+    }
+
+    /// A retry must get `AlreadyExists` if the original object appeared in the meantime.
+    #[tokio::test]
+    async fn a_backup_create_cannot_replace_the_original_after_a_lost_reply() {
+        use http::{Request, Response};
+        use kube::client::Body;
+        use std::sync::Arc;
+        let state = crate::state::AppState::new().unwrap();
+        let source = create_backup(open_session(&state));
+        let service = tower::service_fn(move |request: Request<Body>| async move {
+            if let Some(response) = parent_read(&request) {
+                return Ok(response);
+            }
+            let request = crate::client::edits::same_reader(request)?;
+            assert_eq!(request.method(), http::Method::POST);
+            assert_eq!(
+                request.uri().path(),
+                "/apis/postgresql.cnpg.io/v1/namespaces/shop/backups"
+            );
+            let body = br#"{"status":"Failure","reason":"AlreadyExists","message":"Backup orders-20261221t123456789 already exists","code":409}"#;
+            Ok::<_, tower::BoxError>(
+                Response::builder()
+                    .status(409)
+                    .body(Body::from(body.to_vec()))
+                    .unwrap(),
+            )
+        });
+        state
+            .client_manager
+            .install("fake", Arc::new(kube::Client::new(service, "shop")), None);
+        state.set_current_context(Some("fake".into()));
+        let yaml = BACKUP;
+        let answer = super::apply_of(&state, yaml, Some("shop"), &source)
+            .await
+            .unwrap();
+        assert!(
+            matches!(&answer.documents[0].outcome, ApplyOutcome::Refused {said,..} if said.contains("already exists")),
+            "{answer:?}"
+        );
+    }
+
+    /// Once the first patch has left, a replacement cannot prove it was refused or send the rest.
+    #[tokio::test(start_paused = true)]
+    async fn a_delayed_backup_losing_its_session_in_flight_has_an_unknown_result() {
+        use http::{Request, Response};
+        use kube::client::Body;
+        use std::sync::Arc;
+        let state = crate::state::AppState::new().unwrap();
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let ready = entered.clone();
+        let client = kube::Client::new(
+            tower::service_fn(move |request: Request<Body>| {
+                let request = crate::client::edits::same_reader(request).unwrap();
+                assert_eq!(request.uri().path(), "/api/v1/namespaces/shop/configmaps/a");
+                let started = ready.clone();
+                async move {
+                    started.notify_one();
+                    std::future::pending::<
+                        std::result::Result<Response<Body>, std::convert::Infallible>,
+                    >()
+                    .await
+                }
+            }),
+            "shop",
+        );
+        state.client_manager.install("fake", Arc::new(client), None);
+        state.set_current_context(Some("fake".into()));
+        let old = open_session(&state);
+        let source = operator_session(old.clone());
+        let write = super::apply_of(&state, TWO_CONFIGMAPS, Some("shop"), &source);
+        let change = async {
+            entered.notified().await;
+            assert_ne!(open_session(&state), old);
+        };
+        let started = tokio::time::Instant::now();
+        let (answer, ()) = tokio::time::timeout(
+            crate::client::READ_DEADLINE + Duration::from_secs(2),
+            async { tokio::join!(write, change) },
+        )
+        .await
+        .expect("a new session must release the old request");
+        assert!(started.elapsed() >= crate::client::READ_DEADLINE);
+        let answer = answer.unwrap();
+        assert!(matches!(
+            answer.documents[0].outcome,
+            ApplyOutcome::Unanswered { .. }
+        ));
+        assert_eq!(answer.documents[1].outcome, ApplyOutcome::NotSent);
+    }
+
+    /// A renamed object and a refused sibling belong to their actual API groups, not the editor's opening key.
+    #[tokio::test]
+    async fn an_apply_names_the_exact_target_and_revision_of_each_write() {
+        let (state, hits) = connected(ServedIndex::default(), |path, _| {
+            if path == "/apis/apps/v1/namespaces/new/deployments/worker" {
+                (200, r#"{"apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":"worker","uid":"actual","generation":19}}"#.to_owned())
+            } else {
+                failure(403, "Forbidden")
+            }
+        }).await;
+        let yaml = "apiVersion: apps/v1\nkind: Deployment\nmetadata: {namespace: new, name: worker, uid: old, generation: 1}\n---\napiVersion: other.test/v1\nkind: Deployment\nmetadata: {name: worker}\n---\napiVersion: v1\nkind: Node\nmetadata: {name: later}\n";
+        let before = chrono::Utc::now().timestamp_millis();
+        let reply = super::apply_of(
+            &state,
+            yaml,
+            Some("shop"),
+            &operator_session(open_session(&state)),
+        )
+        .await
+        .unwrap();
+        let after = chrono::Utc::now().timestamp_millis();
+        let json = serde_json::to_value(&reply).unwrap();
+        let rows = json["documents"].as_array().unwrap();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0]["outcome"]["says"], "applied");
+        assert_eq!(
+            rows[0]["subject"],
+            serde_json::json!({"group":"apps", "kind":"Deployment", "namespace":"new", "name":"worker"})
+        );
+        assert_eq!(rows[0]["revision"]["uid"], "actual");
+        assert_eq!(rows[0]["revision"]["generation"], 19);
+        let at = rows[0]["revision"]["requestedAt"].as_i64().unwrap();
+        assert!((before..=after).contains(&at));
+        assert_eq!(rows[1]["outcome"]["says"], "refused");
+        assert_eq!(
+            rows[1]["subject"],
+            serde_json::json!({"group":"other.test","kind":"Deployment","namespace":"shop","name":"worker"})
+        );
+        assert!(rows[1]["revision"].is_null());
+        assert_eq!(rows[2]["outcome"]["says"], "notSent");
+        assert_eq!(
+            rows[2]["subject"],
+            serde_json::json!({"group":"","kind":"Node","namespace":null,"name":"later"})
+        );
+        assert!(rows[2]["revision"].is_null());
+        assert_eq!(hits.lock().unwrap().len(), 2);
+    }
+
+    /// The editor's own metadata is never evidence of a stored revision.
+    #[tokio::test]
+    async fn an_apply_cannot_invent_a_missing_generation_or_uid() {
+        let (state, _) = connected(ServedIndex::default(), |path, _| {
+            let metadata = if path.ends_with("/missing") {
+                serde_json::json!({"name":"missing","uid":"actual"})
+            } else {
+                serde_json::json!({"name":"empty","uid":"","generation":8})
+            };
+            (
+                200,
+                serde_json::json!({"apiVersion":"apps/v1","kind":"Deployment","metadata":metadata})
+                    .to_string(),
+            )
+        })
+        .await;
+        let yaml = ["missing","empty"].map(|name| format!("apiVersion: apps/v1\nkind: Deployment\nmetadata: {{name: {name}, uid: user, generation: 5}}\n---\n")).concat();
+        let reply = super::apply_of(
+            &state,
+            &yaml,
+            Some("shop"),
+            &operator_session(open_session(&state)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(reply.documents.len(), 2);
+        for d in &reply.documents {
+            assert_eq!(d.outcome, ApplyOutcome::Applied);
+            let row = serde_json::to_value(d).unwrap();
+            assert!(row.get("revision").is_some_and(serde_json::Value::is_null));
+        }
+    }
+
     /// Three documents, the second refused: the early return dropped the
     /// first one's result, so nothing said it was already stored, and the
     /// third's fate went unstated. Fails if the first is not reported as
@@ -926,9 +2221,14 @@ mod tests {
         .await;
 
         let manifest = ["a", "b", "c"].map(config).concat();
-        let applied = super::apply_of(&state, &manifest, Some("shop"))
-            .await
-            .expect("the run is answered, document by document");
+        let applied = super::apply_of(
+            &state,
+            &manifest,
+            Some("shop"),
+            &operator_session(open_session(&state)),
+        )
+        .await
+        .expect("the run is answered, document by document");
 
         let ids: Vec<&str> = applied.documents.iter().map(|d| d.id.as_str()).collect();
         assert_eq!(
@@ -972,9 +2272,14 @@ mod tests {
                 format!("apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: {name}\n---\n")
             })
             .concat();
-        let applied = super::apply_of(&state, &manifest, Some("shop"))
-            .await
-            .expect("both are answered by the cluster the apply began on");
+        let applied = super::apply_of(
+            &state,
+            &manifest,
+            Some("shop"),
+            &operator_session(open_session(&state)),
+        )
+        .await
+        .expect("both are answered by the cluster the apply began on");
 
         assert_eq!(applied.documents[1].outcome, ApplyOutcome::Applied);
         assert_eq!(
@@ -1012,9 +2317,16 @@ mod tests {
         })
         .await;
 
-        let yaml = super::manifest_of(&state, "ConfigMap", "v1", "nginx", Some("team-a".into()))
-            .await
-            .expect("read");
+        let yaml = super::manifest_of(
+            &state,
+            "ConfigMap",
+            "v1",
+            "nginx",
+            Some("team-a".into()),
+            None,
+        )
+        .await
+        .expect("read");
         assert!(yaml.contains("nginx.conf: worker_processes 2;"), "{yaml}");
         assert!(yaml.contains("last-applied-configuration"), "{yaml}");
         assert!(!yaml.contains("PRIVATE KEY"), "{yaml}");
@@ -1039,9 +2351,14 @@ mod tests {
         })
         .await;
 
-        let applied = super::apply_of(&state, TWO_CONFIGMAPS, Some("shop"))
-            .await
-            .expect("an answer per document");
+        let applied = super::apply_of(
+            &state,
+            TWO_CONFIGMAPS,
+            Some("shop"),
+            &operator_session(open_session(&state)),
+        )
+        .await
+        .expect("an answer per document");
 
         let said: Vec<(&str, &ApplyOutcome)> = applied
             .documents
@@ -1075,7 +2392,13 @@ mod tests {
         let (state, _) =
             connected(ServedIndex::default(), |_, _| failure(401, "Unauthorized")).await;
 
-        let failed = super::apply_of(&state, TWO_CONFIGMAPS, Some("shop")).await;
+        let failed = super::apply_of(
+            &state,
+            TWO_CONFIGMAPS,
+            Some("shop"),
+            &operator_session(open_session(&state)),
+        )
+        .await;
 
         assert!(
             matches!(failed, Err(Error::CredentialsExpired(_))),
@@ -1110,6 +2433,7 @@ mod tests {
                 "gateway.networking.k8s.io/v1",
                 "gone",
                 Some("default".to_string()),
+                None,
             )
         };
 
@@ -1138,6 +2462,7 @@ mod tests {
             "gateway.networking.k8s.io/v1",
             "db",
             Some("default".to_string()),
+            None,
         )
         .await;
 

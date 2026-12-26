@@ -3,7 +3,7 @@ import { CircleX, Hourglass, Lock } from "lucide-react";
 import { Alert } from "@/components/ui/alert";
 import { useT } from "@/i18n/useT";
 import { errorToShow, isRefusal, isUnanswered } from "@/lib/error-utils";
-import { shownPath } from "@/lib/hide-paths";
+import { useShownPath } from "@/lib/hide-paths";
 
 /**
  * A write's answer inside the dialog that asked for it: refused or failed in
@@ -17,7 +17,8 @@ export function WriteFailure({
   className?: string;
 }) {
   const t = useT();
-  const said = shownPath(errorToShow(error));
+  const refused = isRefusal(error);
+  const said = useShownPath(refused)(errorToShow(error));
   if (isUnanswered(error))
     return (
       <Alert variant="warn" className={className}>
@@ -27,13 +28,9 @@ export function WriteFailure({
     );
   return (
     <Alert variant="destructive" className={className}>
-      {isRefusal(error) ? (
-        <Lock aria-hidden="true" />
-      ) : (
-        <CircleX aria-hidden="true" />
-      )}
+      {refused ? <Lock aria-hidden="true" /> : <CircleX aria-hidden="true" />}
       <p className="font-medium">
-        {t("action", isRefusal(error) ? "writeRefusedLead" : "writeFailedLead")}
+        {t("action", refused ? "writeRefusedLead" : "writeFailedLead")}
       </p>
       <p className="select-text wrap-break-word text-fg-mid">{said}</p>
     </Alert>

@@ -467,19 +467,16 @@ pub async fn audit_page(
         .map_err(|error| Why::Failed {
             message: error.said(),
         });
-    let index = state
+    let (index, reading) = state
         .audit
         .ensure(state, &here, scope.clone(), minor)
         .await?;
+    let revision = index.revision.load(std::sync::atomic::Ordering::Relaxed);
     let mut seen = answer::world(&index, owners.as_ref().map(AsRef::as_ref), scope.as_deref());
+    drop(reading);
     usage::merge(&mut seen, usage);
     let enforced = enforced(state, &here, scope.as_deref()).await;
-    let mut page = answer::page(
-        &seen,
-        query,
-        index.revision.load(std::sync::atomic::Ordering::Relaxed),
-        enforced.clone().unwrap_or_default(),
-    );
+    let mut page = answer::page(&seen, query, revision, enforced.clone().unwrap_or_default());
     page.summary.enforced_unread = enforced.err();
     page.summary.upgrade.server = state
         .sessions
