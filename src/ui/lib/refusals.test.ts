@@ -14,6 +14,7 @@ import { credentialsRenewed } from "@/lib/credentials";
 import { isRefusal } from "@/lib/error-utils";
 import { listPodRows } from "@/lib/pod-rows";
 import {
+  askAgain,
   askAgainWhenLetGo,
   askedAgainFirst,
   KEPT_FOR,
@@ -175,6 +176,17 @@ describe("a read the cluster refused on this connection", () => {
     credentialsRenewed();
     answer = () => ({ items: [], unread: [] });
     expect(await refusedIn(["team-checkout"])).toBe("answered");
+    expect(asked).toHaveLength(2);
+  });
+
+  /** A large refusal can lose its explanation, but the same read answering still heals it. */
+  it("is let go when the same read answers after its resource was unknown", async () => {
+    answer = () => {
+      throw { code: "PERMISSION_DENIED", message: "blocked" };
+    };
+    expect(await refusedIn(["team-checkout"])).toBe("refused");
+    answer = () => ({ items: [], unread: [] });
+    expect(await askAgain(() => refusedIn(["team-checkout"]))).toBe("answered");
     expect(asked).toHaveLength(2);
   });
 
