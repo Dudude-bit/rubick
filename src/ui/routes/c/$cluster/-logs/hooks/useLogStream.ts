@@ -71,6 +71,7 @@ const sameSource = (
 export interface ContainerFailure extends StreamFailure {
   container: string;
   pod: string;
+  unsubscribed?: true;
 }
 
 /** One line as the backend emits it, before it is given an id and a home. */
@@ -948,6 +949,7 @@ export function useLogStream({
             pod: source.pod,
             kind: "broken" as const,
             message: errorToShow(err),
+            unsubscribed: true as const,
           }))
         );
         setIsConnecting(false);

@@ -47,10 +47,12 @@ export const CHIP_WORD: Record<StreamReading, keyof typeof en.empty | null> = {
   absent: "chipNoEarlierRun",
 };
 
-/** A waiting container that has run is in back-off, and its last run's log reads like any other. */
 export function hasStarted(container: ContainerInfo): boolean {
   return (
-    container.state.type !== "waiting" || container.lastTerminated !== null
+    container.state.type === "running" ||
+    container.state.type === "terminated" ||
+    container.lastTerminated !== null ||
+    container.restartCount > 0
   );
 }
 
@@ -83,7 +85,7 @@ function comesBack(
 }
 
 export function readingOf(
-  failure: Pick<ContainerFailure, "kind"> | undefined,
+  failure: Pick<ContainerFailure, "kind" | "unsubscribed"> | undefined,
   container: ContainerInfo | undefined,
   { previous, restartsAlways }: HowRead
 ): StreamReading {
@@ -92,7 +94,9 @@ export function readingOf(
     case "gone":
       return comesBack(container, restartsAlways) ? "restarting" : "ended";
     case "broken":
-      return container && !hasStarted(container) ? "notStarted" : "lost";
+      return container && !failure.unsubscribed && !hasStarted(container)
+        ? "notStarted"
+        : "lost";
     case "no-previous-run":
       return "absent";
     case "log-not-kept":
@@ -126,7 +130,7 @@ export function readLanes(
   sources: readonly ReadSource[],
   failures: readonly Pick<
     ContainerFailure,
-    "pod" | "container" | "kind" | "message"
+    "pod" | "container" | "kind" | "message" | "unsubscribed"
   >[],
   how: HowRead
 ): Map<string, LaneReading> {
@@ -177,7 +181,10 @@ export interface Followed {
 
 export function followedOf(
   sources: readonly ReadSource[],
-  failures: readonly Pick<ContainerFailure, "pod" | "container" | "kind">[],
+  failures: readonly Pick<
+    ContainerFailure,
+    "pod" | "container" | "kind" | "unsubscribed"
+  >[],
   how: HowRead
 ): Followed {
   let followed = 0;

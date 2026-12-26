@@ -53,6 +53,7 @@ import {
   GroupedNotice,
   IntakeQuietNotice,
   NoEarlierRunNotice,
+  NotStartedNotice,
   StreamFailureNotice,
 } from "./LogNotices";
 import { LaneCoverage } from "./LaneCoverage";
@@ -60,6 +61,7 @@ import {
   countReadings,
   followedOf,
   followsAgain,
+  hasStarted,
   readingOf,
   readLanes,
   type ReadSource,
@@ -905,11 +907,13 @@ export function LogViewer({
   // status: on a workload pane the failure names which pod it is about.
   const infoOfFailure = useCallback(
     (failure: ContainerFailure) =>
-      lanes
-        ? podByName
-            .get(failure.pod)
-            ?.containers.find((info) => info.name === failure.container)
-        : containerInfos.find((info) => info.name === failure.container),
+      failure.unsubscribed
+        ? undefined
+        : lanes
+          ? podByName
+              .get(failure.pod)
+              ?.containers.find((info) => info.name === failure.container)
+          : containerInfos.find((info) => info.name === failure.container),
     [lanes, podByName, containerInfos]
   );
   const restartsAlways =
@@ -1033,11 +1037,7 @@ export function LogViewer({
       .map((failure) => failure.container);
     if (gone.length > 0) return `${podName}/${gone.join(", ")}`;
     const unstarted = containerInfos.filter(
-      (info) =>
-        !hidden.has(info.name) &&
-        info.state.type === "waiting" &&
-        info.lastTerminated === null &&
-        info.restartCount === 0
+      (info) => !hidden.has(info.name) && !hasStarted(info)
     );
     if (unstarted.length > 0) {
       return `${podName}/${unstarted.map((info) => info.name).join(", ")}`;
@@ -1063,6 +1063,18 @@ export function LogViewer({
           })),
     [lanes, pods, containerInfos, podName]
   );
+  const unstartedInView = bannered.filter(
+    (failure) => readingOfFailure(failure) === "notStarted"
+  );
+  const notStartedAsOne = unstartedInView.length > 1;
+  const notStartedNames = [
+    ...new Set(readSources.map((source) => source.lane)),
+  ].filter((lane) =>
+    unstartedInView.some((failure) => laneOfFailure(failure) === lane)
+  );
+  const banners = notStartedAsOne
+    ? bannered.filter((failure) => readingOfFailure(failure) !== "notStarted")
+    : bannered;
   const readings = useMemo(
     () =>
       readLanes(readSources, failures, {
@@ -1232,10 +1244,12 @@ export function LogViewer({
         />
       )}
 
+      {notStartedAsOne && <NotStartedNotice names={notStartedNames} />}
+
       {/* One notice per container whose stream died. Four containers can
           still be streaming while the fifth is gone, and a single verdict
           could not say which. */}
-      {bannered.map((failure) => (
+      {banners.map((failure) => (
         <StreamFailureNotice
           key={`${failure.pod}/${failure.container}`}
           failure={failure}

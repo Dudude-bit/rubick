@@ -9129,6 +9129,8 @@ export const ru: Catalogue = {
     chipRestarting: "перезапускается",
     noneHasRestarted:
       ": ни один из них не перезапускался, значит, до текущего запуска ничего нет.",
+    notStartedYetOf:
+      "Ещё не стартовали: {names}. Каждый начнёт читаться, как только стартует.",
     everyContainerHidden: "Все контейнеры скрыты.",
     noLineMatchesQuery: "Ни одна строка не подходит под запрос.",
     filteringLines: {

@@ -1,7 +1,7 @@
 import * as React from "react";
 import { PerfProfiler } from "@/lib/perf-profiler";
 import { rowNouns, type KindNoun } from "@/lib/resource-registry";
-import { useNavigate } from "@tanstack/react-router";
+import { useNavigate, useRouter } from "@tanstack/react-router";
 import {
   flexRender,
   useTable,
@@ -60,6 +60,7 @@ import {
   TooltipTrigger,
 } from "@/components/ui/tooltip";
 import { useDisplaySettingsStore } from "@/stores/displaySettingsStore";
+import { useScopeTabStore } from "@/stores/scopeTabStore";
 import { buildTableRows, type BodyItem } from "./data-table-rows";
 import {
   CELL_PAD_PX,
@@ -208,6 +209,7 @@ const VIRTUAL_SCROLL_DEFAULT_HEIGHT = 600;
  * pulls focus off whatever the reader had moved to since.
  */
 const PENDING_FOCUS_MS = 1000;
+const SEARCH_WRITE_PAUSE_MS = 250;
 
 /** A column's id as the table files it: its own, or the key it reads. */
 const columnIdOf = (column: object) => {
@@ -756,18 +758,48 @@ function DataTableInner<TData extends RowData>({
   const setSearch = useSetSearch();
   const inTheUrl = useAppSearchValue(searchParam) ?? "";
   const [searchValue, setSearchValue] = React.useState(inTheUrl);
-  // The query string is the authority, and the state beside it is only so
-  // that typing does not wait for a navigation. Seeded once, the two came
-  // apart whenever the address changed under a mounted table — the sidebar
-  // row for the list you are already on, a deep link, a jump from the
-  // palette: the box and the rows kept the old search while the tab
-  // recorded the new address, and the filter vanished on the way back.
-  React.useEffect(() => setSearchValue(inTheUrl), [inTheUrl]);
+  const written = React.useRef(inTheUrl);
+  const activeTab = useScopeTabStore((s) => s.activeId);
+  const typedInTab = React.useRef(activeTab);
+  React.useEffect(() => {
+    if (inTheUrl === written.current && activeTab === typedInTab.current)
+      return;
+    written.current = inTheUrl;
+    typedInTab.current = activeTab;
+    setSearchValue(inTheUrl);
+  }, [inTheUrl, activeTab]);
+  const router = useRouter();
+  React.useEffect(() => {
+    if (!searchParam) return;
+    return router.history.subscribe(() => {
+      const raw = (
+        router.parseLocation(router.history.location).search as AppSearch
+      )[searchParam];
+      const now = raw == null ? "" : String(raw);
+      if (now === written.current) return;
+      written.current = now;
+      setSearchValue(now);
+    });
+  }, [router, searchParam]);
+  const writeSearch = React.useCallback(
+    (value: string) => {
+      if (!searchParam || value === written.current) return;
+      written.current = value;
+      setSearch({ [searchParam]: value || undefined }, { replace: true });
+    },
+    [searchParam, setSearch]
+  );
+  React.useEffect(() => {
+    if (searchValue === written.current) return;
+    const pause = window.setTimeout(
+      () => writeSearch(searchValue),
+      SEARCH_WRITE_PAUSE_MS
+    );
+    return () => window.clearTimeout(pause);
+  }, [searchValue, writeSearch]);
   const changeSearch = (value: string) => {
     releasePointerHold(holdId);
     setSearchValue(value);
-    if (!searchParam) return;
-    setSearch({ [searchParam]: value || undefined }, { replace: true });
   };
   // One road. The box used to be able to aim at a single column instead,
   // chosen by whether a caller passed a `searchKey`, and nothing said which
@@ -1748,6 +1780,7 @@ function DataTableInner<TData extends RowData>({
                 placeholder={searchPlaceholder ?? t("action", "searchEllipsis")}
                 value={searchValue}
                 onChange={(event) => changeSearch(event.target.value)}
+                onBlur={() => writeSearch(searchValue)}
                 // Back out to the rows without reaching for the mouse.
                 onKeyDown={(event) => {
                   if (event.key === "Escape") {

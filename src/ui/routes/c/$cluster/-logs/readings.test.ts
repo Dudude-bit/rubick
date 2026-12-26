@@ -4,6 +4,7 @@ import type { ContainerInfo } from "@/generated/types";
 
 import {
   countReadings,
+  hasStarted,
   readingOf,
   followsAgain,
   readLanes,
@@ -136,6 +137,32 @@ describe("what one stream is doing", () => {
     expect(readingOf({ kind: "broken" }, backoff, followed)).toBe("lost");
     expect(readingOf({ kind: "broken" }, container(), followed)).toBe("lost");
     expect(readingOf({ kind: "broken" }, undefined, followed)).toBe("lost");
+  });
+
+  it("reads a container its pod's status names no state for as not started, not as a lost stream", () => {
+    const unplaced = container({ state: { type: "unknown" }, started: false });
+    expect(readingOf({ kind: "broken" }, unplaced, followed)).toBe(
+      "notStarted"
+    );
+    expect(hasStarted(unplaced)).toBe(false);
+    expect(hasStarted(container({ state: exited(0) }))).toBe(true);
+    expect(hasStarted(backoff)).toBe(true);
+  });
+
+  it("reads a container that has restarted as started, whatever its status says now", () => {
+    const restarted = container({
+      state: { type: "unknown" },
+      restartCount: 2,
+    });
+    expect(hasStarted(restarted)).toBe(true);
+    expect(readingOf({ kind: "broken" }, restarted, followed)).toBe("lost");
+  });
+
+  it("reads a stream the pane never subscribed to as lost, even for a container that has not started", () => {
+    const unplaced = container({ state: { type: "unknown" }, started: false });
+    expect(
+      readingOf({ kind: "broken", unsubscribed: true }, unplaced, followed)
+    ).toBe("lost");
   });
 
   it("keeps the node's give-up, a dropped log and a missing earlier run apart", () => {

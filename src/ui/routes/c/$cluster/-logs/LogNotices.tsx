@@ -14,7 +14,7 @@ import { useT } from "@/i18n/useT";
 import { parts } from "@/i18n/parts";
 import { useLocale } from "@/stores/localeStore";
 import type { LostLines } from "./hooks/log-buffer";
-import { followsAgain, type StreamReading } from "./readings";
+import { followsAgain, hasStarted, type StreamReading } from "./readings";
 import { formatSpan, termLabel, type QueryTerm } from "./types";
 import { formatCount } from "@/lib/count";
 
@@ -70,17 +70,8 @@ export function StreamFailureNotice({
   // The container runs on; the node let go of it. Its earlier exits are not
   // this run's, so they are not drawn beside it.
   const unfollowed = failure.kind === "follow-stopped";
-  // A container that has never started has no log, and the apiserver
-  // says so in 300 characters of `BadRequest (ErrorResponse { ... })`.
-  // The pod's own status has the reason in one word, and a stream that
-  // could never have attached is not a stream that was lost.
   const unstarted =
-    !refused &&
-    !unfollowed &&
-    info !== undefined &&
-    info.state.type === "waiting" &&
-    info.lastTerminated === null &&
-    info.restartCount === 0;
+    !refused && !unfollowed && info !== undefined && !hasStarted(info);
   // Not a failure at all: the container has never restarted, so the
   // previous run that was asked for does not exist. Reconnecting would
   // ask the same unanswerable question again.
@@ -496,6 +487,23 @@ export function NoEarlierRunNotice({
           {t("action", "showCurrentRun")}
         </NoticeAction>
       </div>
+    </div>
+  );
+}
+
+export function NotStartedNotice({ names }: { names: string[] }) {
+  const t = useT();
+  return (
+    <div
+      role="status"
+      data-testid="log-not-started"
+      className="flex flex-none border-b border-hair px-3 py-1.5 text-caption text-warn"
+    >
+      <p>
+        {parts(t("empty", "notStartedYetOf"), {
+          names: <span className="font-mono">{names.join(", ")}</span>,
+        })}
+      </p>
     </div>
   );
 }

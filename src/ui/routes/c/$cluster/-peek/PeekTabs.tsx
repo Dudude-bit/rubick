@@ -9,6 +9,7 @@ import { Reading } from "@/components/ui/states";
 import { YamlEditor } from "../-yaml";
 import { WithheldCopies } from "../-yaml/WithheldCopies";
 import { LogViewer } from "../-logs/LogViewer";
+import { hasStarted } from "../-logs/readings";
 import { useCopyToClipboard } from "@/hooks/useCopyToClipboard";
 import { useLiveQuery } from "@/hooks/useLiveQuery";
 import { fetchResourceYaml } from "@/hooks/useResourceYaml";
@@ -214,17 +215,7 @@ function describeSilence(
   pod: PodInfo,
   t: ReturnType<typeof useT>
 ): { title: string; detail: string } | null {
-  // Init containers count. A pod in `Init:CrashLoopBackOff` has no app
-  // container that has ever started and one init container that has
-  // started nine times — declaring it silent hid the only log in the pod
-  // that says anything at all.
-  const started = podContainers(pod).some(
-    (container) =>
-      container.state.type === "running" ||
-      container.state.type === "terminated" ||
-      container.restartCount > 0
-  );
-  if (started) return null;
+  if (podContainers(pod).some(hasStarted)) return null;
 
   const waiting = podContainers(pod).find(
     (container) => container.state.type === "waiting"
