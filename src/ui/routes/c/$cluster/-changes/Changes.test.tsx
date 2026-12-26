@@ -1106,7 +1106,7 @@ describe("a timeline that could not be read", () => {
       expect(sent[previous]).toMatchObject({
         scope: ["shop"],
         context: "prod",
-        after: null,
+        after: mode === "catch-up" ? 0 : null,
         before: null,
         show: "all",
       });
