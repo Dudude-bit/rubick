@@ -7388,6 +7388,7 @@ export const ru: Catalogue = {
       "RoleBinding прочитаны только в {namespaces}. Остальные пространства имён не просматривались.",
   },
   empty: {
+    incompleteReply: "Ответ приложения получен не полностью.",
     addressMissing: "По этому адресу ничего нет",
     addressMissingBody:
       "Страницы {path} в Rubick нет. Возможно, ссылка осталась от старой версии или в ней опечатка.",

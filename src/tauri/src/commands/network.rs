@@ -10,7 +10,8 @@ use crate::resources::{
     IngressRule, IngressTlsConfig, ListUnread, NetworkPolicyInfo, NotServing, ObjectRef,
     PolicyDoor, Selector, ServiceInfo, ServicePublished,
 };
-use crate::state::AppState;
+use crate::state::parts::Reply;
+use crate::state::{AppState, Here};
 use k8s_openapi::api::apps::v1::{Deployment, ReplicaSet, StatefulSet};
 use k8s_openapi::api::core::v1::{Endpoints, Event, Pod, Service};
 use k8s_openapi::api::discovery::v1::EndpointSlice;
@@ -180,13 +181,32 @@ list_in_scope!(list_endpoints_in, Endpoints, EndpointsInfo);
 pub async fn list_service_endpoints(
     namespace: Option<String>,
     state: State<'_, AppState>,
-) -> Result<Vec<ServicePublished>> {
-    let ctx = ResourceContext::for_list(&state, namespace)?;
-    let context = state.get_current_context().unwrap_or_default();
-    crate::client::clock::timed(&state.perf, "listServiceEndpoints", async {
-        Ok(published_in(&ctx, state.discovery(&context)).await?.1)
-    })
+) -> Result<Reply<Vec<ServicePublished>>> {
+    crate::client::clock::timed(
+        &state.perf,
+        "listServiceEndpoints",
+        service_reply(&state, async |here| {
+            let ctx = ResourceContext::held(&here.client, namespace, false)?;
+            Ok(published_in(&ctx, state.discovery(&here.context)).await?.1)
+        }),
+    )
     .await
+}
+
+async fn service_reply<T: Serialize>(
+    state: &AppState,
+    read: impl AsyncFnOnce(&Here<'_>) -> Result<T>,
+) -> Result<Reply<T>> {
+    let here = match state.here() {
+        Ok(here) => here,
+        Err(error) => return state.replies.deliver(String::new(), Err(error)),
+    };
+    let sending = state.replies.service(here.context.clone());
+    let result = read(&here).await;
+    if let Err(error) = here.check_client() {
+        return state.replies.deliver(here.context, Err(error));
+    }
+    sending.deliver(result)
 }
 
 /// Every Service in scope and what each publishes.
@@ -205,18 +225,22 @@ pub struct ServiceBacking {
 pub async fn list_service_backing(
     namespace: Option<String>,
     state: State<'_, AppState>,
-) -> Result<ServiceBacking> {
-    let ctx = ResourceContext::for_list(&state, namespace)?;
-    let context = state.get_current_context().unwrap_or_default();
-    crate::client::clock::timed(&state.perf, "listServiceBacking", async {
-        let read_at = chrono::Utc::now();
-        let (services, published, ..) = published_in(&ctx, state.discovery(&context)).await?;
-        Ok(ServiceBacking {
-            services: services.iter().map(ServiceInfo::from).collect(),
-            published,
-            read_at,
-        })
-    })
+) -> Result<Reply<ServiceBacking>> {
+    crate::client::clock::timed(
+        &state.perf,
+        "listServiceBacking",
+        service_reply(&state, async |here| {
+            let ctx = ResourceContext::held(&here.client, namespace, false)?;
+            let read_at = chrono::Utc::now();
+            let (services, published, ..) =
+                published_in(&ctx, state.discovery(&here.context)).await?;
+            Ok(ServiceBacking {
+                services: services.iter().map(ServiceInfo::from).collect(),
+                published,
+                read_at,
+            })
+        }),
+    )
     .await
 }
 
@@ -283,8 +307,13 @@ impl ServiceHealthGroup {
 pub async fn list_service_health_inputs(
     scope: Option<Vec<String>>,
     state: State<'_, AppState>,
-) -> Result<Scoped<ServiceHealthInputs>> {
-    service_health_inputs(&state, scope).await
+) -> Result<Reply<Scoped<ServiceHealthInputs>>> {
+    crate::client::clock::timed(
+        &state.perf,
+        "listServiceHealthInputs",
+        service_reply(&state, async |here| health_in(&state, here, scope).await),
+    )
+    .await
 }
 
 /// See [`list_service_health_inputs`].
@@ -292,16 +321,18 @@ pub async fn service_health_inputs(
     state: &AppState,
     scope: Option<Vec<String>>,
 ) -> Result<Scoped<ServiceHealthInputs>> {
-    let client = (*state.current_client()?).clone();
-    let context = state.get_current_context().unwrap_or_default();
-    let discovery = state.discovery(&context);
-    crate::client::clock::timed(
-        &state.perf,
-        "listServiceHealthInputs",
-        across(scope, |reach| {
-            health_inputs_in(client.clone(), reach, discovery)
-        }),
-    )
+    health_in(state, &state.here()?, scope).await
+}
+
+async fn health_in(
+    state: &AppState,
+    here: &Here<'_>,
+    scope: Option<Vec<String>>,
+) -> Result<Scoped<ServiceHealthInputs>> {
+    let discovery = state.discovery(&here.context);
+    across(scope, |reach| {
+        health_inputs_in((*here.client).clone(), reach, discovery)
+    })
     .await
 }
 
@@ -916,6 +947,71 @@ mod tests {
     use k8s_openapi::apimachinery::pkg::util::intstr::IntOrString;
     use kube::core::ObjectMeta;
 
+    /// A refusal can be larger than the list. Losing the response must never produce an empty success.
+    #[tokio::test]
+    async fn a_large_service_refusal_reaches_the_reader_in_full() {
+        use crate::client::served::test_server::connected;
+        let words = "д".repeat(275 * 1024);
+        for (status, reason, code) in [
+            (403, "Forbidden", "PERMISSION_DENIED"),
+            (401, "Unauthorized", "CREDENTIALS_EXPIRED"),
+        ] {
+            let body=serde_json::json!({"apiVersion":"v1","kind":"Status","status":"Failure","code":status,"reason":reason,"message":words}).to_string();
+            let (state, _) = connected(ServedIndex::default(), move |path, _| {
+                if path.ends_with("/services") {
+                    (status, body.clone())
+                } else {
+                    (404, "{}".to_string())
+                }
+            })
+            .await;
+            let read = || service_health_inputs(&state, Some(vec!["shop".into()]));
+            let failure = read().await.unwrap_err();
+            assert_eq!(failure.code(), code);
+            assert!(wire_len(&failure) > IPC_LIMIT_BYTES);
+            let wire = serde_json::to_string(&failure).unwrap();
+            let result = service_reply(&state, async |here| {
+                health_in(&state, here, Some(vec!["shop".into()])).await
+            })
+            .await
+            .unwrap();
+            assert!(
+                wire_len(&result) <= IPC_TARGET_BYTES,
+                "{code} took {} bytes",
+                wire.len()
+            );
+            let Reply::Parts { delivery } = result else {
+                panic!("inline")
+            };
+            assert_eq!(delivery.failure.as_deref(), Some(code));
+            let measures = crate::state::parts::tests::collect(&state.replies, &delivery.id, &wire);
+            eprintln!(
+                "{code} {} B, {} parts, {} B largest",
+                wire.len(),
+                measures.0,
+                measures.1
+            );
+            assert!(measures.0 > 1);
+        }
+    }
+
+    /// Renewing the same name during a read must not leave the old answer in the delivery queue.
+    #[tokio::test]
+    async fn a_service_reply_does_not_outlive_its_client() {
+        use crate::client::served::test_server::{answering, connected};
+        let (state, _) = connected(ServedIndex::default(), |_, _| (404, "{}".to_string())).await;
+        let (new_client, _) = answering(|_, _| (404, "{}".to_string())).await;
+        let result = service_reply(&state, async |_| {
+            state
+                .client_manager
+                .install("fake", std::sync::Arc::new(new_client), None);
+            state.client_renewed("fake");
+            Ok(vec!["old".repeat(IPC_TARGET_BYTES)])
+        })
+        .await;
+        assert!(matches!(result, Err(Error::NotConnected(_))));
+    }
+
     const APPS: [&str; 8] = [
         "checkout-api",
         "payments-gateway",
@@ -1015,6 +1111,75 @@ mod tests {
                 (service, slice)
             })
             .unzip()
+    }
+
+    fn distinct_ports() -> (Vec<Service>, Vec<EndpointSlice>) {
+        let (mut services, mut slices) = synthetic(2000, |_| false);
+        for (i, (service, slice)) in services.iter_mut().zip(&mut slices).enumerate() {
+            let ports: Vec<_> = ["web", "api", "adm", "rpc", "ops"]
+                .into_iter()
+                .zip(8080..)
+                .map(|(name, port)| ServicePort {
+                    name: Some(format!("{name}-{i:04}")),
+                    port,
+                    protocol: Some("TCP".into()),
+                    target_port: Some(IntOrString::Int(port)),
+                    ..Default::default()
+                })
+                .collect();
+            slice.ports = Some(
+                ports
+                    .iter()
+                    .map(|p| EndpointPort {
+                        name: p.name.clone(),
+                        port: Some(p.port),
+                        protocol: p.protocol.clone(),
+                        ..Default::default()
+                    })
+                    .collect(),
+            );
+            service.spec.as_mut().unwrap().ports = Some(ports);
+        }
+        (services, slices)
+    }
+
+    /// Every Service and endpoint must arrive when no two named port sets can share one row.
+    #[test]
+    fn large_service_answers_keep_every_port_inside_the_message_budget() {
+        use crate::state::parts::tests::round_trip;
+
+        let (services, slices) = distinct_ports();
+        let published = published_from_slices(&services, &slices);
+        let health = Scoped::whole(health_inputs_of(
+            &services,
+            published.clone(),
+            &networks_of(&slices),
+        ));
+        let backing = ServiceBacking {
+            services: services.iter().map(ServiceInfo::from).collect(),
+            published,
+            read_at: chrono::Utc::now(),
+        };
+        let sizes = [
+            wire_len(&health),
+            wire_len(&backing),
+            wire_len(&backing.published),
+        ];
+        eprintln!(
+            "2000 Services · 5 ports · bytes: health={} backing={} endpoints={}",
+            sizes[0], sizes[1], sizes[2]
+        );
+        let messages = [
+            round_trip(health),
+            round_trip(&backing),
+            round_trip(&backing.published),
+        ];
+        eprintln!("2000 Services · parts and largest messages: {messages:?}");
+        assert!(sizes[1] > IPC_LIMIT_BYTES);
+        for (size, (count, largest)) in sizes.into_iter().zip(messages) {
+            assert_eq!(count > 1, size > IPC_TARGET_BYTES);
+            assert!(largest <= IPC_TARGET_BYTES);
+        }
     }
 
     /// The shell asks this on every screen. Fails when 2000 Services no

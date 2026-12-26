@@ -6673,6 +6673,7 @@ export const en = {
       "RoleBindings were read only in {namespaces}. The other namespaces were not looked at.",
   },
   empty: {
+    incompleteReply: "The app received only part of the response.",
     addressMissing: "Nothing lives at this address",
     addressMissingBody:
       "{path} is not a page Rubick has. It may have come from an older build or a mistyped link.",

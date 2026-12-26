@@ -1,10 +1,12 @@
-import { screen, waitFor } from "@testing-library/react";
+import { act, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { invoke } from "@tauri-apps/api/core";
 import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
 import { renderWithRouter } from "@/test/render";
 import { KeptPanel } from "./KeptPanel";
+import { useTimeline } from "@/hooks/useTimeline";
+import { useClusterStore } from "@/stores/clusterStore";
 
 let kept: { keep: boolean; bytes: number; clusters: number } | Error;
 const calls: { command: string; args: unknown }[] = [];
@@ -28,6 +30,79 @@ beforeEach(() => {
 });
 
 describe("what the app keeps on this machine", () => {
+  /** Clear must start a fresh read even when the very first page has not arrived yet. */
+  it("reopens an unanswered timeline after Clear without resurrecting its old rows", async () => {
+    const previous = useClusterStore.getState().currentContext;
+    useClusterStore.setState({ currentContext: "shop" });
+    let finish!: () => void;
+    let cleared = false;
+    const page = (epoch: number) => ({
+      rows: epoch ? [] : [{ at: Date.now(), seq: 1, id: "before-clear" }],
+      newest: epoch ? 0 : 1,
+      more: false,
+      epoch,
+      attribution: epoch,
+      letGo: { changes: null, warnings: null, normal: null },
+      spans: { followed: [], meta: [] },
+      unreadable: 0,
+      keeping: { says: "kept" },
+      identity: { says: "known" },
+      vouched: [],
+    });
+    vi.mocked(invoke).mockImplementation(async (command) => {
+      if (command === "timeline_kept") return kept;
+      if (command === "timeline_clear") {
+        cleared = true;
+        return;
+      }
+      if (command !== "timeline_read") return;
+      if (cleared) return page(1);
+      return new Promise((resolve) => {
+        finish = () => resolve(page(0));
+      });
+    });
+    function Reading() {
+      const read = useTimeline({ windowMs: 60000, show: "all" });
+      return (
+        <output>
+          {read.error
+            ? "unavailable"
+            : read.read
+              ? read.rows.map((r) => r.id).join() || "cleared"
+              : "loading"}
+        </output>
+      );
+    }
+    try {
+      const { unmount } = await renderWithRouter(
+        <>
+          <KeptPanel />
+          <Reading />
+        </>
+      );
+      const button = await screen.findByRole("button", {
+        name: "Clear the timeline",
+      });
+      await waitFor(() => expect(finish).toBeDefined());
+      await userEvent.click(button);
+      const dialog = await screen
+        .findByRole("alertdialog")
+        .catch(() => screen.findByRole("dialog"));
+      await userEvent.click(
+        Array.from(dialog.querySelectorAll("button")).find(
+          (b) => b.textContent === "Clear the timeline"
+        )!
+      );
+      await waitFor(() => expect(cleared).toBe(true));
+      expect(await screen.findByText("cleared")).toBeVisible();
+      await act(async () => finish());
+      expect(screen.getByText("cleared")).toBeVisible();
+      expect(screen.queryByText("before-clear")).toBeNull();
+      unmount();
+    } finally {
+      useClusterStore.setState({ currentContext: previous });
+    }
+  });
   /** Fails if the size is not said, or keeping off is not said to keep what is there. */
   it("says how much is kept, and that off keeps it until cleared", async () => {
     await renderWithRouter(<KeptPanel />);

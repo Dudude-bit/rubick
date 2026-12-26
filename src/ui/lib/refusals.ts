@@ -102,7 +102,9 @@ export function refusedResource(error: unknown): string | null {
   const said = wordsOf(error);
   const named =
     /cannot \w+ resource "([^"]+)"/.exec(said) ??
-    /([a-z0-9/-]+)(?:\.[a-z0-9.-]+)?(?: "[^"]*")? is forbidden/.exec(said);
+    /(?:^|[^a-z0-9./-])([a-z0-9/-]+)(?:\.[a-z0-9.-]+)?(?: "[^"]*")? is forbidden/.exec(
+      said
+    );
   return named ? stemOf(named[1]) : null;
 }
 
@@ -149,15 +151,16 @@ export function noteAnswer(
 ): void {
   const { reads } = useRefusals.getState();
   if (reads.size === 0 || connection !== currentConnection()) return;
+  const answering = readOf(command, args);
   const about = resourcesOf(command, args);
   const healed = letGo(
     (read, refused) =>
       refused.connection === connection &&
       refused.healable &&
-      refused.of !== null &&
       refused.at <= askedAt &&
       !isAction(read) &&
-      about.has(refused.of)
+      ((refused.of === null && read === answering) ||
+        (refused.of !== null && about.has(refused.of)))
   );
   for (const read of healed) healedAt.set(read, { connection, at: Date.now() });
 }

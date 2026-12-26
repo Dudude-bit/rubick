@@ -252,10 +252,10 @@ export function Changes() {
               {line}
             </p>
           ))}
-          {read.olderError && (
+          {read.error && (
             <ReadAgain
-              error={read.olderError}
-              onRetry={read.loadOlder}
+              error={read.error}
+              onRetry={read.retry}
               className="self-start"
             />
           )}

@@ -231,6 +231,8 @@ fn main() {
             commands::app_events::app_event_types,
             commands::perf::perf_set_recording,
             commands::perf::perf_counters,
+            commands::reply_part,
+            commands::reply_finish,
             // Namespace management
             commands::namespace::list_namespaces,
             commands::namespace::get_namespace,

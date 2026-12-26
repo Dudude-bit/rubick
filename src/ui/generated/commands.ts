@@ -130,6 +130,8 @@ import type {
   RecentItem,
   Renewal,
   ReplicaSetInfo,
+  Reply,
+  ReplyPart,
   ResolveProbe,
   ResourceConnections,
   ResourceFilters,
@@ -931,8 +933,8 @@ export async function getAuditOf(
 
 export async function timelineRead(
   query: TimelineQuery
-): Promise<TimelinePage> {
-  return invoke<TimelinePage>("timeline_read", { query });
+): Promise<Reply<TimelinePage>> {
+  return invoke<Reply<TimelinePage>>("timeline_read", { query });
 }
 
 export async function timelineFollow(
@@ -1509,6 +1511,14 @@ export async function getResourceConnections(
   });
 }
 
+export async function replyPart(id: string): Promise<ReplyPart> {
+  return invoke<ReplyPart>("reply_part", { id });
+}
+
+export async function replyFinish(id: string): Promise<boolean> {
+  return invoke<boolean>("reply_finish", { id });
+}
+
 export async function listPods(filters: PodFilters | null): Promise<PodInfo[]> {
   return invoke<PodInfo[]>("list_pods", { filters });
 }
@@ -1901,22 +1911,25 @@ export async function deleteNetworkPolicy(
 
 export async function listServiceEndpoints(
   namespace: string | null
-): Promise<ServicePublished[]> {
-  return invoke<ServicePublished[]>("list_service_endpoints", { namespace });
+): Promise<Reply<ServicePublished[]>> {
+  return invoke<Reply<ServicePublished[]>>("list_service_endpoints", {
+    namespace,
+  });
 }
 
 export async function listServiceBacking(
   namespace: string | null
-): Promise<ServiceBacking> {
-  return invoke<ServiceBacking>("list_service_backing", { namespace });
+): Promise<Reply<ServiceBacking>> {
+  return invoke<Reply<ServiceBacking>>("list_service_backing", { namespace });
 }
 
 export async function listServiceHealthInputs(
   scope: string[] | null
-): Promise<Scoped<ServiceHealthInputs>> {
-  return invoke<Scoped<ServiceHealthInputs>>("list_service_health_inputs", {
-    scope,
-  });
+): Promise<Reply<Scoped<ServiceHealthInputs>>> {
+  return invoke<Reply<Scoped<ServiceHealthInputs>>>(
+    "list_service_health_inputs",
+    { scope }
+  );
 }
 
 export async function getIngress(

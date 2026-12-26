@@ -13,7 +13,13 @@ import { commands } from "@/lib/commands";
 import { credentialsRenewed } from "@/lib/credentials";
 import { isRefusal } from "@/lib/error-utils";
 import { listPodRows } from "@/lib/pod-rows";
-import { askAgainWhenLetGo, askedAgainFirst, KEPT_FOR } from "@/lib/refusals";
+import {
+  askAgain,
+  askAgainWhenLetGo,
+  askedAgainFirst,
+  KEPT_FOR,
+  refusedResource,
+} from "@/lib/refusals";
 import { setTransport, transport } from "@/lib/transport";
 import { fakeTransport } from "@/lib/transport/fake";
 import { useClusterStore } from "@/stores/clusterStore";
@@ -31,6 +37,17 @@ const PODS_REFUSED = {
 };
 
 const asked: string[] = [];
+
+/** The API server can name the refused resource after a long admission message. */
+it.each([
+  ["pods is forbidden", "pod"],
+  ['deployments.apps "shop" is forbidden', "deployment"],
+  ['pods is forbidden: cannot list resource "endpointslices"', "endpointslice"],
+  ["not allowed", null],
+])("finds the resource in a long refusal ending in %s", (end, resource) => {
+  const message = "a".repeat(8192) + ": " + end;
+  expect(refusedResource({ message })).toBe(resource);
+});
 let answer: () => unknown = () => {
   throw REFUSED;
 };
@@ -159,6 +176,17 @@ describe("a read the cluster refused on this connection", () => {
     credentialsRenewed();
     answer = () => ({ items: [], unread: [] });
     expect(await refusedIn(["team-checkout"])).toBe("answered");
+    expect(asked).toHaveLength(2);
+  });
+
+  /** A large refusal can lose its explanation, but the same read answering still heals it. */
+  it("is let go when the same read answers after its resource was unknown", async () => {
+    answer = () => {
+      throw { code: "PERMISSION_DENIED", message: "blocked" };
+    };
+    expect(await refusedIn(["team-checkout"])).toBe("refused");
+    answer = () => ({ items: [], unread: [] });
+    expect(await askAgain(() => refusedIn(["team-checkout"]))).toBe("answered");
     expect(asked).toHaveLength(2);
   });
 

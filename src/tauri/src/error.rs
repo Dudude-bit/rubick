@@ -163,6 +163,9 @@ pub enum Error {
     )]
     WithheldValue { keys: Vec<String> },
 
+    #[error("Incomplete IPC response")]
+    IncompleteReply,
+
     /// Internal errors
     #[error("Internal error: {0}")]
     Internal(String),
@@ -219,7 +222,11 @@ impl Serialize for Error {
         S: serde::Serializer,
     {
         use serde::ser::SerializeStruct;
-        let mut wire = serializer.serialize_struct("Error", 3)?;
+        let incomplete = matches!(self, Self::IncompleteReply);
+        let mut wire = serializer.serialize_struct("Error", if incomplete { 4 } else { 3 })?;
+        if incomplete {
+            wire.serialize_field("says", "incompleteReply")?;
+        }
         wire.serialize_field("code", self.code())?;
         let message = match self {
             Self::CredentialsExpired(reason) => {
@@ -246,6 +253,7 @@ impl Error {
                 "NOT_FOUND"
             }
             Error::KubeApi(_) if self.is_unanswered() => "NO_ANSWER",
+            Error::IncompleteReply => "NO_ANSWER",
             Error::KubeApi(_) => "KUBE_API_ERROR",
             Error::CredentialsExpired(_) => "CREDENTIALS_EXPIRED",
             Error::Config(_) => "CONFIG_ERROR",
@@ -534,7 +542,7 @@ impl Error {
                 !(400..500).contains(&response.code) && !self.is_refusal()
             }
             Error::KubeApi(error) => !error.refused(),
-            Error::ReadDeadline { .. } => true,
+            Error::ReadDeadline { .. } | Error::IncompleteReply => true,
             _ => false,
         }
     }
@@ -741,6 +749,7 @@ mod tests {
                 Error::LocalPortInUse { .. } => 21,
                 Error::NoReadyPod { .. } => 22,
                 Error::WithheldValue { .. } => 23,
+                Error::IncompleteReply => 24,
             }
         }
         const LIST: &str = include_str!("../../contracts/error-codes.json");
@@ -796,11 +805,12 @@ mod tests {
                 service: String::new(),
             },
             Error::WithheldValue { keys: Vec::new() },
+            Error::IncompleteReply,
         ];
         let covered: std::collections::BTreeSet<usize> = samples.iter().map(variant).collect();
         assert_eq!(
             covered,
-            (0..=23).collect(),
+            (0..=24).collect(),
             "a variant has no sample, so its code is never checked"
         );
 

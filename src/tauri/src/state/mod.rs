@@ -9,6 +9,7 @@
 //! - `streams`:  the table, gate and cancel every frontend stream shares
 
 mod events;
+pub mod parts;
 pub mod perf;
 mod sessions;
 pub mod streams;
@@ -188,6 +189,7 @@ pub struct AppState {
 
     /// What went over the IPC bridge while Diagnostics recorded.
     pub perf: Arc<perf::PerfCounters>,
+    pub replies: parts::Replies,
 
     /// The overview's inputs, watched rather than listed per round.
     pub overview_cache: Arc<crate::overview::OverviewCache>,
@@ -266,6 +268,7 @@ impl AppState {
             cluster_lifecycle: Arc::new(parking_lot::Mutex::new(())),
             debug_operations: DashMap::new(),
             perf: Arc::new(perf::PerfCounters::default()),
+            replies: parts::Replies::default(),
             overview_cache,
             metrics_unserved: crate::metrics::Unserved::default(),
             feeds: Arc::new(crate::feeds::Feeds::new(ownership.budget())),
@@ -558,6 +561,7 @@ impl AppState {
     }
 
     fn let_go_of_client(&self, context: &str) {
+        self.replies.forget(context);
         self.overview_cache.forget(context);
         self.ownership.forget(context);
         self.search_manager.forget(context);

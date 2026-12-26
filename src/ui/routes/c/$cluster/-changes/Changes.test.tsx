@@ -1055,6 +1055,69 @@ describe("kinds a namespace-bound reader is refused", () => {
 });
 
 describe("a timeline that could not be read", () => {
+  /** Losing the first page or its catch-up should leave a way back without changing filters. */
+  it.each(["start", "catch-up"])(
+    "retries the unanswered journal from its head (%s)",
+    async (mode) => {
+      useClusterStore.setState({
+        isConnected: true,
+        currentContext: "prod",
+        namespaceScope: ["shop"],
+      });
+      let active = false;
+      const sent: TimelineQuery[] = [];
+      vi.mocked(invoke).mockImplementation(async (command, args) => {
+        if (command !== "timeline_read") return;
+        const { query } = args as { query: TimelineQuery };
+        sent.push(query);
+        if (!active && (mode === "start" || query.after !== null))
+          throw {
+            code: "NO_ANSWER",
+            says: "incompleteReply",
+            message: "Incomplete IPC response",
+          };
+        return answer(query);
+      });
+      await mount();
+      expect(
+        await screen.findByText(/The app received only part of the response/)
+      ).toBeVisible();
+      const retry = screen.getByRole("button", { name: "Try the read again" });
+      const previous = sent.length;
+      held.entries = [
+        {
+          id: "again",
+          context: "prod",
+          kind: "Deployment",
+          namespace: "shop",
+          name: "retry-cart",
+          at: Date.now() - 4000,
+          field: "replicas",
+          key: null,
+          from: "1",
+          to: "2",
+        },
+      ];
+      active = true;
+      act(() => retry.click());
+      await waitFor(() =>
+        expect(document.body).toHaveTextContent("retry-cart")
+      );
+      expect(sent[previous]).toMatchObject({
+        scope: ["shop"],
+        context: "prod",
+        after: mode === "catch-up" ? 0 : null,
+        before: null,
+        show: "all",
+      });
+      await waitFor(() =>
+        expect(screen.queryByText(/The app received only part/)).toBeNull()
+      );
+      expect(
+        screen.queryByRole("button", { name: "Try the read again" })
+      ).toBeNull();
+    }
+  );
   /**
    * The page said the read failed, then "Not watching this cluster right
    * now" over an empty clock, and the file sent on said the window held

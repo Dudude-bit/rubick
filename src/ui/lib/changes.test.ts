@@ -538,6 +538,49 @@ describe("gapsOf", () => {
     to,
   });
 
+  /** The next gap still knows which overlapping watches opened before it. */
+  it("keeps the active scopes across a covered interval and equal endpoints", () => {
+    const watch = (from: number, to: number | null, name: string) => ({
+      ...span(from, to),
+      scope: [name],
+    });
+    const scope = ["shop", "ops", "west"];
+    const watchers = [
+      watch(5, null, "ops"),
+      watch(1, 5, "ops"),
+      watch(2, 2, "west"),
+      watch(0, 7, "shop"),
+      watch(3, 8, "shop"),
+    ];
+    expect(gapsOf([span(2, 4)], 0, 9, watchers, scope)).toEqual([
+      {
+        from: 0,
+        to: 1,
+        elsewhere: true,
+        partial: { watched: ["shop"], missed: ["ops", "west"] },
+      },
+      {
+        from: 1,
+        to: 2,
+        elsewhere: true,
+        partial: { watched: ["shop", "ops"], missed: ["west"] },
+      },
+      {
+        from: 4,
+        to: 8,
+        elsewhere: true,
+        partial: { watched: ["shop", "ops"], missed: ["west"] },
+      },
+      {
+        from: 8,
+        to: 9,
+        elsewhere: true,
+        partial: { watched: ["ops"], missed: ["shop", "west"] },
+        running: true,
+      },
+    ]);
+  });
+
   /** Deleting the gap arithmetic makes an unwatched night read as a calm one. */
   it("returns the stretches no span covers, including before the first and after the last", () => {
     const gaps = gapsOf(

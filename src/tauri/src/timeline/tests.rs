@@ -580,6 +580,123 @@ fn rows_past_the_widest_window_go_without_being_said_to() {
     assert_eq!(store.let_go().changes, None);
 }
 
+/// An oversized revision in a rollout must not strand the cursor or disappear after a restart.
+#[test]
+fn large_journal_rows_keep_both_cursor_directions_and_the_whole_revision() {
+    let root = tempfile::tempdir().unwrap();
+    let open = || holder(Some(root.path().to_path_buf()), true);
+    let now = ClusterTimeline::now();
+    let revision = "7".repeat(200 * 1024);
+    let mut previous = deployment("web:1", 2, "literal");
+    previous["metadata"]["annotations"]["deployment.kubernetes.io/revision"] = json!(revision);
+    let mut wide = change("large", now - 1, "Deployment", Some("shop"), "api");
+    wide.what = changed(
+        &snap("Deployment", "apps", &previous),
+        &snap("Deployment", "apps", &deployment("web:2", 2, "literal")),
+    )
+    .unwrap();
+    assert!(matches!(&wide.what,RowSays::Changed{before:Some(s),..} if s==&revision));
+    let check = |cluster: &ClusterTimeline, top: bool| {
+        let all = query(Show::All);
+        let mut page = cluster.page(&all);
+        if !top {
+            assert_eq!(page.rows.len(), 1);
+            assert_eq!(page.rows[0].at, now);
+            assert!(page.more);
+            page = cluster.page(&TimelineQuery {
+                before: Some(Cursor {
+                    at: now,
+                    seq: page.rows[0].seq,
+                }),
+                ..query(Show::All)
+            });
+        }
+        assert_eq!(page.rows.len(), 1, "a continuation needs a cursor");
+        let row = &page.rows[0];
+        assert_eq!(row.at, now - 1);
+        assert_eq!(row.what, wide.what);
+        assert!(page.more);
+        let tail = cluster.page(&TimelineQuery {
+            before: Some(Cursor {
+                at: row.at,
+                seq: row.seq,
+            }),
+            ..query(Show::All)
+        });
+        assert_eq!(tail.rows.len(), 1);
+        assert_eq!(tail.rows[0].at, now - 2);
+        assert!(!tail.more);
+        if top {
+            let next = cluster.page(&TimelineQuery {
+                after: Some(tail.rows[0].seq),
+                ..query(Show::All)
+            });
+            assert_eq!(next.rows, page.rows);
+            assert!(!next.more);
+        }
+    };
+    {
+        let (timelines, _rx) = open();
+        let cluster = timelines.cluster("kind");
+        cluster.seen_cluster("uid-a".into());
+        cluster.change(change("old", now - 2, "ConfigMap", Some("shop"), "old"));
+        cluster.change(wide.clone());
+        check(&cluster, true);
+        cluster.change(change("new", now, "ConfigMap", Some("shop"), "new"));
+        check(&cluster, false);
+        timelines.flush();
+    }
+    let (timelines, _rx) = open();
+    check(&timelines.cluster("kind"), false);
+}
+
+/// A quiet page can still carry several days of interrupted observation.
+#[test]
+fn large_journal_coverage_respects_the_message_budget_even_without_rows() {
+    let (timelines, _rx) = holder(None, false);
+    let now = ClusterTimeline::now();
+    let mut page = timelines.cluster("kind").page(&TimelineQuery {
+        from: now - 900_000,
+        ..query(Show::All)
+    });
+    let kinds = [
+        "Deployment",
+        "StatefulSet",
+        "DaemonSet",
+        "ReplicaSet",
+        "Job",
+        "CronJob",
+        "Service",
+        "Ingress",
+        "NetworkPolicy",
+        "ConfigMap",
+        "Secret",
+        "PersistentVolumeClaim",
+        "HorizontalPodAutoscaler",
+    ]
+    .map(String::from);
+    page.spans.followed = (1..=3600)
+        .rev()
+        .map(|n| {
+            let from = now - n * 120_000;
+            ObservedSpan {
+                from,
+                to: Some(from + 60_000),
+                seen_at: from + 60_000,
+                kinds: kinds.to_vec(),
+                ..Default::default()
+            }
+        })
+        .collect();
+    assert!(page.rows.is_empty());
+    let bytes = crate::state::perf::wire_len(&page);
+    eprintln!("journal coverage: {bytes} bytes");
+    assert!(bytes > crate::state::perf::IPC_LIMIT_BYTES);
+    let (parts, largest) = crate::state::parts::tests::round_trip(page);
+    eprintln!("journal coverage: {parts} parts, largest {largest} bytes");
+    assert!(parts > 1 && largest <= crate::state::perf::IPC_TARGET_BYTES);
+}
+
 /// One answer stays under the IPC budget, and the next page starts where it
 /// stopped. Fails if a page grows past either bound, or paging skips or
 /// repeats a row.

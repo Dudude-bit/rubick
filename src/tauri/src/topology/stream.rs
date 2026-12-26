@@ -319,6 +319,16 @@ pub async fn run(opening: Opening) -> TopologyEnd {
             biased;
             () = opening.cancel.cancelled() => return TopologyEnd::Closed,
             () = replaced.cancelled() => return TopologyEnd::Replaced,
+            change = changes.recv() => match change {
+                Ok(change) => touched.merge(change),
+                // What was lost may have been a kind's reading: the rail is
+                // sent again with the map.
+                Err(broadcast::error::RecvError::Lagged(_)) => {
+                    touched.all = true;
+                    touched.reads = true;
+                }
+                Err(broadcast::error::RecvError::Closed) => return TopologyEnd::Replaced,
+            },
             _ = touch.tick() => {
                 if let Some(lease) = &opening.lease {
                     lease.touch();
@@ -347,16 +357,6 @@ pub async fn run(opening: Opening) -> TopologyEnd {
                     _ => continue,
                 }
             }
-            change = changes.recv() => match change {
-                Ok(change) => touched.merge(change),
-                // What was lost may have been a kind's reading: the rail is
-                // sent again with the map.
-                Err(broadcast::error::RecvError::Lagged(_)) => {
-                    touched.all = true;
-                    touched.reads = true;
-                }
-                Err(broadcast::error::RecvError::Closed) => return TopologyEnd::Replaced,
-            },
         }
         tokio::select! {
             biased;

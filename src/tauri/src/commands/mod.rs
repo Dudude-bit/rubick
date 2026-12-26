@@ -48,6 +48,23 @@ pub mod other_policies;
 pub mod overview;
 pub mod ownership;
 pub mod perf;
+
+#[tauri::command]
+pub async fn reply_part(
+    id: String,
+    state: tauri::State<'_, crate::state::AppState>,
+) -> crate::Result<crate::state::parts::ReplyPart> {
+    state.replies.next(&id)
+}
+
+#[tauri::command]
+pub async fn reply_finish(
+    id: String,
+    state: tauri::State<'_, crate::state::AppState>,
+) -> crate::Result<bool> {
+    Ok(state.replies.finish(&id))
+}
+
 pub mod pods;
 pub mod port_forward;
 pub mod rbac;

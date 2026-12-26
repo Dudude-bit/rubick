@@ -30,10 +30,12 @@ export function KeptPanel() {
   });
   const keep = kept.data?.keep;
   // Every surface reads what is kept afresh: it says now whether it is.
-  const told = () =>
+  const told = (cleared = false) =>
     Promise.all([
       client.invalidateQueries({ queryKey: queryKeys.timelineKept() }),
-      client.invalidateQueries({ queryKey: ["timeline"] }),
+      cleared
+        ? client.resetQueries({ queryKey: ["timeline"] })
+        : client.invalidateQueries({ queryKey: ["timeline"] }),
     ]);
 
   // A switch that did not take says why beside it: read again, it simply
@@ -62,7 +64,7 @@ export function KeptPanel() {
         variant: "destructive",
       });
     } finally {
-      await told();
+      await told(true);
     }
   };
 

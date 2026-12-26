@@ -5,6 +5,7 @@ use tauri::State;
 
 use crate::commands::settings::{off_main, with_config};
 use crate::error::{Error, Result};
+use crate::state::parts::{Replies, Reply};
 use crate::state::AppState;
 use crate::timeline::follow::{ask, Control};
 use crate::timeline::{Kept, TimelinePage, TimelineQuery};
@@ -15,13 +16,17 @@ use crate::timeline::{Kept, TimelinePage, TimelineQuery};
 pub async fn timeline_read(
     query: TimelineQuery,
     state: State<'_, AppState>,
-) -> Result<TimelinePage> {
+) -> Result<Reply<TimelinePage>> {
     let timelines = state.timeline.clone();
+    let sending = state.replies.journal(query.context.clone());
     timelines.start_writer();
     crate::client::clock::timed(
         &state.perf,
         "timelineRead",
-        off_main(move || Ok(timelines.cluster(&query.context).page(&query))),
+        off_main(move || {
+            let page = timelines.cluster(&query.context).page(&query);
+            sending.deliver(Ok(page))
+        }),
     )
     .await
 }
@@ -199,12 +204,18 @@ pub async fn timeline_set_keep(keep: bool, state: State<'_, AppState>) -> Result
 #[tauri::command]
 pub async fn timeline_clear(state: State<'_, AppState>) -> Result<()> {
     let timelines = state.timeline.clone();
-    off_main(move || {
-        timelines
-            .clear()
-            .map_err(|error| Error::Internal(format!("Could not clear the timeline: {error}")))
-    })
-    .await
+    let replies = state.replies.clone();
+    off_main(move || clear_history(&timelines, &replies)).await
+}
+
+pub(crate) fn clear_history(
+    timelines: &crate::timeline::Timelines,
+    replies: &Replies,
+) -> Result<()> {
+    replies.clear_journal();
+    let result = timelines.clear();
+    replies.clear_journal();
+    result.map_err(|error| Error::Internal(format!("Could not clear the timeline: {error}")))
 }
 
 #[cfg(test)]
