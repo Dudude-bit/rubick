@@ -3,6 +3,7 @@ import type { HeaderSaying } from "@/i18n/column-header";
 import type { T } from "@/i18n/useT";
 import type { MetricsAbsence } from "@/lib/metrics-absence";
 import { textWidth } from "@/lib/text-width";
+import { fontScale } from "@/lib/theme";
 
 interface LabelledColumn {
   header?: unknown;
@@ -41,9 +42,13 @@ export function headerFloor(column: LabelledColumn, t: T): number {
   const label = columnLabel(column, t);
   if (!label) return 0;
   const sortable = (column.meta as AppColumnMeta | undefined)?.label;
+  const scale = fontScale();
   const drawn =
-    textWidth(label, "header") ?? label.length * GLYPH_PX + SHORT_WORD_SLACK_PX;
-  return Math.ceil(drawn + (sortable ? SORT_MARK_PX : 0) + PADDING_PX);
+    textWidth(label, "header") ??
+    label.length * GLYPH_PX * scale + SHORT_WORD_SLACK_PX * scale;
+  return Math.ceil(
+    drawn + (sortable ? SORT_MARK_PX * scale : 0) + PADDING_PX * scale
+  );
 }
 
 const pixels = (

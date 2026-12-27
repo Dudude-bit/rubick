@@ -13,6 +13,7 @@ import { eventReasonMark } from "@/lib/event-reason";
 import { withoutCredentials } from "@/lib/hints";
 import { cn, formatDate } from "@/lib/utils";
 import { widestText } from "@/lib/text-width";
+import { fontScale } from "@/lib/theme";
 import { crdFor, hrefOf, objectLink } from "@/lib/links";
 import type { PeekTarget } from "@/hooks/usePeek";
 import type { CrdLookup } from "@/hooks/useCrdIndex";
@@ -253,7 +254,7 @@ const AGE: ColumnDef<EventInfo> = {
   sortUndefined: "last",
   sortDescFirst: false,
   enableGlobalFilter: false,
-  meta: { floor: AGE_CELL_PX, label: AGE_LABEL },
+  meta: { floor: () => Math.ceil(AGE_CELL_PX * fontScale()), label: AGE_LABEL },
   header: AgeHeader,
   cell: AgeCell,
 };

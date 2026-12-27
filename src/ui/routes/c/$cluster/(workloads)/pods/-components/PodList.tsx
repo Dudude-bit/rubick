@@ -11,7 +11,7 @@ import {
   type PodWithMetrics,
 } from "@/hooks/usePodsWithMetrics";
 import type { WithNodeSilence } from "@/lib/node-reporting";
-import { CopyableAddress, IPV4_CELL_PX } from "@/components/ui/copyable-value";
+import { CopyableAddress, ipv4CellPx } from "@/components/ui/copyable-value";
 import {
   createNameColumn,
   createNamespaceColumn,
@@ -308,7 +308,7 @@ export const columns: ColumnDef<PodRow>[] = [
     meta: {
       yields: 1,
       sort: (pod: PodRow) => pod.podIp,
-      floor: IPV4_CELL_PX,
+      floor: ipv4CellPx,
       share: (pod: PodRow, t) =>
         pod.podIp
           ? { text: pod.podIp, mono: true }

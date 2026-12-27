@@ -2,7 +2,15 @@
 import { readFileSync } from "node:fs";
 import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
-import { applyTheme, cachedTheme } from "./theme";
+import {
+  applyFontSize,
+  applyTheme,
+  cachedFontSize,
+  cachedTheme,
+  DEFAULT_FONT_SIZE,
+  normalizeFontSize,
+} from "./theme";
+import fontSizeContract from "../../contracts/font-size.json";
 
 beforeEach(() => {
   localStorage.clear();
@@ -37,6 +45,29 @@ describe("the theme the window opens in", () => {
     expect(document.documentElement.classList.contains("dark")).toBe(true);
     expect(cachedTheme()).toBe("system");
     vi.unstubAllGlobals();
+  });
+});
+
+describe("the text size the window opens in", () => {
+  it("keeps the frontend constants equal to the shared contract", () => {
+    expect(fontSizeContract.options).toEqual([16, 18, 20, 22]);
+    expect(fontSizeContract.default).toBe(DEFAULT_FONT_SIZE);
+  });
+  it("uses the current baseline when there is no cached choice", () => {
+    expect(cachedFontSize()).toBe(16);
+    expect(document.documentElement.style.fontSize).toBe("");
+  });
+
+  it("migrates the unused historical 14px default", () => {
+    expect(normalizeFontSize(14)).toBe(16);
+    expect(normalizeFontSize(18)).toBe(18);
+    expect(normalizeFontSize(19)).toBe(16);
+  });
+
+  it("paints and caches a supported size on the root element", () => {
+    expect(applyFontSize(20)).toBe(20);
+    expect(document.documentElement.style.fontSize).toBe("20px");
+    expect(cachedFontSize()).toBe(20);
   });
 });
 

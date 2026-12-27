@@ -19,6 +19,7 @@ import { TONE_TEXT } from "@/lib/tone";
 import { matchCronJobPods } from "@/lib/metrics";
 import { RealtimeAge } from "@/components/ui/realtime/realtime-age";
 import { widestText } from "@/lib/text-width";
+import { fontScale } from "@/lib/theme";
 import {
   createNameColumn,
   createNamespaceColumn,
@@ -59,7 +60,8 @@ const RUN_SEVERITY: Record<RowVerdict, number> = {
 const outcomeOf = (row: CronJobInfoWithMetrics) =>
   cronOutcome(row, row.podsCause.says === "refused");
 
-const LAST_RUN_FLOOR = widestText(["did not succeed"], "sans", 6.6) + 20;
+const lastRunFloor = () =>
+  widestText(["did not succeed"], "sans", 6.6) + 20 * fontScale();
 
 export const columns = (): ColumnDef<CronJobInfoWithMetrics>[] => [
   createNameColumn<CronJobInfoWithMetrics>(ResourceType.CronJob),
@@ -71,7 +73,9 @@ export const columns = (): ColumnDef<CronJobInfoWithMetrics>[] => [
     size: 150,
     accessorKey: "schedule",
     header: columnHeader("columns", "schedule"),
-    meta: { floor: () => widestText(["*/15 * * * *"], "mono", 7.2) + 20 },
+    meta: {
+      floor: () => widestText(["*/15 * * * *"], "mono", 7.2) + 20 * fontScale(),
+    },
     cell: ({ row }) => (
       <span className="font-mono text-fg-mid">{row.original.schedule}</span>
     ),
@@ -82,7 +86,7 @@ export const columns = (): ColumnDef<CronJobInfoWithMetrics>[] => [
     header: columnHeader("columns", "suspend"),
     meta: {
       sort: (row: CronJobInfoWithMetrics) => (row.suspend ? 1 : 0),
-      floor: statusCellPx(14),
+      floor: () => statusCellPx(14),
       share: (row: CronJobInfoWithMetrics, t) =>
         row.suspend
           ? { text: cronStatusWord(true, t), role: "warn" }
@@ -133,9 +137,9 @@ export const columns = (): ColumnDef<CronJobInfoWithMetrics>[] => [
     meta: {
       sort: (row: CronJobInfoWithMetrics) =>
         RUN_SEVERITY[CRON_VERDICT[outcomeOf(row)]],
-      floor: () => LAST_RUN_FLOOR,
+      floor: lastRunFloor,
       ideal: (t, rows: readonly CronJobInfoWithMetrics[]) =>
-        LAST_RUN_FLOOR +
+        lastRunFloor() +
         causeCellPx(
           rows.map((row) => ({
             podsCause: row.podsCause,

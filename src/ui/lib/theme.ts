@@ -1,6 +1,24 @@
 export type Theme = "light" | "dark" | "system";
 
+import fontSizeContract from "../../contracts/font-size.json";
+
+export const FONT_SIZE_OPTIONS =
+  fontSizeContract.options as unknown as readonly [16, 18, 20, 22];
+export type FontSize = (typeof FONT_SIZE_OPTIONS)[number];
+export const DEFAULT_FONT_SIZE: FontSize = fontSizeContract.default as FontSize;
+
+/** Current rem scale, with 16px as the layout's baseline. */
+export function fontScale(): number {
+  if (typeof document === "undefined") return 1;
+  const raw =
+    document.documentElement.style.fontSize ||
+    getComputedStyle(document.documentElement).fontSize;
+  const size = Number.parseFloat(raw);
+  return Number.isFinite(size) && size > 0 ? size / 16 : 1;
+}
+
 const KEY = "rubick.theme";
+const FONT_SIZE_KEY = "rubick.font-size";
 /** The class under which a theme switch fades the colour of words and glyphs too, and for how long. */
 const FADE = "theme-fade";
 const FADE_MS = 200;
@@ -22,6 +40,27 @@ export function cachedTheme(): Theme {
   return held === "light" || held === "dark" || held === "system"
     ? held
     : "dark";
+}
+
+/** Values from the old config and hand-edited files must never set arbitrary CSS. */
+export function normalizeFontSize(value: unknown): FontSize {
+  if (value === 14) return DEFAULT_FONT_SIZE;
+  return FONT_SIZE_OPTIONS.includes(value as FontSize)
+    ? (value as FontSize)
+    : DEFAULT_FONT_SIZE;
+}
+
+export function cachedFontSize(): FontSize {
+  if (typeof localStorage === "undefined") return DEFAULT_FONT_SIZE;
+  const value = Number(localStorage.getItem(FONT_SIZE_KEY));
+  return normalizeFontSize(Number.isFinite(value) ? value : undefined);
+}
+
+export function applyFontSize(value: unknown): FontSize {
+  const fontSize = normalizeFontSize(value);
+  document.documentElement.style.fontSize = `${fontSize}px`;
+  localStorage.setItem(FONT_SIZE_KEY, String(fontSize));
+  return fontSize;
 }
 
 /**

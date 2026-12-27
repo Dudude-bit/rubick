@@ -2763,6 +2763,13 @@ export interface RecentItem {
   timestamp: number;
 }
 
+export interface ThemeConfigPatch {
+  theme: string | null;
+  accentColor: string | null;
+  fontSize: number | null;
+  compact: boolean | null;
+}
+
 export interface ThemeConfig {
   theme: string;
   accentColor: string;

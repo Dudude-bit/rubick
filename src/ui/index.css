@@ -56,10 +56,10 @@
 
   /* The type scale. Sizes set no line-height, so a line inherits its rhythm
      from the block it sits in, as the arbitrary sizes they replace did. */
-  --text-micro: 10px;
-  --text-caption: 11px;
-  --text-title: 13px;
-  --text-display: 15px;
+  --text-micro: 0.625rem;
+  --text-caption: 0.6875rem;
+  --text-title: 0.8125rem;
+  --text-display: 0.9375rem;
 
   --font-sans: Inter Variable, Inter, system-ui, sans-serif;
   --font-mono: JetBrains Mono Variable, JetBrains Mono, Consolas, monospace;

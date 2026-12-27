@@ -6871,6 +6871,8 @@ export const ru: Catalogue = {
     searchLanguageWords:
       "language locale translation русский язык локаль перевод",
     searchThemeWords: "dark light appearance тёмная светлая тема оформление",
+    searchFontSizeWords:
+      "font size text zoom scale readability размер шрифта текст масштаб читаемость",
     searchColourWords:
       "color coloring tint kind colour цвет раскраска оттенок вид",
     contextConnected: "подключён",
@@ -7055,6 +7057,13 @@ export const ru: Catalogue = {
     themeLight: "Светлая",
     themeDark: "Тёмная",
     themeSystem: "Системная",
+    fontSize: "Размер текста",
+    fontSizeHint: "Меняет базовый размер текста во всём приложении.",
+    fontSizeValue: "{size} px",
+    fontSizeNotSaved:
+      "Размер текста не сохранён, при следующем запуске останется прежний",
+    preferencesNotSaved:
+      "Изменения оформления не сохранены, при следующем запуске останутся прежние настройки",
     themeNotSaved: "Тема не сохранена, при следующем запуске откроется прежняя",
     resourceColouring: "Цвет ресурсов",
     resourceColouringHint:

@@ -12,6 +12,7 @@ import type { StatusRole } from "@/lib/status-role";
 import { useT } from "@/i18n/useT";
 import type { en } from "@/i18n/catalogue";
 import { readCanvasTheme } from "./canvas-theme";
+import { useThemeStore } from "@/stores/themeStore";
 
 function useCanvasTheme() {
   const [canvas, setCanvas] = useState(readCanvasTheme);
@@ -84,6 +85,8 @@ export function Terminal({
   const initializedRef = useRef(false);
   const fittedRef = useRef(false);
   const { background, dark: isDark, ansi } = useCanvasTheme();
+  const fontSize = useThemeStore((state) => state.fontSize);
+  const fontSizeRef = useRef(fontSize);
 
   const onOutput = useCallback((data: string) => {
     xtermRef.current?.write(data);
@@ -180,6 +183,19 @@ export function Terminal({
   const disconnectRef = useRef(disconnect);
   const onSizeRef = useRef(onSize);
 
+  const fitAndReport = useCallback(() => {
+    const xterm = xtermRef.current;
+    const fitAddon = fitAddonRef.current;
+    if (!xterm || !fitAddon) return;
+    fitAddon.fit();
+    resizeRef.current(xterm.cols, xterm.rows);
+    onSizeRef.current?.(xterm.cols, xterm.rows);
+  }, []);
+
+  useEffect(() => {
+    fontSizeRef.current = fontSize;
+  }, [fontSize]);
+
   useEffect(() => {
     sendRef.current = send;
     resizeRef.current = resize;
@@ -208,7 +224,7 @@ export function Terminal({
     const xterm = new XTerm({
       cursorBlink: true,
       fontFamily: "JetBrains Mono, Menlo, Monaco, Consolas, monospace",
-      fontSize: 13,
+      fontSize: Math.round((13 * fontSizeRef.current) / 16),
       lineHeight: 1.2,
       theme: terminalTheme,
     });
@@ -220,11 +236,9 @@ export function Terminal({
     xterm.loadAddon(webLinksAddon);
     xterm.open(terminalRef.current);
 
-    setTimeout(() => {
-      fitAddon.fit();
+    const firstFit = setTimeout(() => {
       fittedRef.current = true;
-      resizeRef.current(xterm.cols, xterm.rows);
-      onSizeRef.current?.(xterm.cols, xterm.rows);
+      fitAndReport();
     }, 0);
 
     xtermRef.current = xterm;
@@ -244,14 +258,23 @@ export function Terminal({
     resizeObserver.observe(terminalRef.current);
 
     return () => {
+      clearTimeout(firstFit);
       initializedRef.current = false;
       fittedRef.current = false;
       resizeObserver.disconnect();
       xterm.dispose();
       // DON'T call disconnect here - session lifecycle is managed by parent component
     };
+    // xterm is initialized once with the current theme; theme updates are applied below.
     // oxlint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [fitAndReport]);
+
+  useEffect(() => {
+    const xterm = xtermRef.current;
+    if (!xterm) return;
+    xterm.options.fontSize = Math.round((13 * fontSize) / 16);
+    if (fittedRef.current) fitAndReport();
+  }, [fontSize, fitAndReport]);
 
   // Update theme dynamically without reconnecting
   useEffect(() => {

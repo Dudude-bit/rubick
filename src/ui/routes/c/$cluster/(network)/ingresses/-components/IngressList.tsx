@@ -24,7 +24,7 @@ import {
   TooltipContent,
   TooltipTrigger,
 } from "@/components/ui/tooltip";
-import { CopyableAddress, IPV4_CELL_PX } from "@/components/ui/copyable-value";
+import { CopyableAddress, ipv4CellPx } from "@/components/ui/copyable-value";
 import { ResourceList } from "../../../-list/ResourceList";
 import {
   createNameColumn,
@@ -336,7 +336,7 @@ export const baseColumns: ColumnDef<IngressInfo>[] = [
       // An address's width held for a scope with none took Hosts' room.
       floor: (t, rows: readonly IngressInfo[]) =>
         rows.some((row) => row.loadBalancerIps?.length)
-          ? IPV4_CELL_PX
+          ? ipv4CellPx()
           : widestText([t("empty", "noneLower")], "sans", 7) + CELL_PADS_PX,
     },
     cell: ({ row }) => <IngressAddressCell ingress={row.original} />,

@@ -161,6 +161,7 @@ import type {
   TcpProbe,
   TerminalSessionInfo,
   ThemeConfig,
+  ThemeConfigPatch,
   TimelinePage,
   TimelineQuery,
   TlsCertificate,
@@ -482,8 +483,8 @@ export async function getThemeConfig(): Promise<ThemeConfig> {
   return invoke<ThemeConfig>("get_theme_config");
 }
 
-export async function saveThemeConfig(theme: ThemeConfig): Promise<void> {
-  return invoke<void>("save_theme_config", { theme });
+export async function saveThemeConfig(patch: ThemeConfigPatch): Promise<void> {
+  return invoke<void>("save_theme_config", { patch });
 }
 
 export async function getRecentItems(): Promise<RecentItem[]> {

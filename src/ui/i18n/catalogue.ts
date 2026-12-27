@@ -6175,6 +6175,7 @@ export const en = {
     searchAutoUpdateWords: "auto check background",
     searchLanguageWords: "language locale translation русский",
     searchThemeWords: "dark light appearance",
+    searchFontSizeWords: "font size text zoom scale readability",
     searchColourWords: "color coloring tint kind",
     contextConnected: "connected",
     contextNotConnected: "not connected",
@@ -6353,6 +6354,13 @@ export const en = {
     themeLight: "Light",
     themeDark: "Dark",
     themeSystem: "System",
+    fontSize: "Text size",
+    fontSizeHint: "Changes the base text size across the whole app.",
+    fontSizeValue: "{size} px",
+    fontSizeNotSaved:
+      "Text size not saved, so the next start opens with the previous one",
+    preferencesNotSaved:
+      "Appearance changes were not saved, so the next start opens with the previous settings",
     themeNotSaved:
       "Theme not saved, so the next start opens in the previous one",
     resourceColouring: "Resource colouring",

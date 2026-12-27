@@ -11,6 +11,7 @@ import { writeClipboard } from "@/lib/clipboard";
 import { cn } from "@/lib/utils";
 import { None } from "@/components/ui/none";
 import { useT } from "@/i18n/useT";
+import { fontScale } from "@/lib/theme";
 import {
   Tooltip,
   TooltipContent,
@@ -63,6 +64,8 @@ const IPV4 = /^(?:\d{1,3}\.){3}\d{1,3}$/;
 
 /** `255.255.255.255` at 7.2px a glyph, its 14px copy mark and a cell's 20px of padding. */
 export const IPV4_CELL_PX = 144;
+// oxlint-disable-next-line react-refresh/only-export-components
+export const ipv4CellPx = () => Math.ceil(IPV4_CELL_PX * fontScale());
 
 export interface CopyableValueProps {
   value: string;

@@ -32,6 +32,7 @@ import { ResourceRef } from "@/components/object/ResourceRef";
 import { CopyName } from "../-object/CopyName";
 import { None } from "@/components/ui/none";
 import { declaredQuantity } from "@/lib/metric-format";
+import { fontScale } from "@/lib/theme";
 
 interface WithCreatedAt {
   createdAt?: string | null;
@@ -72,6 +73,9 @@ export const NAME_CELL_PX = Math.ceil(31 * 7.2 + NAME_CHROME_PX);
 /** The node's 10px icon, its 4px gap and the link's 4px of padding, and a cell's padding. */
 const NODE_CHROME_PX = 18 + 20;
 
+const scaled = (pixels: number) => pixels * fontScale();
+const scaledPads = () => scaled(CELL_PADS_PX);
+
 /** `controlplane` (12 glyphs at 7.2px) and the node cell's chrome; a longer name ends in an ellipsis, whole on hover. */
 export const NODE_CELL_PX = Math.ceil(12 * 7.2 + NODE_CHROME_PX);
 
@@ -99,45 +103,57 @@ function longestText<Row>(
  */
 export const nameCellPx = (_t: unknown, rows: readonly { name: string }[]) =>
   rows.length === 0
-    ? NAME_CELL_PX
+    ? Math.ceil(scaled(NAME_CELL_PX))
     : Math.ceil(
-        longestText(rows, (row) => row.name, 31) * 7.2 + NAME_CHROME_PX
+        longestText(rows, (row) => row.name, 31) * scaled(7.2) +
+          scaled(NAME_CHROME_PX)
       );
 
 /** The most a name column gives up beside a peek: 20 glyphs, the rest middle-truncated and whole on hover. */
 export const nameFloorPx = (t: unknown, rows: readonly { name: string }[]) =>
-  Math.min(Math.ceil(20 * 7.2 + NAME_CHROME_PX), nameCellPx(t, rows));
+  Math.min(
+    Math.ceil(20 * scaled(7.2) + scaled(NAME_CHROME_PX)),
+    nameCellPx(t, rows)
+  );
 
 /** A column of references as wide as the longest name in it, up to `glyphs`, with the kind's glyph a node's has. */
 export const refCellPx = <Row,>(
   rows: readonly Row[],
   name: (row: Row) => string | null | undefined,
   glyphs: number
-) => Math.ceil(longestText(rows, name, glyphs) * 7.2 + NODE_CHROME_PX);
+) =>
+  Math.ceil(
+    longestText(rows, name, glyphs) * scaled(7.2) + scaled(NODE_CHROME_PX)
+  );
 
 /** A Node column as wide as the longest node name in it, up to {@link NODE_GLYPHS}. */
 export const nodeCellPx = <Row,>(
   rows: readonly Row[],
   node: (row: Row) => string | null | undefined
-) => (rows.length === 0 ? NODE_CELL_PX : refCellPx(rows, node, NODE_GLYPHS));
+) =>
+  rows.length === 0
+    ? Math.ceil(scaled(NODE_CELL_PX))
+    : refCellPx(rows, node, NODE_GLYPHS);
 
 /** `ingress-nginx` and `cert-manager` whole: 14 glyphs at 7.2px and a cell's padding. */
 export const NAMESPACE_CELL_PX = Math.ceil(14 * 7.2 + 20);
 
 /** A status badge: its word in 11px mono at 6.6px a glyph, the 10px mark with its 4px gap, and a cell's padding. */
 export const statusCellPx = (glyphs: number) =>
-  Math.ceil(glyphs * 6.6 + 14 + 20);
+  Math.ceil(glyphs * scaled(6.6) + scaled(14 + 20));
 
 /** The same badge around the widest of `words`, as they are drawn. */
 export const badgeCellPx = (words: readonly string[]) =>
-  widestText(words, "badge", 6.6) + 14 + 20;
+  widestText(words, "badge", 6.6) + scaled(14 + 20);
 
 /** The most of a cause a status column widens for while the table has room; the rest is on hover. */
 const CAUSE_PX = 360;
 
 /** What the widest cause said after a badge adds to its column: the 6px gap and its words, up to `CAUSE_PX`. */
 export const causeTextPx = (said: readonly string[]) =>
-  said.length === 0 ? 0 : 6 + Math.min(widestText(said, "sans", 6.2), CAUSE_PX);
+  said.length === 0
+    ? 0
+    : scaled(6) + Math.min(widestText(said, "sans", 6.2), scaled(CAUSE_PX));
 
 /** `1.81Gi` (6 glyphs at 7.2px) and a cell's padding; the bar beside a limit is the part that goes first. */
 export const METRIC_CELL_PX = Math.ceil(6 * 7.2 + 20);
@@ -157,12 +173,14 @@ export const metricCellFloor =
     );
     return Math.max(
       // Reserve a figure while the first sample is in flight.
-      figure || (!absence && (glyph || !rows.length)) ? METRIC_CELL_PX : 0,
+      figure || (!absence && (glyph || !rows.length))
+        ? Math.ceil(scaled(METRIC_CELL_PX))
+        : 0,
       none
         ? widestText([t("empty", "nothingRunningShort")], "sans", 7) +
-            CELL_PADS_PX
+            scaledPads()
         : 0,
-      glyph ? UNREAD_GLYPH_PX + CELL_PADS_PX : 0
+      glyph ? scaled(UNREAD_GLYPH_PX) + scaledPads() : 0
     );
   };
 
@@ -214,8 +232,8 @@ export const wordsFloor = <Row,>(
           face,
           GLYPH_PX[face]
         ),
-        glyphs * GLYPH_PX[face]
-      ) + CELL_PADS_PX
+        glyphs * scaled(GLYPH_PX[face])
+      ) + scaledPads()
     );
   };
 };
@@ -272,7 +290,10 @@ export function createNamespaceColumn<
     header: columnHeader("columns", "namespace"),
     // Last of all: beside a peek, which names the row's namespace, it is
     // that or a sideways scroll.
-    meta: { floor: NAMESPACE_CELL_PX, yields: YIELDS_AFTER_THE_LIST + 1 },
+    meta: {
+      floor: () => Math.ceil(scaled(NAMESPACE_CELL_PX)),
+      yields: YIELDS_AFTER_THE_LIST + 1,
+    },
     cell: ({ row }) => (
       <span className="font-mono text-fg-mut">{row.original.namespace}</span>
     ),
@@ -299,7 +320,7 @@ export function createAgeColumn<Row extends WithCreatedAt>(): ColumnDef<Row> {
     sortUndefined: "last",
     sortDescFirst: false,
     enableGlobalFilter: false,
-    meta: { floor: AGE_CELL_PX, label: AGE_LABEL },
+    meta: { floor: () => Math.ceil(scaled(AGE_CELL_PX)), label: AGE_LABEL },
     header: AgeHeader,
     cell: ({ row }) => (
       <span className="text-fg-fnt">

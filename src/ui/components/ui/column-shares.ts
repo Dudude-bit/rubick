@@ -1,3 +1,5 @@
+import { fontScale } from "@/lib/theme";
+
 /** WebKitGTK's overlay scrollbar takes the pointer over a port's last 21px. */
 export const SCROLLBAR_REACH = 24;
 export const ACTIONS_CELL_GUTTER = { paddingRight: SCROLLBAR_REACH };
@@ -14,7 +16,7 @@ export const CELL_PADS_PX = 2 * CELL_PAD_PX;
  * reserved for two buttons, on every list in the app.
  */
 export const actionsColumnSize = (count: number, gutter = SCROLLBAR_REACH) =>
-  CELL_PAD_PX + gutter + count * 22;
+  CELL_PAD_PX * fontScale() + gutter + count * 22 * fontScale();
 
 /** A column as the layout sees it: its size in units, and the pixels it never goes under. */
 export interface ColumnSpec {

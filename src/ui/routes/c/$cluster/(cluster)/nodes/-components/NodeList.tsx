@@ -16,7 +16,7 @@ import type { QuickAction } from "@/components/ui/quick-actions";
 import { hrefOf, objectLink } from "@/lib/links";
 import { useAppSearch, useSetSearch } from "@/hooks/useSearchParam";
 import { MetricValue } from "@/components/ui/metric-value";
-import { CopyableAddress, IPV4_CELL_PX } from "@/components/ui/copyable-value";
+import { CopyableAddress, ipv4CellPx } from "@/components/ui/copyable-value";
 import { widestText } from "@/lib/text-width";
 import { useCallback, useMemo } from "react";
 import { SegmentedControl } from "@/components/ui/states";
@@ -146,7 +146,7 @@ export const columns: ColumnDef<NodeRow>[] = [
       yields: 1,
       sort: (row: NodeInfo) =>
         row.status.addresses.find((a) => a.type === "InternalIP")?.address,
-      floor: IPV4_CELL_PX,
+      floor: ipv4CellPx,
       share: (row: NodeInfo, t) => ({
         text:
           row.status.addresses.find((a) => a.type === "InternalIP")?.address ??

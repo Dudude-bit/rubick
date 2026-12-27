@@ -45,6 +45,8 @@ import { useObjectMenuStore } from "@/stores/objectMenuStore";
 import { openMenusFromKeys } from "@/lib/native-menu";
 import { useClusterStore } from "@/stores/clusterStore";
 import { useDisplaySettingsStore } from "@/stores/displaySettingsStore";
+import { applyFontSize } from "@/lib/theme";
+import { useThemeStore } from "@/stores/themeStore";
 import {
   ScreenShareProvider,
   useScreenSections,
@@ -2464,6 +2466,41 @@ describe("column widths", () => {
     // default handed it a full column's share for 20px of icons.
     expect(three).toBeGreaterThan(one);
     expect(one).toBeLessThan(oneName / 2);
+  });
+
+  it("resizes generated actions when the root text size changes", async () => {
+    const action = (label: string) => ({
+      icon: Eye,
+      label,
+      onClick: () => {},
+    });
+    act(() => {
+      useThemeStore.setState({ fontSize: 16 });
+      applyFontSize(16);
+    });
+    await wrap(
+      <DataTable<Item>
+        columns={[{ ...columns[0], size: 320 }]}
+        data={DATA}
+        quickActions={[action("One"), action("Two")]}
+      />
+    );
+    const at16 = Number.parseFloat(headers().at(-1)!.style.width);
+
+    act(() => {
+      useThemeStore.setState({ fontSize: 22 });
+      applyFontSize(22);
+    });
+
+    await waitFor(() => {
+      expect(Number.parseFloat(headers().at(-1)!.style.width)).toBeGreaterThan(
+        at16
+      );
+    });
+    act(() => {
+      useThemeStore.setState({ fontSize: 16 });
+      applyFontSize(16);
+    });
   });
 });
 
