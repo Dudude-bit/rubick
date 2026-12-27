@@ -18,6 +18,7 @@ pub struct ThemeConfig {
     pub theme: String,
     pub accent_color: String,
     pub font_size: u8,
+    pub font_size_historical: bool,
     pub compact: bool,
 }
 
@@ -68,6 +69,7 @@ pub async fn get_theme_config() -> Result<ThemeConfig> {
         theme: config.theme.theme.clone(),
         accent_color: config.theme.accent_color.clone(),
         font_size: normalize_font_size(config.theme.font_size),
+        font_size_historical: config.theme.font_size == 14,
         compact: config.theme.compact,
     })
     .await

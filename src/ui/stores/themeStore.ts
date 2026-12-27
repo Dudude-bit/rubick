@@ -13,10 +13,12 @@ import { commands } from "@/lib/commands";
 import {
   applyFontSize,
   applyTheme,
+  cachedExplicitFontSize,
   cachedFontSize,
   cachedTheme,
   DEFAULT_FONT_SIZE,
   normalizeFontSize,
+  markFontSizeExplicit,
   type FontSize,
   type Theme,
 } from "@/lib/theme";
@@ -141,6 +143,7 @@ export const useThemeStore = create<ThemeState>((set) => ({
 
   setFontSize: (value) => {
     const fontSize = normalizeFontSize(value);
+    markFontSizeExplicit();
     chosenFontSize = true;
     applyFontSize(fontSize);
     set((state) => ({ theme: state.theme, fontSize }));
@@ -158,7 +161,13 @@ export const useThemeStore = create<ThemeState>((set) => ({
       const config = await commands.getThemeConfig();
       // A theme picked while this was read is newer than what it read.
       const state = useThemeStore.getState();
-      const fontSize = normalizeFontSize(config?.fontSize ?? DEFAULT_FONT_SIZE);
+      const backendFontSize = normalizeFontSize(
+        config?.fontSize ?? DEFAULT_FONT_SIZE
+      );
+      const historicalChoice = config?.fontSizeHistorical
+        ? cachedExplicitFontSize()
+        : null;
+      const fontSize = historicalChoice ?? backendFontSize;
       const theme = (config?.theme || "dark") as Theme;
       set({
         theme: chosenTheme ? state.theme : theme,
@@ -167,6 +176,18 @@ export const useThemeStore = create<ThemeState>((set) => ({
         compact: config?.compact ?? state.compact,
       });
       if (!chosenFontSize) applyFontSize(fontSize);
+      if (
+        !chosenFontSize &&
+        historicalChoice !== null &&
+        historicalChoice !== backendFontSize
+      ) {
+        unsaved = {
+          ...unsaved,
+          fontSize: historicalChoice,
+          errorKey: "fontSizeNotSaved",
+        };
+        void saveInBackground();
+      }
     } catch (error) {
       console.error("Failed to load theme:", error);
     } finally {

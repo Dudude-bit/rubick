@@ -165,7 +165,7 @@ function AgeCell({ row }: { row: { original: EventInfo } }) {
 
 /** The severity mark and the family glyph, the gaps after each, and a cell's padding. */
 const reasonCellPx = (reasons: readonly string[]) =>
-  widestText(reasons, "mono", 7.2) + 10 + 6 + 10 + 6 + 20;
+  widestText(reasons, "mono", 7.2) + (10 + 6 + 10 + 6 + 20) * fontScale();
 
 /** What a cluster writes all day, held on one line wherever the table has room for it. */
 const COMMON_REASONS = [
@@ -194,10 +194,12 @@ const reasonsOf = (rows: readonly EventInfo[]) => [
 const LONGEST_REASON_WORD = ["Unschedulable"] as const;
 
 /** A cell's padding and a message's opening words: more than "Conta…", and little enough that a common reason keeps its one line. */
-const messageCellPx = () => widestText(["Back-off restart"], "sans", 6.5) + 20;
+const messageCellPx = () =>
+  widestText(["Back-off restart"], "sans", 6.5) + 20 * fontScale();
 
 /** The kind glyph and its gap, a cell's padding, and 15 glyphs: `checkout-…xl4m8`, a name's first part and its generated end. */
 const OBJECT_CELL_PX = Math.ceil(10 + 4 + 20 + 15 * 7.2);
+const objectCellPx = () => Math.ceil(OBJECT_CELL_PX * fontScale());
 
 const REASON: ColumnDef<EventInfo> = {
   id: "reason",
@@ -214,7 +216,7 @@ const REASON: ColumnDef<EventInfo> = {
 const OBJECT: ColumnDef<EventInfo> = {
   id: "object",
   size: 240,
-  meta: { floor: OBJECT_CELL_PX },
+  meta: { floor: objectCellPx },
   accessorFn: (event) =>
     `${event.involvedObject.kind}/${event.involvedObject.name}`,
   enableSorting: false,

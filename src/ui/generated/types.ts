@@ -2774,6 +2774,7 @@ export interface ThemeConfig {
   theme: string;
   accentColor: string;
   fontSize: number;
+  fontSizeHistorical: boolean;
   compact: boolean;
 }
 

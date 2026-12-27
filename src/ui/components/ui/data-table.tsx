@@ -1021,12 +1021,14 @@ function DataTableInner<TData extends RowData>({
     bounds: liveBounds,
     visibility: columnVisibility,
     groupingActive,
+    fontSize,
   });
   // A namespace can stay hidden only as long as a caption still names it.
   const columnsHeld =
     pointed &&
     lastLaidOut.groupingActive === groupingActive &&
-    lastLaidOut.columnIds === columnIds;
+    lastLaidOut.columnIds === columnIds &&
+    lastLaidOut.fontSize === fontSize;
   if (
     !columnsHeld &&
     (lastLaidOut.bounds !== liveBounds ||
@@ -1037,6 +1039,7 @@ function DataTableInner<TData extends RowData>({
       bounds: liveBounds,
       visibility: columnVisibility,
       groupingActive,
+      fontSize,
     });
   }
   const measured = columnsHeld ? lastLaidOut.bounds : liveBounds;

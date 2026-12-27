@@ -6,6 +6,7 @@ import type { ServiceInfo, ServicePublished } from "@/generated/types";
 import { translate } from "@/i18n";
 import type { T } from "@/i18n/useT";
 import { renderWithRouter } from "@/test/render";
+import { applyFontSize } from "@/lib/theme";
 import {
   CopyableAddresses,
   IPV4_CELL_PX,
@@ -201,6 +202,19 @@ describe("the room a Services list leaves its reasons", () => {
         { ...headlessDemo, externalIps: ["203.0.113.7"] },
       ])
     ).toBe(IPV4_CELL_PX + 16);
+  });
+
+  it("scales the ExternalName cap with the selected text size", () => {
+    const row = {
+      ...headlessDemo,
+      externalName: "abcdefghijklmnopqrstuvwx.example",
+    };
+    applyFontSize(16);
+    const at16 = floorOf("type", [{ ...row, type: "ExternalName" }]);
+    applyFontSize(22);
+    const at22 = floorOf("type", [{ ...row, type: "ExternalName" }]);
+    applyFontSize(16);
+    expect(at22).toBeGreaterThan(at16);
   });
 
   /**

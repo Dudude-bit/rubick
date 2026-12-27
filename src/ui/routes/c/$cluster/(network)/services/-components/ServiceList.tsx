@@ -70,8 +70,9 @@ export const columns = ({
               "mono",
               7.2
             ),
-            TARGET_GLYPHS * 7.2
-          ) + COPY_MARK_PX
+            TARGET_GLYPHS * 7.2 * fontScale()
+          ) +
+            COPY_MARK_PX * fontScale()
         ) + 20,
     },
     cell: ({ row }) => (
