@@ -28,7 +28,12 @@ import { markStartup } from "@/lib/startup";
 import { loadLocale } from "@/i18n";
 import { currentLocale, useLocaleStore } from "@/stores/localeStore";
 import { loadPathIdentity } from "@/stores/privacyStore";
-import { applyTheme, cachedTheme } from "@/lib/theme";
+import {
+  applyFontSize,
+  applyTheme,
+  cachedFontSize,
+  cachedTheme,
+} from "@/lib/theme";
 import { shareStructure } from "@/lib/watched-rows";
 import { followClusterCache } from "@/lib/cluster-cache";
 import { askAgainWhenLetGo } from "@/lib/refusals";
@@ -115,6 +120,7 @@ function render() {
 // Before the first render, so the window is never painted in the other
 // theme while the backend's setting is read.
 applyTheme(cachedTheme());
+applyFontSize(cachedFontSize());
 
 const speak = () => {
   document.documentElement.lang = currentLocale();

@@ -42,9 +42,6 @@ import { getResourceRowId } from "@/lib/table-utils";
 import { useWatchedList } from "@/hooks/useWatchedList";
 import { useT } from "@/i18n/useT";
 
-/** `Pending`, the widest phase a claim has, as its badge draws it. */
-const STATUS_PX = statusCellPx(7);
-
 /** Enough of a generated `pvc-3f2c1e0a-…` to tell two apart; the rest is on hover. */
 const VOLUME_GLYPHS = 12;
 /** `standard-rwo` and `k8s-gui-hostpath` whole. */
@@ -76,9 +73,9 @@ export const columns = (
     accessorKey: "status",
     header: columnHeader("columns", "status"),
     meta: {
-      floor: STATUS_PX,
+      floor: () => statusCellPx(7),
       ideal: (t, rows: readonly PersistentVolumeClaimInfo[]) =>
-        STATUS_PX + causeTextPx(causesSaid(rows, reads, t)),
+        statusCellPx(7) + causeTextPx(causesSaid(rows, reads, t)),
       share: (row: PersistentVolumeClaimInfo, t) => {
         const [said] = causesSaid([row], reads, t);
         return said ? `${row.status} · ${said}` : row.status;

@@ -21,6 +21,7 @@ import {
 } from "@/lib/efficiency";
 import { drawnCrd } from "@/lib/links";
 import { formatQuantity } from "@/lib/metric-format";
+import { fontScale } from "@/lib/theme";
 import {
   NAMESPACE_CELL_PX,
   nodeCellPx,
@@ -192,7 +193,7 @@ export function workloadColumns(t: T): ColumnDef<WorkloadRow>[] {
       ),
       // Never given up for width: two `web`s in two namespaces read alike
       // without it. One namespace chosen drops it, the scope bar saying it.
-      meta: { floor: NAMESPACE_CELL_PX },
+      meta: { floor: () => Math.ceil(NAMESPACE_CELL_PX * fontScale()) },
     },
     {
       id: "pods",

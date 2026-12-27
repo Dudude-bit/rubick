@@ -41,9 +41,6 @@ const SEVERITY: Record<RowVerdict, number> = {
 };
 const PROBLEM_RANK = { warn: 1, err: 2 } as const;
 
-const FLOOR = statusCellPx(14);
-const WORD_FLOOR = statusCellPx(5);
-
 /** Where each row's rollout stands, in the word the page and the peek print, and the cause its pods share. */
 export function createRolloutColumn<Row extends RolloutRow>(): ColumnDef<Row> {
   return {
@@ -52,14 +49,18 @@ export function createRolloutColumn<Row extends RolloutRow>(): ColumnDef<Row> {
     header: columnHeader("columns", "status"),
     meta: {
       floor: (_t: unknown, rows: readonly Row[]) =>
-        rows.some((row) => row.problem)
-          ? Math.max(FLOOR, WORD_FLOOR + PROBLEM_MARK_COMPACT_PX)
-          : FLOOR,
+        (() => {
+          const floor = statusCellPx(14);
+          const wordFloor = statusCellPx(5);
+          return rows.some((row) => row.problem)
+            ? Math.max(floor, wordFloor + PROBLEM_MARK_COMPACT_PX)
+            : floor;
+        })(),
       sort: (row: Row) =>
         SEVERITY[verdictOf(row.rollout)] * 10 +
         (row.problem ? PROBLEM_RANK[row.problem.tone] : 0),
       ideal: (t, rows: readonly Row[]) =>
-        FLOOR +
+        statusCellPx(14) +
         (rows.some((row) => row.problem) ? PROBLEM_MARK_PX : 0) +
         (rows.some((row) => row.problem?.stale) ? PROBLEM_STALE_PX : 0) +
         causeCellPx(

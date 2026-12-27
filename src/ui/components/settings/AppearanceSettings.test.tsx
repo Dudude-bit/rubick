@@ -32,3 +32,17 @@ describe("the language picker", () => {
     );
   });
 });
+
+describe("the global text size picker", () => {
+  it("offers bounded sizes and applies the selected value", async () => {
+    render(<AppearanceSettings />);
+
+    const picker = screen.getByRole("combobox", { name: /text size/i });
+    fireEvent.keyDown(picker, { key: "ArrowDown" });
+
+    const option = await screen.findByRole("option", { name: "22 px" });
+    expect(option).toBeVisible();
+    fireEvent.click(option);
+    expect(document.documentElement.style.fontSize).toBe("22px");
+  });
+});

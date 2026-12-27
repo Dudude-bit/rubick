@@ -15,6 +15,7 @@ import {
 } from "@/stores/displaySettingsStore";
 import { useThemeStore } from "@/stores/themeStore";
 import { useLocaleStore } from "@/stores/localeStore";
+import { FONT_SIZE_OPTIONS } from "@/lib/theme";
 import { isTranslated, LOCALES, LOCALE_NAMES, type Locale } from "@/i18n";
 import { useT } from "@/i18n/useT";
 import { SettingRow, SettingsGroup } from "./settings-row";
@@ -36,7 +37,7 @@ const SEGMENT =
   "flex h-6 cursor-pointer items-center gap-1.5 rounded px-1.5 text-caption font-normal text-fg-mut transition-colors hover:bg-hover peer-data-[state=checked]:bg-sel peer-data-[state=checked]:text-fg peer-focus-visible:ring-1 peer-focus-visible:ring-info";
 
 export function AppearanceSettings() {
-  const { theme, setTheme } = useThemeStore();
+  const { theme, setTheme, fontSize, setFontSize } = useThemeStore();
   const { resourceColouring, setResourceColouring } = useDisplaySettingsStore();
   const { choice, setChoice } = useLocaleStore();
   const t = useT();
@@ -108,6 +109,33 @@ export function AppearanceSettings() {
               </div>
             ))}
           </RadioGroup>
+        }
+      />
+      <SettingRow
+        label={t("settings", "fontSize")}
+        hint={t("settings", "fontSizeHint")}
+        htmlFor="setting-font-size"
+        keywords={t("settings", "searchFontSizeWords")}
+        control={
+          <Select
+            value={String(fontSize)}
+            onValueChange={(value) =>
+              setFontSize(Number(value)).catch((error: unknown) =>
+                toastError(t("settings", "fontSizeNotSaved"), error)
+              )
+            }
+          >
+            <SelectTrigger id="setting-font-size" className="h-6 w-40 text-xs">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              {FONT_SIZE_OPTIONS.map((size) => (
+                <SelectItem key={size} value={String(size)}>
+                  {t("settings", "fontSizeValue", { size })}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
         }
       />
       <SettingRow

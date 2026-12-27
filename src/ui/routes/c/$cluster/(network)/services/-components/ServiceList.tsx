@@ -5,7 +5,8 @@ import type { ServiceInfo } from "@/generated/types";
 import { commands } from "@/lib/commands";
 import { ResourceType } from "@/lib/resource-registry";
 import { PortsDisplay, portsCellPx } from "../../-components";
-import { AddressCell, IPV4_CELL_PX } from "@/components/ui/copyable-value";
+import { AddressCell, ipv4CellPx } from "@/components/ui/copyable-value";
+import { fontScale } from "@/lib/theme";
 import { BalancerAddress } from "../../../-object/BalancerAddress";
 import { ClusterIpValue } from "../../../-object/ClusterIpValue";
 import { BackingAround, HealthCell } from "./ServiceHealthCell";
@@ -69,8 +70,9 @@ export const columns = ({
               "mono",
               7.2
             ),
-            TARGET_GLYPHS * 7.2
-          ) + COPY_MARK_PX
+            TARGET_GLYPHS * 7.2 * fontScale()
+          ) +
+            COPY_MARK_PX * fontScale()
         ) + 20,
     },
     cell: ({ row }) => (
@@ -125,7 +127,7 @@ export const columns = ({
     size: 150,
     accessorKey: "clusterIp",
     header: columnHeader("columns", "clusterIp"),
-    meta: { yields: 3, floor: IPV4_CELL_PX },
+    meta: { yields: 3, floor: ipv4CellPx },
     cell: ({ row }) => <ClusterIpValue clusterIp={row.original.clusterIp} />,
   },
   {
@@ -140,7 +142,7 @@ export const columns = ({
         rows.some(
           (row) => row.externalIps?.length || row.type === "LoadBalancer"
         )
-          ? IPV4_CELL_PX + 16
+          ? ipv4CellPx() + 16 * fontScale()
           : widestText([t("empty", "noneLower")], "sans", 7) + 20,
     },
     cell: ({ row }) => {

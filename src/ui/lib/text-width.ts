@@ -1,3 +1,5 @@
+import { fontScale } from "./theme";
+
 /** The faces a floor is measured in, with the classes the headers and cells draw them in. */
 export const TEXT_FACES = {
   header: "text-caption font-medium",
@@ -56,7 +58,8 @@ export function textWidths(
   texts: readonly string[],
   face: TextFace
 ): (number | null)[] {
-  const keyOf = (shape: string) => `${face}\n${shape}`;
+  const scale = fontScale();
+  const keyOf = (shape: string) => `${face}\n${scale}\n${shape}`;
   const shapes = texts.map(shapeOf);
   const unknown = [...new Set(shapes)].filter((s) => !measured.has(keyOf(s)));
   const fresh = new Map<string, number | null>();
@@ -105,14 +108,15 @@ export function widestText(
   face: TextFace,
   perGlyph: number
 ): number {
+  const scale = fontScale();
   const advance = MONO_ADVANCE[face];
   const widths =
     advance === undefined
       ? textWidths(texts, face)
-      : texts.map((text) => text.length * advance);
+      : texts.map((text) => text.length * advance * scale);
   let widest = 0;
   texts.forEach((text, i) => {
-    widest = Math.max(widest, widths[i] ?? text.length * perGlyph);
+    widest = Math.max(widest, widths[i] ?? text.length * perGlyph * scale);
   });
   return Math.ceil(widest);
 }

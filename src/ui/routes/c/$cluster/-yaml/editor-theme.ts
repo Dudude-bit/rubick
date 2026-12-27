@@ -67,7 +67,7 @@ export const SPEC = {
     // The whole point: the manifest sits on the page, not on a card.
     backgroundColor: "transparent",
     color: "hsl(var(--fg-mid))",
-    fontSize: "12px",
+    fontSize: "0.75rem",
   },
   "&.cm-focused": { outline: "none" },
   ".cm-scroller": {

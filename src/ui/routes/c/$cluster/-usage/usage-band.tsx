@@ -26,6 +26,7 @@ import {
   type UsagePoint,
 } from "@/lib/usage-history";
 import { useT, type T } from "@/i18n/useT";
+import { useThemeStore } from "@/stores/themeStore";
 import { BAND_H, BAND_MARGIN, useBandWidth } from "./band-frame";
 
 /** What the wrapper wears; the series and its fill read it as currentColor. */
@@ -112,6 +113,7 @@ function gapsOf(points: readonly UsagePoint[]): Array<{
 
 export default function Band(props: BandProps) {
   const t = useT();
+  const fontSize = useThemeStore((state) => state.fontSize);
   const { points, drawn, max, limit, request, declared, type, limitNoun } =
     props;
   const gradient = React.useId();
@@ -234,7 +236,7 @@ export default function Band(props: BandProps) {
                 value: t("readings", "usageGapCaption"),
                 position: "insideTopLeft",
                 fill: "hsl(var(--fg-fnt))",
-                fontSize: 10,
+                fontSize: (10 * fontSize) / 16,
               }}
             />
           ))}

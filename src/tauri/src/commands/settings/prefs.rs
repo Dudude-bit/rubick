@@ -1,7 +1,7 @@
 //! Application preferences — theme, recent items,
 //! updater settings, cluster preferences, and the trivial `AppInfo` command.
 
-use crate::config::{ClusterPreferences, RecentItem, UpdaterConfig};
+use crate::config::{normalize_font_size, ClusterPreferences, RecentItem, UpdaterConfig};
 use crate::error::Result;
 use serde::{Deserialize, Serialize};
 
@@ -18,7 +18,19 @@ pub struct ThemeConfig {
     pub theme: String,
     pub accent_color: String,
     pub font_size: u8,
+    pub font_size_historical: bool,
     pub compact: bool,
+}
+
+/// A partial theme update. Missing fields stay as they are on disk so a
+/// setting can be saved safely even when the initial read was unavailable.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThemeConfigPatch {
+    pub theme: Option<String>,
+    pub accent_color: Option<String>,
+    pub font_size: Option<u8>,
+    pub compact: Option<bool>,
 }
 
 /// App info
@@ -56,19 +68,28 @@ pub async fn get_theme_config() -> Result<ThemeConfig> {
     read_config(|config| ThemeConfig {
         theme: config.theme.theme.clone(),
         accent_color: config.theme.accent_color.clone(),
-        font_size: config.theme.font_size,
+        font_size: normalize_font_size(config.theme.font_size),
+        font_size_historical: config.theme.font_size == 14,
         compact: config.theme.compact,
     })
     .await
 }
 
 #[tauri::command]
-pub async fn save_theme_config(theme: ThemeConfig) -> Result<()> {
+pub async fn save_theme_config(patch: ThemeConfigPatch) -> Result<()> {
     with_config(move |config| {
-        config.theme.theme = theme.theme;
-        config.theme.accent_color = theme.accent_color;
-        config.theme.font_size = theme.font_size;
-        config.theme.compact = theme.compact;
+        if let Some(theme) = patch.theme {
+            config.theme.theme = theme;
+        }
+        if let Some(accent_color) = patch.accent_color {
+            config.theme.accent_color = accent_color;
+        }
+        if let Some(font_size) = patch.font_size {
+            config.theme.font_size = normalize_font_size(font_size);
+        }
+        if let Some(compact) = patch.compact {
+            config.theme.compact = compact;
+        }
     })
     .await
 }

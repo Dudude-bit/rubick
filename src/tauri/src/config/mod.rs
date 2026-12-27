@@ -30,7 +30,7 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-pub use app::{default_true, KubernetesConfig, ThemeConfig};
+pub use app::{default_true, normalize_font_size, KubernetesConfig, ThemeConfig};
 pub use cloud::{AzureProfile, CliPathsConfig, CloudConfig, ContextBinding, GcpProfile};
 pub use connection::{PortForwardConfig, PortForwardConfigStore};
 pub use editor::{RecentItem, RecentItemsConfig, YamlEditorConfig, YamlHistoryEntry};
@@ -424,5 +424,18 @@ max_size_mb = 50
         let parsed: AppConfig = toml::from_str(&toml_str).unwrap();
 
         assert_eq!(config.theme.theme, parsed.theme.theme);
+    }
+
+    #[test]
+    fn loading_a_historical_font_size_keeps_the_compatibility_value() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let contents = toml::to_string(&AppConfig::default())
+            .unwrap()
+            .replace("font_size = 16", "font_size = 14");
+        std::fs::write(file.path(), contents).unwrap();
+
+        let config = AppConfig::load_from(file.path()).unwrap();
+
+        assert_eq!(config.theme.font_size, 14);
     }
 }

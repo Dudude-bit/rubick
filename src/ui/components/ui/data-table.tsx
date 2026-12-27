@@ -60,6 +60,7 @@ import {
   TooltipTrigger,
 } from "@/components/ui/tooltip";
 import { useDisplaySettingsStore } from "@/stores/displaySettingsStore";
+import { useThemeStore } from "@/stores/themeStore";
 import { useScopeTabStore } from "@/stores/scopeTabStore";
 import { buildTableRows, type BodyItem } from "./data-table-rows";
 import {
@@ -812,7 +813,8 @@ function DataTableInner<TData extends RowData>({
   const settling = searchValue !== globalFilter;
 
   const isCompact = tableDensity === "compact";
-  const rowHeight = ROW_PX[tableDensity];
+  const fontSize = useThemeStore((state) => state.fontSize);
+  const rowHeight = Math.round((ROW_PX[tableDensity] * fontSize) / 16);
 
   // Grouping only switches on once the data has enough groups to be worth
   // captioning at all — which is also what keeps an unmanaged cluster's Nodes
@@ -1004,13 +1006,14 @@ function DataTableInner<TData extends RowData>({
   const absence = useMetricsAbsence();
   const liveBounds = React.useMemo(() => {
     void fonts;
+    void fontSize;
     return new Map(
       dataColumns.map((column) => [
         columnIdOf(column),
         columnBounds(column, t, data, absence, isLoading),
       ])
     );
-  }, [dataColumns, data, t, fonts, absence, isLoading]);
+  }, [dataColumns, data, t, fonts, absence, isLoading, fontSize]);
   const pointed = usePointerOnTable(holdId);
   const columnIds = dataColumns.map(columnIdOf).join("\n");
   const [lastLaidOut, setLastLaidOut] = React.useState({
@@ -1018,12 +1021,14 @@ function DataTableInner<TData extends RowData>({
     bounds: liveBounds,
     visibility: columnVisibility,
     groupingActive,
+    fontSize,
   });
   // A namespace can stay hidden only as long as a caption still names it.
   const columnsHeld =
     pointed &&
     lastLaidOut.groupingActive === groupingActive &&
-    lastLaidOut.columnIds === columnIds;
+    lastLaidOut.columnIds === columnIds &&
+    lastLaidOut.fontSize === fontSize;
   if (
     !columnsHeld &&
     (lastLaidOut.bounds !== liveBounds ||
@@ -1034,6 +1039,7 @@ function DataTableInner<TData extends RowData>({
       bounds: liveBounds,
       visibility: columnVisibility,
       groupingActive,
+      fontSize,
     });
   }
   const measured = columnsHeld ? lastLaidOut.bounds : liveBounds;
@@ -1090,6 +1096,7 @@ function DataTableInner<TData extends RowData>({
   // scroll away: Lena's lists hid columns beside room held for buttons drawn
   // only under the pointer.
   const { yielded, foldActions } = React.useMemo(() => {
+    void fontSize;
     const laidOutWith = (slots: number) => {
       if (actionCount === 0) return yieldedColumns(dataYields, portWidth);
       const actions = {
@@ -1110,23 +1117,23 @@ function DataTableInner<TData extends RowData>({
     return folded.length < full.length || scrolls
       ? { yielded: folded, foldActions: true }
       : { yielded: full, foldActions: false };
-  }, [dataYields, actionCount, gutter, onRowMenu, portWidth]);
+  }, [dataYields, actionCount, gutter, onRowMenu, portWidth, fontSize]);
   const actionSlots = foldActions ? 1 : actionCount;
 
   // Keyed on the count, not the array: the cell renderer reads the array from
   // the context, and the column has nothing else to learn from it.
-  const columnsWithActions = React.useMemo(
-    () =>
-      actionCount === 0
-        ? dataColumns
-        : [...dataColumns, createActionsColumn<TData>(actionSlots, gutter)],
-    [dataColumns, actionCount, actionSlots, gutter]
-  );
+  const columnsWithActions = React.useMemo(() => {
+    void fontSize;
+    return actionCount === 0
+      ? dataColumns
+      : [...dataColumns, createActionsColumn<TData>(actionSlots, gutter)];
+  }, [dataColumns, actionCount, actionSlots, gutter, fontSize]);
   const bounds = React.useMemo(() => {
+    void fontSize;
     if (actionCount === 0) return dataBounds;
     const floor = actionsColumnSize(actionSlots, gutter);
     return new Map(dataBounds).set(ACTIONS_COLUMN_ID, { floor, ideal: 0 });
-  }, [dataBounds, actionCount, actionSlots, gutter]);
+  }, [dataBounds, actionCount, actionSlots, gutter, fontSize]);
 
   // By the ids rather than the array, so a resize that hides nothing new
   // leaves every row's props alone.
@@ -1300,7 +1307,7 @@ function DataTableInner<TData extends RowData>({
   // a scrollbar that lies, and rows that jump as each one re-measures.
   React.useEffect(() => {
     virtualizer.measure();
-  }, [isCompact, virtualizer]);
+  }, [isCompact, fontSize, virtualizer]);
 
   const virtualItems = virtualizer.getVirtualItems();
   const padTop = virtualItems.length ? virtualItems[0].start : 0;

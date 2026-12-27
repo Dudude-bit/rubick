@@ -2,7 +2,17 @@
 import { readFileSync } from "node:fs";
 import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
-import { applyTheme, cachedTheme } from "./theme";
+import {
+  applyFontSize,
+  applyTheme,
+  cachedExplicitFontSize,
+  cachedFontSize,
+  cachedTheme,
+  DEFAULT_FONT_SIZE,
+  normalizeFontSize,
+  markFontSizeExplicit,
+} from "./theme";
+import fontSizeContract from "../../contracts/font-size.json";
 
 beforeEach(() => {
   localStorage.clear();
@@ -37,6 +47,48 @@ describe("the theme the window opens in", () => {
     expect(document.documentElement.classList.contains("dark")).toBe(true);
     expect(cachedTheme()).toBe("system");
     vi.unstubAllGlobals();
+  });
+});
+
+describe("the text size the window opens in", () => {
+  it("keeps the frontend constants equal to the shared contract", () => {
+    expect(fontSizeContract.options).toEqual([16, 18, 20, 22]);
+    expect(fontSizeContract.default).toBe(DEFAULT_FONT_SIZE);
+  });
+  it("uses the current baseline when there is no cached choice", () => {
+    expect(cachedFontSize()).toBe(16);
+    expect(document.documentElement.style.fontSize).toBe("");
+  });
+
+  it("migrates the unused historical 14px default", () => {
+    expect(normalizeFontSize(14)).toBe(16);
+    expect(normalizeFontSize(18)).toBe(18);
+    expect(normalizeFontSize(19)).toBe(16);
+  });
+
+  it("paints and caches a supported size on the root element", () => {
+    expect(applyFontSize(20)).toBe(20);
+    expect(document.documentElement.style.fontSize).toBe("20px");
+    expect(cachedFontSize()).toBe(20);
+  });
+
+  it("remembers an explicit choice separately from the first-paint cache", () => {
+    applyFontSize(22);
+    expect(cachedExplicitFontSize()).toBeNull();
+    markFontSizeExplicit();
+    expect(cachedExplicitFontSize()).toBe(22);
+  });
+
+  it("keeps painting when the browser refuses the local cache", () => {
+    const setItem = vi
+      .spyOn(Storage.prototype, "setItem")
+      .mockImplementation(() => {
+        throw new DOMException("storage disabled", "SecurityError");
+      });
+
+    expect(() => applyFontSize(22)).not.toThrow();
+    expect(document.documentElement.style.fontSize).toBe("22px");
+    setItem.mockRestore();
   });
 });
 

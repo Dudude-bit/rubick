@@ -10,6 +10,7 @@ import { afterEach, beforeAll, describe, expect, it } from "vite-plus/test";
 import { UsageChart } from "./usage-chart";
 import type { UsageSample } from "@/lib/usage-history";
 import { useLocaleStore } from "@/stores/localeStore";
+import { useThemeStore } from "@/stores/themeStore";
 
 // The band is loaded lazily; loaded once here, each render below resolves it
 // inside `act` instead of drawing the fallback.
@@ -32,6 +33,10 @@ const series = (values: number[], from = 1_700_000_000_000): UsageSample[] =>
     memoryBytes: null,
     restarts: null,
   }));
+
+afterEach(() => {
+  useThemeStore.setState({ fontSize: 16 });
+});
 
 /**
  * Hovers the band and waits for what it says.
@@ -280,6 +285,29 @@ describe("UsageChart before there is a line", () => {
 });
 
 describe("UsageChart gaps", () => {
+  it("keeps the gap caption tied to the root text scale", async () => {
+    useThemeStore.setState({ fontSize: 22 });
+    const { container } = await draw(
+      <UsageChart
+        label="CPU"
+        type="cpu"
+        samples={[
+          { t: 1000, cpuMillicores: 40, memoryBytes: null, restarts: null },
+          { t: 3000, cpuMillicores: 44, memoryBytes: null, restarts: null },
+          { t: 5000, cpuMillicores: null, memoryBytes: null, restarts: null },
+          { t: 7000, cpuMillicores: 46, memoryBytes: null, restarts: null },
+        ]}
+        limit={200}
+        current={46}
+      />
+    );
+
+    const caption = [...container.querySelectorAll("text")].find((node) =>
+      node.textContent?.includes("not sampled")
+    );
+    expect(caption).toHaveAttribute("font-size", "13.75");
+  });
+
   it("breaks the line rather than bridging a bucket nothing was sampled in", async () => {
     const { container } = await draw(
       <UsageChart
