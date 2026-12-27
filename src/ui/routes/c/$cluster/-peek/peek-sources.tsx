@@ -206,7 +206,8 @@ function manifestSource(kind: string): PeekSource {
         kind,
         getApiVersion(kind),
         name,
-        namespace
+        namespace,
+        null
       );
       // Loaded here, not at the top: the YAML parser is the one thing this
       // path needs and no screen at startup does.

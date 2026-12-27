@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  hashKey,
+  skipToken,
   useMutation,
   useQuery,
   useQueryClient,
@@ -25,6 +27,7 @@ import { errorToShow } from "@/lib/error-utils";
 import { toastError } from "@/lib/toast-error";
 import { useT } from "@/i18n/useT";
 import { queryKeys } from "@/lib/query-keys";
+import { shareStructure } from "@/lib/watched-rows";
 import { nameIsAnotherCluster } from "@/lib/kept-by-name";
 import { builtInGroupOf } from "@/lib/links";
 import { useNamespaceScope } from "@/hooks/useNamespaceScope";
@@ -56,6 +59,11 @@ export interface TimelineAsk {
 export interface TimelineRead {
   /** Whether anything was read at all: no rows before it is not "none". */
   read: boolean;
+  /** A clear or a different cluster starts a new numbering. */
+  epoch: number | undefined;
+  revoked: boolean;
+  /** A half-minute display clock can lag the actual lower bound of a read. */
+  windowFrom: number | undefined;
   rows: readonly TimelineRow[];
   spans: SpanSets | undefined;
   down?: TimelinePage["down"];
@@ -77,9 +85,77 @@ export interface TimelineRead {
   error: Error | null;
 }
 
+interface TimelineClock {
+  epoch?: number;
+  generation: symbol;
+  reset?: "clear" | "cluster";
+}
+
+function clockFor(client: QueryClient, key: QueryKey) {
+  return (
+    client.getQueryData<TimelineClock>(key) ??
+    client.setQueryData<TimelineClock>(key, { generation: Symbol() })!
+  );
+}
+
+/** A file picker can outlive a tab switch that evicts the timeline's cache. */
+export function listenTimelineReset(
+  client: QueryClient,
+  context: string,
+  revoke: (reason: "clear" | "cluster" | "epoch") => void
+) {
+  const key = queryKeys.timelineEpoch(context);
+  const hash = hashKey(key);
+  const start = clockFor(client, key);
+  let epoch = start.epoch;
+  return client.getQueryCache().subscribe(({ query, type }) => {
+    if (query.queryHash !== hash) return;
+    if (type === "removed") return revoke("epoch");
+    if (type !== "updated") return;
+    const next = client.getQueryData<TimelineClock>(key);
+    if (next?.generation !== start.generation)
+      return revoke(next?.reset ?? "epoch");
+    if (epoch !== undefined && next.epoch !== epoch) return revoke("epoch");
+    epoch = next.epoch;
+  });
+}
+
+/** Reset cancels the first page. Catch-ups and scrolls run outside that query. */
+export function resetTimelines(client: QueryClient, context?: string) {
+  for (const [key, state] of client.getQueriesData<TimelineClock>({
+    queryKey: queryKeys.timelineEpoch(context),
+  })) {
+    client.setQueryData<TimelineClock>(key, {
+      epoch: state?.epoch,
+      generation: Symbol(),
+      reset: context === undefined ? "clear" : "cluster",
+    });
+  }
+  return client.resetQueries({ queryKey: queryKeys.timelines(context) });
+}
+
 type HeldPage = TimelinePage & {
+  windowFrom: number;
   olderFailure?: { tail: number; error: Error };
 };
+
+/** A full refetch races scrolls and catch-ups. Guard placement at the common cache write. */
+function shareTimeline(previous: unknown, next: unknown): unknown {
+  const held = previous as HeldPage | undefined;
+  const page = next as HeldPage;
+  if (!held || page.epoch > held.epoch) return page;
+  if (page.epoch < held.epoch || page.newest < held.newest) return held;
+  if (page.attribution >= held.attribution) return shareStructure(held, page);
+  const { rows, newest, more, olderFailure, windowFrom } = page;
+  return shareStructure(held, {
+    ...held,
+    rows,
+    newest,
+    more,
+    olderFailure,
+    windowFrom,
+  });
+}
 
 const NO_ROWS: readonly TimelineRow[] = [];
 
@@ -155,32 +231,78 @@ export function useTimeline(ask: TimelineAsk): TimelineRead {
     () => queryKeys.timeline(context, subject, scope, ask.windowMs, ask.show),
     [context, subject, scope, ask.windowMs, ask.show]
   );
-  const question = useCallback(
-    (over: Partial<Parameters<typeof commands.timelineRead>[0]>) => ({
-      context: context ?? "",
+  const epochKey = useMemo(() => queryKeys.timelineEpoch(context), [context]);
+  const clock = useQuery<TimelineClock>({
+    queryKey: epochKey,
+    queryFn: skipToken,
+    gcTime: Number.POSITIVE_INFINITY,
+  }).data;
+  const epoch = clock?.epoch;
+  const generation = clock?.generation;
+  const currentClock = useCallback(
+    () => client.getQueryData<TimelineClock>(epochKey),
+    [client, epochKey]
+  );
+  const readPage = useCallback(
+    async (
+      over: Partial<Parameters<typeof commands.timelineRead>[0]>
+    ): Promise<HeldPage> => {
+      const start = clockFor(client, epochKey);
+      const from = Date.now() - ask.windowMs;
+      const page = await commands.timelineRead({
+        context: context ?? "",
+        subject,
+        scope: scope.length > 0 ? [...scope] : null,
+        from,
+        show: ask.show,
+        after: null,
+        before: null,
+        ...over,
+      });
+      // Keep the proof even if the replacement first page never answers.
+      const current = currentClock();
+      if (
+        current?.generation === start.generation &&
+        page.epoch > (current.epoch ?? -1)
+      ) {
+        client.setQueryData<TimelineClock>(epochKey, {
+          ...current,
+          epoch: page.epoch,
+        });
+      }
+      return { ...page, windowFrom: from };
+    },
+    [
+      client,
+      epochKey,
+      currentClock,
+      context,
       subject,
-      scope: scope.length > 0 ? [...scope] : null,
-      from: Date.now() - ask.windowMs,
-      show: ask.show,
-      after: null,
-      before: null,
-      ...over,
-    }),
-    [context, subject, scope, ask.windowMs, ask.show]
+      scope,
+      ask.windowMs,
+      ask.show,
+    ]
   );
   const enabled = (ask.enabled ?? true) && context !== null;
   const query = useQuery<HeldPage>({
     queryKey: key,
-    queryFn: () => commands.timelineRead(question({})),
+    queryFn: () => readPage({}),
+    structuralSharing: shareTimeline,
     enabled,
     staleTime: Number.POSITIVE_INFINITY,
   });
 
   const hasData = query.data !== undefined;
+  const revokedAt =
+    query.data && epoch !== undefined && query.data.epoch < epoch
+      ? epoch
+      : undefined;
+  const data = revokedAt === undefined ? query.data : undefined;
   // A catch-up that failed leaves the rows held as of the last that did:
   // said, so nothing calls the stretch since quiet.
   const [behind, setBehind] = useState<{
     key: typeof key;
+    generation: symbol | undefined;
     error: Error;
   } | null>(null);
   const catchUpRef = useRef<(() => Promise<void>) | null>(null);
@@ -191,19 +313,30 @@ export function useTimeline(ask: TimelineAsk): TimelineRead {
     // An answer to a question this surface no longer asks says nothing of
     // the one it asks now: neither its failure nor its success is written.
     let active = true;
+    const current = () => active && currentClock()?.generation === generation;
     const catchUp = async () => {
+      if (!current()) return;
       if (reading) {
         again = true;
         return;
       }
       reading = true;
       try {
+        if (revokedAt !== undefined) {
+          await client.invalidateQueries(
+            { queryKey: key, exact: true },
+            { cancelRefetch: false }
+          );
+          return;
+        }
         const held = client.getQueryData<TimelinePage>(key);
-        if (!held) return;
-        const page = await commands.timelineRead(
-          question({ after: held.newest })
-        );
-        if (active) setBehind(null);
+        if (!held) {
+          await startOver(client, key);
+          return;
+        }
+        const page = await readPage({ after: held.newest });
+        if (!current()) return;
+        setBehind(null);
         // The rows started over, for another cluster under the name or a
         // clear: what is held is not this timeline's any more.
         if (page.epoch !== held.epoch) {
@@ -211,7 +344,8 @@ export function useTimeline(ask: TimelineAsk): TimelineRead {
           return;
         }
         if (page.more) {
-          await client.invalidateQueries({ queryKey: key, exact: true });
+          if (client.getQueryData<TimelinePage>(key)?.epoch === page.epoch)
+            await client.invalidateQueries({ queryKey: key, exact: true });
           return;
         }
         // Rows that left the window go: kept, a page left open for days
@@ -223,13 +357,7 @@ export function useTimeline(ask: TimelineAsk): TimelineRead {
           now && now.epoch === page.epoch
             ? {
                 ...page,
-                // A late answer, asked before a reconnect another reader has
-                // already heard of, does not put the older word back.
-                ...(page.attribution < now.attribution && {
-                  identity: now.identity,
-                  vouched: now.vouched,
-                  attribution: now.attribution,
-                }),
+                windowFrom: from,
                 rows: withNewer(
                   now.rows,
                   page.rows,
@@ -243,9 +371,10 @@ export function useTimeline(ask: TimelineAsk): TimelineRead {
         );
       } catch (error) {
         // The next change asks again; until it answers, what is held is old.
-        if (active)
+        if (current())
           setBehind({
             key,
+            generation,
             error:
               error instanceof Error ? error : new Error(errorToShow(error)),
           });
@@ -272,16 +401,28 @@ export function useTimeline(ask: TimelineAsk): TimelineRead {
       catchUpRef.current = null;
       void off.then((unlisten) => unlisten());
     };
-  }, [enabled, client, key, question, context, hasData, ask.windowMs]);
+  }, [
+    enabled,
+    client,
+    key,
+    readPage,
+    currentClock,
+    generation,
+    context,
+    hasData,
+    ask.windowMs,
+    revokedAt,
+  ]);
 
-  const data = query.data;
   const loadOlder = useCallback(() => {
+    const current = () => currentClock()?.generation === generation;
+    if (!current()) return;
     const held = client.getQueryData<TimelinePage>(key);
     const last = held?.rows.at(-1);
     if (!held?.more || !last) return;
-    void commands
-      .timelineRead(question({ before: { at: last.at, seq: last.seq } }))
+    void readPage({ before: { at: last.at, seq: last.seq } })
       .then((page) => {
+        if (!current()) return;
         if (page.epoch !== held.epoch) {
           void startOver(client, key, page.epoch);
           return;
@@ -298,7 +439,10 @@ export function useTimeline(ask: TimelineAsk): TimelineRead {
           const held = new Set(now.rows.map((row) => row.id));
           const older = page.rows.filter((row) => !held.has(row.id));
           return {
-            ...now,
+            ...(page.attribution > now.attribution ? page : now),
+            windowFrom: Math.max(now.windowFrom ?? -Infinity, page.windowFrom),
+            // Reading below the tail did not read any new rows at the top.
+            newest: now.newest,
             rows: [...now.rows, ...older],
             more: page.more,
             olderFailure: undefined,
@@ -306,6 +450,7 @@ export function useTimeline(ask: TimelineAsk): TimelineRead {
         });
       })
       .catch((error) => {
+        if (!current()) return;
         client.setQueryData<HeldPage>(key, (now) =>
           now?.more &&
           now.epoch === held.epoch &&
@@ -323,7 +468,7 @@ export function useTimeline(ask: TimelineAsk): TimelineRead {
             : now
         );
       });
-  }, [client, key, question]);
+  }, [client, key, readPage, currentClock, generation]);
 
   const olderError =
     data?.olderFailure && data.olderFailure.tail === data.rows.at(-1)?.seq
@@ -342,6 +487,9 @@ export function useTimeline(ask: TimelineAsk): TimelineRead {
   };
   return {
     read: data !== undefined,
+    epoch: data?.epoch ?? epoch,
+    revoked: revokedAt !== undefined,
+    windowFrom: data?.windowFrom,
     rows: data?.rows ?? NO_ROWS,
     spans: data?.spans,
     down: data?.down,
@@ -355,8 +503,14 @@ export function useTimeline(ask: TimelineAsk): TimelineRead {
     loadOlder,
     retry,
     olderError,
-    isPending: enabled && query.isPending,
-    error: headError ?? olderError,
+    isPending:
+      enabled && (query.isPending || (revokedAt !== undefined && !query.error)),
+    error:
+      query.error ??
+      (behind?.key === key && behind.generation === generation
+        ? behind.error
+        : null) ??
+      olderError,
   };
 }
 
@@ -368,9 +522,12 @@ const NO_SCOPE: readonly string[] = [];
  * already read them since this answer was asked, and resetting them again
  * drops what it read. A cluster's numbering only ever moves up.
  */
-function startOver(client: QueryClient, key: QueryKey, epoch: number) {
-  const held = client.getQueryData<TimelinePage>(key)?.epoch;
-  return held !== undefined && held < epoch
+function startOver(client: QueryClient, key: QueryKey, epoch?: number) {
+  const state = client.getQueryState<TimelinePage>(key);
+  const retry = state?.data
+    ? epoch !== undefined && state.data.epoch < epoch
+    : state?.status === "error" && state.fetchStatus === "idle";
+  return retry
     ? client.resetQueries({ queryKey: key, exact: true })
     : Promise.resolve();
 }
@@ -391,45 +548,41 @@ export function useTimelineHold(enabled = true): void {
   });
 }
 
-/**
- * Records the cluster on screen, for the window's whole life: once per
- * connect and context, and its namespaces again when they change. Another
- * cluster found under the name lets go of what is kept under it everywhere.
- */
+// The backend can confirm a name change only once. The request can outlive
+// its tab, and the context the backend identified can differ from this render.
+async function follow(
+  client: QueryClient,
+  scope: string[] | null,
+  retry: boolean
+) {
+  const answer = await commands.timelineFollow(scope, retry);
+  if (answer.anotherCluster) {
+    void resetTimelines(client, answer.anotherCluster);
+    nameIsAnotherCluster(answer.anotherCluster);
+  }
+  return answer;
+}
+
 export function useTimelineFollow(): void {
+  const client = useQueryClient();
   const context = useClusterStore((s) => s.currentContext);
   const connected = useClusterStore((s) => s.isConnected);
-  // By its names: the scope's array is a new one on many renders.
+  const connection = useClusterStore((s) => s.connectionAttemptId);
   const key = useNamespaceScope().wire?.join(",") ?? null;
   useEffect(() => {
     if (!connected || !context) return;
-    let active = true;
-    commands
-      .timelineFollow(key === null ? null : key.split(","), false)
-      .then((answer) => {
-        if (active && answer.anotherCluster) nameIsAnotherCluster(context);
-      })
-      .catch(() => {});
-    return () => {
-      active = false;
-    };
-  }, [connected, context, key]);
+    void follow(client, key === null ? null : key.split(","), false).catch(
+      () => {}
+    );
+  }, [client, connected, connection, context, key]);
 }
 
 export function useWatchAgain() {
-  const context = useClusterStore((s) => s.currentContext);
+  const client = useQueryClient();
   const scope = useNamespaceScope();
   const t = useT();
   return useMutation({
-    mutationFn: () => commands.timelineFollow(scope.wire, true),
-    onSuccess: (answer) => {
-      if (
-        context &&
-        useClusterStore.getState().currentContext === context &&
-        answer.anotherCluster
-      )
-        nameIsAnotherCluster(context);
-    },
+    mutationFn: () => follow(client, scope.wire, true),
     onError: (error) => toastError(t("changes", "watchAgain"), error),
   });
 }

@@ -133,6 +133,36 @@ Or grab the build for your platform from [Releases](https://github.com/Dudude-bi
 
 **Requirements.** Kubernetes 1.21+ (EndpointSlices). Cloud login (EKS, GKE, AKS, OIDC, exec plugins) uses the same credentials `kubectl` does; **Settings → Clusters** shows each context, how it authenticates, and what is missing if it cannot.
 
+### Editing YAML across sign-ins
+
+For credentials that can change while a connection stays open, Rubick checks the Kubernetes account before opening an editor and again before writing. The API server must support `authentication.k8s.io/v1` SelfSubjectReview and allow that account to `create` `selfsubjectreviews.authentication.k8s.io`. Check with `kubectl auth whoami` using the same context and credentials. Permission to patch the object alone does not establish who is writing.
+
+If the server does not support this API, denies access or cannot confirm the user, you can edit and copy a local draft as long as the original YAML can be read on the same connection. Connections through `kubectl proxy` also work in draft mode. If verification times out or the connection changes while opening the editor, reopen it once the connection is stable.
+
+A direct connection with fixed credentials in an unchanged kubeconfig entry can still apply edits without account verification. Rubick saves revisions to disk only when it can verify both the account and the UID of the `kube-system` namespace.
+
+Versions saved by Rubick 5.3.0 and earlier remain under `yaml_editor.history` in the local `k8s-gui/config.toml`. Those records lack verified ownership. Reusing a context name never adds them to the signed-in account’s History. Keep the configuration file private. It can contain credentials.
+
+### Keeping Changes during a downgrade
+
+Changes keeps the time reported by each Kubernetes Event. For the seven-day window, Rubick allows a cluster clock to run up to ten minutes ahead of the local write time. It records that local time in new event rows. If an older file is dated far in the future, Rubick checks each event and saves its retention date once, after a complete read. If the file cannot be updated yet, Rubick leaves it intact and keeps the first date separately for the same file contents. If neither write is possible, Rubick reports the gap. With saving off, Rubick only reads dates already saved. Reopening the journal does not restart the window.
+
+New journal rows carry a recording ID and the cluster UID when known. This preserves ownership if the app stops before updating the index. Before appending a new owner’s rows, Rubick saves the change of owner and any confirmations or withdrawals for earlier sets.
+
+If saving fails before the first append, Rubick retries for up to seven days while the app stays open. It keeps up to 20,000 changes, 10,000 warnings and 10,000 normal events in the retry queue and reports a gap if older rows are displaced. Turning saving off discards queued rows. A failure during or after an append can mean some rows were written, so Rubick records a gap and does not replay the batch. If the last line is unfinished, the next row starts a new segment.
+
+If Rubick cannot read one segment, it shows the rows it could read and reports the gap. It still applies the time and size limits to segments it can verify. When the journal folder is writable, new rows go into a separate private set of segments. Rubick reads the sets together when you reopen the cluster. Keep every subfolder with the journal. If the size cannot be measured, Settings reports the error and still offers **Clear**, which removes all sets.
+
+Rubick 5.3.0 and older cannot read these separate sets. They discard whole segments by file modification time and can silently delete recent events when the cluster clock runs ahead. The current version tries to preserve a small clock difference in the file time. If the disk cannot store it, Rubick logs a warning and continues saving. A later write by an older build can still reset that time.
+
+If you keep Changes between launches, quit Rubick completely before switching versions. Run the older build in a separate OS user profile with its own local data. To use the same profile temporarily, isolate the journal first.
+
+1. Find `k8s-gui/timeline` under `~/Library/Application Support` on macOS, `%LOCALAPPDATA%` on Windows or `$XDG_DATA_HOME` on Linux (normally `~/.local/share`, inside the sandbox for Flatpak). If there is no journal, there is nothing to move.
+2. Make a private backup outside that directory. Preserve file times and permissions. Verify that the relative paths, file sizes, modification times and SHA-256 checksums match. Rename the original directory to an unused sibling name before starting the older build. It will start a separate journal.
+3. Before returning, quit the older build and set its journal aside separately. Restore the original directory under its original name only if the cluster identities still match and you have not cleared the history or disabled retention. Never merge the files. Each journal has its own sequence numbers.
+
+The original retention window still applies. Protect backup copies like the journal itself and remove them when they expire or when you clear history.
+
 ## Development
 
 ```bash

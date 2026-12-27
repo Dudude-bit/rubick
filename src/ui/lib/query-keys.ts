@@ -73,6 +73,7 @@ function supplied(
 }
 
 export const queryKeys = {
+  dryRun: (request: number) => ["dry-run", request] as const,
   delivery: (
     provider: string,
     connection: number,
@@ -330,6 +331,8 @@ export const queryKeys = {
     scopeCacheKey(namespaces ?? []) ?? EVERY_NAMESPACE,
   ],
 
+  timelines: (context?: string | null) =>
+    context === undefined ? ["timeline"] : ["timeline", context],
   /**
    * One timeline surface: the cluster's, or one object's, in a window and a
    * filter. The context is the second element, as the overview's is.
@@ -351,6 +354,9 @@ export const queryKeys = {
     windowMs,
     show,
   ],
+  /** A clear or cluster change revokes every timeline window under this name. */
+  timelineEpoch: (context?: string | null) =>
+    context === undefined ? ["timeline-epoch"] : ["timeline-epoch", context],
   /** What is kept on disk, for Settings. */
   timelineKept: (): string[] => ["timeline-kept"],
   /** A timeline surface saying it is on screen. */

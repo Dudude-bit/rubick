@@ -98,6 +98,11 @@ pub struct SpanSets {
 }
 
 impl SpanSets {
+    pub(super) fn extend(&mut self, other: Self) {
+        self.followed.extend(other.followed);
+        self.meta.extend(other.meta);
+    }
+
     fn of(&mut self, source: Source) -> &mut Vec<ObservedSpan> {
         match source {
             Source::Followed => &mut self.followed,

@@ -103,7 +103,7 @@ function wrapErrors<T extends AsyncFn>(fn: T, commandName?: string) {
         isCurrentOrigin(sent) &&
         renewal === readRenewals()
       ) {
-        credentialsExpired(expiryReason(message), connection);
+        credentialsExpired(expiryReason(message), connection, sent);
       }
       // `cause` carries the backend's `{ code, message }`; `errorCode` reads it.
       throw fromCommand(
@@ -123,7 +123,6 @@ function wrapErrors<T extends AsyncFn>(fn: T, commandName?: string) {
  */
 export const CONFIG_WRITES: ReadonlySet<string> = new Set([
   "addRecentItem",
-  "addYamlHistoryEntry",
   "createPortForwardConfig",
   "deleteAzureProfile",
   "deleteContextBinding",

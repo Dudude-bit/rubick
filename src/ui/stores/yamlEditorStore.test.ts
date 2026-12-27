@@ -2,20 +2,24 @@ import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
 vi.mock("@/lib/commands", () => ({
   commands: {
-    getYamlHistory: vi.fn(async () => []),
-    addYamlHistoryEntry: vi.fn(async () => undefined),
+    beginYamlEdit: vi.fn(async (context: string) => "client:" + context),
+    verifyYamlEdit: vi.fn(async (_id: string) => {}),
+    getYamlHistory: vi.fn(async () => ({ entries: [], temporary: false })),
+    readYamlRevision: vi.fn(async () => ({ content: "earlier", next: null })),
   },
 }));
 
 import { commands } from "@/lib/commands";
+import { credentialsRenewed } from "@/lib/credentials";
 import { toast } from "@/components/ui/use-toast";
 vi.mock("@/components/ui/use-toast", () => ({ toast: vi.fn() }));
-import { namesRebound } from "@/lib/kept-by-name";
+import { namesRebound, nameIsAnotherCluster } from "@/lib/kept-by-name";
 import { followConnections } from "@/lib/refusals";
 import { useClusterStore } from "@/stores/clusterStore";
-import { useYamlEditorStore } from "./yamlEditorStore";
+import { useYamlEditorStore, yamlEditorReady } from "./yamlEditorStore";
 
 beforeEach(() => {
+  vi.mocked(commands.verifyYamlEdit).mockReset();
   useClusterStore.setState({ currentContext: "test", isConnected: true });
   useYamlEditorStore.setState({ editedContent: "" });
 });
@@ -204,22 +208,214 @@ describe("a manifest read that answers after its editor is gone", () => {
 
   beforeEach(() => useYamlEditorStore.getState().closeEditor());
 
+  /** An obsolete history response cannot displace the manifest error or repopulate its closed editor. */
+  it.each(["success", "failure"])(
+    "discards a late history %s after the manifest read failed",
+    async (outcome) => {
+      let finish!: () => void;
+      vi.mocked(commands.getYamlHistory).mockReturnValueOnce(
+        new Promise((resolve, reject) => {
+          finish = () =>
+            outcome === "failure"
+              ? reject(new Error("late history failure"))
+              : resolve({
+                  entries: [{ timestamp: 8, temporary: true }],
+                  temporary: true,
+                });
+        })
+      );
+      vi.mocked(toast).mockClear();
+      const manifest = slow();
+      const { finished } = await readingManifest(manifest.read);
+      manifest.fail(new Error("manifest unreadable"));
+      await expect(finished).rejects.toThrow("manifest unreadable");
+      finish();
+      await Promise.resolve();
+      expect(useYamlEditorStore.getState()).toMatchObject({
+        open: false,
+        isLoading: false,
+        editorId: null,
+        resourceKey: null,
+        history: [],
+        historyError: null,
+        historyLoading: false,
+        historyTemporary: false,
+      });
+      expect(toast).not.toHaveBeenCalled();
+    }
+  );
+
+  /** A verified GET can reach the window after a bridge gap hid a client replacement. */
+  it.each(["during GET", "after GET", "during binding"])(
+    "withholds the manifest until its own binding is verified after a gap %s",
+    async (when) => {
+      const editor = useYamlEditorStore.getState;
+      const manifest = slow();
+      const binding = slow();
+      if (when === "during binding")
+        vi.mocked(commands.beginYamlEdit).mockReturnValueOnce(binding.read);
+      let verify!: () => void;
+      vi.mocked(commands.verifyYamlEdit).mockReturnValueOnce(
+        new Promise<void>((resolve) => {
+          verify = resolve;
+        })
+      );
+      const loading = openOn("api", () => manifest.read);
+      try {
+        if (when !== "during binding")
+          await vi.waitFor(() => expect(editor().editorId).toBe("client:test"));
+        useClusterStore.setState({ checkingEntries: ["test"] });
+        if (when === "after GET") {
+          manifest.answer("from the original client");
+          await Promise.resolve();
+        }
+        useClusterStore.setState({ checkingEntries: [] });
+        binding.answer("client:test");
+        manifest.answer("from the original client");
+        await vi.waitFor(() =>
+          expect(commands.verifyYamlEdit).toHaveBeenCalledExactlyOnceWith(
+            "client:test",
+            null
+          )
+        );
+        expect(yamlEditorReady()).toBe(false);
+        expect(editor().editedContent).toBe("");
+        expect(editor().getResourceHistory()).toEqual([]);
+        verify();
+        await loading;
+        await vi.waitFor(() => expect(yamlEditorReady()).toBe(true));
+        expect(editor().editedContent).toBe("from the original client");
+      } finally {
+        verify();
+        binding.answer("client:test");
+        manifest.answer("done");
+        editor().closeEditor();
+        useClusterStore.setState({ checkingEntries: [] });
+        await loading;
+      }
+    }
+  );
+
+  /** Opening during a gap must not expose the unverified response, even across a temporary error. */
+  it.each(["current", "replaced"])(
+    "keeps a pending manifest private until a retry finds its client %s",
+    async (client) => {
+      const editor = useYamlEditorStore.getState;
+      vi.mocked(toast).mockClear();
+      useClusterStore.setState({ checkingEntries: ["test"] });
+      try {
+        vi.mocked(commands.verifyYamlEdit).mockRejectedValueOnce(
+          new Error("could not check")
+        );
+        await openOn("api", async () => "held");
+        expect(editor().editedContent).toBe("");
+        expect(commands.verifyYamlEdit).not.toHaveBeenCalled();
+        useClusterStore.setState({ checkingEntries: [] });
+        await vi.waitFor(() =>
+          expect(editor().bindingCheck?.status).toBe("failed")
+        );
+        expect(editor().isLoading).toBe(true);
+        expect(editor().editedContent).toBe("");
+        if (client === "replaced")
+          vi.mocked(commands.verifyYamlEdit).mockRejectedValueOnce(
+            new Error("client changed", { cause: { code: "NOT_CONNECTED" } })
+          );
+        await editor().verifyBinding();
+        expect(editor().isLoading).toBe(false);
+        expect(editor().open).toBe(client === "current");
+        expect(editor().editedContent).toBe(client === "current" ? "held" : "");
+        expect(toast).toHaveBeenCalledTimes(client === "current" ? 0 : 1);
+      } finally {
+        editor().closeEditor();
+        useClusterStore.setState({ checkingEntries: [] });
+      }
+    }
+  );
+
+  /** The same id may have been reused by a newer opening or be undergoing a newer check. */
+  it.each(["another opening", "another gap"])(
+    "ignores an old verification after %s",
+    async (next) => {
+      const editor = useYamlEditorStore.getState;
+      let refuse!: (error: Error) => void;
+      vi.mocked(commands.verifyYamlEdit).mockReturnValueOnce(
+        new Promise<void>((_, no) => {
+          refuse = no;
+        })
+      );
+      try {
+        await editing();
+        useClusterStore.setState({ checkingEntries: ["test"] });
+        useClusterStore.setState({ checkingEntries: [] });
+        expect(commands.verifyYamlEdit).toHaveBeenCalledOnce();
+        if (next === "another opening") {
+          editor().closeEditor();
+          await editing();
+        } else {
+          useClusterStore.setState({ checkingEntries: ["test"] });
+          useClusterStore.setState({ checkingEntries: [] });
+        }
+        await vi.waitFor(() => expect(yamlEditorReady()).toBe(true));
+        refuse(
+          Object.assign(new Error("not current"), { code: "NOT_CONNECTED" })
+        );
+        await Promise.resolve();
+        expect(yamlEditorReady()).toBe(true);
+        expect(editor().editorId).toBe("client:test");
+        stillEditing();
+      } finally {
+        editor().closeEditor();
+        useClusterStore.setState({ checkingEntries: [] });
+      }
+    }
+  );
+
+  /** A delayed success must not publish the previous opening's held manifest into a new draft. */
+  it("does not publish a verified manifest after its opening was replaced", async () => {
+    const editor = useYamlEditorStore.getState;
+    let finish!: () => void;
+    vi.mocked(commands.verifyYamlEdit).mockReturnValueOnce(
+      new Promise<void>((yes) => {
+        finish = yes;
+      })
+    );
+    try {
+      useClusterStore.setState({ checkingEntries: ["test"] });
+      await openOn("api", async () => "old text");
+      useClusterStore.setState({ checkingEntries: [] });
+      expect(commands.verifyYamlEdit).toHaveBeenCalledOnce();
+      editor().closeEditor();
+      await editing();
+      finish();
+      await Promise.resolve();
+      stillEditing();
+    } finally {
+      finish();
+      editor().closeEditor();
+      useClusterStore.setState({ checkingEntries: [] });
+    }
+  });
+
   /** Even for the same resource an old history must not replace a newer edit or speak over it. */
   it.each(["resolve", "reject"])(
-    "ignores a stale history %s before fetching its manifest",
+    "ignores a stale editor binding %s before fetching its manifest",
     async (outcome) => {
       let finish!: () => void;
       vi.mocked(toast).mockClear();
-      vi.mocked(commands.getYamlHistory)
+      vi.mocked(commands.beginYamlEdit)
         .mockReturnValueOnce(
           new Promise((resolve, reject) => {
             finish = () =>
               outcome === "reject"
                 ? reject(new Error("old read"))
-                : resolve([{ timestamp: 1, content: "old" }]);
+                : resolve("prior");
           })
         )
-        .mockResolvedValueOnce([{ timestamp: 2, content: "current" }]);
+        .mockResolvedValueOnce("current");
+      vi.mocked(commands.getYamlHistory).mockResolvedValueOnce({
+        entries: [{ timestamp: 2, temporary: false }],
+        temporary: false,
+      });
       const read = vi.fn(async () => "old manifest");
       const first = openOn("cart", read);
       await editing();
@@ -229,8 +425,8 @@ describe("a manifest read that answers after its editor is gone", () => {
         useYamlEditorStore
           .getState()
           .getResourceHistory()
-          .map((e) => e.content)
-      ).toEqual(["current"]);
+          .map((e) => e.timestamp)
+      ).toEqual([2]);
       expect(toast).not.toHaveBeenCalled();
       expect(read).not.toHaveBeenCalled();
       stillEditing();
@@ -327,7 +523,59 @@ describe("a manifest read that answers after its editor is gone", () => {
 });
 
 describe("the history of an object's edits", () => {
+  /** The bridge can drop a renewal without any change to the files or the active tab. */
+  it("rechecks the editor when a file check finishes without a reconnect", async () => {
+    const editor = useYamlEditorStore.getState;
+    const read = vi.mocked(commands.getYamlHistory).mockResolvedValueOnce({
+      entries: [{ timestamp: 14, temporary: false }],
+      temporary: false,
+    });
+    try {
+      await openOn("same-name");
+      editor().setEditedContent("unfinished");
+      expect(editor().getResourceHistory()).toHaveLength(1);
+      useClusterStore.setState({ checkingEntries: ["same-name"] });
+      expect(editor().getResourceHistory()).toHaveLength(0);
+      vi.mocked(commands.verifyYamlEdit).mockRejectedValueOnce(
+        Object.assign(new Error("replaced"), { code: "NOT_CONNECTED" })
+      );
+      useClusterStore.setState({ checkingEntries: [] });
+      expect(commands.verifyYamlEdit).toHaveBeenCalledExactlyOnceWith(
+        "client:same-name",
+        null
+      );
+      expect.soft(editor().getResourceHistory()).toHaveLength(0);
+      await vi.waitFor(() => expect(editor().editorId).toBeNull());
+      expect(editor().editedContent).toBe("unfinished");
+      expect(editor().openedConnection).toBeNull();
+    } finally {
+      useClusterStore.setState({ checkingEntries: [] });
+      editor().closeEditor();
+      read.mockReset().mockResolvedValue({ entries: [], temporary: false });
+    }
+  });
+  /** Opening a manifest can otherwise combine one client's YAML with another's list of revisions. */
+  it("requests the manifest on the same editor and API group as the revision list", async () => {
+    const fetchYaml = vi.fn(async () => "kind: Gateway\n");
+    try {
+      await useYamlEditorStore.getState().openEditor({
+        title: "gateway",
+        resourceKey: { kind: "Gateway", name: "ingress", namespace: "shop" },
+        fetchYaml,
+      });
+      expect.soft(fetchYaml).toHaveBeenCalledExactlyOnceWith("client:test");
+      expect(commands.getYamlHistory).toHaveBeenLastCalledWith("client:test", {
+        group: "gateway.networking.k8s.io",
+        kind: "Gateway",
+        name: "ingress",
+        namespace: "shop",
+      });
+    } finally {
+      useYamlEditorStore.getState().closeEditor();
+    }
+  });
   const web = { kind: "Deployment", name: "web", namespace: "shop" };
+  const webSubject = { ...web, group: "apps" };
   const openOn = async (context: string) => {
     useClusterStore.setState({ currentContext: context });
     await useYamlEditorStore.getState().openEditor({
@@ -341,7 +589,10 @@ describe("the history of an object's edits", () => {
   it("reports a failed history read without offering a cached revision", async () => {
     const editor = useYamlEditorStore.getState;
     vi.mocked(commands.getYamlHistory)
-      .mockResolvedValueOnce([{ timestamp: 7, content: "previous" }])
+      .mockResolvedValueOnce({
+        entries: [{ timestamp: 7, temporary: false }],
+        temporary: false,
+      })
       .mockRejectedValueOnce(new Error("history unavailable"));
     vi.mocked(toast).mockClear();
     try {
@@ -349,9 +600,8 @@ describe("the history of an object's edits", () => {
       expect(editor().getResourceHistory()).toHaveLength(1);
       editor().closeEditor();
       await openOn("prod");
-      expect(toast).toHaveBeenCalledWith(
-        expect.objectContaining({ description: "history unavailable" })
-      );
+      expect(editor().historyError).toBe("history unavailable");
+      expect(toast).not.toHaveBeenCalled();
       expect(editor().getResourceHistory()).toEqual([]);
       expect(editor().editedContent).toBe("kind: Deployment\n");
     } finally {
@@ -359,12 +609,34 @@ describe("the history of an object's edits", () => {
     }
   });
 
+  /** Reusing a timestamp in another source must never read a revision outside the selected list. */
+  it.each([true, false])(
+    "rejects a matching timestamp from the wrong history when temporary is %s",
+    async (temporary) => {
+      const editor = useYamlEditorStore.getState;
+      vi.mocked(commands.readYamlRevision).mockClear();
+      vi.mocked(commands.getYamlHistory).mockResolvedValueOnce({
+        entries: [{ timestamp: 7, temporary }],
+        temporary,
+      });
+      try {
+        await openOn("prod");
+        expect(await editor().restoreFromHistory(7, !temporary)).toBe(false);
+        expect(commands.readYamlRevision).not.toHaveBeenCalled();
+        expect(editor().editedContent).toBe("kind: Deployment\n");
+      } finally {
+        editor().closeEditor();
+      }
+    }
+  );
+
   /** A delayed manifest must never overwrite a history selection that claimed success. */
   it("blocks restoration until the manifest arrives, even if the history was already read", async () => {
     const editor = useYamlEditorStore.getState;
-    vi.mocked(commands.getYamlHistory).mockResolvedValueOnce([
-      { timestamp: 7, content: "earlier" },
-    ]);
+    vi.mocked(commands.getYamlHistory).mockResolvedValueOnce({
+      entries: [{ timestamp: 7, temporary: false }],
+      temporary: false,
+    });
     useClusterStore.setState({ currentContext: "prod" });
     let finish!: (value: string) => void;
     const waiting = new Promise<string>((resolve) => {
@@ -379,11 +651,11 @@ describe("the history of an object's edits", () => {
     try {
       await vi.waitFor(() => expect(fetch).toHaveBeenCalledOnce());
       expect.soft(editor().getResourceHistory()).toEqual([]);
-      editor().restoreFromHistory(7);
+      await editor().restoreFromHistory(7, false);
       expect.soft(editor().editedContent).toBe("");
       finish("current");
       await load;
-      editor().restoreFromHistory(7);
+      await editor().restoreFromHistory(7, false);
       expect(editor().editedContent).toBe("earlier");
       expect(editor().originalContent).toBe("current");
     } finally {
@@ -400,35 +672,199 @@ describe("the history of an object's edits", () => {
    * if an object's own history is lost between two openings on its cluster.
    */
   it("is its cluster's own, never offered on a namesake in another cluster", async () => {
-    // The config file's map, as the backend keeps it: one list per key.
-    const saved = new Map<string, { timestamp: number; content: string }[]>();
-    vi.mocked(commands.getYamlHistory).mockImplementation(
-      async (key) => saved.get(key) ?? []
-    );
-    vi.mocked(commands.addYamlHistoryEntry).mockImplementation(
-      async (key, entry) => {
-        saved.set(key, [entry, ...(saved.get(key) ?? [])]);
-      }
-    );
-    const shown = () =>
-      useYamlEditorStore
-        .getState()
-        .getResourceHistory()
-        .map((entry) => entry.content);
+    const get = vi.mocked(commands.getYamlHistory);
+    get.mockImplementation(async (id, resource) => ({
+      entries:
+        id === "client:staging" &&
+        resource.name === "web" &&
+        resource.namespace === "shop"
+          ? [{ timestamp: 7, temporary: false }]
+          : [],
+      temporary: false,
+    }));
+    const editor = useYamlEditorStore.getState;
     try {
       await openOn("staging");
-      useYamlEditorStore.getState().addHistoryEntry("replicas: 3\n");
-      useYamlEditorStore.getState().closeEditor();
-
+      expect(editor().getResourceHistory()).toHaveLength(1);
+      editor().closeEditor();
       await openOn("prod");
-      expect(shown()).toEqual([]);
-      useYamlEditorStore.getState().closeEditor();
-
+      expect(editor().getResourceHistory()).toEqual([]);
+      expect(await editor().restoreFromHistory(7, false)).toBe(false);
+      editor().closeEditor();
       await openOn("staging");
-      expect(shown()).toEqual(["replicas: 3\n"]);
-      useYamlEditorStore.getState().closeEditor();
+      vi.mocked(commands.readYamlRevision).mockResolvedValueOnce({
+        content: "replicas: 3\n",
+        next: null,
+      });
+      expect(await editor().restoreFromHistory(7, false)).toBe(true);
+      expect(editor().editedContent).toBe("replicas: 3\n");
+      expect(commands.readYamlRevision).toHaveBeenLastCalledWith(
+        "client:staging",
+        webSubject,
+        7,
+        false,
+        0
+      );
     } finally {
-      vi.mocked(commands.getYamlHistory).mockImplementation(async () => []);
+      editor().closeEditor();
+      get.mockImplementation(async () => ({ entries: [], temporary: false }));
     }
   });
+
+  /** The API can confirm a new account while the context name and open draft stay the same. */
+  it.each(["renewal", "cluster"])(
+    "withdraws an open restore menu on a confirmed %s change",
+    async (change) => {
+      const editor = useYamlEditorStore.getState;
+      vi.mocked(commands.getYamlHistory).mockResolvedValueOnce({
+        entries: [{ timestamp: 7, temporary: true }],
+        temporary: true,
+      });
+      try {
+        await openOn("default");
+        expect(editor().getResourceHistory()).toHaveLength(1);
+        editor().setEditedContent("held draft");
+        if (change === "renewal") credentialsRenewed();
+        else nameIsAnotherCluster("default");
+        expect(editor().getResourceHistory()).toEqual([]);
+        expect(await editor().restoreFromHistory(7, true)).toBe(false);
+        expect(editor().editedContent).toBe("held draft");
+        expect(editor().openedConnection).toBeNull();
+        editor().closeEditor();
+        vi.mocked(commands.beginYamlEdit).mockResolvedValueOnce("second");
+        await openOn("default");
+        expect(editor().getResourceHistory()).toEqual([]);
+        expect(commands.getYamlHistory).toHaveBeenLastCalledWith(
+          "second",
+          webSubject
+        );
+      } finally {
+        editor().closeEditor();
+      }
+    }
+  );
+
+  /** The manifest is useful while a permission check is in flight, even when it later fails. */
+  it.each(["renewal", "resolve", "reject"])(
+    "ignores an obsolete history after %s without delaying the manifest",
+    async (outcome) => {
+      const editor = useYamlEditorStore.getState;
+      let finish!: () => void;
+      vi.mocked(toast).mockClear();
+      vi.mocked(commands.getYamlHistory).mockReturnValueOnce(
+        new Promise((resolve, reject) => {
+          finish = () =>
+            outcome === "reject"
+              ? reject(new Error("old read"))
+              : resolve({
+                  entries: [{ timestamp: 22, temporary: false }],
+                  temporary: false,
+                });
+        })
+      );
+      try {
+        await openOn("default");
+        expect(editor().editedContent).toContain("Deployment");
+        expect(editor().historyLoading).toBe(true);
+        editor().setEditedContent("new draft");
+        if (outcome === "renewal") credentialsRenewed();
+        else {
+          vi.mocked(commands.getYamlHistory).mockResolvedValueOnce({
+            entries: [{ timestamp: 33, temporary: false }],
+            temporary: false,
+          });
+          await editor().refreshHistory("client:default");
+        }
+        finish();
+        await Promise.resolve();
+        expect(editor().getResourceHistory()).toEqual(
+          outcome === "renewal" ? [] : [{ timestamp: 33, temporary: false }]
+        );
+        expect(editor().editedContent).toBe("new draft");
+        expect(toast).not.toHaveBeenCalled();
+      } finally {
+        editor().closeEditor();
+      }
+    }
+  );
+
+  /** A real namespace named cluster used to collide with the absence of a namespace. */
+  it("keeps the namespace distinct from a cluster scoped lookup", async () => {
+    const editor = useYamlEditorStore.getState;
+    const read = vi.mocked(commands.getYamlHistory);
+    read.mockClear();
+    for (const namespace of ["cluster", undefined]) {
+      await editor().openEditor({
+        title: "web",
+        resourceKey: { kind: "Widget", name: "web", namespace },
+        fetchYaml: async () => "kind: Widget\n",
+      });
+      editor().closeEditor();
+    }
+    expect(read).toHaveBeenCalledTimes(2);
+    expect(read.mock.calls[0][1].namespace).toBe("cluster");
+    expect(read.mock.calls[1][1].namespace).toBeNull();
+  });
+
+  /** The editor can receive pages after another selection, new typing or a renewal. */
+  it.each(["load", "edit", "renew", "close", "reject"])(
+    "reads a chosen revision on demand and guards a late page after %s",
+    async (outcome) => {
+      const editor = useYamlEditorStore.getState;
+      vi.mocked(commands.getYamlHistory).mockResolvedValueOnce({
+        entries: [{ timestamp: 7, temporary: true }],
+        temporary: true,
+      });
+      const read = vi.mocked(commands.readYamlRevision);
+      read.mockClear();
+      let finish!: () => void;
+      read
+        .mockResolvedValueOnce({ content: "first", next: 5 })
+        .mockReturnValueOnce(
+          new Promise((resolve, reject) => {
+            finish = () =>
+              outcome === "reject"
+                ? reject(new Error("unread page"))
+                : resolve({ content: " last", next: null });
+          })
+        );
+      try {
+        await openOn("default");
+        expect(editor().historyTemporary).toBe(true);
+        expect(read).not.toHaveBeenCalled();
+        editor().setEditedContent("draft");
+        const loading = editor().restoreFromHistory(7, true);
+        await vi.waitFor(() =>
+          expect(read).toHaveBeenLastCalledWith(
+            "client:default",
+            webSubject,
+            7,
+            true,
+            5
+          )
+        );
+        expect(editor().editedContent).toBe("draft");
+        if (outcome === "edit") editor().setEditedContent("typing");
+        if (outcome === "renew") credentialsRenewed();
+        if (outcome === "close") editor().closeEditor();
+        finish();
+        expect(await loading).toBe(outcome === "load");
+        expect(editor().editedContent).toBe(
+          outcome === "load"
+            ? "first last"
+            : outcome === "edit"
+              ? "typing"
+              : outcome === "close"
+                ? ""
+                : "draft"
+        );
+        if (outcome === "reject")
+          expect(toast).toHaveBeenCalledWith(
+            expect.objectContaining({ description: "unread page" })
+          );
+      } finally {
+        editor().closeEditor();
+      }
+    }
+  );
 });

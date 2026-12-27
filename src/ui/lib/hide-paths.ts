@@ -5,6 +5,7 @@ import { currentLocale, useLocale } from "@/stores/localeStore";
 import { translate, type Locale } from "@/i18n";
 import { usePrivacyStore } from "@/stores/privacyStore";
 import { refusalOperation } from "@/lib/refusal";
+import { errorToShow, isRefusal } from "@/lib/error-utils";
 
 const CONTINUES = /^[\p{Alphabetic}\p{N}_.-]$/u;
 
@@ -65,7 +66,8 @@ const showing =
     hide: boolean,
     identity: PathIdentity | "unavailable" | null,
     locale: Locale,
-    refused = false
+    refused = false,
+    keep = false
   ) =>
   (text: string, webAddress?: string) => {
     if (!hide || !identity || !text) return text;
@@ -75,11 +77,12 @@ const showing =
       const { before, action, after } = operation;
       if (identity !== "unavailable")
         return hidePath(before, identity) + action + hidePath(after, identity);
-      if (!/[\\/]/.test(text)) return text;
       const safe = `User "<user>" ${action}`;
-      return /[\\/]/.test(before + after)
-        ? `${safe} · ${translate(locale, "settings", "localPathHidden")}`
-        : safe;
+      if (text !== safe && !/[\\/]/.test(text)) return text;
+      // Keep the masked operation. The hint belongs to the current diagnostics state and language.
+      return keep
+        ? safe
+        : `${safe} · ${translate(locale, "settings", "localPathHidden")}`;
     }
     if (identity === "unavailable") {
       const rest = offered ? offered.before + offered.after : text;
@@ -99,6 +102,27 @@ export const shownPath = (text: string): string => {
   const { hidePaths, identity } = usePrivacyStore.getState();
   return showing(hidePaths, identity, currentLocale())(text);
 };
+
+/** A notice can be redacted twice, when stored and when privacy changes while it is visible. */
+export function shownError(
+  error: unknown,
+  message = errorToShow(error),
+  keep = true
+) {
+  if (!isRefusal(error) || !refusalOperation(message))
+    return { description: shownPath(message) };
+  const { hidePaths, identity } = usePrivacyStore.getState();
+  return {
+    description: showing(
+      hidePaths,
+      identity,
+      currentLocale(),
+      true,
+      keep
+    )(message),
+    refused: true,
+  };
+}
 
 /** {@link shownPath} for a render, drawn again when the box is ticked. */
 export function useShownPath(

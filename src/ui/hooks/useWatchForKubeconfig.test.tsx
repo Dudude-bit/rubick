@@ -8,12 +8,17 @@ import {
 import type { ReactNode } from "react";
 
 import { queryKeys } from "@/lib/query-keys";
+import { named } from "@/lib/named";
 import { inFlightOnce } from "@/lib/in-flight";
 
 type Heard = (event: {
   payload: { changed: string[]; revision: number };
 }) => void;
 const heard = new Set<Heard>();
+type Replacement = (event: {
+  payload: { context: string; session_id: string };
+}) => void;
+const replacements = new Set<Replacement>();
 const lagged = new Set<(missed: number, waitMs: number) => void>();
 
 vi.mock("@/lib/events", () => ({
@@ -21,22 +26,36 @@ vi.mock("@/lib/events", () => ({
     lagged.add(handler);
     return Promise.resolve(() => lagged.delete(handler));
   },
-  listenEvent: (_channel: string, handler: Heard) => {
-    heard.add(handler);
-    return Promise.resolve(() => heard.delete(handler));
+  listenEvent: (channel: string, handler: Heard | Replacement) => {
+    if (channel === "cluster-replaced") {
+      replacements.add(handler as Replacement);
+      return Promise.resolve(() => replacements.delete(handler as Replacement));
+    }
+    heard.add(handler as Heard);
+    return Promise.resolve(() => heard.delete(handler as Heard));
   },
 }));
 
-const { entriesChanged, reconnects, namesRebound } = vi.hoisted(() => ({
-  entriesChanged: vi.fn(async (_names: string[]) => {}),
-  reconnects: vi.fn(async (names: string[]) => ({ stale: names, revision: 0 })),
-  namesRebound: vi.fn(),
-}));
+const { entriesChanged, reconnects, namesRebound, nameIsAnotherCluster } =
+  vi.hoisted(() => ({
+    entriesChanged: vi.fn(async (_names: string[]) => {}),
+    reconnects: vi.fn(async (names: string[]) => ({
+      stale: names,
+      revision: 0,
+    })),
+    namesRebound: vi.fn(),
+    nameIsAnotherCluster: vi.fn(),
+  }));
 let attempt = 1;
 const held = {
   currentContext: "prod" as string | null,
   pendingContext: null as string | null,
   live: ["prod", "dev"],
+  lastSessions: named({
+    prod: "prod-1",
+    dev: "dev-1",
+    ["__proto__"]: "other-1",
+  }),
 };
 vi.mock("@/lib/commands", () => ({
   commands: { kubeconfigReconnects: reconnects },
@@ -44,7 +63,7 @@ vi.mock("@/lib/commands", () => ({
 vi.mock("@/lib/kept-by-name", async (original) => {
   const actual = await original<typeof import("@/lib/kept-by-name")>();
   namesRebound.mockImplementation(actual.namesRebound);
-  return { ...actual, namesRebound };
+  return { ...actual, namesRebound, nameIsAnotherCluster };
 });
 vi.mock("@/stores/clusterStore", () => ({
   useClusterStore: {
@@ -69,6 +88,7 @@ function watch(client = new QueryClient()) {
   reconnects.mockReset();
   entriesChanged.mockClear();
   namesRebound.mockClear();
+  nameIsAnotherCluster.mockClear();
   return renderHook(() => useWatchForKubeconfig(), { wrapper });
 }
 
@@ -88,6 +108,54 @@ function oldFailure() {
 }
 
 describe("the kubeconfig watcher in the window", () => {
+  /** A replacement can be detected in the editor even when no file or timeline page is open. */
+  it.each([
+    ["prod", "prod-1"],
+    ["dev", "dev-1"],
+    ["__proto__", "other-1"],
+  ])(
+    "rechecks the replaced session %s and lets its own history go",
+    async (context, session_id) => {
+      const client = new QueryClient();
+      const page = watch(client);
+      const key = queryKeys.timeline(context, null, [], 100, "all");
+      const untouched = queryKeys.timeline("another", null, [], 100, "all");
+      client.setQueryData(key, "old");
+      client.setQueryData(untouched, "other");
+      try {
+        for (const listener of replacements)
+          listener({ payload: { context, session_id } });
+        await waitFor(() =>
+          expect(entriesChanged).toHaveBeenCalledExactlyOnceWith([context])
+        );
+        expect(reconnects).toHaveBeenCalledExactlyOnceWith([context]);
+        expect(nameIsAnotherCluster).toHaveBeenCalledExactlyOnceWith(context);
+        expect(client.getQueryData(key)).toBeUndefined();
+        expect(client.getQueryData(untouched)).toBe("other");
+      } finally {
+        page.unmount();
+      }
+    }
+  );
+
+  /** A delayed notification must leave the pins and reads of a later connection alone. */
+  it("discards replacements from earlier sessions and releases the listener on unmount", async () => {
+    const page = watch();
+    const send = (session_id: string) => {
+      for (const listener of replacements)
+        listener({ payload: { context: "prod", session_id } });
+    };
+    expect(replacements.size).toBe(1);
+    send("prod-0");
+    page.unmount();
+    await Promise.resolve();
+    expect(replacements.size).toBe(0);
+    send("prod-1");
+    expect(entriesChanged).not.toHaveBeenCalled();
+    expect(reconnects).not.toHaveBeenCalled();
+    expect(nameIsAnotherCluster).not.toHaveBeenCalled();
+  });
+
   /** After a missed change a released name cannot share a pending response with its new owner. */
   it("retires the released cluster's pending read without duplicating a held client's request", async () => {
     const page = watch();

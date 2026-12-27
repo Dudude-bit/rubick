@@ -6,6 +6,7 @@ import {
 } from "lucide-react";
 import type { ResultShown } from "@/stores/yamlEditorStore";
 import { cn } from "@/lib/utils";
+import { useShownPath } from "@/lib/hide-paths";
 import { useT, type T } from "@/i18n/useT";
 
 export interface YamlResultDisplayProps {
@@ -41,6 +42,7 @@ const LOOK: Record<
  */
 export function YamlResultDisplay({ result }: YamlResultDisplayProps) {
   const t = useT();
+  const show = useShownPath();
   const { icon: Icon, tone, word } = LOOK[result.verdict];
   return (
     <div
@@ -56,7 +58,7 @@ export function YamlResultDisplay({ result }: YamlResultDisplayProps) {
        *  dialog's buttons past the window. */}
       {result.stdout && (
         <pre className="mt-1.5 max-h-40 overflow-y-auto scrollbar-lane whitespace-pre-wrap font-mono text-caption text-fg-mid">
-          {result.stdout}
+          {result.receipt ? result.stdout : show(result.stdout)}
         </pre>
       )}
       {result.stderr && (
@@ -66,7 +68,7 @@ export function YamlResultDisplay({ result }: YamlResultDisplayProps) {
             result.verdict === "unanswered" ? "text-warn" : "text-err"
           )}
         >
-          {result.stderr}
+          {result.receipt ? result.stderr : show(result.stderr)}
         </pre>
       )}
     </div>

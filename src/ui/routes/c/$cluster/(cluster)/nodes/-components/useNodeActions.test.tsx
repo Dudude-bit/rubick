@@ -21,6 +21,10 @@ vi.mock("@tauri-apps/api/event", () => ({
 }));
 
 const commands = vi.hoisted(() => ({
+  focusCluster: vi.fn(),
+  checkAccess: vi.fn(),
+  saveClusterPreferences: vi.fn(),
+  releaseClusters: vi.fn(),
   cordonNode: vi.fn(),
   uncordonNode: vi.fn(),
   startNodeDrain: vi.fn(),
@@ -38,6 +42,8 @@ import { PreviousDrains } from "@/components/DrainLive";
 import { Toaster } from "@/components/ui/toaster";
 import { useToast } from "@/components/ui/use-toast";
 import { namesRebound } from "@/lib/kept-by-name";
+import { commandOrigin, fromCommand } from "@/lib/command-origin";
+import { useWriteLog } from "@/stores/writeLogStore";
 import { queryKeys } from "@/lib/query-keys";
 import { ResourceType } from "@/lib/resource-registry";
 import { useWindowActivity } from "@/lib/window-activity";
@@ -146,6 +152,7 @@ beforeEach(async () => {
   vi.resetAllMocks();
   useClusterIdentityStore.getState().setCritical("prod", null);
   commands.cordonNode.mockResolvedValue(undefined);
+  commands.checkAccess.mockResolvedValue([{ allowed: null }]);
   commands.uncordonNode.mockResolvedValue(undefined);
   useTellMeWhenStore.setState({ watches: [] });
   let started = 0;
@@ -216,6 +223,83 @@ describe("node scheduling on the original connection", () => {
     ["cordon", "Cordon", commands.cordonNode],
     ["uncordon", "Uncordon", commands.uncordonNode],
   ] as const) {
+    /** A dropped reply needs the node and operation even after the connection was replaced. */
+    it(`keeps an unanswered ${action} with the original node in Writes`, async () => {
+      useWriteLog.setState({ records: [], previous: [], pending: [] });
+      let finish!: () => void;
+      send.mockImplementationOnce(() => {
+        const sent = commandOrigin();
+        return new Promise<void>((_, reject) => {
+          finish = () =>
+            reject(
+              fromCommand(
+                Object.assign(new Error("lost reply"), { code: "NO_ANSWER" }),
+                sent
+              )
+            );
+        });
+      });
+      const { client } = await open();
+      const invalidate = vi.spyOn(client, "invalidateQueries");
+      await userEvent.click(
+        screen.getByRole("button", { name: action + " node-a" })
+      );
+      await waitFor(() => expect(send).toHaveBeenCalledOnce());
+      await act(async () => {
+        namesRebound({ names: ["prod"], checking: false });
+        useClusterStore.setState({ sessionId: "new" });
+        finish();
+      });
+      await waitFor(() =>
+        expect(useWriteLog.getState().previous).toHaveLength(1)
+      );
+      expect.soft(useWriteLog.getState().previous).toMatchObject([
+        {
+          title: label,
+          context: "prod",
+          document: "node node-a",
+          outcome: "unanswered",
+        },
+      ]);
+      const notice = await screen.findByText(
+        /Previous cluster · The cluster did not answer/
+      );
+      expect.soft(notice).toHaveTextContent(label);
+      expect.soft(notice).toHaveTextContent("Node node-a");
+      expect
+        .soft(screen.getByText(/lost reply/))
+        .toHaveTextContent(/original connection/);
+      expect.soft(useWriteLog.getState().records).toHaveLength(0);
+      expect(send).toHaveBeenCalledOnce();
+      expect(invalidate).not.toHaveBeenCalledWith({
+        queryKey: queryKeys.resources(ResourceType.Node, null),
+      });
+    });
+
+    /** A refusal keeps its detail, without repeating the node in both action and address. */
+    it(`names the refused ${action} once in Writes`, async () => {
+      useWriteLog.setState({ records: [], previous: [], pending: [] });
+      send.mockRejectedValueOnce(
+        Object.assign(new Error("not allowed"), { code: "PERMISSION_DENIED" })
+      );
+      await open();
+      await userEvent.click(
+        screen.getByRole("button", { name: action + " node-a" })
+      );
+      expect(
+        await screen.findByText("Could not " + action + " node-a")
+      ).toBeVisible();
+      expect(commands.checkAccess).toHaveBeenCalledOnce();
+      expect(useWriteLog.getState().records).toMatchObject([
+        {
+          title: "Could not " + action + " node-a",
+          context: "prod",
+          outcome: "refused",
+        },
+      ]);
+      expect(useWriteLog.getState().records[0].document).toBeUndefined();
+    });
+
     /** The write can be accepted while a file check holds the reads needed to show the change. */
     it.each(["s1", "s2"])(
       "refreshes an accepted " +
@@ -239,9 +323,22 @@ describe("node scheduling on the original connection", () => {
           accepted();
         });
         expect(invalidate).not.toHaveBeenCalled();
+        const title = action === "cordon" ? "Node cordoned" : "Node uncordoned";
+        expect
+          .soft(screen.queryByText("Cluster unconfirmed · " + title))
+          .not.toBeNull();
         await act(async () => {
+          if (sessionId === "s2")
+            namesRebound({ names: ["prod"], checking: false });
           useClusterStore.setState({ sessionId, checkingEntries: [] });
         });
+        expect
+          .soft(
+            screen.queryByText(
+              sessionId === "s2" ? "Previous cluster · " + title : title
+            )
+          )
+          .not.toBeNull();
         for (const queryKey of [
           queryKeys.resources(ResourceType.Node, null),
           queryKeys.details(ResourceType.Node),
@@ -439,6 +536,164 @@ describe("node views during a kubeconfig recheck", () => {
 });
 
 describe("drain reminders at capacity", () => {
+  /** The start reply can reach the window after the page closed and another retained cluster took focus. */
+  it.each(["space", "full", "reconnected", "returning", "return at capacity"])(
+    "keeps a late drain reminder bound to its own cluster and id, original cluster %s",
+    async (source) => {
+      const returning =
+        source === "returning" || source === "return at capacity";
+      const full = source === "full" || source === "return at capacity";
+      const held = Array.from({ length: MAX_WATCHES_PER_CLUSTER }, (_, i) => ({
+        id: "other-" + i,
+        context: full ? "prod" : "dev",
+        kind: "Node" as const,
+        namespace: null,
+        name: "other-" + i,
+        ask: "drain" as const,
+        sessionId: "other-drain-" + i,
+        status: { state: "watching" as const },
+        baseline: null,
+        startedAt: Date.now(),
+      }));
+      useTellMeWhenStore.setState({ watches: held });
+      const before = useClusterStore.getState();
+      const { named } = await import("@/lib/named");
+      useClusterStore.setState({
+        live: ["prod", "dev"],
+        lastSessions: returning
+          ? named([
+              ["prod", "s1"],
+              ["dev", "s2"],
+            ])
+          : before.lastSessions,
+      });
+      let focus!: () => void;
+      let returningToProd: Promise<void> | undefined;
+      let reply!: (result: { drainId: string }) => void;
+      commands.startNodeDrain.mockReturnValueOnce(
+        new Promise((resolve) => {
+          reply = resolve;
+        })
+      );
+      const { useTellMeWhen } = await import("@/hooks/useTellMeWhen");
+      const notices = await import("@/lib/notify");
+      const notify = vi.spyOn(notices, "notify").mockResolvedValue("delivered");
+      function Watching({ nodes }: { nodes: boolean }) {
+        useTellMeWhen();
+        return <Window page={nodes} />;
+      }
+      const page = await renderWithRouter(<Watching nodes />, {
+        at: "/c/prod/nodes",
+        route: "/c/$cluster/nodes",
+      });
+      try {
+        await userEvent.click(
+          screen.getByRole("button", { name: "drain node-a" })
+        );
+        await userEvent.click(
+          await screen.findByText("Tell me when the drain finishes")
+        );
+        await userEvent.click(screen.getByRole("button", { name: "Drain" }));
+        await waitFor(() =>
+          expect(commands.startNodeDrain).toHaveBeenCalledOnce()
+        );
+        await userEvent.keyboard("{Escape}");
+        await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+        act(() =>
+          useClusterStore.setState({
+            currentContext: source === "reconnected" ? "prod" : "dev",
+            sessionId: "s2",
+          })
+        );
+        if (source === "space") await page.rerender(<Watching nodes={false} />);
+        if (returning) {
+          commands.saveClusterPreferences.mockResolvedValue(undefined);
+          commands.releaseClusters.mockResolvedValue(["prod", "dev"]);
+          commands.focusCluster.mockReturnValueOnce(
+            new Promise((resolve) => {
+              focus = () => resolve({ context: "prod", session_id: "s1" });
+            })
+          );
+          act(() => {
+            returningToProd = useClusterStore.getState().connect("prod");
+          });
+          expect(commands.focusCluster).toHaveBeenCalledExactlyOnceWith("prod");
+          expect(useClusterStore.getState()).toMatchObject({
+            currentContext: "prod",
+            pendingContext: "prod",
+            sessionId: null,
+            isConnected: false,
+          });
+        }
+        active.set("late-prod", "node-a");
+        await act(async () => reply({ drainId: "late-prod" }));
+        expect(screen.queryByRole("alertdialog")).toBeNull();
+        const { watches } = useTellMeWhenStore.getState();
+        if (source === "reconnected") {
+          expect(commands.cancelNodeDrain).toHaveBeenCalledWith("late-prod");
+          expect(commands.nodeDrainSubscribed).not.toHaveBeenCalled();
+          expect(watches).toEqual(held);
+        } else {
+          expect(commands.nodeDrainSubscribed).toHaveBeenCalledExactlyOnceWith(
+            "late-prod"
+          );
+          if (full) {
+            expect(watches).toEqual(held);
+            expect
+              .soft(
+                screen.queryByText(
+                  "prod · Already watching 12 things on this cluster"
+                )
+              )
+              .toBeInTheDocument();
+          } else {
+            expect.soft(watches).toEqual([
+              ...held,
+              expect.objectContaining({
+                context: "prod",
+                kind: "Node",
+                name: "node-a",
+                sessionId: "late-prod",
+              }),
+            ]);
+          }
+        }
+        if (returningToProd) {
+          await act(async () => {
+            focus();
+            await returningToProd;
+          });
+          expect(useClusterStore.getState()).toMatchObject({
+            currentContext: "prod",
+            isConnected: true,
+            sessionId: "s1",
+          });
+          expect(screen.queryByRole("alertdialog")).toBeNull();
+        }
+        vi.useFakeTimers();
+        await finish("late-prod", "node-a", "drained");
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(1500);
+        });
+        if (source === "space" || source === "returning")
+          expect(notify).toHaveBeenCalledExactlyOnceWith({
+            title: "prod · node-a is drained",
+            body: "",
+          });
+        else expect(notify).not.toHaveBeenCalled();
+      } finally {
+        vi.useRealTimers();
+        page.unmount();
+        notify.mockRestore();
+        if (returningToProd) {
+          focus();
+          await returningToProd;
+        }
+        useClusterStore.setState(before);
+      }
+    }
+  );
+
   async function choose() {
     const watches = Array.from({ length: MAX_WATCHES_PER_CLUSTER }, (_, i) => ({
       context: "prod",

@@ -14,7 +14,7 @@ use super::project::{followed_by, FOLLOWED};
 use super::recorder::{Named, Recorder, Sight, Slot, SlotState};
 use super::spans::{Source, HEARTBEAT_MS};
 use super::ClusterTimeline;
-use crate::feeds::{Ask, Binding, FeedState, Subscription, Update, Whole};
+use crate::feeds::{Ask, Binding, Connection, FeedState, Subscription, Update, Whole};
 use crate::ownership::{KindKey, News, SlotKey};
 
 /// What the window tells a running follower.
@@ -28,13 +28,24 @@ pub(crate) enum Control {
 /// The follower of one context, as `Timelines` holds it.
 pub(crate) struct Follower {
     pub context: String,
-    pub control: mpsc::UnboundedSender<Control>,
+    pub control: mpsc::UnboundedSender<(Connection, Control)>,
+    timeline: Arc<ClusterTimeline>,
     stop: CancellationToken,
+}
+
+impl Follower {
+    pub fn tell(&self, control: Control) -> bool {
+        let connection = self.timeline.inner.lock().connection;
+        self.control.send((connection, control)).is_ok()
+    }
 }
 
 impl Drop for Follower {
     fn drop(&mut self) {
         self.stop.cancel();
+        let mut inner = self.timeline.inner.lock();
+        inner.follower += 1;
+        inner.stop_recording();
     }
 }
 
@@ -184,7 +195,7 @@ pub(crate) fn feed(recorder: &mut Recorder, update: Update) {
                 recorder.deleted(followed, slot.namespace.as_deref(), &value);
             }
         }
-        Update::HandedOver => recorder.handed_over(),
+        Update::HandedOver => {}
     }
 }
 
@@ -267,8 +278,14 @@ pub(crate) fn spawn(
 ) -> Follower {
     let stop = CancellationToken::new();
     let (control, mut controls) = mpsc::unbounded_channel();
-    let Subscription { mut updates, lease } = subscription;
-    let mut recorder = Recorder::new(timeline);
+    let Subscription {
+        updates,
+        lease,
+        connection,
+    } = subscription;
+    let mut updates = updates.deliveries;
+    timeline.inner.lock().connection = connection;
+    let mut recorder = Recorder::new(timeline.clone());
     // Every kind asked for holds the span shut until its watch has spoken.
     for kind in followed_kinds() {
         if let Some(name) = followed_name(&kind) {
@@ -282,6 +299,7 @@ pub(crate) fn spawn(
     let stopping = stop.clone();
     tokio::spawn(async move {
         let mut meta: Option<mpsc::UnboundedReceiver<News>> = None;
+        let mut meta_connection = connection;
         let mut beat = tokio::time::interval(std::time::Duration::from_millis(
             u64::try_from(HEARTBEAT_MS).unwrap_or(30_000),
         ));
@@ -291,20 +309,29 @@ pub(crate) fn spawn(
                 biased;
                 () = stopping.cancelled() => break,
                 update = updates.recv() => match update {
-                    Some(update) => feed(&mut recorder, update),
+                    Some(delivery) => {
+                        if recorder.accepts(delivery.connection) {
+                            feed(&mut recorder, delivery.update);
+                        }
+                    }
                     None => break,
                 },
                 control = controls.recv() => match control {
-                    Some(Control::Rescope(scope)) => {
+                    Some((_, Control::Rescope(scope))) => {
                         recorder.rescope(scope.as_deref());
                         lease.rescope(scope);
                     }
-                    Some(Control::Meta(rx)) => meta = Some(rx),
-                    Some(Control::Retry) => lease.retry_failed(),
+                    Some((source, Control::Meta(rx))) => {
+                        meta_connection = source;
+                        meta = Some(rx);
+                    }
+                    Some((_, Control::Retry)) => lease.retry_failed(),
                     None => break,
                 },
                 news = next_news(&mut meta) => {
-                    if let Some(news) = news {
+                    if !recorder.accepts(meta_connection) {
+                        meta = None;
+                    } else if let Some(news) = news {
                         hear(&mut recorder, news);
                     } else {
                         meta = None;
@@ -322,6 +349,7 @@ pub(crate) fn spawn(
     Follower {
         context,
         control,
+        timeline,
         stop,
     }
 }

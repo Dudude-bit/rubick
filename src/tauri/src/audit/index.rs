@@ -27,7 +27,7 @@ use kube::api::{Api, DynamicObject};
 use kube::discovery::ApiResource;
 use kube::Client;
 use parking_lot::{Mutex, RwLock};
-use tokio::sync::{broadcast, mpsc, oneshot, Notify, Semaphore};
+use tokio::sync::{broadcast, mpsc, oneshot, Notify, OwnedSemaphorePermit, Semaphore};
 use tokio_util::sync::CancellationToken;
 
 use super::context::{beside, Beside, Defaults, Replicated, Scales};
@@ -39,8 +39,6 @@ use crate::ownership::{KindKey, SlotKey};
 use crate::resources::OtherPolicies;
 use crate::state::{AppEvent, AppState};
 
-const IDLE_AFTER: Duration = Duration::from_mins(3);
-const REAP_EVERY: Duration = Duration::from_secs(30);
 /// The fastest the page is told to read again under churn.
 const ANNOUNCE_EVERY: Duration = Duration::from_secs(1);
 /// How often the upgrade rules read again while the page is on screen.
@@ -542,35 +540,31 @@ impl AuditIndex {
         self.states.lock().clone()
     }
 
-    /// The page asked again, in `scope`. Where that moved, the feeds are
-    /// moved with it, and this returns once the reader has taken what they
-    /// handed, so the answer read next is never the old namespaces' set
-    /// read as the new ones'.
-    async fn asked_again(&self, scope: Option<Vec<String>>) {
+    fn active(&self) -> bool {
+        !self.stop.is_cancelled()
+            && self
+                .recuts
+                .lock()
+                .as_ref()
+                .is_some_and(|tx| !tx.is_closed())
+            && self.lease.lock().as_ref().is_some_and(Lease::active)
+    }
+
+    fn end(&self) {
+        self.stop.cancel();
+        self.lease.lock().take();
+    }
+
+    /// Only the reader can tell that a recut was applied. Its permit
+    /// keeps the next scope out until the caller has taken its snapshot.
+    async fn asked_again(self: &Arc<Self>, scope: Option<Vec<String>>) -> Option<ScopeRead> {
+        self.lease.lock().as_ref()?.touch();
+        let (taken, done) = oneshot::channel();
+        self.recuts.lock().as_ref()?.send((scope, taken)).ok()?;
+        let permit = done.await.ok()?;
         *self.last_used.lock() = Instant::now();
         self.asked.notify_one();
-        let moved = {
-            let mut held = self.scope.lock();
-            let moved = *held != scope;
-            held.clone_from(&scope);
-            moved
-        };
-        if let Some(lease) = self.lease.lock().as_ref() {
-            lease.touch();
-        }
-        if !moved {
-            return;
-        }
-        let (taken, done) = oneshot::channel();
-        let sent = self
-            .recuts
-            .lock()
-            .as_ref()
-            .is_some_and(|recuts| recuts.send((scope, taken)).is_ok());
-        if sent {
-            let _ = done.await;
-        }
-        self.rescoped.notify_one();
+        Some((self.clone(), permit))
     }
 
     fn changed(&self) {
@@ -804,41 +798,67 @@ impl AuditIndexes {
         here: &crate::state::Here<'_>,
         scope: Option<Vec<String>>,
         minor: Option<u32>,
-    ) -> Result<Arc<AuditIndex>> {
+    ) -> Result<ScopeRead> {
+        let held = {
+            let _lifecycle = here.hold_client()?;
+            self.running(&here.context)
+        };
+        if let Some(index) = held {
+            if let Some(read) = index.asked_again(scope.clone()).await {
+                here.check_client()?;
+                return Ok(read);
+            }
+        }
+        let read = self.start(state, here, scope, minor).await?;
+        here.check_client()?;
+        Ok(read)
+    }
+
+    async fn start(
+        &self,
+        state: &AppState,
+        here: &crate::state::Here<'_>,
+        scope: Option<Vec<String>>,
+        minor: Option<u32>,
+    ) -> Result<ScopeRead> {
         let context = here.context.clone();
-        if let Some(index) = self.clusters.get(&context).map(|held| held.clone()) {
-            index.asked_again(scope).await;
-            return Ok(index);
-        }
-        let index = Arc::new(AuditIndex::new(
-            context.clone(),
-            (*here.client).clone(),
-            scope.clone(),
-            minor,
-        ));
-        let subscription = state.feeds.subscribe(here, feed_ask(scope)).await?;
-        let index = self
-            .clusters
-            .entry(context.clone())
-            .or_insert(index)
-            .clone();
-        let mut lease = index.lease.lock();
-        if lease.is_some() {
-            return Ok(index.clone());
-        }
-        *lease = Some(subscription.lease);
-        drop(lease);
-        spawn_reader(index.clone(), subscription.updates);
-        let decoded = self.decoded.entry(context.clone()).or_default().clone();
-        spawn_upgrade(
-            index.clone(),
-            state.client_manager.clone(),
-            state.port_forward_sessions.clone(),
-            decoded,
-        );
-        spawn_announcer(index.clone(), self.events.clone());
-        spawn_reaper(self.clusters.clone(), context, index.clone());
-        Ok(index)
+        let subscribe = state.feeds.prepare(here, feed_ask(scope.clone())).await?;
+        let index = {
+            let _lifecycle = here.hold_client()?;
+            if let Some((_, stale)) = self
+                .clusters
+                .remove_if(&context, |_, index| !index.active())
+            {
+                stale.end();
+            }
+            self.clusters
+                .entry(context.clone())
+                .or_insert_with(|| {
+                    let index = Arc::new(AuditIndex::new(
+                        context.clone(),
+                        (*here.client).clone(),
+                        scope.clone(),
+                        minor,
+                    ));
+                    let subscription = subscribe();
+                    *index.lease.lock() = Some(subscription.lease);
+                    spawn_reader(self.clusters.clone(), index.clone(), subscription.updates);
+                    let decoded = self.decoded.entry(context.clone()).or_default().clone();
+                    spawn_upgrade(
+                        index.clone(),
+                        state.client_manager.clone(),
+                        state.port_forward_sessions.clone(),
+                        decoded,
+                    );
+                    spawn_announcer(index.clone(), self.events.clone());
+                    index
+                })
+                .clone()
+        };
+        index
+            .asked_again(scope)
+            .await
+            .ok_or(crate::error::Error::NotConnected(context))
     }
 
     /// Reads the upgrade rules' sources again at once, where the page has
@@ -852,7 +872,10 @@ impl AuditIndexes {
     /// A context's index where one is already running; none is started.
     #[must_use]
     pub fn running(&self, context: &str) -> Option<Arc<AuditIndex>> {
-        self.clusters.get(context).map(|held| held.clone())
+        self.clusters
+            .get(context)
+            .filter(|held| held.active())
+            .map(|held| held.clone())
     }
 
     pub fn forget(&self, context: &str) {
@@ -868,8 +891,7 @@ impl AuditIndexes {
         self.besides.retain(|(held, _), _| held != context);
         self.enforced.remove(context);
         if let Some((_, index)) = self.clusters.remove(context) {
-            index.stop.cancel();
-            index.lease.lock().take();
+            index.end();
         }
     }
 
@@ -879,32 +901,59 @@ impl AuditIndexes {
         self.enforced.clear();
         self.decoded.clear();
         for entry in self.clusters.iter() {
-            entry.stop.cancel();
-            entry.lease.lock().take();
+            entry.end();
         }
         self.clusters.clear();
     }
 }
 
-type Recut = (Option<Vec<String>>, oneshot::Sender<()>);
+type ScopeRead = (Arc<AuditIndex>, OwnedSemaphorePermit);
+type Recut = (Option<Vec<String>>, oneshot::Sender<OwnedSemaphorePermit>);
 
-/// Takes what the feeds say into the index until either lets go.
-fn spawn_reader(index: Arc<AuditIndex>, mut updates: mpsc::Receiver<Update>) {
+/// The page-bound lease is the only idle timer. Its channel closing
+/// retires this index without touching a newer reader under the same name.
+fn spawn_reader(
+    clusters: Arc<DashMap<String, Arc<AuditIndex>>>,
+    index: Arc<AuditIndex>,
+    mut updates: crate::feeds::Updates,
+) {
     let (recuts, mut recut) = mpsc::unbounded_channel::<Recut>();
     *index.recuts.lock() = Some(recuts);
     tokio::spawn(async move {
+        let scopes = Arc::new(Semaphore::new(1));
         loop {
             tokio::select! {
                 biased;
                 () = index.stop.cancelled() => break,
                 Some((scope, taken)) = recut.recv() => {
-                    if let Some(lease) = index.lease.lock().as_ref() {
-                        lease.rescope(scope);
+                    let Ok(permit) = scopes.clone().acquire_owned().await else {
+                        break;
+                    };
+                    if taken.is_closed() {
+                        continue;
                     }
-                    while let Ok(update) = updates.try_recv() {
-                        index.take(update);
+                    let moved = *index.scope.lock() != scope;
+                    if moved {
+                        let lease = index.lease.lock();
+                        let Some(lease) = lease.as_ref() else { break; };
+                        lease.rescope(scope.clone());
                     }
-                    let _ = taken.send(());
+                    loop {
+                        while let Ok(update) = updates.try_recv() {
+                            index.take(update);
+                        }
+                        if !index.lease.lock().as_ref().is_some_and(Lease::catch_up) {
+                            break;
+                        }
+                    }
+                    if updates.deliveries.is_closed() || index.stop.is_cancelled() {
+                        break;
+                    }
+                    if moved {
+                        *index.scope.lock() = scope;
+                        index.rescoped.notify_one();
+                    }
+                    let _ = taken.send(permit);
                 }
                 update = updates.recv() => match update {
                     Some(update) => index.take(update),
@@ -912,6 +961,8 @@ fn spawn_reader(index: Arc<AuditIndex>, mut updates: mpsc::Receiver<Update>) {
                 },
             }
         }
+        index.end();
+        clusters.remove_if(&index.context, |_, current| Arc::ptr_eq(current, &index));
     });
 }
 
@@ -1049,29 +1100,6 @@ fn spawn_announcer(index: Arc<AuditIndex>, events: broadcast::Sender<AppEvent>) 
                 context: index.context.clone(),
                 revision: index.revision.load(Ordering::Relaxed),
             });
-        }
-    });
-}
-
-fn spawn_reaper(
-    clusters: Arc<DashMap<String, Arc<AuditIndex>>>,
-    context: String,
-    index: Arc<AuditIndex>,
-) {
-    tokio::spawn(async move {
-        loop {
-            tokio::select! {
-                biased;
-                () = index.stop.cancelled() => break,
-                () = tokio::time::sleep(REAP_EVERY) => {}
-            }
-            if index.last_used.lock().elapsed() > IDLE_AFTER {
-                tracing::info!(context, "audit idle; its feeds let go");
-                clusters.remove_if(&context, |_, held| Arc::ptr_eq(held, &index));
-                index.stop.cancel();
-                index.lease.lock().take();
-                break;
-            }
         }
     });
 }
@@ -1535,7 +1563,7 @@ pub(super) mod tests {
         let index = AuditIndex::holding(client.clone(), shop.clone());
         let subscription = feeds.joined("prod", client, &feed_ask(shop));
         *index.lease.lock() = Some(subscription.lease);
-        spawn_reader(index.clone(), subscription.updates);
+        spawn_reader(Arc::default(), index.clone(), subscription.updates);
         let generation = feeds.context("prod").expect("a context").serving();
         let slot = SlotKey {
             kind: key_of(&deployments()),
@@ -1562,9 +1590,223 @@ pub(super) mod tests {
         };
         tokio::task::yield_now().await;
         assert_eq!(held(&index), vec!["web"]);
-        index.asked_again(Some(vec!["payments".to_string()])).await;
+        let _read = index
+            .asked_again(Some(vec!["payments".to_string()]))
+            .await
+            .unwrap();
         assert_eq!(held(&index), vec!["api"]);
         index.stop.cancel();
+    }
+
+    /// The original page has not read its initial State and Whole yet.
+    /// The replacement snapshot must arrive before the first answer.
+    #[tokio::test]
+    async fn a_pending_snapshot_does_not_replace_the_requested_scope() {
+        use crate::ownership::slots::SlotHost;
+        use kube::runtime::watcher::Event;
+        let client = client().await;
+        let feeds =
+            crate::feeds::Feeds::new((Arc::new(Semaphore::new(0)), Arc::new(Semaphore::new(0))))
+                .lingering(Duration::ZERO, crate::feeds::PAGE_IDLE, 2);
+        let slot = SlotKey {
+            kind: key_of(&deployments()),
+            namespace: None,
+        };
+        let mut request = feed_ask(None);
+        request.kinds = vec![slot.kind.clone()];
+        let _other = feeds.joined("test", client.clone(), &request);
+        let generation = feeds.context("test").unwrap().serving();
+        let stop = CancellationToken::new();
+        generation.saw(&slot, &deployments(), Event::Init, &stop);
+        for (namespace, name) in [("shop", "web"), ("payments", "api")] {
+            let object = serde_json::from_value(deployment(namespace, name, "1", "web:1")).unwrap();
+            generation.saw(&slot, &deployments(), Event::InitApply(object), &stop);
+        }
+        generation.saw(&slot, &deployments(), Event::InitDone, &stop);
+        request.scope = Some(vec!["shop".into()]);
+        let index = AuditIndex::holding(client.clone(), request.scope.clone());
+        let subscription = feeds.joined("test", client, &request);
+        *index.lease.lock() = Some(subscription.lease);
+        spawn_reader(Arc::default(), index.clone(), subscription.updates);
+        let _read = index
+            .asked_again(Some(vec!["payments".into()]))
+            .await
+            .unwrap();
+        let names: Vec<_> = index
+            .store
+            .read()
+            .entries
+            .values()
+            .map(|entry| entry.subject.name.clone())
+            .collect();
+        assert_eq!(names, ["api"]);
+        index.stop.cancel();
+    }
+
+    /// A second request for the new scope must wait for the first
+    /// recut to reach the reader, even though the names already match.
+    #[tokio::test]
+    async fn audit_waits_for_the_requested_scope_to_be_applied() {
+        let client = client().await;
+        let feeds =
+            crate::feeds::Feeds::new((Arc::new(Semaphore::new(0)), Arc::new(Semaphore::new(0))));
+        let shop = Some(vec!["shop".into()]);
+        let index = AuditIndex::holding(client.clone(), shop.clone());
+        let subscription = feeds.joined("test", client, &feed_ask(shop.clone()));
+        *index.lease.lock() = Some(subscription.lease);
+        spawn_reader(Arc::default(), index.clone(), subscription.updates);
+        let payments = Some(vec!["payments".to_owned()]);
+        let first = index.asked_again(payments.clone());
+        let second = index.asked_again(payments.clone());
+        tokio::pin!(first, second);
+        assert!(futures::poll!(&mut first).is_pending());
+        assert!(futures::poll!(&mut second).is_pending());
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let first_read = first.await.unwrap();
+            assert_eq!(*index.scope.lock(), payments);
+            drop(first_read);
+            let second_read = second.await.unwrap();
+            let back = index.asked_again(shop.clone());
+            tokio::pin!(back);
+            assert!(futures::poll!(&mut back).is_pending());
+            tokio::task::yield_now().await;
+            assert_eq!(*index.scope.lock(), payments);
+            drop(second_read);
+            let _back = back.await.unwrap();
+            assert_eq!(*index.scope.lock(), shop);
+        })
+        .await
+        .unwrap();
+        index.stop.cancel();
+    }
+
+    /// Feeds checks for idle readers more often than Audit. A visit
+    /// between the two timers must get a working index on the first try.
+    #[tokio::test]
+    async fn a_lost_reader_cannot_keep_a_dead_audit_index_on_the_page() {
+        for drained in [false, true] {
+            let mut state = AppState::new().unwrap();
+            state.feeds = Arc::new(crate::feeds::Feeds::new((
+                Arc::new(Semaphore::new(0)),
+                Arc::new(Semaphore::new(0)),
+            )));
+            let client = client().await;
+            state.client_manager.install("test", Arc::new(client), None);
+            state.set_current_context(Some("test".into()));
+            let here = state.here().unwrap();
+            let (prior, read) = state
+                .audit
+                .ensure(&state, &here, Some(vec!["shop".into()]), None)
+                .await
+                .unwrap();
+            drop(read);
+            let feeds = state.feeds.context("test").unwrap();
+            feeds.reap(Instant::now() + crate::feeds::PAGE_IDLE + Duration::from_secs(1));
+            if drained {
+                tokio::task::yield_now().await;
+            }
+            let running = state.audit.running("test").is_some();
+            let billing = Some(vec!["billing".into()]);
+            let (current, read) = state
+                .audit
+                .ensure(&state, &here, billing.clone(), None)
+                .await
+                .expect("audit reopened");
+            assert!(!running && !Arc::ptr_eq(&prior, &current));
+            assert!(prior.stop.is_cancelled());
+            assert_eq!(*current.scope.lock(), billing);
+            drop(read);
+            let (again, _) = state.audit.ensure(&state, &here, None, None).await.unwrap();
+            assert!(Arc::ptr_eq(&current, &again));
+            state.audit.forget("test");
+            state.feeds.forget_all();
+        }
+    }
+
+    /// Both pages missed the index. The first installed its subscription
+    /// while the second was getting ready to subscribe.
+    #[tokio::test]
+    async fn audit_applies_the_second_cold_readers_scope_to_the_winning_index() {
+        let mut state = AppState::new().unwrap();
+        state.feeds = Arc::new(crate::feeds::Feeds::new((
+            Arc::new(Semaphore::new(0)),
+            Arc::new(Semaphore::new(0)),
+        )));
+        let client = client().await;
+        state
+            .client_manager
+            .install("test", Arc::new(client.clone()), None);
+        state.set_current_context(Some("test".into()));
+        let here = state.here().unwrap();
+        let shop = Some(vec!["shop".into()]);
+        let winner = AuditIndex::holding(client.clone(), shop.clone());
+        let subscription = state.feeds.joined("test", client, &feed_ask(shop));
+        *winner.lease.lock() = Some(subscription.lease);
+        spawn_reader(
+            state.audit.clusters.clone(),
+            winner.clone(),
+            subscription.updates,
+        );
+        state.audit.clusters.insert("test".into(), winner.clone());
+        let payments = Some(vec!["payments".to_owned()]);
+        let (read, _scope) = state
+            .audit
+            .start(&state, &here, payments.clone(), None)
+            .await
+            .unwrap();
+        assert!(Arc::ptr_eq(&read, &winner));
+        assert_eq!(*winner.scope.lock(), payments);
+        winner.stop.cancel();
+    }
+
+    /// A delayed request on A must not rescope B's index under the
+    /// same name or return A after a pending rescope finishes.
+    #[tokio::test]
+    async fn a_replaced_client_cannot_reuse_an_audit_index_before_or_after_a_rescope() {
+        let state = AppState::new().unwrap();
+        let a = client().await;
+        state
+            .client_manager
+            .install("test", Arc::new(a.clone()), None);
+        state.set_current_context(Some("test".into()));
+        let before = state.here().unwrap();
+        let subscription = state.feeds.joined(
+            "test",
+            a.clone(),
+            &Ask {
+                kinds: Vec::new(),
+                ..feed_ask(None)
+            },
+        );
+        let index = AuditIndex::holding(a, None);
+        *index.lease.lock() = Some(subscription.lease);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        *index.recuts.lock() = Some(tx);
+        state.audit.clusters.insert("test".into(), index);
+        let reading = state
+            .audit
+            .ensure(&state, &before, Some(vec!["old".into()]), None);
+        let change = async {
+            let (_, taken) = rx.recv().await.unwrap();
+            let b = client().await;
+            state
+                .client_manager
+                .install("test", Arc::new(b.clone()), None);
+            state.client_replaced("test");
+            let current = AuditIndex::holding(b, None);
+            state.audit.clusters.insert("test".into(), current.clone());
+            let permit = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
+            taken.send(permit).unwrap();
+            current
+        };
+        let (read, current) = tokio::join!(reading, change);
+        assert!(matches!(read, Err(crate::error::Error::NotConnected(_))));
+        let late = state
+            .audit
+            .ensure(&state, &before, Some(vec!["old".into()]), None)
+            .await;
+        assert!(matches!(late, Err(crate::error::Error::NotConnected(_))));
+        assert_eq!(*current.scope.lock(), None);
     }
 
     /// A read that began on a client let go meanwhile is not kept: every

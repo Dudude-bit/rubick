@@ -79,6 +79,24 @@ const of = (
   );
 
 describe("the cluster map's model", () => {
+  /** A controller type comes from the pod owner reference and gets a workload's place in the chain. */
+  it("places a custom owner named constructor between its Service and its ConfigMap", () => {
+    const owner = node("constructor", "app");
+    const model = of(
+      [
+        node("ConfigMap", "cfg"),
+        { ...owner, verdict: { says: "owner" } },
+        node("Service", "api"),
+      ],
+      [read("shop")]
+    );
+    expect(model.nodes.map((item) => item.label)).toEqual([
+      "api",
+      "app",
+      "cfg",
+    ]);
+  });
+
   /** A namespace nobody could read anything in is drawn refused, in the cluster's words. Drawn as an empty card, it reads as a namespace with nothing in it. */
   it("draws a namespace whose every read was refused as refused, not empty", () => {
     const model = of([], [read("shop", true), read("billing")]);

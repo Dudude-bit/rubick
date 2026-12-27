@@ -21,7 +21,8 @@ vi.mock("@/lib/commands", () => ({
     saveClusterPreferences: vi.fn(async () => undefined),
     listContexts: vi.fn(async () => [{ name: "dev" }, { name: "prod" }]),
     getCurrentContext: vi.fn(async () => "dev"),
-    getYamlHistory: vi.fn(async () => []),
+    beginYamlEdit: vi.fn(async (context: string) => "client:" + context),
+    getYamlHistory: vi.fn(async () => ({ entries: [], temporary: false })),
     getClusterPreferences: vi.fn(async () => ({
       lastContext: "prod",
       namespaces: {},

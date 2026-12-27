@@ -292,7 +292,7 @@ pub(super) fn feeds_of(update: Update, types: &BTreeMap<Kind, ApiResource>) -> V
 /// map: the cluster was let go, and every stream on it says so. What arrived
 /// together is parsed together, off the reactor.
 pub async fn pump(
-    mut updates: mpsc::Receiver<Update>,
+    mut updates: mpsc::Receiver<impl Into<Update>>,
     map: Arc<ClusterMap>,
     mut types: BTreeMap<Kind, ApiResource>,
     mut unresolved: BTreeSet<Kind>,
@@ -322,9 +322,9 @@ pub async fn pump(
         let batch = tokio::select! {
             first = updates.recv() => {
                 let Some(first) = first else { break };
-                let mut batch = vec![first];
+                let mut batch = vec![first.into()];
                 while let Ok(more) = updates.try_recv() {
-                    batch.push(more);
+                    batch.push(more.into());
                 }
                 batch
             }
@@ -430,14 +430,14 @@ pub const RESOLVE_AGAIN: std::time::Duration = std::time::Duration::from_secs(30
 
 /// The pump where every kind's type is known from the open.
 async fn pump_resolved(
-    mut updates: mpsc::Receiver<Update>,
+    mut updates: mpsc::Receiver<impl Into<Update>>,
     map: Arc<ClusterMap>,
     types: BTreeMap<Kind, ApiResource>,
 ) {
     while let Some(first) = updates.recv().await {
-        let mut batch = vec![first];
+        let mut batch = vec![first.into()];
         while let Ok(more) = updates.try_recv() {
-            batch.push(more);
+            batch.push(more.into());
         }
         if !feed_batch(batch, &map, &types).await {
             break;
@@ -536,23 +536,35 @@ mod tests {
         let mut kept = Kept::default();
         kept.keep(
             1,
+            Update::Whole {
+                slot: gateways.clone(),
+                why: crate::feeds::Whole::Fresh,
+                objects: vec![object("a", 1), object("b", 1)],
+            },
+        );
+        kept.keep(
+            2,
             Update::Applied {
                 slot: gateways.clone(),
                 object: object("c", 1),
             },
         );
         kept.keep(
-            2,
+            3,
             Update::Whole {
                 slot: gateways.clone(),
                 why: crate::feeds::Whole::Relist,
                 objects: vec![object("a", 2)],
             },
         );
-        assert_eq!(
-            kept.replay().count(),
-            1,
-            "a newer set outdates what came before"
+        let replayed: Vec<_> = kept.replay().collect();
+        assert!(
+            matches!(
+                replayed.as_slice(),
+                [(3, Update::Whole { slot, why: crate::feeds::Whole::Relist, objects })]
+                    if *slot == gateways && objects == &[object("a", 2)]
+            ),
+            "{replayed:?}"
         );
     }
 }

@@ -49,16 +49,24 @@ pub fn write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     }
 }
 
-/// Append `bytes` to `path`, creating it readable only by this user. For a
-/// file only ever added to, where a whole rewrite per line would cost the
-/// file instead of the line.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static OMIT_CREATE_FOR: std::cell::RefCell<Option<std::path::PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Open `path` for appending, creating it readable only by this user.
 ///
 /// # Errors
 ///
 /// Returns the underlying I/O error.
-pub fn append(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub fn open_append(path: &Path) -> std::io::Result<std::fs::File> {
     let mut options = std::fs::OpenOptions::new();
     options.append(true).create(true);
+    #[cfg(test)]
+    if OMIT_CREATE_FOR.with(|slot| slot.borrow().as_deref() == Some(path)) {
+        options.create(false);
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -66,7 +74,12 @@ pub fn append(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     }
     // `mode` applies only to a file this call creates.
     harden(path);
-    options.open(path)?.write_all(bytes)
+    options.open(path)
+}
+
+#[cfg(test)]
+pub fn append(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    open_append(path)?.write_all(bytes)
 }
 
 /// Create a directory, and its parents, that only this user can enter.

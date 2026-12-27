@@ -79,6 +79,7 @@ type Key = (i64, u64);
 struct Held {
     row: TimelineRow,
     bytes: usize,
+    first_saved: Option<u64>,
 }
 
 #[derive(Default)]
@@ -146,6 +147,12 @@ impl Store {
         }
     }
 
+    pub(super) fn series_version(&self, id: &str) -> Option<(i64, u64, u64)> {
+        let (class, key) = self.series.get(id)?;
+        let held = self.rows.get(class)?.get(key)?;
+        Some((key.0, held.first_saved?, key.1))
+    }
+
     /// Whether a series' row is held just as `row` says: handed over again
     /// with nothing new. One lookup, whatever is kept.
     pub(super) fn holds(&self, row: &TimelineRow) -> bool {
@@ -157,23 +164,36 @@ impl Store {
 
     /// Numbers a row and keeps it: a series' repeat replaces its row. Costs
     /// the row, not a pass over what is kept.
-    pub(super) fn record(&mut self, mut row: TimelineRow, now: i64) -> TimelineRow {
+    #[cfg(test)]
+    pub(super) fn record(&mut self, row: TimelineRow, now: i64) -> TimelineRow {
+        self.record_from(row, now, 1, true)
+    }
+
+    pub(super) fn record_from(
+        &mut self,
+        mut row: TimelineRow,
+        now: i64,
+        first: u64,
+        keep: bool,
+    ) -> TimelineRow {
         self.seq += 1;
         row.seq = self.seq;
         if row.id.is_empty() {
             row.id = format!("c{}", self.seq);
         }
-        self.put(row.clone(), now);
+        self.put(row.clone(), now, first, keep);
         row
     }
 
-    fn put(&mut self, row: TimelineRow, now: i64) {
+    fn put(&mut self, row: TimelineRow, now: i64, first: u64, keep: bool) {
         let class = Class::of(&row.what);
+        let mut first_saved = keep.then_some(row.seq);
         let event = matches!(row.what, RowSays::Event { .. });
         if event {
             if let Some((was, key)) = self.series.remove(&row.id) {
                 if let Some(held) = self.map(was).remove(&key) {
                     self.by_seq.remove(&held.row.seq);
+                    first_saved = held.first_saved.filter(|seq| *seq >= first).or(first_saved);
                 }
             }
         }
@@ -183,7 +203,14 @@ impl Store {
         }
         self.by_seq.insert(row.seq, (class, key));
         let bytes = serde_json::to_vec(&row).map_or(0, |line| line.len());
-        self.map(class).insert(key, Held { row, bytes });
+        self.map(class).insert(
+            key,
+            Held {
+                row,
+                bytes,
+                first_saved,
+            },
+        );
         self.bound(class, now);
     }
 
@@ -234,7 +261,8 @@ impl Store {
         }
         for row in rows {
             self.seq = self.seq.max(row.seq);
-            self.put(row, now);
+            let first = row.seq;
+            self.put(row, now, first, true);
         }
     }
 

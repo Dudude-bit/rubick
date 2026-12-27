@@ -503,6 +503,103 @@ describe("the tone a verdict is shown in", () => {
   });
 });
 
+describe("the generation accepted by Apply", () => {
+  const askedAt = 1_700_000_100_000;
+  const accepted = (kind: Watch["kind"] = "Deployment"): Watch => ({
+    ...watchOn(kind, "rollout"),
+    after: {
+      action: "apply",
+      replicas: null,
+      generationBefore: null,
+      askedAt,
+      applied: { uid: "original", generation: 7 },
+    },
+  });
+  const identity = { uid: "original", generation: 7, observedGeneration: 7 };
+  const settled = { ...deployment({}), ...identity };
+  const started = { ...settled, rollout: moving(1) };
+
+  /** A delayed subscription can start after every pod has already moved to the applied revision. */
+  it.each(["Deployment", "DaemonSet", "StatefulSet"] as const)(
+    "recognises a settled %s on its first matching event",
+    (kind) => {
+      const current =
+        kind === "DaemonSet"
+          ? { ...identity, ...settled.replicas, rollout: READY }
+          : settled;
+      expect(walk(accepted(kind), [current])).toEqual([
+        {
+          says: "rolledOut",
+          detail: { key: "rolloutSeen", values: { ready: 3, desired: 3 } },
+        },
+      ]);
+    }
+  );
+
+  /** An earlier report, incomplete metadata or an unread status cannot prove that Apply rolled out. */
+  it.each([
+    ["missing UID", { uid: "" }],
+    ["missing generation", { generation: null }],
+    ["old generation", { generation: 6, observedGeneration: 6 }],
+    ["missing observation", { observedGeneration: null }],
+    ["lagging observation", { observedGeneration: 6 }],
+    ["different observation", { observedGeneration: 8 }],
+    ["unread pods", { rollout: { state: "podsUnread", controller: READY } }],
+    ["unreplaced pods", { replicas: { ...settled.replicas, updated: 1 } }],
+  ] as const)("withholds a verdict for %s even after progress", (_, change) => {
+    const watch = accepted();
+    const report = { ...settled, ...change };
+    expect(walk(watch, [started, report])).toEqual([]);
+    expect(walk(watch, [report, settled])[0]?.says).toBe("rolledOut");
+  });
+
+  /** Restored watches from an older release do not establish which object or generation was applied. */
+  it("does not infer an applied generation from a later change without a receipt", () => {
+    const watch = accepted();
+    delete watch.after!.applied;
+    expect(walk(watch, [started, settled])).toEqual([]);
+  });
+
+  /** A namesake and a later spec are different outcomes. Neither one proves success or failure. */
+  it.each([
+    ["rolloutReplaced", { uid: "other", generation: 1, observedGeneration: 1 }],
+    ["rolloutSuperseded", { generation: 8, observedGeneration: 8 }],
+  ] as const)(
+    "ends with %s instead of reporting a different rollout",
+    (says, change) => {
+      for (const rollout of [READY, stalled("not our failure")]) {
+        expect(
+          walk(accepted(), [started, { ...settled, ...change, rollout }])
+        ).toEqual([{ says, detail: null }]);
+      }
+      expect(SAYS_TONE[says]).toBe("bg-fg-fnt");
+    }
+  );
+
+  /** A failure after PATCH can already be visible when the editor finally verifies its connection. */
+  it("accepts only a failure of the observed generation since the original PATCH", () => {
+    const failed = (at: number) => ({
+      ...settled,
+      rollout: stalled("deadline reached"),
+      conditions: [
+        { type: "Progressing", lastTransitionTime: new Date(at).toISOString() },
+      ],
+    });
+    expect(walk(accepted(), [failed(askedAt - 1000)])).toEqual([]);
+    expect(
+      walk(accepted(), [
+        { ...failed(askedAt + 1000), observedGeneration: null },
+      ])
+    ).toEqual([]);
+    expect(walk(accepted(), [failed(askedAt + 1000)])).toEqual([
+      {
+        says: "rolloutFailed",
+        detail: "ProgressDeadlineExceeded: deadline reached",
+      },
+    ]);
+  });
+});
+
 describe("an action being followed", () => {
   const after = (
     action: "restart" | "scale" | "apply" | "image",

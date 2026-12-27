@@ -11,6 +11,7 @@ import type {
   AppEvent,
   AppInfo,
   Applied,
+  ApplySource,
   AuditPage,
   AuditQuery,
   AutoscalerInfo,
@@ -169,7 +170,9 @@ import type {
   Via,
   WorkloadFold,
   WorkloadKey,
-  YamlHistoryEntryDto,
+  YamlHistory,
+  YamlRevisionPage,
+  YamlSubject,
 } from "./types";
 
 export async function getLokiConnection(): Promise<LokiConnection | null> {
@@ -481,19 +484,6 @@ export async function getThemeConfig(): Promise<ThemeConfig> {
 
 export async function saveThemeConfig(theme: ThemeConfig): Promise<void> {
   return invoke<void>("save_theme_config", { theme });
-}
-
-export async function getYamlHistory(
-  resourceKey: string
-): Promise<YamlHistoryEntryDto[]> {
-  return invoke<YamlHistoryEntryDto[]>("get_yaml_history", { resourceKey });
-}
-
-export async function addYamlHistoryEntry(
-  resourceKey: string,
-  entry: YamlHistoryEntryDto
-): Promise<void> {
-  return invoke<void>("add_yaml_history_entry", { resourceKey, entry });
 }
 
 export async function getRecentItems(): Promise<RecentItem[]> {
@@ -1076,25 +1066,34 @@ export async function validateManifest(
 
 export async function applyManifest(
   manifest: string,
-  namespace: string | null
+  namespace: string | null,
+  source: ApplySource
 ): Promise<Applied> {
-  return invoke<Applied>("apply_manifest", { manifest, namespace });
+  return invoke<Applied>("apply_manifest", { manifest, namespace, source });
 }
 
 export async function dryRunManifest(
   manifest: string,
-  namespace: string | null
+  namespace: string | null,
+  editorId: string
 ): Promise<DryRun> {
-  return invoke<DryRun>("dry_run_manifest", { manifest, namespace });
+  return invoke<DryRun>("dry_run_manifest", { manifest, namespace, editorId });
 }
 
 export async function getManifest(
   kind: string,
   apiVersion: string,
   name: string,
-  namespace: string | null
+  namespace: string | null,
+  editorId: string | null
 ): Promise<string> {
-  return invoke<string>("get_manifest", { kind, apiVersion, name, namespace });
+  return invoke<string>("get_manifest", {
+    kind,
+    apiVersion,
+    name,
+    namespace,
+    editorId,
+  });
 }
 
 export async function getObjectMetadata(
@@ -1108,6 +1107,40 @@ export async function getObjectMetadata(
     apiVersion,
     name,
     namespace,
+  });
+}
+
+export async function beginYamlEdit(context: string): Promise<string> {
+  return invoke<string>("begin_yaml_edit", { context });
+}
+
+export async function verifyYamlEdit(
+  editorId: string,
+  context: string | null
+): Promise<void> {
+  return invoke<void>("verify_yaml_edit", { editorId, context });
+}
+
+export async function getYamlHistory(
+  editorId: string,
+  resource: YamlSubject
+): Promise<YamlHistory> {
+  return invoke<YamlHistory>("get_yaml_history", { editorId, resource });
+}
+
+export async function readYamlRevision(
+  editorId: string,
+  resource: YamlSubject,
+  timestamp: number,
+  temporary: boolean,
+  offset: number
+): Promise<YamlRevisionPage> {
+  return invoke<YamlRevisionPage>("read_yaml_revision", {
+    editorId,
+    resource,
+    timestamp,
+    temporary,
+    offset,
   });
 }
 

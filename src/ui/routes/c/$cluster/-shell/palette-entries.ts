@@ -45,6 +45,7 @@ import {
 } from "@/lib/resource-registry";
 import kindsFile from "../../../../../contracts/kinds.json";
 import { aliasOf, type ClusterMark } from "@/stores/clusterIdentityStore";
+import { entryOf, type Named } from "@/lib/named";
 import type { CatalogEntry, RecentItem } from "@/generated/types";
 import type { T } from "@/i18n/useT";
 import { en } from "@/i18n/catalogue";
@@ -680,7 +681,7 @@ export interface PaletteState {
   currentContext: string | null;
   /** The contexts the backend holds a session for. */
   live?: readonly string[];
-  marks: Record<string, ClusterMark>;
+  marks: Named<ClusterMark>;
   recentItems: RecentItem[];
   recentUnread?: boolean;
   catalogIssue?: "unread" | "stale";
@@ -828,7 +829,7 @@ export function buildPaletteEntries({
         id: `ctx:${match.context}`,
         kind: "cluster",
         context: match.context,
-        hue: marks[match.context]?.hue,
+        hue: entryOf(marks, match.context)?.hue,
         // Whichever of the two names the reader hit is the one that
         // carries the marks; the other one is still printed, because a
         // list you pick a cluster from cannot show only a nickname.

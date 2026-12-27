@@ -150,27 +150,41 @@ pub enum Judged {
 }
 
 impl ManifestDocument<'_> {
+    pub(crate) fn explicit_end(&self) -> bool {
+        self.body.lines().any(|line| marker(line, "..."))
+    }
+
     /// The template the chart rendered this from.
     #[must_use]
     pub fn source(&self) -> Option<String> {
-        let lines = self.head.lines();
+        let lines = yaml_source(self.head).lines();
         let mut named = lines.filter_map(|line| line.trim().strip_prefix("# Source:"));
         named.next().map(|path| path.trim().to_string())
     }
 }
 
-/// Whether a line opens a document: `---` alone, or with something after.
-fn opens_a_document(line: &str) -> bool {
-    let rest = line.strip_prefix("---");
+pub(crate) fn yaml_source(text: &str) -> &str {
+    text.strip_prefix('\u{feff}').unwrap_or(text)
+}
+
+fn marker(line: &str, prefix: &str) -> bool {
+    let rest = line.strip_prefix(prefix);
     rest.is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
 }
 
+fn quiet(line: &str) -> bool {
+    line.trim().is_empty() || line.trim_start().starts_with('#')
+}
+
 /// The lines before a document's first line of content.
-fn head_of(text: &str) -> usize {
-    let quiet = |rest: &str| rest.trim().is_empty() || rest.trim_start().starts_with('#');
-    let mut len = 0;
-    for line in text.split_inclusive('\n') {
-        if !(quiet(line) || line.strip_prefix("---").is_some_and(quiet)) {
+fn head_of(text: &str, directives: bool) -> usize {
+    let source = yaml_source(text);
+    let mut len = text.len() - source.len();
+    for line in source.split_inclusive('\n') {
+        if !(quiet(line)
+            || line.strip_prefix("---").is_some_and(quiet)
+            || (directives && line.starts_with('%')))
+        {
             break;
         }
         len += line.len();
@@ -183,12 +197,25 @@ fn head_of(text: &str) -> usize {
 #[must_use]
 pub fn manifest_documents(manifest: &str) -> Vec<ManifestDocument<'_>> {
     let mut starts = vec![0];
-    let mut at = 0;
-    for line in manifest.split_inclusive('\n') {
-        if at > 0 && opens_a_document(line) {
-            starts.push(at);
+    let source = yaml_source(manifest);
+    let offset = manifest.len() - source.len();
+    let mut at = offset;
+    let mut prefix = Some(0);
+    let mut directed = None;
+    for line in source.split_inclusive('\n') {
+        if marker(line, "---") {
+            let start = directed.take().unwrap_or(at);
+            if start > offset {
+                starts.push(start);
+            }
         }
         at += line.len();
+        if line.starts_with('%') {
+            directed = prefix;
+        } else if !quiet(line) {
+            prefix = marker(line, "...").then_some(at);
+            directed = None;
+        }
     }
     let ends = starts.iter().skip(1).copied().chain([manifest.len()]);
     starts
@@ -196,12 +223,16 @@ pub fn manifest_documents(manifest: &str) -> Vec<ManifestDocument<'_>> {
         .zip(ends)
         .map(|(start, end)| {
             let text = &manifest[*start..end];
-            let (head, body) = text.split_at(head_of(text));
-            let judged = if body.is_empty() {
+            let mut opening = head_of(text, false);
+            let judged = if opening == text.len() {
                 Judged::Empty
             } else {
                 judge(text)
             };
+            if text[opening..].starts_with('%') && !matches!(judged, Judged::Unread) {
+                opening = head_of(text, true);
+            }
+            let (head, body) = text.split_at(opening);
             ManifestDocument { head, body, judged }
         })
         .collect()
@@ -210,7 +241,7 @@ pub fn manifest_documents(manifest: &str) -> Vec<ManifestDocument<'_>> {
 fn judge(text: &str) -> Judged {
     // Into JSON and not `serde_yaml::Value`, which refuses a mapping that
     // names a key twice. Charts render those, and the API server takes them.
-    let Ok(mut shown) = serde_yaml::from_str::<Value>(text) else {
+    let Ok(mut shown) = serde_yaml::from_str::<Value>(yaml_source(text)) else {
         return Judged::Unread;
     };
     let keys = withhold_in_document(&mut shown);
@@ -218,8 +249,11 @@ fn judge(text: &str) -> Judged {
         return Judged::Clean;
     }
     let edited = blanked_in_place(text, &still_withheld(&shown));
-    let in_place =
-        (serde_yaml::from_str::<Value>(&edited).ok().as_ref() == Some(&shown)).then_some(edited);
+    let in_place = (serde_yaml::from_str::<Value>(yaml_source(&edited))
+        .ok()
+        .as_ref()
+        == Some(&shown))
+    .then_some(edited);
     Judged::Keys {
         shown,
         keys,

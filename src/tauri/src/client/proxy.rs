@@ -242,6 +242,25 @@ fn free_port() -> std::io::Result<u16> {
 mod tests {
     use super::*;
 
+    /// kubectl can change the upstream account without replacing our loopback client.
+    #[tokio::test]
+    async fn a_proxy_cannot_bind_an_editor_to_the_account_that_will_apply() {
+        let manager = crate::client::K8sClientManager::new();
+        let proxy = KubectlProxy {
+            process: ProxyProcess {
+                stop: None,
+                exit: tokio::spawn(async { Ok(ExitStatus::default()) }),
+            },
+            port: 0,
+            kubectl: String::new(),
+            stdout: Arc::default(),
+            stderr: Arc::default(),
+        };
+        let client = manager.connect_through_proxy("shop", proxy).unwrap();
+        assert!(manager.still_holds("shop", &client));
+        assert!(manager.editing("shop", &client).is_err());
+    }
+
     struct StandIn {
         stop: Option<oneshot::Sender<()>>,
         ended: oneshot::Receiver<()>,

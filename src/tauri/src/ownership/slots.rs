@@ -45,7 +45,7 @@ fn spawn_relisting(
     relist_every: Duration,
     page_within: Duration,
 ) {
-    spawn_slot(index, slot, resource, relist_every, page_within, |_| true);
+    spawn_slot(index, slot, resource, relist_every, page_within, false);
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -81,6 +81,14 @@ pub(crate) trait SlotHost: Send + Sync + 'static {
         std::future::pending()
     }
     fn slots(&self) -> &Mutex<BTreeMap<SlotKey, SlotState>>;
+    /// Recheck the plan under the same lock that reserves or removes a slot.
+    fn begin_slot(
+        &self,
+        slot: &SlotKey,
+        resource: &ApiResource,
+        slots: &BTreeMap<SlotKey, SlotState>,
+        retry: bool,
+    ) -> bool;
     fn stops(&self) -> &Mutex<BTreeMap<SlotKey, CancellationToken>>;
     /// What this connection was refused here before, not asked again.
     fn known_refusal(&self, slot: &SlotKey) -> Option<String>;
@@ -96,8 +104,8 @@ pub(crate) trait SlotHost: Send + Sync + 'static {
     ) -> AfterEvent;
     fn listed(&self, slot: &SlotKey, stop: &CancellationToken);
     fn failed(&self, slot: &SlotKey, message: String, stop: &CancellationToken);
-    fn refused(self: &Arc<Self>, slot: &SlotKey, message: String, stop: Option<&CancellationToken>);
-    fn retire(&self, kind: &super::KindKey);
+    fn refused(self: &Arc<Self>, slot: &SlotKey, message: String, stop: &CancellationToken);
+    fn retire(&self, kind: &super::KindKey, stop: &CancellationToken);
 }
 
 pub(crate) fn spawn_slot<H: SlotHost>(
@@ -106,26 +114,52 @@ pub(crate) fn spawn_slot<H: SlotHost>(
     resource: ApiResource,
     relist_every: Duration,
     page_within: Duration,
-    start: impl FnOnce(&BTreeMap<SlotKey, SlotState>) -> bool,
+    retry: bool,
+) {
+    spawn_slot_then(
+        index,
+        slot,
+        resource,
+        relist_every,
+        page_within,
+        retry,
+        || {},
+    );
+}
+
+pub(crate) fn spawn_slot_then<H: SlotHost>(
+    index: &Arc<H>,
+    slot: SlotKey,
+    resource: ApiResource,
+    relist_every: Duration,
+    page_within: Duration,
+    retry: bool,
+    before_cached: impl FnOnce(),
 ) {
     let stop = index.stop().child_token();
     let mut watch;
     {
         let mut slots = index.slots().lock();
-        if !start(&slots) {
+        if stop.is_cancelled() || !index.begin_slot(&slot, &resource, &slots, retry) {
             return;
         }
-        if let Some(message) = index.known_refusal(&slot) {
-            drop(slots);
-            index.refused(&slot, message, None);
-            return;
-        }
+        let cached = index.known_refusal(&slot);
         let mut stops = index.stops().lock();
         if stops.contains_key(&slot) {
             return;
         }
-        watch = index.watches().clone().try_acquire_owned().ok();
         stops.insert(slot.clone(), stop.clone());
+        if let Some(message) = cached {
+            // A namespace can leave or the kind disappear before publication.
+            // Reserve the same cancellable slot a network read would own.
+            slots.insert(slot.clone(), SlotState::Syncing);
+            drop(stops);
+            drop(slots);
+            before_cached();
+            index.refused(&slot, message, &stop);
+            return;
+        }
+        watch = index.watches().clone().try_acquire_owned().ok();
         let state = if watch.is_some() {
             SlotState::Syncing
         } else {
@@ -200,11 +234,11 @@ pub(crate) fn spawn_slot<H: SlotHost>(
                             let message = watch_failure(&error);
                             if refused(&error) {
                                 index.told_refused(&slot);
-                                index.refused(&slot, message, Some(&stop));
+                                index.refused(&slot, message, &stop);
                                 break 'list;
                             }
                             if gone(&error) {
-                                index.retire(&slot.kind);
+                                index.retire(&slot.kind, &stop);
                                 break 'list;
                             }
                             index.failed(&slot, message, &stop);
@@ -368,6 +402,33 @@ impl SlotHost for ClusterIndex {
         &self.slots
     }
 
+    fn begin_slot(
+        &self,
+        slot: &SlotKey,
+        resource: &ApiResource,
+        slots: &BTreeMap<SlotKey, SlotState>,
+        _retry: bool,
+    ) -> bool {
+        let watched = self.watched.lock();
+        let Some(kind) = watched.get(&slot.kind) else {
+            return false;
+        };
+        if kind.resource.version != resource.version {
+            return false;
+        }
+        let Some(namespace) = &slot.namespace else {
+            return true;
+        };
+        let wide = SlotKey {
+            kind: slot.kind.clone(),
+            namespace: None,
+        };
+        kind.namespaced
+            && !slots.contains_key(slot)
+            && matches!(slots.get(&wide), Some(SlotState::Refused { .. }))
+            && self.scope.lock().contains(namespace)
+    }
+
     fn stops(&self) -> &Mutex<BTreeMap<SlotKey, CancellationToken>> {
         &self.stops
     }
@@ -395,17 +456,12 @@ impl SlotHost for ClusterIndex {
         ClusterIndex::failed(self, slot, message, stop);
     }
 
-    fn refused(
-        self: &Arc<Self>,
-        slot: &SlotKey,
-        message: String,
-        stop: Option<&CancellationToken>,
-    ) {
+    fn refused(self: &Arc<Self>, slot: &SlotKey, message: String, stop: &CancellationToken) {
         ClusterIndex::refused(self, slot, message, stop);
     }
 
-    fn retire(&self, kind: &super::KindKey) {
-        ClusterIndex::retire(self, kind);
+    fn retire(&self, kind: &super::KindKey, stop: &CancellationToken) {
+        ClusterIndex::retire(self, kind, stop);
     }
 }
 
@@ -499,10 +555,14 @@ impl ClusterIndex {
 
     /// A kind the cluster stopped serving holds nothing and is no longer one
     /// of the kinds: it is neither read nor named as not read.
-    fn retire(&self, kind: &super::KindKey) {
+    fn retire(&self, kind: &super::KindKey, stop: &CancellationToken) {
+        let mut slots = self.slots.lock();
+        if stop.is_cancelled() {
+            return;
+        }
         self.tell(News::Retired { kind: kind.clone() });
         self.watched.lock().remove(kind);
-        let mut slots = self.slots.lock();
+        self.refusals.lock().retain(|slot, _| &slot.kind != kind);
         let mut stops = self.stops.lock();
         let mut graph = self.graph.write();
         slots.retain(|slot, _| {
@@ -547,18 +607,13 @@ impl ClusterIndex {
 
     /// Nothing more will be read here. Across the cluster, the window's
     /// namespaces are tried instead.
-    fn refused(
-        self: &Arc<Self>,
-        slot: &SlotKey,
-        message: String,
-        stop: Option<&CancellationToken>,
-    ) {
-        self.refusals.lock().insert(slot.clone(), message.clone());
+    fn refused(self: &Arc<Self>, slot: &SlotKey, message: String, stop: &CancellationToken) {
         {
             let mut slots = self.slots.lock();
-            if stop.is_some_and(CancellationToken::is_cancelled) {
+            if stop.is_cancelled() {
                 return;
             }
+            self.refusals.lock().insert(slot.clone(), message.clone());
             self.stops.lock().remove(slot);
             let uids = self.graph.write().drop_slot(slot);
             self.tell(News::Dropped {
@@ -574,9 +629,8 @@ impl ClusterIndex {
             slots.insert(slot.clone(), SlotState::Refused { message });
         }
         if slot.namespace.is_none() {
-            if let Some(namespaces) = self.scope.lock().clone() {
-                self.fall_back(&slot.kind, &namespaces);
-            }
+            let namespaces = self.scope.lock().clone();
+            self.fall_back(&slot.kind, &namespaces);
         }
     }
 }
@@ -639,12 +693,162 @@ mod tests {
         let listed = written();
         index.failed(&slot, "reset".to_string(), &stop);
         let failed = written();
-        index.refused(&slot, "forbidden".to_string(), Some(&stop));
+        index.refused(&slot, "forbidden".to_string(), &stop);
         let refused = written();
         index.listed(&slot, &stop);
         let dated = written();
 
         assert_eq!((listed, failed, refused, dated), (0, 0, 0, 0));
+        assert_eq!(index.known_refusal(&slot), None);
+    }
+
+    /// An old fallback can be ready to start just after a later
+    /// rescope removed the namespace, with or without a cached denial.
+    #[tokio::test]
+    async fn a_delayed_scope_cannot_start_a_metadata_watch_after_its_namespace_left() {
+        let mut revived = Vec::new();
+        for cached in [false, true] {
+            let (client, _) = answering(|_, _| failure(403, "Forbidden")).await;
+            let (wide, _) = pods();
+            let index = ClusterIndex::holding(client, &[("Pod", wide.kind.clone())]);
+            let shop = SlotKey {
+                kind: wide.kind.clone(),
+                namespace: Some("shop".into()),
+            };
+            let billing = SlotKey {
+                kind: wide.kind.clone(),
+                namespace: Some("billing".into()),
+            };
+            let cancel = CancellationToken::new();
+            index.rescope(Some(vec!["shop".into(), "billing".into()]));
+            index.refused(&wide, "forbidden".into(), &cancel);
+            assert!(index.slots.lock().contains_key(&shop));
+            if cached {
+                index.refused(&shop, "forbidden".into(), &cancel);
+            }
+            index.rescope(Some(vec!["billing".into()]));
+            assert!(!index.slots.lock().contains_key(&shop));
+            index.fall_back(&wide.kind, &["shop".into()].into());
+            assert!(index.slots.lock().contains_key(&billing));
+            if index.slots.lock().contains_key(&shop) {
+                revived.push(cached);
+            }
+            index.stop.cancel();
+        }
+        assert!(revived.is_empty(), "revived metadata, cached = {revived:?}");
+    }
+
+    /// A pass that captured the resource before a 404 cannot reserve
+    /// new slots for the retired kind.
+    #[tokio::test]
+    async fn a_delayed_scope_cannot_start_a_retired_metadata_kind() {
+        let (client, _) = answering(|_, _| failure(404, "NotFound")).await;
+        let (wide, resource) = pods();
+        let index = ClusterIndex::holding(client, &[("Pod", wide.kind.clone())]);
+        let shop = SlotKey {
+            kind: wide.kind.clone(),
+            namespace: Some("shop".into()),
+        };
+        let cancel = CancellationToken::new();
+        index.rescope(Some(vec!["shop".into()]));
+        index.refused(&wide, "forbidden".into(), &cancel);
+        index.retire(&wide.kind, &cancel);
+        spawn(&index, shop, resource);
+        assert!(
+            index.slots.lock().is_empty(),
+            "retired metadata kind reopened"
+        );
+        index.stop.cancel();
+    }
+
+    /// A remembered refusal read just before a namespace leaves the
+    /// selection must not put that namespace back into the live index.
+    #[tokio::test]
+    async fn a_cached_refusal_cannot_restore_a_namespace_that_left_the_scope() {
+        let (client, _) = answering(|_, _| failure(403, "Forbidden")).await;
+        let (mut slot, resource) = pods();
+        let index = ClusterIndex::holding(client, &[("Pod", slot.kind.clone())]);
+        slot.namespace = Some("shop".into());
+        let stop = CancellationToken::new();
+        index.refused(&slot, "forbidden".to_string(), &stop);
+        index.rescope(None);
+        assert!(index.known_refusal(&slot).is_some());
+        index.refused(
+            &SlotKey {
+                kind: slot.kind.clone(),
+                namespace: None,
+            },
+            "forbidden".into(),
+            &stop,
+        );
+        index.scope.lock().insert("shop".into());
+        spawn_slot_then(
+            &index,
+            slot.clone(),
+            resource,
+            RELIST_EVERY,
+            PAGE_WITHIN,
+            false,
+            || index.rescope(None),
+        );
+        assert!(index.scope.lock().is_empty());
+        assert!(
+            !index.slots.lock().contains_key(&slot),
+            "departed namespace revived"
+        );
+        index.stop.cancel();
+    }
+
+    /// A sibling's 404 retires the kind, including its previous denials.
+    /// A rediscovered resource must not inherit the first one's refusal.
+    #[tokio::test]
+    async fn a_cached_refusal_cannot_outlive_a_retired_metadata_kind() {
+        let (client, _) = answering(|_, _| failure(403, "Forbidden")).await;
+        let (mut slot, resource) = pods();
+        let index = ClusterIndex::holding(client, &[("Pod", slot.kind.clone())]);
+        slot.namespace = Some("shop".into());
+        let stop = CancellationToken::new();
+        index.refused(&slot, "forbidden".to_string(), &stop);
+        index.rescope(None);
+        assert!(index.known_refusal(&slot).is_some());
+        index.refused(
+            &SlotKey {
+                kind: slot.kind.clone(),
+                namespace: None,
+            },
+            "forbidden".into(),
+            &stop,
+        );
+        index.scope.lock().insert("shop".into());
+        spawn_slot_then(
+            &index,
+            slot.clone(),
+            resource,
+            RELIST_EVERY,
+            PAGE_WITHIN,
+            false,
+            || index.retire(&slot.kind, &stop),
+        );
+        assert!(
+            index.known_refusal(&slot).is_none(),
+            "retired refusal retained"
+        );
+        assert!(!index.slots.lock().contains_key(&slot));
+        index.stop.cancel();
+    }
+
+    /// The namespace left the selection before its last list returned 404.
+    /// The metadata watch that replaced it still owns the kind.
+    #[tokio::test]
+    async fn a_watch_stopped_before_not_found_cannot_retire_its_successor() {
+        let (client, _) = answering(|_, _| failure(404, "NotFound")).await;
+        let (slot, _) = pods();
+        let index = ClusterIndex::holding(client, &[("Pod", slot.kind.clone())]);
+        let stop = CancellationToken::new();
+        stop.cancel();
+        SlotHost::retire(&*index, &slot.kind, &stop);
+        assert!(index.knows(&slot.kind));
+        assert_eq!(index.slots.lock().get(&slot), Some(&SlotState::Syncing));
     }
 
     fn pods() -> (SlotKey, ApiResource) {

@@ -859,15 +859,25 @@ keptByName(
 );
 
 /** An answer about a write belongs to the client that sent it, even when a recheck is pending. */
-export async function waitForKubeconfig(context: string | null) {
+export async function waitForKubeconfig(
+  context: string | null,
+  signal?: AbortSignal
+) {
   if (context === null) return;
-  while (useClusterStore.getState().checkingEntries.includes(context)) {
+  while (
+    !signal?.aborted &&
+    useClusterStore.getState().checkingEntries.includes(context)
+  ) {
     await new Promise<void>((resolve) => {
-      const off = useClusterStore.subscribe(({ checkingEntries }) => {
-        if (checkingEntries.includes(context)) return;
+      const finish = () => {
+        signal?.removeEventListener("abort", finish);
         off();
         resolve();
+      };
+      const off = useClusterStore.subscribe(({ checkingEntries }) => {
+        if (!checkingEntries.includes(context)) finish();
       });
+      signal?.addEventListener("abort", finish, { once: true });
     });
   }
 }

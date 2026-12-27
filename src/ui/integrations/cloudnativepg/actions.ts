@@ -3,8 +3,8 @@ import { applyError } from "@/lib/apply-error";
 import { commandOrigin, fromCommand } from "@/lib/command-origin";
 import type { en } from "@/i18n/catalogue";
 import type { T } from "@/i18n/useT";
-import { CLUSTERS_CRD } from "./data";
-import { operatorUid } from "../operator-writes";
+import { CLUSTERS_CRD, GROUP } from "./data";
+import { operatorUid, type OperatorWrites } from "../operator-writes";
 import {
   FENCED,
   HIBERNATION,
@@ -203,10 +203,24 @@ export const NO_FENCE_VERSION = "cnpg:missing-resource-version";
 const WOULD_NARROW =
   "the whole cluster is fenced with `*`; one instance cannot be taken out of it";
 
+export function backupSubject(cluster: PgCluster, stamp: string) {
+  const suffix = stamp.replace(/[-:.Z]/g, "").toLowerCase();
+  const prefix = cluster.name
+    .slice(0, 63 - suffix.length - 1)
+    .replace(/[.-]+$/, "");
+  return {
+    group: GROUP,
+    kind: "Backup",
+    name: `${prefix}-${suffix}`,
+    namespace: cluster.namespace,
+  };
+}
+
 /** Perform one action. The patch is a merge patch on the annotation CNPG watches. */
 export async function perform(
   action: PgAction,
   cluster: PgCluster,
+  session: OperatorWrites["session"] = null,
   now: Date = new Date()
 ): Promise<void> {
   const stamp = now.toISOString();
@@ -238,17 +252,18 @@ export async function perform(
     case "backup": {
       // Left out, CNPG fills in `barmanObjectStore` whatever the cluster has.
       if (!action.method) throw new Error(NO_METHOD);
+      if (!session) throw new Error(BACKUP_REFUSED);
       const { method, plugin } = action.method;
-      const name = `${cluster.name}-${stamp.replace(/[-:]/g, "").slice(0, 15).toLowerCase()}`;
+      const { name } = backupSubject(cluster, stamp);
       const manifest = [
         "apiVersion: postgresql.cnpg.io/v1",
         "kind: Backup",
         "metadata:",
         `  name: ${name}`,
-        `  namespace: ${cluster.namespace}`,
+        `  namespace: ${JSON.stringify(cluster.namespace)}`,
         "spec:",
         "  cluster:",
-        `    name: ${cluster.name}`,
+        `    name: ${JSON.stringify(cluster.name)}`,
         `  method: ${method}`,
         // Quoted: the name is whatever the cluster's spec holds.
         ...(plugin
@@ -256,7 +271,11 @@ export async function perform(
           : []),
       ].join("\n");
       const sent = commandOrigin();
-      const applied = await commands.applyManifest(manifest, cluster.namespace);
+      const applied = await commands.applyManifest(
+        manifest,
+        cluster.namespace,
+        { ...session, via: "create", uid: operatorUid(cluster.uid) }
+      );
       const outcome = applied.documents[0]?.outcome;
       if (!outcome || outcome.says === "notSent")
         throw fromCommand(new Error(BACKUP_REFUSED), sent);

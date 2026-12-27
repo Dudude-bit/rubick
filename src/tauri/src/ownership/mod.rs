@@ -231,7 +231,7 @@ pub struct ClusterIndex {
     unserved: Mutex<BTreeMap<KindKey, Reading>>,
     unread_groups: Mutex<Vec<UnreadGroup>>,
     /// The window's namespaces, where a refused kind is read instead.
-    scope: Mutex<Option<Vec<String>>>,
+    scope: Mutex<BTreeSet<String>>,
     last_used: Mutex<Instant>,
     client: Client,
     stop: CancellationToken,
@@ -373,7 +373,7 @@ impl OwnershipIndexes {
                     unwatched: Mutex::new(BTreeMap::new()),
                     unserved: Mutex::new(BTreeMap::new()),
                     unread_groups: Mutex::new(catalog.unread),
-                    scope: Mutex::new(scope),
+                    scope: Mutex::new(scope.into_iter().flatten().collect()),
                     last_used: Mutex::new(Instant::now()),
                     client,
                     stop: CancellationToken::new(),
@@ -811,10 +811,10 @@ impl ClusterIndex {
     /// reading it in those that left: the window has one scope, and a watch
     /// per kind for every namespace ever picked ran until the index idled.
     fn rescope(self: &Arc<Self>, scope: Option<Vec<String>>) {
-        let namespaces = scope.clone().unwrap_or_default();
-        *self.scope.lock() = scope;
+        let namespaces: BTreeSet<_> = scope.into_iter().flatten().collect();
         {
             let mut slots = self.slots.lock();
+            self.scope.lock().clone_from(&namespaces);
             let mut stops = self.stops.lock();
             let mut graph = self.graph.write();
             slots.retain(|slot, _| {
@@ -850,7 +850,7 @@ impl ClusterIndex {
     }
 
     /// A kind refused across the cluster, read in each namespace instead.
-    fn fall_back(self: &Arc<Self>, kind: &KindKey, namespaces: &[String]) {
+    fn fall_back(self: &Arc<Self>, kind: &KindKey, namespaces: &BTreeSet<String>) {
         let resource = {
             let watched = self.watched.lock();
             match watched.get(kind) {
@@ -863,9 +863,6 @@ impl ClusterIndex {
                 kind: kind.clone(),
                 namespace: Some(namespace.clone()),
             };
-            if self.slots.lock().contains_key(&slot) {
-                continue;
-            }
             slots::spawn(self, slot, resource.clone());
         }
     }
@@ -944,7 +941,7 @@ impl ClusterIndex {
             unwatched: Mutex::new(BTreeMap::new()),
             unserved: Mutex::new(BTreeMap::new()),
             unread_groups: Mutex::new(Vec::new()),
-            scope: Mutex::new(None),
+            scope: Mutex::default(),
             last_used: Mutex::new(Instant::now()),
             client,
             stop: CancellationToken::new(),
@@ -1651,7 +1648,7 @@ mod tests {
         let both = Some(Reading::Partial {
             namespaces: vec!["shop".to_string(), "web".to_string()],
         });
-        *index.scope.lock() = Some(vec!["shop".to_string(), "web".to_string()]);
+        index.rescope(Some(vec!["shop".to_string(), "web".to_string()]));
         slots::spawn(&index, slot(None), resource);
         for _ in 0..300 {
             if reading() == both {

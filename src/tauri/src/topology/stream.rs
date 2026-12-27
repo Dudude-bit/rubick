@@ -7,6 +7,7 @@ use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 use std::time::Duration;
 
+use futures::StreamExt;
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 
@@ -268,6 +269,23 @@ impl Opening {
             kinds: self.map.stores().kinds(),
         }
     }
+
+    async fn refresh(&self) -> Result<Option<OtherPolicies>, String> {
+        if let Some(lease) = &self.lease {
+            lease.touch();
+        }
+        if let Some(check) = &self.session {
+            if self.map.stores().failing() {
+                if let Some(said) = check().await {
+                    return Err(said);
+                }
+            }
+        }
+        Ok(match &self.reread {
+            Some(reread) => reread().await,
+            None => None,
+        })
+    }
 }
 
 /// Runs a stream to its end, which it returns; the caller sends it.
@@ -309,16 +327,25 @@ pub async fn run(opening: Opening) -> TopologyEnd {
 
     let mut last = tokio::time::Instant::now();
     let mut touch = tokio::time::interval(opening.touch_every);
-    // A touch whose asks outlived the next one is not made up at once: the
-    // changes waiting behind it are drawn first, or a slow reread would hold
-    // the map still for as long as it stays slow.
     touch.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // Keep one request alive across redraws. Waiting inside the tick arm would
+    // block both changes and cancellation, and the next tick could already be due.
+    let checks = futures::stream::unfold(touch, |mut ticks| {
+        let opening = &opening;
+        async move {
+            ticks.tick().await;
+            let reply = tokio::time::timeout(opening.ask_at_most, opening.refresh()).await;
+            Some((reply, ticks))
+        }
+    });
+    tokio::pin!(checks);
     loop {
         let mut touched = Touched::default();
         tokio::select! {
             biased;
             () = opening.cancel.cancelled() => return TopologyEnd::Closed,
             () = replaced.cancelled() => return TopologyEnd::Replaced,
+            // Prefer changes that arrived while a policy reread was in flight.
             change = changes.recv() => match change {
                 Ok(change) => touched.merge(change),
                 // What was lost may have been a kind's reading: the rail is
@@ -329,34 +356,14 @@ pub async fn run(opening: Opening) -> TopologyEnd {
                 }
                 Err(broadcast::error::RecvError::Closed) => return TopologyEnd::Replaced,
             },
-            _ = touch.tick() => {
-                if let Some(lease) = &opening.lease {
-                    lease.touch();
+            Some(asked) = checks.next() => match asked {
+                Ok(Err(said)) => return TopologyEnd::Failed { said },
+                Ok(Ok(Some(read))) if read != others => {
+                    others = read;
+                    touched.all = true;
                 }
-                let asked = tokio::time::timeout(opening.ask_at_most, async {
-                    if let Some(check) = &opening.session {
-                        if opening.map.stores().failing() {
-                            if let Some(said) = check().await {
-                                return Err(said);
-                            }
-                        }
-                    }
-                    Ok(match &opening.reread {
-                        Some(reread) => reread().await,
-                        None => None,
-                    })
-                })
-                .await;
-                match asked {
-                    Ok(Err(said)) => return TopologyEnd::Failed { said },
-                    Ok(Ok(Some(read))) if read != others => {
-                        others = read;
-                        touched.all = true;
-                    }
-                    // Nothing new, or no answer in time: asked again next touch.
-                    _ => continue,
-                }
-            }
+                _ => continue,
+            },
         }
         tokio::select! {
             biased;
@@ -407,6 +414,49 @@ mod tests {
     };
     use crate::resources::{Existence, ObjectRef, Relation};
     use std::collections::BTreeMap;
+
+    /// Waiting for the cluster inside a touch kept a closed map alive until the request expired.
+    #[tokio::test]
+    async fn closing_the_map_cancels_an_outstanding_reread() {
+        use crate::topology::{Feed, Kind, Reading};
+
+        let map = Arc::new(ClusterMap::default());
+        map.feed(Kind::ALL.iter().map(|&kind| Feed::Read {
+            kind,
+            namespace: None,
+            reading: Reading::Synced,
+        }));
+        let started = Arc::new(tokio::sync::Notify::new());
+        let signal = started.clone();
+        let cancel = CancellationToken::new();
+        let (events, _rx) = broadcast::channel(8);
+        let task = tokio::spawn(run(Opening {
+            stream_id: "closing".into(),
+            scope: Some(vec![]),
+            map,
+            others: OtherPolicies::none(),
+            reread: Some(Arc::new(move || {
+                signal.notify_one();
+                Box::pin(std::future::pending())
+            })),
+            session: None,
+            cancel: cancel.clone(),
+            events,
+            lease: None,
+            ask_at_most: ASK_AT_MOST,
+            touch_every: TOUCH_EVERY,
+        }));
+        let within = Duration::from_secs(5);
+        tokio::time::timeout(within, started.notified())
+            .await
+            .expect("reread started");
+        cancel.cancel();
+        let end = tokio::time::timeout(within, task)
+            .await
+            .expect("closure did not wait for the pending policy read")
+            .expect("stream returned its outcome");
+        assert_eq!(end, TopologyEnd::Closed);
+    }
 
     fn node(kind: &str, ns: &str, name: &str, verdict: NodeVerdict) -> TopologyNode {
         let object = ObjectRef::new(kind, name, Some(ns.to_string()), Existence::Present);

@@ -9,6 +9,7 @@
 import { useEffect, useSyncExternalStore } from "react";
 
 import { commands } from "@/lib/commands";
+import { forgetCommandOrigins } from "@/lib/command-origin";
 import { listenEvent } from "@/lib/events";
 import {
   credentialsRenewed,
@@ -27,6 +28,7 @@ export function useWatchForRenewals(): void {
       // A renewal for a cluster this window is not showing replaced a
       // client nothing here holds; restarting its streams buys nothing.
       if (event.payload.context !== useClusterStore.getState().currentContext) {
+        forgetCommandOrigins((context) => context === event.payload.context);
         return;
       }
       credentialsRenewed();

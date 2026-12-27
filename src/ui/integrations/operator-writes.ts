@@ -21,7 +21,9 @@ export function operatorFailure(title: string, error: unknown, t: T) {
     : title;
 }
 
-export type OperatorWrites = ReturnType<typeof useOperatorWrites>;
+export type OperatorWrites<T = unknown> = ReturnType<
+  typeof useOperatorWrites<T>
+>;
 
 /** The cache can receive a refusal or a replacement before React replaces the button. */
 export function useOperatorWrites<T>(
@@ -48,6 +50,10 @@ export function useOperatorWrites<T>(
   return {
     known,
     scope: JSON.stringify([context, generation, sessionId]),
+    session:
+      context && sessionId
+        ? { via: "session" as const, context, id: sessionId }
+        : null,
     succeeded: async (title: string) => {
       const owner = knownOrigin(origin);
       toastWriteResult(title, owner, {});
@@ -59,9 +65,9 @@ export function useOperatorWrites<T>(
       await client.cancelQueries({ queryKey });
       if (knownOrigin(owner)) await client.invalidateQueries({ queryKey });
     },
-    current: () => {
+    current: (matches?: (latest: T) => boolean) => {
       const live = useClusterStore.getState();
-      const state = client.getQueryState(
+      const state = client.getQueryState<T>(
         queryKeys.integrationData(context, ...suffix)
       );
       return (
@@ -73,7 +79,8 @@ export function useOperatorWrites<T>(
         commandOrigin().generation === generation &&
         state?.status === "success" &&
         state.fetchFailureCount === 0 &&
-        state.data === data
+        (state.data === data ||
+          (state.data !== undefined && matches?.(state.data) === true))
       );
     },
   };
