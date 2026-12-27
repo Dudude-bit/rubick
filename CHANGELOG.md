@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.4.0] - 2026-12-27
+
+### Added
+
+- **Choose a comfortable text size.** Set the UI text size in Appearance
+  settings and keep the choice across restarts. (#381)
+
 ### Changed
 
 - **Retry a failed sign-in right away.** If the credential provider fails,
@@ -14,6 +21,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   through `kubectl proxy`. A login timeout and a server timeout now have
   separate messages. Anonymous contexts and a server's HTTP 401 response
   can still use the proxy. (#376)
+
+- Cluster actions, sign-in tools, cached views and integration results stay
+  attached to the connection that answered, even when another cluster is
+  selected. (#375, #377, #379)
+
+### Fixed
+
+- Pending Pod logs and large list searches remain usable while data is still
+  arriving. Timeline history and Service replies are delivered without
+  dropping large responses.
 
 ## [5.3.0] - 2026-12-19
 
