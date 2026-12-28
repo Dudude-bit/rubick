@@ -44,7 +44,7 @@ hyper-util = { version = "0.1", default-features = false, features = [
   "client-legacy",
   "http1",
 ] }
-kube = { version = "4.2", default-features = false, features = [
+kube = { version = "5.3", default-features = false, features = [
   "client",
   "config",
   "runtime",
