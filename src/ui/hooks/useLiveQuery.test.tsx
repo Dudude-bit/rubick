@@ -238,6 +238,28 @@ describe("a surface nobody is looking at", () => {
     await settle();
     expect(reads).toBe(onArrival + 1);
   });
+
+  it("keeps a background observer re-reading while the window is hidden", async () => {
+    const query = vi.fn(async () => "answer");
+    const BackgroundProbe = () => {
+      useLiveQueries<string>({
+        queries: [{ queryKey: ["background"], queryFn: query }],
+        refresh: "fast",
+        background: true,
+      });
+      return null;
+    };
+
+    wrap(<BackgroundProbe />);
+    await settle();
+    const onArrival = query.mock.calls.length;
+    act(() => {
+      useWindowActivity.setState({ visible: false, focused: false });
+    });
+    await advance(BACKOFF.unfocusedFloor + 1);
+
+    expect(query.mock.calls.length).toBeGreaterThan(onArrival);
+  });
 });
 
 describe("a surface off screen, whatever else happens", () => {

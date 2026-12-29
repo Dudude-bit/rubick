@@ -4,6 +4,8 @@ import {
   notificationKeyOf,
   usePinnedServiceNotificationsStore,
 } from "./pinnedServiceNotificationsStore";
+import { nameIsAnotherCluster } from "@/lib/kept-by-name";
+import { named } from "@/lib/named";
 
 const pin = {
   context: "prod",
@@ -17,6 +19,7 @@ beforeEach(() => {
   usePinnedServiceNotificationsStore.setState({
     all: false,
     overrides: {},
+    states: {},
   });
 });
 
@@ -49,5 +52,23 @@ describe("pinned service notification settings", () => {
     store.setOverride(pin, null);
     expect(store.enabledFor(pin)).toBe(false);
     expect(notificationKeyOf(pin)).toBe("prod/Deployment/shop/payments");
+  });
+
+  it("drops per-context settings when the context name points to another cluster", () => {
+    const store = usePinnedServiceNotificationsStore.getState();
+    store.setOverride(pin, true);
+    store.setStates(
+      named({
+        "prod/Deployment/shop/payments": "healthy",
+        "dev/Deployment/shop/orders": "broken",
+      })
+    );
+
+    nameIsAnotherCluster("prod");
+
+    expect(usePinnedServiceNotificationsStore.getState().overrides).toEqual({});
+    expect(usePinnedServiceNotificationsStore.getState().states).toEqual({
+      "dev/Deployment/shop/orders": "broken",
+    });
   });
 });

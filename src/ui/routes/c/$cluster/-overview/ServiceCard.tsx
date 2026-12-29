@@ -164,13 +164,25 @@ export function ServiceCard({
           type="button"
           aria-label={t(
             "services",
-            notificationsEnabled ? "notifyOff" : "notifyOn"
+            pin.kind === "CronJob"
+              ? "notifyUnsupported"
+              : notificationsEnabled
+                ? "notifyOff"
+                : "notifyOn"
           )}
-          title={t("services", notificationsEnabled ? "notifyOff" : "notifyOn")}
+          title={t(
+            "services",
+            pin.kind === "CronJob"
+              ? "notifyUnsupported"
+              : notificationsEnabled
+                ? "notifyOff"
+                : "notifyOn"
+          )}
+          disabled={pin.kind === "CronJob"}
           onClick={() => setNotificationOverride(pin, !notificationsEnabled)}
-          className="-my-2 flex h-10 w-10 flex-none items-center justify-center rounded text-fg-fnt transition-colors hover:bg-hover hover:text-fg-mut active:scale-[0.96] focus-visible:outline-hidden focus-visible:ring-1 focus-visible:ring-info"
+          className="-my-2 flex h-10 w-10 flex-none items-center justify-center rounded text-fg-fnt transition-colors hover:bg-hover hover:text-fg-mut active:scale-[0.96] focus-visible:outline-hidden focus-visible:ring-1 focus-visible:ring-info disabled:cursor-not-allowed disabled:opacity-50"
         >
-          {notificationsEnabled ? (
+          {notificationsEnabled && pin.kind !== "CronJob" ? (
             <Bell aria-hidden="true" className="h-3.5 w-3.5" />
           ) : (
             <BellOff aria-hidden="true" className="h-3.5 w-3.5" />

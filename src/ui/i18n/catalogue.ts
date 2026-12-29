@@ -3147,10 +3147,14 @@ export const en = {
     pinWords: "pin my services home page favourite",
     notifyOn: "Notify when this service breaks",
     notifyOff: "Stop notifications for this service",
+    notifyUnsupported: "Notifications are not available for CronJobs.",
     breakNotificationTitle: "{name} broke in {context}",
     breakNotificationBody: "{reason}",
     breakReasonGone: "The workload no longer exists.",
-    breakReasonReplicas: "Only {ready} of {total} replicas are ready.",
+    breakReasonReplicas: {
+      one: "Only {ready} of {total} replica is ready.",
+      other: "Only {ready} of {total} replicas are ready.",
+    },
   },
   share: {
     publish: "Publish",
@@ -6374,7 +6378,7 @@ export const en = {
       "Colour tells resource kinds apart and gives each object a stable tint. Minimal keeps the icon only.",
     pinnedServiceNotifications: "Pinned service notifications",
     pinnedServiceNotificationsHint:
-      "Notify when an enabled pinned service changes from healthy to broken. Off by default.",
+      "Notify when an enabled pinned Deployment, StatefulSet or DaemonSet changes from healthy to broken. Off by default.",
     searchPinnedServiceNotificationsWords:
       "pinned services alerts desktop broken notification",
     colouringFull: "Full",

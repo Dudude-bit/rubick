@@ -20,7 +20,7 @@ import {
 } from "@/stores/pinnedServiceNotificationsStore";
 import { useT } from "@/i18n/useT";
 import type { ResourceConnections } from "@/generated/types";
-import { entryOf, named, withEntry, type Named } from "@/lib/named";
+import { entryOf, entriesOf, named, withEntry, type Named } from "@/lib/named";
 
 interface PinnedRead {
   data: ResourceConnections | undefined;
@@ -29,7 +29,15 @@ interface PinnedRead {
 
 function healthOf(state: ServiceState): PinnedServiceHealth | null {
   if (state.state === "ready") return "healthy";
-  if (state.state === "short" || state.state === "gone") return "broken";
+  if (state.state === "gone") return "broken";
+  if (state.state === "short") {
+    if (!state.rollout) return "broken";
+    return state.rollout.state === "stalled" ||
+      state.rollout.state === "unavailable" ||
+      state.rollout.state === "short"
+      ? "broken"
+      : null;
+  }
   return null;
 }
 
@@ -42,11 +50,12 @@ function reasonOf(state: ServiceState, t: ReturnType<typeof useT>): string {
           state.rollout.state === "unavailable") &&
         state.rollout.message
       )
-        return state.rollout.message;
+        return withoutCredentials(state.rollout.message);
     }
     return t("services", "breakReasonReplicas", {
       ready: state.ready,
       total: state.total,
+      n: state.total,
     });
   }
   return t("services", "breakReasonGone");
@@ -75,6 +84,7 @@ export function usePinnedServiceNotifications() {
       pins.filter(
         (pin) =>
           pin.context === context &&
+          pin.kind !== "CronJob" &&
           (entryOf(overrides, notificationKeyOf(pin)) ?? all)
       ),
     [all, context, overrides, pins]
@@ -82,7 +92,8 @@ export function usePinnedServiceNotifications() {
 
   const reads = useLiveQueries<PinnedRead>({
     queries: watchedPins.map((pin) => ({
-      queryKey: queryKeys.connections(
+      queryKey: queryKeys.pinnedServiceConnections(
+        pin.context,
         pin.kind,
         pin.namespace,
         pin.name,
@@ -111,13 +122,11 @@ export function usePinnedServiceNotifications() {
       retry: false,
     })),
     refresh: CARD_REFRESH,
+    background: true,
   });
 
   useEffect(() => {
-    if (watchedPins.length === 0) {
-      setStates(named());
-      return;
-    }
+    if (watchedPins.length === 0) return;
     if (reads.data.length !== watchedPins.length) return;
 
     let current: Named<PinnedServiceHealth | null> = named();
@@ -137,7 +146,10 @@ export function usePinnedServiceNotifications() {
       if (previous) activePrevious = withEntry(activePrevious, key, previous);
     }
     const observed = observePinnedServiceStates(activePrevious, current);
-    setStates(observed.states);
+    let merged = storedStates;
+    for (const [key, health] of entriesOf(observed.states))
+      merged = withEntry(merged, key, health);
+    setStates(merged);
     for (const key of observed.notify) {
       const pin = watchedPins.find(
         (candidate) => notificationKeyOf(candidate) === key

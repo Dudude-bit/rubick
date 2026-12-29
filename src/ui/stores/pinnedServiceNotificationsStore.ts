@@ -1,10 +1,12 @@
 import { create } from "zustand";
 import { persist } from "zustand/middleware";
 
+import { persistedByName } from "@/lib/kept-by-name";
 import { pinKey, type ServicePin } from "@/lib/my-services";
 import type { PinnedServiceHealth } from "@/lib/pinned-service-notifications";
 import {
   entryOf,
+  entriesOf,
   named,
   storedEntries,
   withoutEntry,
@@ -88,3 +90,15 @@ export const usePinnedServiceNotificationsStore =
       }
     )
   );
+
+persistedByName((context) => {
+  const prefix = `${context}/`;
+  usePinnedServiceNotificationsStore.setState((state) => ({
+    overrides: named(
+      entriesOf(state.overrides).filter(([key]) => !key.startsWith(prefix))
+    ),
+    states: named(
+      entriesOf(state.states).filter(([key]) => !key.startsWith(prefix))
+    ),
+  }));
+});

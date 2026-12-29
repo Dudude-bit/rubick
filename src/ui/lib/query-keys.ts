@@ -257,6 +257,21 @@ export const queryKeys = {
     name: string | undefined,
     routeReads: string[] | null
   ): unknown[] => ["connections", kind, namespace ?? null, name, routeReads],
+  /** The background pinned-service monitor keeps a wrapper around the neighbourhood read. */
+  pinnedServiceConnections: (
+    context: string,
+    kind: string,
+    namespace: string | null | undefined,
+    name: string | undefined,
+    routeReads: string[] | null
+  ): unknown[] => [
+    "pinned-service-connections",
+    context,
+    kind,
+    namespace ?? null,
+    name,
+    routeReads,
+  ],
 
   /**
    * `list_namespaces` as a plain read. Not the Namespaces page's list, which

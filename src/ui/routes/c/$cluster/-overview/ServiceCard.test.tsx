@@ -67,8 +67,8 @@ const pin = {
   pinnedAt: 1,
 };
 
-const mount = () =>
-  renderWithRouter(<ServiceCard pin={pin} onUnpin={() => {}} />, {
+const mount = (servicePin = pin) =>
+  renderWithRouter(<ServiceCard pin={servicePin} onUnpin={() => {}} />, {
     at: "/c/prod",
     route: "/c/$cluster",
   });
@@ -525,6 +525,16 @@ describe("what a card offers Share", () => {
           section.id === `pin:${pin.kind}/${pin.namespace}/${pin.name}`
       )
     ).toBe(true);
+  });
+
+  it("disables the notification toggle for CronJobs whose state is unread", async () => {
+    await mount({ ...pin, kind: "CronJob" });
+
+    expect(
+      screen.getByRole("button", {
+        name: "Notifications are not available for CronJobs.",
+      })
+    ).toBeDisabled();
   });
 });
 

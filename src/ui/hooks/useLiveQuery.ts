@@ -247,11 +247,14 @@ export function useLiveQueries<T>(options: {
     >
   >;
   refresh: RefreshRate | false;
+  /** Keep this root-level observer polling while the window is hidden. */
+  background?: boolean;
 }): LiveQueriesResult<T> {
   const surfaceVisible = useSurfaceVisible();
   const windowVisible = useWindowActivity((s) => s.visible);
   const focused = useWindowActivity((s) => s.focused);
-  const visible = surfaceVisible && windowVisible;
+  const visible =
+    surfaceVisible && (windowVisible || options.background === true);
   const enabled = options.queries.every((query) => query.enabled !== false);
 
   const base =
