@@ -51,6 +51,7 @@ import { ServiceCard } from "./ServiceCard";
 import { lastChangeOf, pinShare } from "./service-card-share";
 import { translate } from "@/i18n";
 import { useLocaleStore } from "@/stores/localeStore";
+import { usePinnedServiceNotificationsStore } from "@/stores/pinnedServiceNotificationsStore";
 import type { T } from "@/i18n/useT";
 
 /** Every row placed by a read, for tests that are not about placing. */
@@ -75,9 +76,26 @@ const mount = () =>
 beforeEach(() => {
   read.error = null;
   read.workload = { replicas: 1, readyReplicas: 1, rollout: null };
+  usePinnedServiceNotificationsStore.setState({
+    all: false,
+    overrides: {},
+    states: {},
+  });
 });
 
 describe("what a card says about its state", () => {
+  it("offers a per-service desktop notification toggle", async () => {
+    await mount();
+
+    const toggle = screen.getByRole("button", {
+      name: "Notify when this service breaks",
+    });
+    await userEvent.click(toggle);
+    expect(usePinnedServiceNotificationsStore.getState().enabledFor(pin)).toBe(
+      true
+    );
+  });
+
   /**
    * The card handed the state only the message, and the code the backend
    * sent with it was lost on the way: a deleted Deployment read as "could

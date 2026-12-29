@@ -9,6 +9,7 @@ vi.mock("@/components/ui/use-toast", () => ({
 
 import { AppearanceSettings } from "./AppearanceSettings";
 import { useLocaleStore } from "@/stores/localeStore";
+import { usePinnedServiceNotificationsStore } from "@/stores/pinnedServiceNotificationsStore";
 
 describe("the language picker", () => {
   /**
@@ -44,5 +45,23 @@ describe("the global text size picker", () => {
     expect(option).toBeVisible();
     fireEvent.click(option);
     expect(document.documentElement.style.fontSize).toBe("22px");
+  });
+});
+
+describe("pinned service notifications", () => {
+  it("keeps desktop alerts off until the global switch is enabled", async () => {
+    usePinnedServiceNotificationsStore.setState({
+      all: false,
+      overrides: {},
+      states: {},
+    });
+    render(<AppearanceSettings />);
+
+    const toggle = screen.getByRole("switch", {
+      name: "Pinned service notifications",
+    });
+    expect(toggle).not.toBeChecked();
+    fireEvent.click(toggle);
+    expect(usePinnedServiceNotificationsStore.getState().all).toBe(true);
   });
 });

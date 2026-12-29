@@ -3327,6 +3327,12 @@ export const ru: Catalogue = {
       "Открепите что-нибудь на домашней странице, чтобы освободить место.",
     pinWords:
       "pin закрепить мои сервисы домашняя страница избранное favourite my services home page",
+    notifyOn: "Сообщать, если сервис сломается",
+    notifyOff: "Не сообщать о сервисе",
+    breakNotificationTitle: "{name} сломался в кластере {context}",
+    breakNotificationBody: "{reason}",
+    breakReasonGone: "Рабочей нагрузки больше нет.",
+    breakReasonReplicas: "Готовы только {ready} из {total} реплик.",
   },
   share: {
     publish: "Опубликовать",
@@ -7068,6 +7074,11 @@ export const ru: Catalogue = {
     resourceColouring: "Цвет ресурсов",
     resourceColouringHint:
       "Цвет различает виды ресурсов и даёт каждому объекту постоянный оттенок. «Минимально» оставляет только значок.",
+    pinnedServiceNotifications: "Уведомления о закреплённых сервисах",
+    pinnedServiceNotificationsHint:
+      "Сообщать, когда включённый закреплённый сервис меняется с исправного на сломанный. По умолчанию выключено.",
+    searchPinnedServiceNotificationsWords:
+      "закреплённые сервисы уведомления рабочий стол сломался pinned services alerts desktop broken notification",
     colouringFull: "Полностью",
     colouringFullHint: "Цветом и вид, и имя",
     colouringMinimal: "Минимально",
