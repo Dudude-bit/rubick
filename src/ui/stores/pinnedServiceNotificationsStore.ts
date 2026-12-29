@@ -15,7 +15,7 @@ import {
 } from "@/lib/named";
 
 export function notificationKeyOf(pin: ServicePin): string {
-  return `${pin.context}/${pinKey(pin)}`;
+  return `${encodeURIComponent(pin.context)}/${pinKey(pin)}`;
 }
 
 interface PinnedServiceNotificationsState {
@@ -92,7 +92,7 @@ export const usePinnedServiceNotificationsStore =
   );
 
 persistedByName((context) => {
-  const prefix = `${context}/`;
+  const prefix = `${encodeURIComponent(context)}/`;
   usePinnedServiceNotificationsStore.setState((state) => ({
     overrides: named(
       entriesOf(state.overrides).filter(([key]) => !key.startsWith(prefix))

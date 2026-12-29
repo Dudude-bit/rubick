@@ -282,6 +282,7 @@ export function useLiveQueries<T>(options: {
       ...query,
       enabled: surfaceVisible ? query.enabled : false,
       refetchInterval: everyMs,
+      refetchIntervalInBackground: options.background === true,
     })),
     combine: joinParts,
   });

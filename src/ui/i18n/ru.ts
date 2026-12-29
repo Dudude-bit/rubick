@@ -3334,10 +3334,10 @@ export const ru: Catalogue = {
     breakNotificationBody: "{reason}",
     breakReasonGone: "Рабочей нагрузки больше нет.",
     breakReasonReplicas: {
-      one: "Готова только {ready} из {total} реплики.",
-      few: "Готовы только {ready} из {total} реплик.",
-      many: "Готовы только {ready} из {total} реплик.",
-      other: "Готовы только {ready} из {total} реплик.",
+      one: "Готово только {ready} из {total} реплики.",
+      few: "Готово только {ready} из {total} реплик.",
+      many: "Готово только {ready} из {total} реплик.",
+      other: "Готово только {ready} из {total} реплик.",
     },
   },
   share: {

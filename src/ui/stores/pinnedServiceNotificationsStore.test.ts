@@ -71,4 +71,27 @@ describe("pinned service notification settings", () => {
       "dev/Deployment/shop/orders": "broken",
     });
   });
+
+  it("keeps a context whose name extends the replaced context", () => {
+    const base = { ...pin, context: "prod" };
+    const nested = { ...pin, context: "prod/eu", name: "orders" };
+    const store = usePinnedServiceNotificationsStore.getState();
+    store.setOverride(base, true);
+    store.setOverride(nested, true);
+    store.setStates(
+      named({
+        [notificationKeyOf(base)]: "healthy",
+        [notificationKeyOf(nested)]: "healthy",
+      })
+    );
+
+    nameIsAnotherCluster("prod");
+
+    expect(usePinnedServiceNotificationsStore.getState().overrides).toEqual({
+      [notificationKeyOf(nested)]: true,
+    });
+    expect(usePinnedServiceNotificationsStore.getState().states).toEqual({
+      [notificationKeyOf(nested)]: "healthy",
+    });
+  });
 });
