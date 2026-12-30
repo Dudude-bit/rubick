@@ -2,10 +2,10 @@ import { AlertCircle, CheckCircle2, CircleHelp, RefreshCw } from "lucide-react";
 
 import type { ContextInfo } from "@/generated/types";
 import { useClusterHealth } from "@/hooks/useClusterHealth";
+import { useNowEvery } from "@/hooks/useNow";
 import { clusterHealthView, clusterHealthWords } from "@/lib/cluster-health";
-import { useRealtimeAge } from "@/hooks/useRealtimeAge";
 import { useT } from "@/i18n/useT";
-import { cn } from "@/lib/utils";
+import { cn, formatSince } from "@/lib/utils";
 
 const TONE = {
   ok: { text: "text-ok", Icon: CheckCircle2 },
@@ -24,6 +24,7 @@ export function ClusterHealthPanel({
   const t = useT();
   const names = contexts.map((context) => context.name);
   const health = useClusterHealth(names);
+  const now = useNowEvery(1_000);
   const byContext = new Map(
     health.data.map((summary) => [summary.context, summary])
   );
@@ -44,6 +45,7 @@ export function ClusterHealthPanel({
             summary={byContext.get(context.name)}
             onSelect={onSelect}
             onRetry={health.refetch}
+            now={now}
             t={t}
           />
         ))}
@@ -57,12 +59,14 @@ function ClusterHealthRow({
   summary,
   onSelect,
   onRetry,
+  now,
   t,
 }: {
   context: ContextInfo;
   summary: ReturnType<typeof useClusterHealth>["data"][number] | undefined;
   onSelect: (context: string) => void;
   onRetry: () => void;
+  now: number;
   t: ReturnType<typeof useT>;
 }) {
   const tone = summary
@@ -72,7 +76,6 @@ function ClusterHealthRow({
     ? clusterHealthWords(summary, t)
     : { status: t("cluster", "healthUnread"), reason: null };
   const Icon = TONE[tone.tone].Icon;
-  const age = useRealtimeAge(summary?.lastRead ?? null);
   const needsRetry =
     summary?.status === "failed" || summary?.status === "unread";
 
@@ -99,7 +102,10 @@ function ClusterHealthRow({
         </span>
         <span className="flex-none text-caption text-fg-fnt">
           {summary?.lastRead
-            ? `${t("cluster", "healthLastRead")} ${age}`
+            ? `${t("cluster", "healthLastRead")} ${formatSince(
+                Date.parse(summary.lastRead),
+                now
+              )}`
             : t("cluster", "healthNeverRead")}
         </span>
       </button>
