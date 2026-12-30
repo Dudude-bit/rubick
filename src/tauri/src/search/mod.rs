@@ -19,7 +19,7 @@ mod types;
 
 pub use plan::{matches, MIN_QUERY_LEN};
 pub use types::{
-    describe_failure, SearchContextStatus, SearchFailureKind, SearchHandle, SearchHit,
+    describe_failure, Coordinates, SearchContextStatus, SearchFailureKind, SearchHandle, SearchHit,
     SearchRequest, SearchTarget, SearchedKind, UnreadKind, SEARCHABLE_KINDS,
 };
 
