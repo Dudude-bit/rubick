@@ -212,7 +212,7 @@ kubectl delete namespace helm-test
 
 ---
 
-## Custom resources (Traefik, Istio, cert-manager)
+## Custom resources (Traefik, Istio, cert-manager, External Secrets)
 
 ### Install the definitions
 
@@ -234,9 +234,16 @@ kubectl apply -f crd-resources-test.yaml
 | **traefik.io**          | IngressRoute, Middleware, TraefikService               |
 | **networking.istio.io** | VirtualService, DestinationRule, Gateway, ServiceEntry |
 | **cert-manager.io**     | Certificate, ClusterIssuer                             |
+| **external-secrets.io** | ExternalSecret, SecretStore, ClusterSecretStore        |
 
 Nothing reconciles them, so every `status` is whatever the manifest says —
 enough to check how the app renders them, not enough to judge behaviour.
+
+The External Secrets fixtures follow the same rule. `payments-sync` is ready,
+`payments-failing` carries a failing `Ready` condition, and
+`external-secret-waiting` references the missing `missing-payments` Secret so
+the kubelet writes the real missing-Secret event. Provider URLs and all Secret
+values are fixture sentinels and must never appear in the app.
 
 ### In Rubick
 

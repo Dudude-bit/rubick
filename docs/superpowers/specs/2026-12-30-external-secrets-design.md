@@ -129,3 +129,23 @@ unchanged. A refusal or failed read says that the producer could not be checked.
 The implementer may choose the concrete result type, query key names, and the
 existing component slot for the producer section, provided the contracts above
 remain intact and the shared surfaces stay vendor-agnostic.
+
+## Verification evidence
+
+- `bun run build` completed with exit code 0 on the final worktree. Vite emitted
+  only the repository's existing chunk-size and ineffective-dynamic-import
+  warnings.
+- `cargo test -p k8s-gui --test live external_secrets:: --no-run -j 2`
+  completed with exit code 0. macOS linker emitted the existing
+  `__eh_frame section too large` warning.
+- `K8S_GUI_INIT_CONTEXT=kind-rubick-gui K8S_GUI_INIT_NAMESPACE=k8s-gui-test
+  cargo test -p k8s-gui --test live external_secrets:: -- --ignored
+  --nocapture --test-threads=1` completed with 1 passed and 0 failed.
+- Live kind data showed `payments-sync=True/SecretSynced`,
+  `payments-failing=False/SecretSyncedError`,
+  `payments-global=Unknown/WaitingForProvider`, `SecretStore/vault=True`,
+  and `ClusterSecretStore/global-vault=True`. The waiting Pod's kubelet event
+  contained `Error: secret "missing-payments" not found`.
+- Browser smoke at 375px and 1440px in Chrome and WebKit was skipped. The only
+  Vite server on port 5173 belonged to the original checkout, and stopping or
+  reusing that owner's process would not prove this worktree's UI.
