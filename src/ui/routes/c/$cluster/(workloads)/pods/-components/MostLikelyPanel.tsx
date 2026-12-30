@@ -26,6 +26,7 @@ import { useClusterStore } from "@/stores/clusterStore";
 import { useHintSettingsStore } from "@/stores/hintSettingsStore";
 import { useHintChain } from "./useHintChain";
 import { usePodWaiting } from "./usePodWaiting";
+import { SecretProducerDiagnosis } from "./secret-producer-diagnosis";
 import { useT, type T } from "@/i18n/useT";
 import type { EventInfo, PodCause, PodInfo } from "@/generated/types";
 
@@ -255,6 +256,7 @@ export function MostLikelyPanel({
           {t("count", "notReadList", { list: notRead.join("; ") })}
         </p>
       ) : null}
+      <SecretProducerDiagnosis pod={pod} events={events} />
       {actions}
     </section>
   );

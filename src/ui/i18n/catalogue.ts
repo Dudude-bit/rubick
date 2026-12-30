@@ -6820,6 +6820,7 @@ export const en = {
     objectMissingBody:
       "The cluster serves this kind and answered that no such object exists.",
     noExternalSecretProducer: "No ExternalSecret targets this Secret.",
+    missingSecretProducerFor: "Missing Secret {name}",
     externalSecretProducerUnread:
       "The ExternalSecret producer could not be read: {error}",
     externalSecretNotReady: "ExternalSecret is not Ready",

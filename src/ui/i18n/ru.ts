@@ -7539,6 +7539,7 @@ export const ru: Catalogue = {
     objectMissingBody:
       "Кластер обслуживает этот вид ресурсов и ответил, что такого объекта нет.",
     noExternalSecretProducer: "Ни один ExternalSecret не указывает на этот Secret.",
+    missingSecretProducerFor: "Отсутствующий Secret {name}",
     externalSecretProducerUnread:
       "Не удалось прочитать производителя ExternalSecret: {error}",
     externalSecretNotReady: "ExternalSecret ещё не Ready",
