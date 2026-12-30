@@ -13,7 +13,7 @@ import type {
 
 export type { SecretProducer, SecretProducerCondition, SecretProducerStore } from "../registry";
 
-export interface ExternalSecretRow extends Omit<SecretProducer, "store"> {}
+export type ExternalSecretRow = Omit<SecretProducer, "store">;
 
 type Resource = CustomResourceInfo | CustomResourceDetailInfo;
 

@@ -4681,6 +4681,8 @@ export const ru: Catalogue = {
       "какая pod identity к каким подам привязана и что ingress App Gateway велено не трогать",
     certManagerGives:
       "почему сертификат не обновился, прямо с того объекта, на котором всё сорвалось",
+    externalSecretsGives:
+      "какой ExternalSecret должен записать Secret и почему синхронизация не завершилась",
     fluxGives:
       "что Flux применяет, откуда применяет и где остановившаяся выгрузка тихо заморозила кластер",
     googleCloudGives:
@@ -5109,6 +5111,8 @@ export const ru: Catalogue = {
     relGovernedBy: "подчиняется",
     relIssuedBy: "выпущен",
     relIssuesInto: "выпускает в",
+    relSyncsInto: "синхронизирует в",
+    relUsesStore: "использует",
     relServing: "обслуживает",
     relMountedNotCovering: "смонтирован, но не покрывает",
     relControlledBy: "управляется",
@@ -7541,6 +7545,7 @@ export const ru: Catalogue = {
     externalSecretReady: "ExternalSecret готов",
     externalSecretsCouldNotRead:
       "Не удалось прочитать ресурсы External Secrets: {error}",
+    readingExternalSecrets: "Читаем External Secrets…",
     printedMore: "Показаны первые {count}. В кластере есть ещё.",
     showMore: "Показать ещё",
     showLess: "Свернуть",

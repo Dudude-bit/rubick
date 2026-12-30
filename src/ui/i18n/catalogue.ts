@@ -4361,6 +4361,8 @@ export const en = {
       "which pod identity binds which pods, and what an App Gateway ingress is told to leave alone",
     certManagerGives:
       "why a certificate has not renewed, from the object that failed",
+    externalSecretsGives:
+      "which ExternalSecret should write a Secret, and why its sync has not finished",
     fluxGives:
       "what Flux is applying, what it is applying from, and where a stopped fetch has quietly frozen the cluster",
     googleCloudGives:
@@ -4696,6 +4698,8 @@ export const en = {
     relGovernedBy: "governed by",
     relIssuedBy: "issued by",
     relIssuesInto: "issues into",
+    relSyncsInto: "syncs into",
+    relUsesStore: "uses",
     relServing: "serving",
     relMountedNotCovering: "mounted but not covering",
     relControlledBy: "controlled by",
@@ -6822,6 +6826,7 @@ export const en = {
     externalSecretReady: "ExternalSecret is Ready",
     externalSecretsCouldNotRead:
       "External Secrets resources could not be read: {error}",
+    readingExternalSecrets: "Reading External Secrets…",
     printedMore: "Showing the first {count}. The cluster has more.",
     showMore: "Show more",
     showLess: "Show less",
