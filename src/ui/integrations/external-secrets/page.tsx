@@ -3,7 +3,12 @@ import { useQuery } from "@tanstack/react-query";
 
 import { ResourceRef } from "@/components/object/ResourceRef";
 import { DetailTabs } from "@/components/object/DetailTabs";
-import { countMark, severityMark, viewGlyph, type DetailTab } from "@/components/object/detail-tab";
+import {
+  countMark,
+  severityMark,
+  viewGlyph,
+  type DetailTab,
+} from "@/components/object/detail-tab";
 import { Reading } from "@/components/ui/states";
 import { Section, SectionHeader } from "@/components/ui/section";
 import { useSearchParam } from "@/hooks/useSearchParam";
@@ -11,6 +16,8 @@ import { useT } from "@/i18n/useT";
 import { queryKeys } from "@/lib/query-keys";
 import { useClusterStore } from "@/stores/clusterStore";
 import type { CustomResourceInfo } from "@/generated/types";
+import { VendorReadFailure } from "../page-kit";
+import { failedWithNothing } from "../kit";
 
 import {
   CLUSTER_SECRET_STORES_CRD,
@@ -103,17 +110,18 @@ export default function ExternalSecretsPage() {
   });
   const picture = query.data;
 
-  if (query.isPending || !picture) return <Reading>{t("empty", "readingExternalSecrets")}</Reading>;
-  if (query.error)
+  if (failedWithNothing(query)) {
     return (
-      <Section>
-        <p className="text-xs text-warn">
-          {t("empty", "externalSecretsCouldNotRead", {
-            error: String(query.error),
-          })}
-        </p>
-      </Section>
+      <VendorReadFailure
+        title={t("empty", "externalSecretsCouldNotReadTitle")}
+        body={t("empty", "externalSecretsCouldNotReadBody")}
+        error={query.error}
+        onRetry={() => void query.refetch()}
+      />
     );
+  }
+  if (query.isPending || !picture)
+    return <Reading>{t("empty", "readingExternalSecrets")}</Reading>;
 
   const tabs: DetailTab[] = [
     {

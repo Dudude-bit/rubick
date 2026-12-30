@@ -7538,7 +7538,8 @@ export const ru: Catalogue = {
     objectMissing: "{kind} с именем {name} нет",
     objectMissingBody:
       "Кластер обслуживает этот вид ресурсов и ответил, что такого объекта нет.",
-    noExternalSecretProducer: "Ни один ExternalSecret не указывает на этот Secret.",
+    noExternalSecretProducer:
+      "Ни один ExternalSecret не указывает на этот Secret.",
     missingSecretProducerFor: "Отсутствующий Secret {name}",
     externalSecretProducerUnread:
       "Не удалось прочитать производителя ExternalSecret: {error}",
@@ -7546,6 +7547,9 @@ export const ru: Catalogue = {
     externalSecretReady: "ExternalSecret готов",
     externalSecretsCouldNotRead:
       "Не удалось прочитать ресурсы External Secrets: {error}",
+    externalSecretsCouldNotReadTitle: "Не удалось прочитать External Secrets",
+    externalSecretsCouldNotReadBody:
+      "Каждая строка на этой странице берётся из объектов External Secrets в этом API-сервере, а этот запрос не удался, поэтому список был бы догадкой, а не ответом.",
     readingExternalSecrets: "Читаем External Secrets…",
     printedMore: "Показаны первые {count}. В кластере есть ещё.",
     showMore: "Показать ещё",

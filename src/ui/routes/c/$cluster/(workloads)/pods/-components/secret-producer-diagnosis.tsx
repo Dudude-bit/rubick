@@ -1,6 +1,7 @@
 import { ResourceRef } from "@/components/object/ResourceRef";
 import { useSecretProducers } from "@/hooks/useSecretProducers";
 import { useT } from "@/i18n/useT";
+import { errorToShow } from "@/lib/error-utils";
 import type { EventInfo, PodInfo } from "@/generated/types";
 import { secretNameFromMissingReference } from "./secret-producer-diagnosis-model";
 
@@ -20,14 +21,17 @@ export function SecretProducerDiagnosis({
   if (!secret || !state.available) return null;
 
   return (
-    <div className="mt-2 border-t border-hair pt-2" data-testid="secret-producer-diagnosis">
+    <div
+      className="mt-2 border-t border-hair pt-2"
+      data-testid="secret-producer-diagnosis"
+    >
       <p className="text-caption text-fg-fnt">
         {t("empty", "missingSecretProducerFor", { name: secret.name })}
       </p>
       {state.error ? (
         <p className="mt-1 text-caption text-warn">
           {t("empty", "externalSecretProducerUnread", {
-            error: state.error.message,
+            error: errorToShow(state.error),
           })}
         </p>
       ) : state.producers.length === 0 ? (
@@ -49,13 +53,15 @@ export function SecretProducerDiagnosis({
                 showKind={false}
                 showNamespace
               />
-              <span className={
-                producer.ready?.status === "True"
-                  ? "text-ok"
-                  : producer.ready?.status === "False"
-                    ? "text-err"
-                    : "text-warn"
-              }>
+              <span
+                className={
+                  producer.ready?.status === "True"
+                    ? "text-ok"
+                    : producer.ready?.status === "False"
+                      ? "text-err"
+                      : "text-warn"
+                }
+              >
                 {producer.ready?.status ?? "Unknown"}
               </span>
               {producer.ready?.reason && (

@@ -6,13 +6,15 @@ import type { SecretProducersState } from "@/hooks/useSecretProducers";
 import type { SecretProducer } from "@/integrations";
 
 const tone = (status: string | undefined) =>
-  status === "True"
-    ? "text-ok"
-    : status === "False"
-      ? "text-err"
-      : "text-warn";
+  status === "True" ? "text-ok" : status === "False" ? "text-err" : "text-warn";
 
-function ProducerRow({ producer }: { producer: SecretProducer }) {
+function ProducerRow({
+  producer,
+  none,
+}: {
+  producer: SecretProducer;
+  none: string;
+}) {
   return (
     <div className="flex flex-col gap-1 border-b border-hair py-2 last:border-b-0">
       <div className="flex flex-wrap items-baseline gap-x-2 gap-y-1">
@@ -30,7 +32,9 @@ function ProducerRow({ producer }: { producer: SecretProducer }) {
       </div>
       <div className="flex flex-wrap items-baseline gap-x-2 text-caption text-fg-mut">
         <span>
-          {producer.storeName ? `${producer.storeKind}/${producer.storeName}` : "—"}
+          {producer.storeName
+            ? `${producer.storeKind}/${producer.storeName}`
+            : none}
         </span>
         {producer.creationPolicy && <span>· {producer.creationPolicy}</span>}
       </div>
@@ -73,7 +77,11 @@ export function SecretProducers({
       ) : (
         <div className="flex flex-col">
           {state.producers.map((producer) => (
-            <ProducerRow key={`${producer.namespace}/${producer.name}`} producer={producer} />
+            <ProducerRow
+              key={`${producer.namespace}/${producer.name}`}
+              producer={producer}
+              none={t("empty", "noneLower")}
+            />
           ))}
         </div>
       )}

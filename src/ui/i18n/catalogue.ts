@@ -6827,6 +6827,9 @@ export const en = {
     externalSecretReady: "ExternalSecret is Ready",
     externalSecretsCouldNotRead:
       "External Secrets resources could not be read: {error}",
+    externalSecretsCouldNotReadTitle: "Could not read External Secrets",
+    externalSecretsCouldNotReadBody:
+      "Every row on this page comes from External Secrets objects in this API server, and that request failed, so the list would be a guess rather than an answer.",
     readingExternalSecrets: "Reading External Secrets…",
     printedMore: "Showing the first {count}. The cluster has more.",
     showMore: "Show more",
