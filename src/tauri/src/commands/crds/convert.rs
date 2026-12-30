@@ -161,6 +161,68 @@ struct CommonResourceFields {
     rest: serde_json::Value,
 }
 
+/// External Secrets keeps values and credentials inside an ordinary CRD
+/// `spec`. The generic CRD page and YAML editor use the same conversion door,
+/// so strip those fields before either shape can leave Rust.
+pub(super) fn redact_external_secrets_value(object: &mut serde_json::Value) {
+    let Some(fields) = object.as_object_mut() else {
+        return;
+    };
+    let group = fields
+        .get("apiVersion")
+        .and_then(serde_json::Value::as_str)
+        .and_then(|version| version.split_once('/').map(|(group, _)| group));
+    if group != Some("external-secrets.io") {
+        return;
+    }
+    let kind = fields
+        .get("kind")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let Some(spec) = fields.get_mut("spec") else {
+        return;
+    };
+    redact_external_secrets_spec(spec, kind.as_str());
+}
+
+fn redact_external_secrets_spec(spec: &mut serde_json::Value, kind: &str) {
+    let Some(spec) = spec.as_object_mut() else {
+        return;
+    };
+    match kind {
+        "ExternalSecret" => {
+            spec.remove("data");
+            spec.remove("dataFrom");
+            if let Some(template) = spec
+                .get_mut("target")
+                .and_then(serde_json::Value::as_object_mut)
+                .and_then(|target| target.get_mut("template"))
+                .and_then(serde_json::Value::as_object_mut)
+            {
+                template.remove("data");
+                template.remove("stringData");
+            }
+            spec.remove("provider");
+        }
+        "SecretStore" | "ClusterSecretStore" => {
+            if let Some(provider) = spec.get_mut("provider") {
+                let names = provider
+                    .as_object()
+                    .map(|providers| {
+                        providers
+                            .keys()
+                            .map(|name| (name.clone(), serde_json::Value::Null))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                *provider = serde_json::Value::Object(names);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Annotations without kubectl's own bookkeeping, which these pages leave out.
 fn without_kubectl(mut annotations: BTreeMap<String, String>) -> BTreeMap<String, String> {
     annotations.retain(|key, _| !key.starts_with("kubectl.kubernetes.io"));
@@ -189,6 +251,21 @@ fn extract_common_fields(obj: &DynamicObject) -> CommonResourceFields {
     // key: a key map at the top level, and every string of `spec` and `status`.
     let mut rest = obj.data.clone();
     crate::resources::redact_private_keys(&mut rest);
+    if obj
+        .types
+        .as_ref()
+        .and_then(|types| types.api_version.split_once('/').map(|(group, _)| group))
+        == Some("external-secrets.io")
+    {
+        let kind = obj
+            .types
+            .as_ref()
+            .map(|types| types.kind.as_str())
+            .unwrap_or_default();
+        if let Some(spec) = rest.get_mut("spec") {
+            redact_external_secrets_spec(spec, kind);
+        }
+    }
     let mut take = |field: &str| rest.as_object_mut().and_then(|fields| fields.remove(field));
     let (spec, status) = (take("spec"), take("status"));
 
@@ -380,5 +457,33 @@ mod tests {
             crate::resources::WITHHELD_MARKER
         );
         assert_eq!(detail.fields["data"]["ca.crt"], "not a key");
+    }
+
+    /// External Secrets can place provider credentials and the values it will
+    /// write under an ordinary CRD spec. Generic CRD pages must never hand
+    /// those fields to the webview, even when they are not PEM private keys.
+    #[test]
+    fn an_external_secret_never_hands_provider_or_target_values_to_the_screen() {
+        let obj: DynamicObject = serde_json::from_value(json!({
+            "apiVersion": "external-secrets.io/v1beta1",
+            "kind": "ExternalSecret",
+            "metadata": {"name": "payments-sync", "namespace": "shop"},
+            "spec": {
+                "target": {
+                    "name": "payments",
+                    "template": {"data": {"credential": "supersecret-fixture-value"}}
+                },
+                "provider": {"vault": {"token": "provider-secret-value"}},
+                "data": [{"remoteRef": {"key": "remote-secret"}}]
+            }
+        }))
+        .expect("an ExternalSecret fixture");
+
+        let row = dynamic_object_to_custom_resource_info(&obj);
+        let detail = dynamic_object_to_detail_info(&obj);
+        let handed = format!("{row:?}{detail:?}");
+        assert!(!handed.contains("supersecret-fixture-value"));
+        assert!(!handed.contains("provider-secret-value"));
+        assert!(!handed.contains("remote-secret"));
     }
 }

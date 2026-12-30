@@ -20,9 +20,9 @@ function at(object: unknown, ...path: string[]): unknown {
   );
 }
 
-function readyValue(status: unknown): ReportValue {
+function readyValue(status: unknown, t: T): ReportValue {
   const ready = conditionFromStatus(status, "Ready");
-  if (!ready) return { text: "not written yet", quiet: true };
+  if (!ready) return { text: t("share", "notWrittenYet"), quiet: true };
   return {
     text: ready.status,
     role: conditionRole(ready, [ready]),
@@ -32,13 +32,14 @@ function readyValue(status: unknown): ReportValue {
 function externalSecretReport(
   object: {
     namespace: string | null;
+    name: string;
     spec: unknown;
     status: unknown;
   },
   t: T
 ): ReportSection {
   const row = externalSecretRow({
-    name: "",
+    name: object.name,
     namespace: object.namespace,
     uid: "",
     apiVersion: `${GROUP}/v1beta1`,
@@ -52,7 +53,7 @@ function externalSecretReport(
     generation: null,
   });
   const rows: { label: string; values: ReportValue[] }[] = [
-    { label: t("columns", "status"), values: [readyValue(object.status)] },
+    { label: t("columns", "status"), values: [readyValue(object.status, t)] },
   ];
   if (row.targetName) {
     rows.push({
@@ -60,7 +61,11 @@ function externalSecretReport(
       values: [
         {
           text: row.targetName,
-          ref: refOf({ kind: "Secret", name: row.targetName, namespace: row.namespace }),
+          ref: refOf({
+            kind: "Secret",
+            name: row.targetName,
+            namespace: row.namespace,
+          }),
         },
       ],
     });
@@ -74,7 +79,8 @@ function externalSecretReport(
           ref: refOf({
             kind: row.storeKind,
             name: row.storeName,
-            namespace: row.storeKind === "ClusterSecretStore" ? null : row.namespace,
+            namespace:
+              row.storeKind === "ClusterSecretStore" ? null : row.namespace,
             crd:
               row.storeKind === "ClusterSecretStore"
                 ? CLUSTER_SECRET_STORES_CRD
@@ -95,6 +101,11 @@ function externalSecretReport(
       values: [{ text: row.refreshTime }],
     });
   const ready = conditionFromStatus(object.status, "Ready");
+  if (ready?.reason)
+    rows.push({
+      label: t("columns", "controllerReason"),
+      values: [{ text: ready.reason }],
+    });
   if (ready?.message)
     rows.push({
       label: t("columns", "controllerMessage"),
@@ -118,7 +129,7 @@ function storeReport(
       ? Object.keys(provider as Record<string, unknown>)[0]
       : null;
   const rows: { label: string; values: ReportValue[] }[] = [
-    { label: t("columns", "status"), values: [readyValue(object.status)] },
+    { label: t("columns", "status"), values: [readyValue(object.status, t)] },
   ];
   if (providerName)
     rows.push({
@@ -126,6 +137,11 @@ function storeReport(
       values: [{ text: providerName }],
     });
   const ready = conditionFromStatus(object.status, "Ready");
+  if (ready?.reason)
+    rows.push({
+      label: t("columns", "controllerReason"),
+      values: [{ text: ready.reason }],
+    });
   if (ready?.message)
     rows.push({
       label: t("columns", "controllerMessage"),
@@ -151,7 +167,8 @@ export function reportOf(
   t: T
 ): ReportSection[] | null {
   if (object.group !== GROUP) return null;
-  if (object.kind === "ExternalSecret") return [externalSecretReport(object, t)];
+  if (object.kind === "ExternalSecret")
+    return [externalSecretReport(object, t)];
   if (object.kind === "SecretStore" || object.kind === "ClusterSecretStore") {
     return [storeReport(object, t)];
   }

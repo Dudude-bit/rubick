@@ -586,6 +586,7 @@ export const en = {
     refreshTime: "Last refresh",
     creationPolicy: "Creation policy",
     controllerMessage: "Controller message",
+    controllerReason: "Controller reason",
     name: "Name",
     namespace: "Namespace",
     age: "Age",
@@ -6823,6 +6824,9 @@ export const en = {
     missingSecretProducerFor: "Missing Secret {name}",
     externalSecretProducerUnread:
       "The ExternalSecret producer could not be read: {error}",
+    externalSecretProducerUnknown:
+      "Whether an ExternalSecret produces this Secret is unknown because the operator could not be detected.",
+    readingExternalSecretProducers: "Reading ExternalSecret producers…",
     externalSecretNotReady: "ExternalSecret is not Ready",
     externalSecretReady: "ExternalSecret is Ready",
     externalSecretsCouldNotRead:

@@ -28,7 +28,22 @@ export function SecretProducerDiagnosis({
       <p className="text-caption text-fg-fnt">
         {t("empty", "missingSecretProducerFor", { name: secret.name })}
       </p>
-      {state.error ? (
+      <ResourceRef
+        kind="Secret"
+        name={secret.name}
+        namespace={secret.namespace}
+        showKind
+        showNamespace
+      />
+      {state.pending ? (
+        <p className="mt-1 text-caption text-fg-mut">
+          {t("empty", "readingExternalSecretProducers")}
+        </p>
+      ) : state.unread ? (
+        <p className="mt-1 text-caption text-warn">
+          {t("empty", "externalSecretProducerUnknown")}
+        </p>
+      ) : state.error ? (
         <p className="mt-1 text-caption text-warn">
           {t("empty", "externalSecretProducerUnread", {
             error: errorToShow(state.error),

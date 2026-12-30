@@ -12,7 +12,10 @@ use crate::commands::helpers::{across, build_list_params, deletion_for, Resource
 use crate::error::{Error, Result};
 use crate::state::AppState;
 
-use super::convert::{dynamic_object_to_custom_resource_info, dynamic_object_to_detail_info};
+use super::convert::{
+    dynamic_object_to_custom_resource_info, dynamic_object_to_detail_info,
+    redact_external_secrets_value,
+};
 use super::types::{CustomResourceDetailInfo, CustomResourceInfo};
 
 /// The kind's name is a subdomain; the object's only one path segment, as the
@@ -172,7 +175,10 @@ pub async fn get_custom_resource_yaml(
     )
     .await?;
 
-    crate::commands::helpers::editor_yaml(&obj)
+    let mut value =
+        serde_json::to_value(&obj).map_err(|error| Error::Serialization(error.to_string()))?;
+    redact_external_secrets_value(&mut value);
+    crate::commands::helpers::editor_yaml(&value)
 }
 
 /// A merge patch on one custom resource: how an operator's knobs are turned

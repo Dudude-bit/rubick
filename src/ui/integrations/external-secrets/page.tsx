@@ -72,6 +72,8 @@ function ObjectsTab({
                 <span className="text-caption text-fg-mut">
                   {row.targetName} · {row.storeName ?? t("empty", "noneLower")}
                   {row.ready ? ` · ${row.ready.status}` : ""}
+                  {row.ready?.reason ? ` · ${row.ready.reason}` : ""}
+                  {row.ready?.message ? ` · ${row.ready.message}` : ""}
                 </span>
               )}
             </div>

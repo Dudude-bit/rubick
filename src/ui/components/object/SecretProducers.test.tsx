@@ -40,7 +40,13 @@ describe("SecretProducers", () => {
   it("draws nothing when the capability is absent", () => {
     const { container } = render(
       <SecretProducers
-        state={{ available: false, producers: [], error: null }}
+        state={{
+          available: false,
+          producers: [],
+          error: null,
+          pending: false,
+          unread: false,
+        }}
         namespace="shop"
         secretName="payments"
       />
@@ -56,6 +62,8 @@ describe("SecretProducers", () => {
           available: true,
           producers: [producer(), producer({ name: "payments-sync-2" })],
           error: null,
+          pending: false,
+          unread: false,
         }}
         namespace="shop"
         secretName="payments"
@@ -72,7 +80,13 @@ describe("SecretProducers", () => {
   it("says the producer could not be read", () => {
     render(
       <SecretProducers
-        state={{ available: true, producers: [], error: new Error("forbidden") }}
+        state={{
+          available: true,
+          producers: [],
+          error: new Error("forbidden"),
+          pending: false,
+          unread: false,
+        }}
         namespace="shop"
         secretName="payments"
       />

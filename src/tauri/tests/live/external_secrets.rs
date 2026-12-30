@@ -12,6 +12,7 @@
 //! Secret event for a waiting Pod.
 
 use std::time::{Duration, Instant};
+use std::{fs, path::PathBuf, process::Command};
 
 use k8s_openapi::api::core::v1::{Event, Pod};
 use kube::api::{ApiResource, DynamicObject, GroupVersionKind, ListParams};
@@ -27,6 +28,61 @@ fn context() -> String {
 
 fn namespace() -> String {
     std::env::var("K8S_GUI_INIT_NAMESPACE").unwrap_or_else(|_| "k8s-gui-test".into())
+}
+
+const FIXTURE_MARKER: &str = "# External Secrets Operator-shaped fixtures";
+
+struct FixtureGuard {
+    path: PathBuf,
+    context: String,
+}
+
+impl Drop for FixtureGuard {
+    fn drop(&mut self) {
+        let _ = Command::new("kubectl")
+            .args([
+                "--context",
+                &self.context,
+                "delete",
+                "--ignore-not-found",
+                "-f",
+                self.path.to_string_lossy().as_ref(),
+            ])
+            .status();
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+fn apply_fixture(context: &str) -> FixtureGuard {
+    let manifest = include_str!("../../../../tests/manifests/k8s-gui-all.yaml");
+    let block = manifest
+        .split_once(FIXTURE_MARKER)
+        .map(|(_, rest)| format!("{FIXTURE_MARKER}{rest}"))
+        .expect("External Secrets fixture marker");
+    let path = std::env::temp_dir().join(format!(
+        "rubick-external-secrets-{}.yaml",
+        std::process::id()
+    ));
+    fs::write(&path, block).expect("write External Secrets fixture");
+    let output = Command::new("kubectl")
+        .args([
+            "--context",
+            context,
+            "apply",
+            "-f",
+            path.to_string_lossy().as_ref(),
+        ])
+        .output()
+        .expect("kubectl apply");
+    assert!(
+        output.status.success(),
+        "kubectl apply failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    FixtureGuard {
+        path,
+        context: context.to_string(),
+    }
 }
 
 async fn client() -> Client {
@@ -63,6 +119,8 @@ fn field(object: &DynamicObject, path: &[&str]) -> Option<serde_json::Value> {
 #[tokio::test]
 #[ignore = "needs the External Secrets fixture on a live kind cluster"]
 async fn external_secrets_fixture_exposes_real_status_and_missing_secret_event() {
+    let context = context();
+    let _fixture = apply_fixture(&context);
     let client = client().await;
     let ns = namespace();
     let external = external_secrets(client.clone(), "ExternalSecret", &ns);
@@ -96,6 +154,15 @@ async fn external_secrets_fixture_exposes_real_status_and_missing_secret_event()
         field(&failing, &["status", "conditions", "0", "reason"]),
         Some(serde_json::json!("SecretSyncedError"))
     );
+
+    let ready = external
+        .get("payments-sync")
+        .await
+        .expect("ready ExternalSecret");
+    let info = k8s_gui_lib::commands::crds::dynamic_object_to_custom_resource_info(&ready);
+    let handed = serde_json::to_string(&info).expect("metadata response");
+    assert!(!handed.contains("supersecret-fixture-value"));
+    assert!(!handed.contains("should-never-be-rendered"));
 
     let global = external
         .get("payments-global")

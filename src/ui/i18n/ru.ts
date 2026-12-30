@@ -559,6 +559,7 @@ export const ru: Catalogue = {
     refreshTime: "Последнее обновление",
     creationPolicy: "Политика создания",
     controllerMessage: "Сообщение контроллера",
+    controllerReason: "Причина контроллера",
     name: "Имя",
     namespace: "Пространство имён",
     age: "Возраст",
@@ -7543,6 +7544,9 @@ export const ru: Catalogue = {
     missingSecretProducerFor: "Отсутствующий Secret {name}",
     externalSecretProducerUnread:
       "Не удалось прочитать производителя ExternalSecret: {error}",
+    externalSecretProducerUnknown:
+      "Неизвестно, создаёт ли ExternalSecret этот Secret: оператор не ответил при проверке.",
+    readingExternalSecretProducers: "Читаем производителей ExternalSecret…",
     externalSecretNotReady: "ExternalSecret ещё не Ready",
     externalSecretReady: "ExternalSecret готов",
     externalSecretsCouldNotRead:

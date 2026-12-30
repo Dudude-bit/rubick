@@ -64,7 +64,15 @@ export function SecretProducers({
   return (
     <Section>
       <SectionHeader title={t("nav", "secretProducers")} />
-      {state.error ? (
+      {state.pending ? (
+        <p className="text-xs text-fg-mut">
+          {t("empty", "readingExternalSecretProducers")}
+        </p>
+      ) : state.unread ? (
+        <p className="text-xs text-warn">
+          {t("empty", "externalSecretProducerUnknown")}
+        </p>
+      ) : state.error ? (
         <p className="text-xs text-warn">
           {t("empty", "externalSecretProducerUnread", {
             error: errorToShow(state.error),

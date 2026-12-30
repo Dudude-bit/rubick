@@ -1,10 +1,5 @@
 import type { CrdColumn } from "../kit";
-import {
-  matchMultiple,
-  orNone,
-  orNotWritten,
-  readyColumn,
-} from "../kit";
+import { matchMultiple, orNone, orNotWritten, readyColumn } from "../kit";
 import type { CrdView, SecretStoreKind } from "../registry";
 
 import { externalSecretRow, storeRow } from "./model";
@@ -38,6 +33,18 @@ const externalSecretColumns: CrdColumn[] = [
     id: "creationPolicy",
     header: "creationPolicy",
     accessor: (resource) => externalSecretRow(resource).creationPolicy,
+    cell: orNone,
+  },
+  {
+    id: "reason",
+    header: "controllerReason",
+    accessor: (resource) => externalSecretRow(resource).ready?.reason,
+    cell: orNone,
+  },
+  {
+    id: "message",
+    header: "controllerMessage",
+    accessor: (resource) => externalSecretRow(resource).ready?.message,
     cell: orNone,
   },
 ];
