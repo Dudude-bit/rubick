@@ -440,6 +440,8 @@ fn validate_namespace(namespace: Option<String>) -> Result<Option<String>> {
 }
 
 fn safe_value(value: Value) -> Result<Value> {
+    let mut value = value;
+    redact_private_strings(&mut value);
     let bytes =
         serde_json::to_vec(&value).map_err(|error| Error::Serialization(error.to_string()))?;
     if bytes.len() > MAX_RESPONSE_BYTES {
@@ -453,6 +455,19 @@ fn safe_value(value: Value) -> Result<Value> {
         ));
     }
     Ok(value)
+}
+
+fn redact_private_strings(value: &mut Value) {
+    match value {
+        Value::String(text) => {
+            if crate::resources::shown_text(text) != *text {
+                *value = Value::Null;
+            }
+        }
+        Value::Array(values) => values.iter_mut().for_each(redact_private_strings),
+        Value::Object(values) => values.values_mut().for_each(redact_private_strings),
+        Value::Null | Value::Bool(_) | Value::Number(_) => {}
+    }
 }
 
 #[cfg(test)]

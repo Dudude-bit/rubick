@@ -24,6 +24,8 @@ fn registers_its_own_scheme(flatpak_id: Option<&std::ffi::OsStr>) -> bool {
 fn main() {
     let mut args = std::env::args().skip(1);
     if args.next().as_deref() == Some("mcp") && args.next().as_deref() == Some("serve") {
+        #[cfg(unix)]
+        let _ = k8s_gui_lib::shell::import_login_shell_env();
         k8s_gui_lib::tls::provider();
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
