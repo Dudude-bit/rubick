@@ -122,7 +122,7 @@ async fn external_secrets_fixture_exposes_real_status_and_missing_secret_event()
     assert_eq!(secret_name.as_deref(), Some("missing-payments"));
 
     let events: Api<Event> = Api::namespaced(client, &ns);
-    let field_selector = format!("involvedObject.name=external-secret-waiting");
+    let field_selector = "involvedObject.name=external-secret-waiting".to_string();
     let deadline = Instant::now() + Duration::from_secs(30);
     let mut found = false;
     while Instant::now() < deadline {
