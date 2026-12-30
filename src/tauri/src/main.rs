@@ -218,6 +218,7 @@ fn main() {
             commands::cluster::get_kubeconfig_source,
             commands::cluster::cli_kubeconfig,
             commands::cluster::kubeconfig_reconnects,
+            commands::cluster_health::get_cluster_health,
             commands::access::check_list_access,
             commands::access::check_access,
             commands::access::check_namespace_access,

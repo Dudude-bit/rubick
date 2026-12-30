@@ -2744,6 +2744,16 @@ export interface OtherPolicyKinds {
   kinds: string[];
 }
 
+export interface ClusterHealthSummary {
+  context: string;
+  status: ClusterHealthStatus;
+  attention: ClusterProblem[];
+  unconfirmed: ClusterProblem[];
+  reason: string | null;
+  lastRead: string | null;
+  complete: boolean;
+}
+
 export interface ClusterPreferences {
   lastContext?: string;
   namespaces: Record<string, string>;
@@ -4402,6 +4412,8 @@ export type ShellEnvReport =
   | { outcome: "noAnswer"; shell: string; exit: number | null }
   | { outcome: "notAsked" }
   | { outcome: "notRecorded" };
+
+export type ClusterHealthStatus = "healthy" | "attention" | "unread" | "failed";
 
 export type CertificateProblem =
   | { says: "noSecret" }

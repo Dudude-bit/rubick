@@ -3668,6 +3668,22 @@ async fn by_listing(
     }))
 }
 
+/// A compact overview for a temporary client. It deliberately bypasses the
+/// active context's watches, holders and cache so a cross-context dashboard
+/// cannot overwrite the page the reader is using.
+pub(crate) async fn listed_overview_for_client(client: &Client) -> Result<ClusterOverview> {
+    by_listing(
+        client,
+        None,
+        Sides {
+            counts: ResourceCounts::default(),
+            usage_by_node: None,
+        },
+        None,
+    )
+    .await
+}
+
 #[cfg(test)]
 // Every float here is compared against a value the arithmetic under test
 // produces exactly, so an exact comparison is the assertion we want.

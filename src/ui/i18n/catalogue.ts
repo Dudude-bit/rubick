@@ -36,6 +36,7 @@ export const en = {
   // come from `getDisplayPlural(kind)`, and a Kubernetes kind is a proper
   // noun that reads the same in every language: "Pods", not "Поды".
   nav: {
+    clusterHealth: "All cluster health",
     audit: "Audit",
     changes: "Changes",
     cost: "Cost",
@@ -5753,6 +5754,20 @@ export const en = {
     freshPollingNote:
       "No watch on this view: it re-reads the cluster on a timer.",
     clustersInKubeconfig: "Clusters in the kubeconfig",
+    healthAllClusters: "Cluster health",
+    healthAllClustersHint:
+      "Each cluster is read independently. An unread cluster is never shown as healthy.",
+    healthLastRead: "read",
+    healthNeverRead: "not read yet",
+    healthReadFailed: "read failed",
+    healthReading: "reading",
+    healthConnected: "connected",
+    healthNotConnected: "not connected",
+    healthRetry: "Read {context} again",
+    healthHealthy: "healthy",
+    healthAttention: "needs attention",
+    healthUnread: "could not be fully read",
+    healthFailed: "could not be read",
     recent: "Recent",
     allContexts: "All contexts",
     rename: "rename",

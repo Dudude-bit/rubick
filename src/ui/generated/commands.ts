@@ -32,6 +32,7 @@ import type {
   CloudLoginOffer,
   CloudLoginResult,
   CloudLoginTarget,
+  ClusterHealthSummary,
   ClusterInfo,
   ClusterOverview,
   ClusterPreferences,
@@ -525,6 +526,12 @@ export async function saveClusterPreferences(
     namespace,
     scope,
   });
+}
+
+export async function getClusterHealth(
+  contexts: string[]
+): Promise<ClusterHealthSummary[]> {
+  return invoke<ClusterHealthSummary[]>("get_cluster_health", { contexts });
 }
 
 export async function listOtherPolicyKinds(

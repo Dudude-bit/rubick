@@ -10,6 +10,7 @@
 
 import { Route as rootRouteImport } from "./../routes/__root";
 import { Route as IndexRouteImport } from "./../routes/index";
+import { Route as ClusterHealthRouteImport } from "./../routes/cluster-health";
 import { Route as CClusterRouteRouteImport } from "./../routes/c/$cluster/route";
 import { Route as CClusterIndexRouteImport } from "./../routes/c/$cluster/index";
 import { Route as CClusterAuditRouteImport } from "./../routes/c/$cluster/audit";
@@ -84,6 +85,11 @@ import { Route as CClusternetworkgatewayApiUdproutesNamespaceNameRouteImport } f
 const IndexRoute = IndexRouteImport.update({
   id: "/",
   path: "/",
+  getParentRoute: () => rootRouteImport,
+} as any);
+const ClusterHealthRoute = ClusterHealthRouteImport.update({
+  id: "/cluster-health",
+  path: "/cluster-health",
   getParentRoute: () => rootRouteImport,
 } as any);
 const CClusterRouteRoute = CClusterRouteRouteImport.update({
@@ -498,6 +504,7 @@ const CClusternetworkgatewayApiUdproutesNamespaceNameRoute =
 
 export interface FileRoutesByFullPath {
   "/": typeof IndexRoute;
+  "/cluster-health": typeof ClusterHealthRoute;
   "/c/$cluster": typeof CClusterRouteRouteWithChildren;
   "/c/$cluster/audit": typeof CClusterAuditRoute;
   "/c/$cluster/changes": typeof CClusterChangesRoute;
@@ -571,6 +578,7 @@ export interface FileRoutesByFullPath {
 }
 export interface FileRoutesByTo {
   "/": typeof IndexRoute;
+  "/cluster-health": typeof ClusterHealthRoute;
   "/c/$cluster/audit": typeof CClusterAuditRoute;
   "/c/$cluster/changes": typeof CClusterChangesRoute;
   "/c/$cluster/cost": typeof CClusterCostRoute;
@@ -644,6 +652,7 @@ export interface FileRoutesByTo {
 export interface FileRoutesById {
   __root__: typeof rootRouteImport;
   "/": typeof IndexRoute;
+  "/cluster-health": typeof ClusterHealthRoute;
   "/c/$cluster": typeof CClusterRouteRouteWithChildren;
   "/c/$cluster/audit": typeof CClusterAuditRoute;
   "/c/$cluster/changes": typeof CClusterChangesRoute;
@@ -719,6 +728,7 @@ export interface FileRouteTypes {
   fileRoutesByFullPath: FileRoutesByFullPath;
   fullPaths:
     | "/"
+    | "/cluster-health"
     | "/c/$cluster"
     | "/c/$cluster/audit"
     | "/c/$cluster/changes"
@@ -792,6 +802,7 @@ export interface FileRouteTypes {
   fileRoutesByTo: FileRoutesByTo;
   to:
     | "/"
+    | "/cluster-health"
     | "/c/$cluster/audit"
     | "/c/$cluster/changes"
     | "/c/$cluster/cost"
@@ -864,6 +875,7 @@ export interface FileRouteTypes {
   id:
     | "__root__"
     | "/"
+    | "/cluster-health"
     | "/c/$cluster"
     | "/c/$cluster/audit"
     | "/c/$cluster/changes"
@@ -938,6 +950,7 @@ export interface FileRouteTypes {
 }
 export interface RootRouteChildren {
   IndexRoute: typeof IndexRoute;
+  ClusterHealthRoute: typeof ClusterHealthRoute;
   CClusterRouteRoute: typeof CClusterRouteRouteWithChildren;
 }
 
@@ -948,6 +961,13 @@ declare module "@tanstack/react-router" {
       path: "/";
       fullPath: "/";
       preLoaderRoute: typeof IndexRouteImport;
+      parentRoute: typeof rootRouteImport;
+    };
+    "/cluster-health": {
+      id: "/cluster-health";
+      path: "/cluster-health";
+      fullPath: "/cluster-health";
+      preLoaderRoute: typeof ClusterHealthRouteImport;
       parentRoute: typeof rootRouteImport;
     };
     "/c/$cluster": {
@@ -1634,6 +1654,7 @@ const CClusterRouteRouteWithChildren = CClusterRouteRoute._addFileChildren(
 
 const rootRouteChildren: RootRouteChildren = {
   IndexRoute: IndexRoute,
+  ClusterHealthRoute: ClusterHealthRoute,
   CClusterRouteRoute: CClusterRouteRouteWithChildren,
 };
 export const routeTree = rootRouteImport

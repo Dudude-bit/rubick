@@ -6,6 +6,7 @@ import {
   ChevronsDown,
   CircleOff,
   ArrowRightLeft,
+  Activity,
   Coins,
   FolderOpen,
   LayoutDashboard,
@@ -69,6 +70,7 @@ import { listWords } from "@/i18n/say";
 import { ACCESS_KINDS, type AccessKind } from "@/lib/access-kinds";
 import {
   clusterLink,
+  clusterHealthLink,
   encodedPath,
   hrefOf,
   listLink,
@@ -178,6 +180,7 @@ function servedRow(entry: AccessKind): NavItem {
 const GROUPS: { caption?: NavKey; items: NavItem[] }[] = [
   {
     items: [
+      { labelKey: "clusterHealth", path: clusterHealthLink(), icon: Activity },
       { labelKey: "overview", path: clusterLink(), icon: LayoutDashboard },
       resource(ResourceType.Event, "events"),
       { labelKey: "changes", path: pageLink("changes"), icon: History },
