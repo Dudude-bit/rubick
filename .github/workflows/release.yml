@@ -191,6 +191,7 @@ jobs:
                 certificateThumbprint = $thumbprint
                 digestAlgorithm = "sha256"
                 timestampUrl = $env:WINDOWS_TIMESTAMP_URL
+                tsp = $true
               }
             }
           } | ConvertTo-Json -Depth 5

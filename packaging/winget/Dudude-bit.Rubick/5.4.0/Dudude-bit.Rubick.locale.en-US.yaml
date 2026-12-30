@@ -7,7 +7,7 @@ PublisherUrl: https://github.com/Dudude-bit/rubick
 PublisherSupportUrl: https://github.com/Dudude-bit/rubick/issues
 PackageName: Rubick
 PackageUrl: https://github.com/Dudude-bit/rubick
-License: MIT
+License: GPL-3.0-or-later
 LicenseUrl: https://github.com/Dudude-bit/rubick/blob/main/LICENSE
 ShortDescription: Kubernetes GUI client
 Description: A desktop Kubernetes client for inspecting workloads, networking, logs and cluster health.

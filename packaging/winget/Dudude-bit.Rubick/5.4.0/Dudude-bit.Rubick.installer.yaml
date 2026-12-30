@@ -3,7 +3,7 @@ PackageIdentifier: Dudude-bit.Rubick
 PackageVersion: 5.4.0
 Installers:
 - Architecture: x64
-  InstallerType: nsis
+  InstallerType: nullsoft
   InstallerUrl: https://github.com/Dudude-bit/rubick/releases/download/v5.4.0/Rubick_5.4.0_x64-setup.exe
   InstallerSha256: E96F589981F70F3E1B8E310B0315F5C7BC20A787489D1AE664DE9B1A0FC8E861
 - Architecture: x64
