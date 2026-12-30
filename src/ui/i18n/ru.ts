@@ -292,6 +292,11 @@ export const ru: Catalogue = {
     contents: "Содержимое",
     gwWeightZero: "вес 0: намеренно не получает трафик",
     gwSectionNamed: "секция {name}",
+    externalSecrets: "External Secrets",
+    secretProducers: "Производители Secret",
+    secretStores: "Хранилища Secret",
+    externalSecretsPageHint:
+      "какой ExternalSecret должен записать каждый Secret и почему этого не произошло",
   },
   columns: {
     govNow: "Сейчас",
@@ -547,6 +552,13 @@ export const ru: Catalogue = {
     backendService: "Service бэкенда",
     backendPort: "Порт бэкенда",
     secretType: "Тип Secret",
+    targetSecret: "Целевой Secret",
+    secretStore: "Хранилище Secret",
+    secretStoreKind: "Тип хранилища",
+    provider: "Провайдер",
+    refreshTime: "Последнее обновление",
+    creationPolicy: "Политика создания",
+    controllerMessage: "Сообщение контроллера",
     name: "Имя",
     namespace: "Пространство имён",
     age: "Возраст",
@@ -7522,6 +7534,13 @@ export const ru: Catalogue = {
     objectMissing: "{kind} с именем {name} нет",
     objectMissingBody:
       "Кластер обслуживает этот вид ресурсов и ответил, что такого объекта нет.",
+    noExternalSecretProducer: "Ни один ExternalSecret не указывает на этот Secret.",
+    externalSecretProducerUnread:
+      "Не удалось прочитать производителя ExternalSecret: {error}",
+    externalSecretNotReady: "ExternalSecret ещё не Ready",
+    externalSecretReady: "ExternalSecret готов",
+    externalSecretsCouldNotRead:
+      "Не удалось прочитать ресурсы External Secrets: {error}",
     printedMore: "Показаны первые {count}. В кластере есть ещё.",
     showMore: "Показать ещё",
     showLess: "Свернуть",
@@ -11893,6 +11912,12 @@ export const ru: Catalogue = {
       few: "{n} сертификата",
       many: "{n} сертификатов",
       other: "{n} сертификата",
+    },
+    externalSecrets: {
+      one: "{n} ExternalSecret",
+      few: "{n} ExternalSecret",
+      many: "{n} ExternalSecret",
+      other: "{n} ExternalSecret",
     },
     annotations: {
       one: "{n} аннотация",

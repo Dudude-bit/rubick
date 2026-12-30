@@ -110,6 +110,10 @@ import type {
   VendorFact,
   VendorPage,
   VolumeFullness,
+  SecretProducer,
+  SecretProducerCondition,
+  SecretProducerStore,
+  SecretStoreKind,
 } from "./registry";
 
 export {
@@ -153,6 +157,10 @@ export type {
   VendorFact,
   VendorPage,
   VolumeFullness,
+  SecretProducer,
+  SecretProducerCondition,
+  SecretProducerStore,
+  SecretStoreKind,
 };
 
 /**

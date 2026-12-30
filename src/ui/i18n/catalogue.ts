@@ -312,6 +312,11 @@ export const en = {
     contents: "Contents",
     gwWeightZero: "weight 0: deliberately gets no traffic",
     gwSectionNamed: "section {name}",
+    externalSecrets: "External Secrets",
+    secretProducers: "Secret producers",
+    secretStores: "Secret stores",
+    externalSecretsPageHint:
+      "which ExternalSecret should write each Secret, and why it has not",
   },
   /**
    * Table column headers.
@@ -574,6 +579,13 @@ export const en = {
     backendService: "Backend Service",
     backendPort: "Backend Port",
     secretType: "Secret Type",
+    targetSecret: "Target Secret",
+    secretStore: "Secret store",
+    secretStoreKind: "Store kind",
+    provider: "Provider",
+    refreshTime: "Last refresh",
+    creationPolicy: "Creation policy",
+    controllerMessage: "Controller message",
     name: "Name",
     namespace: "Namespace",
     age: "Age",
@@ -6803,6 +6815,13 @@ export const en = {
     objectMissing: "There is no {kind} named {name}",
     objectMissingBody:
       "The cluster serves this kind and answered that no such object exists.",
+    noExternalSecretProducer: "No ExternalSecret targets this Secret.",
+    externalSecretProducerUnread:
+      "The ExternalSecret producer could not be read: {error}",
+    externalSecretNotReady: "ExternalSecret is not Ready",
+    externalSecretReady: "ExternalSecret is Ready",
+    externalSecretsCouldNotRead:
+      "External Secrets resources could not be read: {error}",
     printedMore: "Showing the first {count}. The cluster has more.",
     showMore: "Show more",
     showLess: "Show less",
@@ -10231,6 +10250,10 @@ export const en = {
     replicasAvailable: { one: "{n} available", other: "{n} available" },
     notReadyWord: "not ready",
     certificates: { one: "{n} certificate", other: "{n} certificates" },
+    externalSecrets: {
+      one: "{n} ExternalSecret",
+      other: "{n} ExternalSecrets",
+    },
     annotations: { one: "{n} annotation", other: "{n} annotations" },
     clustersAnswered: "{n} of {total} clusters answered",
     podsReady: "{n} {of} ready",

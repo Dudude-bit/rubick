@@ -378,6 +378,39 @@ export interface IngressTls {
   replacesSpec?: boolean;
 }
 
+/** A controller-authored condition on an External Secrets object. */
+export interface SecretProducerCondition {
+  status: string;
+  reason: string | null;
+  message: string | null;
+  lastTransitionTime: string | null;
+}
+
+export type SecretStoreKind = "SecretStore" | "ClusterSecretStore";
+
+/** Safe metadata about the store an ExternalSecret uses. */
+export interface SecretProducerStore {
+  name: string;
+  kind: SecretStoreKind;
+  namespace: string | null;
+  /** Provider kind only. Provider configuration never crosses this seam. */
+  provider: string | null;
+  ready: SecretProducerCondition | null;
+}
+
+/** Safe metadata about one ExternalSecret and the Secret it targets. */
+export interface SecretProducer {
+  name: string;
+  namespace: string;
+  targetName: string;
+  storeName: string | null;
+  storeKind: SecretStoreKind;
+  ready: SecretProducerCondition | null;
+  refreshTime: string | null;
+  creationPolicy: string | null;
+  store: SecretProducerStore | null;
+}
+
 /**
  * One object a custom resource points at, and what the pointing means.
  *
@@ -526,6 +559,15 @@ export interface Capabilities {
     namespace: string;
     secretName: string;
   }) => Promise<IssuanceStory | null>;
+  /**
+   * Which ExternalSecrets target one Secret, and what their controller says.
+   * An empty list is a real answer from the installed operator. A failed read
+   * throws so a refusal is never rendered as an unmanaged Secret.
+   */
+  "secret.producer": (input: {
+    namespace: string;
+    secretName: string;
+  }) => Promise<SecretProducer[]>;
   /**
    * Whether this Service is a proxy the vendor owns — and what stands
    * behind it, for the surface looking at the object in front of it. A
