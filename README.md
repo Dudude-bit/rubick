@@ -117,6 +117,22 @@ Every name you can go to is a link, with the gestures you expect: click to peek,
 - **No editing routes or renewing certificates.** Reading them well is a feature; writing them is a different one with a different blast radius — an ACME rate limit is five failures an hour.
 - **No guessing.** If a name in a log line might be an object, it stays text. If an integration was never asked, the app says _not looked at_ rather than leaving a gap that reads as _nothing there_.
 
+## Local MCP reader
+
+Rubick can expose the same read-only cluster questions to a local MCP client
+over stdio. It is off by default and requires an explicit kubeconfig context.
+It never opens a network listener or offers apply, delete, exec, login or
+credential-management tools.
+
+```sh
+Rubick mcp serve
+```
+
+The server provides `rubick_cluster_attention`, `rubick_object_story` and
+`rubick_search`. Refused reads stay marked as unread, responses are bounded,
+and private keys are withheld. Configure the MCP client to launch the command
+as a local stdio process.
+
 ## Install
 
 ```sh

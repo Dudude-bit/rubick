@@ -43,6 +43,7 @@ pub mod feeds;
 pub mod files;
 pub mod integrations;
 pub mod logs;
+pub mod mcp;
 pub mod metrics;
 pub mod overview;
 pub mod ownership;

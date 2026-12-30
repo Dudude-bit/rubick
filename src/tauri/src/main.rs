@@ -22,6 +22,19 @@ fn registers_its_own_scheme(flatpak_id: Option<&std::ffi::OsStr>) -> bool {
 }
 
 fn main() {
+    let mut args = std::env::args().skip(1);
+    if args.next().as_deref() == Some("mcp") && args.next().as_deref() == Some("serve") {
+        k8s_gui_lib::tls::provider();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("MCP runtime");
+        if let Err(error) = runtime.block_on(k8s_gui_lib::mcp::run_stdio()) {
+            eprintln!("rubick mcp serve: {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
     let started = std::time::Instant::now();
 
     // Before any TLS: kube's client takes the process default, and rustls

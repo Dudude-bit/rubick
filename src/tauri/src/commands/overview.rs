@@ -3672,9 +3672,20 @@ async fn by_listing(
 /// active context's watches, holders and cache so a cross-context dashboard
 /// cannot overwrite the page the reader is using.
 pub(crate) async fn listed_overview_for_client(client: &Client) -> Result<ClusterOverview> {
+    listed_overview_for_client_in(client, None).await
+}
+
+/// A compact overview for a temporary client and an optional namespace scope.
+/// The MCP reader uses this instead of GUI caches so one headless request cannot
+/// replace the window's current context or its watches.
+pub(crate) async fn listed_overview_for_client_in(
+    client: &Client,
+    namespace: Option<&str>,
+) -> Result<ClusterOverview> {
+    let scope = namespace.map(|name| vec![name.to_string()]);
     by_listing(
         client,
-        None,
+        scope.as_deref(),
         Sides {
             counts: ResourceCounts::default(),
             usage_by_node: None,
