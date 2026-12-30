@@ -140,26 +140,29 @@ pub async fn get_cluster_health(
     contexts: Vec<String>,
     state: State<'_, AppState>,
 ) -> Result<Vec<ClusterHealthSummary>> {
-    let available = state.client_manager.list_contexts().await?;
-    let known: HashSet<_> = available.into_iter().map(|context| context.name).collect();
-    let contexts = normalize_contexts(contexts);
-    if let Some(unknown) = contexts.iter().find(|context| !known.contains(*context)) {
-        return Err(Error::InvalidInput(format!(
-            "Unknown kubeconfig context '{unknown}'"
-        )));
-    }
-    let client_manager = state.client_manager.clone();
-    Ok(
-        fan_out_contexts(contexts, 3, Duration::from_secs(20), move |context| {
-            let client_manager = client_manager.clone();
-            async move {
-                read_context_health(context, client_manager)
-                    .await
-                    .map_err(|error| error.said())
-            }
-        })
-        .await,
-    )
+    crate::client::clock::timed(&state.perf, "getClusterHealth", async {
+        let available = state.client_manager.list_contexts().await?;
+        let known: HashSet<_> = available.into_iter().map(|context| context.name).collect();
+        let contexts = normalize_contexts(contexts);
+        if let Some(unknown) = contexts.iter().find(|context| !known.contains(*context)) {
+            return Err(Error::InvalidInput(format!(
+                "Unknown kubeconfig context '{unknown}'"
+            )));
+        }
+        let client_manager = state.client_manager.clone();
+        Ok(
+            fan_out_contexts(contexts, 3, Duration::from_secs(20), move |context| {
+                let client_manager = client_manager.clone();
+                async move {
+                    read_context_health(context, client_manager)
+                        .await
+                        .map_err(|error| error.said())
+                }
+            })
+            .await,
+        )
+    })
+    .await
 }
 
 #[cfg(test)]
