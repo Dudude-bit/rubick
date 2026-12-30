@@ -1,7 +1,6 @@
 //! Read-only MCP tools backed by the same Rust readers as the GUI.
 
 use kube::api::{Api, DynamicObject};
-use kube::core::GroupVersionKind;
 use kube::discovery::ApiResource;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -104,12 +103,7 @@ async fn object_story(input: ObjectStoryInput) -> Result<Value> {
     let namespace = validate_namespace(input.namespace)?;
     validate_dns_subdomain(&input.name)?;
     let reader = ContextReader::load(&input.context).await?;
-    let Some((resource, cluster_scoped)) = resource_for_kind(&input.kind) else {
-        return Err(Error::InvalidInput(format!(
-            "unsupported resource kind: {}",
-            input.kind
-        )));
-    };
+    let (resource, cluster_scoped) = resource_for_kind_on_reader(&reader, &input.kind).await?;
     if cluster_scoped && namespace.is_some() {
         return Err(Error::InvalidInput(format!(
             "{kind} is cluster-scoped",
@@ -281,20 +275,25 @@ async fn search(input: SearchInput) -> Result<Value> {
     )
 }
 
-fn resource_for_kind(kind: &str) -> Option<(ApiResource, bool)> {
-    SEARCHABLE_KINDS
-        .iter()
-        .find(|entry| entry.label == kind)
-        .map(|entry| {
-            let resource = match &entry.coordinates {
-                Coordinates::Typed(make) => make(),
-                Coordinates::Served { group, plural } => ApiResource::from_gvk_with_plural(
-                    &GroupVersionKind::gvk(group, "v1", entry.label),
-                    plural,
-                ),
-            };
-            (resource, entry.cluster_scoped)
-        })
+async fn resource_for_kind_on_reader(
+    reader: &ContextReader,
+    kind: &str,
+) -> Result<(ApiResource, bool)> {
+    let Some(entry) = SEARCHABLE_KINDS.iter().find(|entry| entry.label == kind) else {
+        return Err(Error::InvalidInput(format!(
+            "unsupported resource kind: {kind}"
+        )));
+    };
+    match &entry.coordinates {
+        Coordinates::Typed(make) => Ok((make(), entry.cluster_scoped)),
+        Coordinates::Served { group, plural } => {
+            let here = reader.state.here_for(reader.context.clone())?;
+            let served = here.served(group, plural).await?.ok_or_else(|| {
+                Error::InvalidInput(format!("resource kind is not served: {kind}"))
+            })?;
+            Ok((served.resource, !served.namespaced))
+        }
+    }
 }
 
 fn validate_namespace(namespace: Option<String>) -> Result<Option<String>> {
@@ -343,7 +342,9 @@ mod tests {
     #[test]
     /// Only the registered searchable kinds can be requested for an object story.
     fn an_object_story_kind_must_be_registered() {
-        assert!(resource_for_kind("Pod").is_some());
-        assert!(resource_for_kind("made-up-kind").is_none());
+        assert!(SEARCHABLE_KINDS.iter().any(|entry| entry.label == "Pod"));
+        assert!(!SEARCHABLE_KINDS
+            .iter()
+            .any(|entry| entry.label == "made-up-kind"));
     }
 }
