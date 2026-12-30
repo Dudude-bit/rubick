@@ -9,6 +9,7 @@ use crate::state::AppState;
 use chrono::{DateTime, Utc};
 use k8s_openapi::api::core::v1::{Event, Pod};
 use kube::api::ListParams;
+use kube::Client;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use tauri::State;
@@ -87,8 +88,33 @@ pub async fn list_latest_events(
 
 async fn events_in(state: &AppState, filters: Option<EventFilters>) -> Result<LatestEvents> {
     let filters = filters.unwrap_or_default();
-    let ctx = ResourceContext::for_list(state, filters.namespace)?;
+    let ctx = ResourceContext::for_list(state, filters.namespace.clone())?;
+    events_for_client(&ctx.client, filters).await
+}
 
+/// Read a bounded event story for a headless reader.
+pub(crate) async fn object_events_for_client(
+    client: &Client,
+    namespace: Option<String>,
+    kind: &str,
+    name: &str,
+    limit: u32,
+) -> Result<LatestEvents> {
+    events_for_client(
+        client,
+        EventFilters {
+            namespace,
+            involved_object_name: Some(name.to_string()),
+            involved_object_kind: Some(kind.to_string()),
+            event_type: None,
+            field_selector: None,
+            limit: Some(i64::from(limit)),
+        },
+    )
+    .await
+}
+
+async fn events_for_client(client: &Client, filters: EventFilters) -> Result<LatestEvents> {
     let mut field_selectors = Vec::new();
     if let Some(name) = &filters.involved_object_name {
         field_selectors.push(format!("involvedObject.name={name}"));
@@ -109,7 +135,10 @@ async fn events_in(state: &AppState, filters: Option<EventFilters>) -> Result<La
     }
 
     // Use namespaced API when namespace is provided for proper filtering
-    let api: kube::Api<Event> = ctx.namespaced_or_cluster_api();
+    let api: kube::Api<Event> = match filters.namespace.as_deref() {
+        Some(namespace) => kube::Api::namespaced(client.clone(), namespace),
+        None => kube::Api::all(client.clone()),
+    };
 
     let budget = match filters.limit {
         Some(limit) if limit > 0 => MAX_EVENT_PAGES,

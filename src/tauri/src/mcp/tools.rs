@@ -1,11 +1,13 @@
 //! Read-only MCP tools backed by the same Rust readers as the GUI.
 
+use chrono::Utc;
 use kube::api::{Api, DynamicObject};
 use kube::discovery::ApiResource;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::commands::connections::connections_of;
+use crate::commands::events::object_events_for_client;
 use crate::commands::helpers::ResourceContext;
 use crate::commands::overview::listed_overview_for_client_in;
 use crate::error::{Error, Result};
@@ -14,6 +16,7 @@ use crate::resources::{shown, WITHHELD_MARKER};
 use crate::search::{
     Coordinates, SearchContextStatus, SearchManager, SearchRequest, SEARCHABLE_KINDS,
 };
+use crate::timeline::{Identity, RowSays, Show, TimelineQuery, TimelineSubject, KEEP_FOR_MS};
 use crate::validation::{validate_dns_label, validate_dns_subdomain};
 
 const DEFAULT_LIMIT: u32 = 50;
@@ -79,7 +82,7 @@ struct SearchOutput {
 pub async fn call(name: &str, params: Option<Value>) -> Result<Value> {
     match name {
         "rubick_cluster_attention" => attention(parse(params)?).await,
-        "rubick_object_story" => object_story(parse(params)?).await,
+        "rubick_object_story" => Box::pin(object_story(parse(params)?)).await,
         "rubick_search" => search(parse(params)?).await,
         _ => Err(Error::InvalidInput(format!("unknown MCP tool: {name}"))),
     }
@@ -94,9 +97,15 @@ async fn attention(input: AttentionInput) -> Result<Value> {
     let namespace = validate_namespace(input.namespace)?;
     let reader = ContextReader::load(&input.context).await?;
     let overview = listed_overview_for_client_in(&reader.client, namespace.as_deref()).await?;
-    safe_value(
-        serde_json::to_value(overview).map_err(|error| Error::Serialization(error.to_string()))?,
-    )
+    let not_checked = serde_json::to_value(&overview.unread)
+        .map_err(|error| Error::Serialization(error.to_string()))?;
+    let mut value =
+        serde_json::to_value(overview).map_err(|error| Error::Serialization(error.to_string()))?;
+    value["context"] = Value::String(reader.context);
+    value["readAt"] = Value::String(Utc::now().to_rfc3339());
+    value["notChecked"] = not_checked;
+    value["complete"] = Value::Bool(value["unread"].as_array().is_some_and(Vec::is_empty));
+    safe_value(value)
 }
 
 async fn object_story(input: ObjectStoryInput) -> Result<Value> {
@@ -122,10 +131,117 @@ async fn object_story(input: ObjectStoryInput) -> Result<Value> {
             None => Api::<DynamicObject>::all_with((*reader.client).clone(), &resource),
         }
     };
-    let object = api.get(&input.name).await.map_err(Error::from)?;
-    let shown_object = shown(&object).map_err(|error| Error::Serialization(error.to_string()))?;
     let event_limit = input.event_limit.unwrap_or(DEFAULT_LIMIT).min(MAX_LIMIT);
     let change_limit = input.change_limit.unwrap_or(DEFAULT_LIMIT).min(MAX_LIMIT);
+    let object = if cluster_scoped || namespace.is_some() {
+        api.get(&input.name).await.map_err(Error::from)?
+    } else {
+        let list = api
+            .list(
+                &kube::api::ListParams::default()
+                    .fields(&format!("metadata.name={}", input.name))
+                    .limit(2),
+            )
+            .await
+            .map_err(Error::from)?;
+        match list.items.as_slice() {
+            [object] => object.clone(),
+            [] => {
+                return Err(Error::NotFound {
+                    kind: input.kind,
+                    name: input.name,
+                    namespace: "all namespaces".to_string(),
+                })
+            }
+            _ => {
+                return Err(Error::InvalidInput(
+                    "namespace is required when the name exists in multiple namespaces".to_string(),
+                ))
+            }
+        }
+    };
+    let shown_object = if resource.kind == "Secret" {
+        let data_keys = object
+            .data
+            .get("data")
+            .and_then(serde_json::Value::as_object)
+            .map(|data| data.keys().cloned().collect::<Vec<_>>())
+            .unwrap_or_default();
+        serde_json::json!({
+            "metadata": {
+                "name": object.metadata.name,
+                "namespace": object.metadata.namespace,
+                "uid": object.metadata.uid,
+            },
+            "type": object.data.get("type"),
+            "dataKeys": data_keys,
+        })
+    } else {
+        shown(&object).map_err(|error| Error::Serialization(error.to_string()))?
+    };
+    let event_result = object_events_for_client(
+        &reader.client,
+        namespace.clone(),
+        &input.kind,
+        &input.name,
+        event_limit,
+    )
+    .await;
+    let timeline_page = reader
+        .state
+        .timeline
+        .cluster(&reader.context)
+        .page(&TimelineQuery {
+            context: reader.context.clone(),
+            subject: Some(TimelineSubject {
+                kind: input.kind.clone(),
+                group: None,
+                namespace: namespace.clone(),
+                name: input.name.clone(),
+            }),
+            scope: namespace.clone().map(|name| vec![name]),
+            from: Utc::now().timestamp_millis() - KEEP_FOR_MS,
+            show: Show::All,
+            after: None,
+            before: None,
+        });
+    let mut not_checked = Vec::new();
+    let events = match event_result {
+        Ok(latest) => serde_json::json!({
+            "items": latest.events,
+            "complete": !latest.short,
+            "limit": event_limit,
+        }),
+        Err(error) => {
+            not_checked.push(serde_json::json!({
+                "kind": "events",
+                "code": error.code(),
+                "message": error.said(),
+            }));
+            serde_json::json!({ "items": [], "complete": false, "limit": event_limit })
+        }
+    };
+    let changes = timeline_page
+        .rows
+        .iter()
+        .filter(|row| !matches!(row.what, RowSays::Event { .. }))
+        .take(change_limit as usize)
+        .cloned()
+        .collect::<Vec<_>>();
+    let changes_complete = timeline_page
+        .rows
+        .iter()
+        .filter(|row| !matches!(row.what, RowSays::Event { .. }))
+        .count()
+        <= change_limit as usize
+        && !timeline_page.more
+        && timeline_page.unreadable == 0;
+    if timeline_page.unreadable > 0 || !matches!(timeline_page.identity, Identity::Known) {
+        not_checked.push(serde_json::json!({
+            "kind": "changes",
+            "reason": "timeline history was not fully attributable to this context",
+        }));
+    }
     let mut result = serde_json::json!({
         "context": reader.context,
         "kind": resource.kind,
@@ -133,14 +249,19 @@ async fn object_story(input: ObjectStoryInput) -> Result<Value> {
         "name": object.metadata.name,
         "uid": object.metadata.uid,
         "object": shown_object,
-        "notChecked": [
-            { "kind": "events", "reason": "MCP story reader does not load event history yet" },
-            { "kind": "changes", "reason": "MCP story reader does not load timeline history yet" }
-        ],
-        "events": { "items": [], "complete": false, "limit": event_limit },
-        "changes": { "items": [], "complete": false, "limit": change_limit },
+        "notChecked": not_checked,
+        "events": events,
+        "changes": { "items": changes, "complete": changes_complete, "limit": change_limit },
     });
-    if !cluster_scoped {
+    if cluster_scoped {
+        result["notChecked"]
+            .as_array_mut()
+            .expect("story notChecked is an array")
+            .push(serde_json::json!({
+                "kind": "connections",
+                "reason": "connections are not defined for this cluster-scoped kind",
+            }));
+    } else {
         let ctx = ResourceContext::held(&reader.client, namespace, false)?;
         match connections_of(&ctx, &input.kind, &input.name, None).await {
             Ok(connections) => {
@@ -157,7 +278,6 @@ async fn object_story(input: ObjectStoryInput) -> Result<Value> {
                 })),
         }
     }
-    let _ = (input.event_limit, input.change_limit);
     let too_large =
         serde_json::to_vec(&result).map_or(true, |bytes| bytes.len() > MAX_RESPONSE_BYTES);
     if too_large {
@@ -218,9 +338,13 @@ async fn search(input: SearchInput) -> Result<Value> {
                 crate::state::AppEvent::SearchHits {
                     search_id,
                     context,
+                    replace,
                     hits: batch,
                     ..
                 } if search_id == handle.search_id && context == reader.context => {
+                    if replace {
+                        hits.clear();
+                    }
                     hits.extend(batch.into_iter().map(|hit| SearchHit {
                         kind: hit.kind,
                         group: hit.group,
@@ -239,6 +363,7 @@ async fn search(input: SearchInput) -> Result<Value> {
                     context,
                     status,
                     unreadable,
+                    message,
                     truncated: capped,
                     ..
                 } if search_id == handle.search_id && context == reader.context => {
@@ -248,6 +373,15 @@ async fn search(input: SearchInput) -> Result<Value> {
                         plural: item.plural,
                         message: item.message,
                     }));
+                    if !matches!(status, SearchContextStatus::Done) {
+                        unread.push(SearchUnread {
+                            kind: "search".to_string(),
+                            group: String::new(),
+                            plural: String::new(),
+                            message: message
+                                .unwrap_or_else(|| "search did not complete".to_string()),
+                        });
+                    }
                     break Ok((
                         matches!(status, SearchContextStatus::Done)
                             && unread.is_empty()

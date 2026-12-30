@@ -2,6 +2,22 @@
 
 use serde::{Deserialize, Serialize};
 
+#[derive(Debug)]
+pub enum DecodeError {
+    MalformedJson(String),
+    InvalidRequest(String),
+}
+
+impl std::fmt::Display for DecodeError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::MalformedJson(message) | Self::InvalidRequest(message) => {
+                formatter.write_str(message)
+            }
+        }
+    }
+}
+
 /// JSON-RPC ids accepted by MCP clients.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
@@ -20,14 +36,19 @@ pub struct JsonRpcRequest {
 }
 
 /// Decode one newline-delimited JSON-RPC request.
-pub fn decode_request(line: &[u8]) -> Result<JsonRpcRequest, String> {
-    let request: JsonRpcRequest = serde_json::from_slice(line)
-        .map_err(|error| format!("invalid JSON-RPC request: {error}"))?;
+pub fn decode_request(line: &[u8]) -> Result<JsonRpcRequest, DecodeError> {
+    let request: JsonRpcRequest = serde_json::from_slice(line).map_err(|error| {
+        DecodeError::MalformedJson(format!("invalid JSON-RPC request: {error}"))
+    })?;
     if request.jsonrpc != "2.0" {
-        return Err("JSON-RPC version must be 2.0".to_string());
+        return Err(DecodeError::InvalidRequest(
+            "JSON-RPC version must be 2.0".to_string(),
+        ));
     }
     if request.method.trim().is_empty() {
-        return Err("JSON-RPC method must not be empty".to_string());
+        return Err(DecodeError::InvalidRequest(
+            "JSON-RPC method must not be empty".to_string(),
+        ));
     }
     Ok(request)
 }

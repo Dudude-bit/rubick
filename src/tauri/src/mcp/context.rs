@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use kube::Client;
 
+use crate::auth::{prepare_kubeconfig_for_context, AuthMode};
 use crate::error::{Error, Result};
 use crate::state::AppState;
 
@@ -33,7 +34,11 @@ impl ContextReader {
     /// Load kubeconfig, validate the name and connect without using GUI state.
     pub async fn load(context: &str) -> Result<Self> {
         let state = Arc::new(AppState::new()?);
-        state.client_manager.load_kubeconfig().await?;
+        let overrides = crate::commands::cluster::read_kubeconfig_overrides()?;
+        state
+            .client_manager
+            .load_kubeconfig_resolved(overrides)
+            .await?;
         let known = state
             .client_manager
             .list_contexts()
@@ -43,7 +48,13 @@ impl ContextReader {
             .collect::<BTreeSet<_>>();
         validate_context_name(context, &known)?;
         let context = context.trim().to_owned();
-        let client = state.client_manager.connect(&context).await?;
+        let kubeconfig = state.client_manager.kubeconfig_clone().await?;
+        let prepared =
+            prepare_kubeconfig_for_context(&state, kubeconfig, &context, AuthMode::Silent).await?;
+        let client = state
+            .client_manager
+            .connect_with_kubeconfig(&context, prepared.kubeconfig)
+            .await?;
         Ok(Self {
             state,
             context,
