@@ -5753,6 +5753,10 @@ export const en = {
     freshPollingNote:
       "No watch on this view: it re-reads the cluster on a timer.",
     clustersInKubeconfig: "Clusters in the kubeconfig",
+    healthHealthy: "healthy",
+    healthAttention: "needs attention",
+    healthUnread: "could not be fully read",
+    healthFailed: "could not be read",
     recent: "Recent",
     allContexts: "All contexts",
     rename: "rename",
