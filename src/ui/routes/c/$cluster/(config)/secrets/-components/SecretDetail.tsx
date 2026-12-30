@@ -14,11 +14,13 @@ import { countMark, viewGlyph } from "@/components/object/detail-tab";
 import { CertificateSection } from "../../../-object/CertificateFacts";
 import { DataSection } from "../../../-object/data-rows";
 import { IssuanceSection } from "@/components/object/IssuanceChain";
+import { SecretProducers } from "@/components/object/SecretProducers";
 import { KeyValueSection } from "../../../-object/detail-kv";
 import { recordToKeyValues } from "@/components/object/key-values";
 import { useResourceDetail } from "@/hooks";
 import { useObjectConnections } from "@/hooks/useConnections";
 import { useCertificateIssuance } from "@/hooks/useCertificateIssuance";
+import { useSecretProducers } from "@/hooks/useSecretProducers";
 import { useTlsCertificates } from "@/hooks/useTlsCertificates";
 import { commands } from "@/lib/commands";
 import { queryKeys } from "@/lib/query-keys";
@@ -78,6 +80,7 @@ export function SecretDetail() {
   const tlsSecretName = isTls && name ? [name] : [];
   const certificates = useTlsCertificates(namespace, tlsSecretName);
   const issuance = useCertificateIssuance(namespace, tlsSecretName);
+  const producers = useSecretProducers(namespace, name);
 
   const deliveryQuery = deliveryOfKind(ResourceType.Secret, secret);
   const intercept = useDeliveryIntercept(deliveryQuery);
@@ -117,6 +120,12 @@ export function SecretDetail() {
               <IssuanceSection issuance={issuance} secretName={name} />
             </>
           )}
+
+          <SecretProducers
+            state={producers}
+            namespace={namespace}
+            secretName={name}
+          />
 
           <DataSection
             data={secretData?.values ?? {}}

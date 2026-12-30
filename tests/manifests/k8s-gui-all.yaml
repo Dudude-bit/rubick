@@ -3095,3 +3095,196 @@ spec:
           port: 5432
     - ports:
         - protocol: UDP
+
+---
+# External Secrets Operator-shaped fixtures. These CRDs are deliberately
+# served without an operator: the objects carry the controller-authored status
+# words the UI must display, while no provider or credential is contacted.
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: externalsecrets.external-secrets.io
+spec:
+  group: external-secrets.io
+  scope: Namespaced
+  names:
+    plural: externalsecrets
+    singular: externalsecret
+    kind: ExternalSecret
+  versions:
+    - name: v1beta1
+      served: true
+      storage: true
+      schema:
+        openAPIV3Schema:
+          type: object
+          x-kubernetes-preserve-unknown-fields: true
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: secretstores.external-secrets.io
+spec:
+  group: external-secrets.io
+  scope: Namespaced
+  names:
+    plural: secretstores
+    singular: secretstore
+    kind: SecretStore
+  versions:
+    - name: v1beta1
+      served: true
+      storage: true
+      schema:
+        openAPIV3Schema:
+          type: object
+          x-kubernetes-preserve-unknown-fields: true
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: clustersecretstores.external-secrets.io
+spec:
+  group: external-secrets.io
+  scope: Cluster
+  names:
+    plural: clustersecretstores
+    singular: clustersecretstore
+    kind: ClusterSecretStore
+  versions:
+    - name: v1beta1
+      served: true
+      storage: true
+      schema:
+        openAPIV3Schema:
+          type: object
+          x-kubernetes-preserve-unknown-fields: true
+---
+apiVersion: external-secrets.io/v1beta1
+kind: SecretStore
+metadata:
+  name: vault
+  namespace: k8s-gui-test
+spec:
+  provider:
+    vault:
+      server: https://vault.invalid
+      auth:
+        tokenSecretRef:
+          name: app-secrets
+          key: token
+status:
+  conditions:
+    - type: Ready
+      status: "True"
+      reason: Valid
+      message: fixture store is ready
+---
+apiVersion: external-secrets.io/v1beta1
+kind: ClusterSecretStore
+metadata:
+  name: global-vault
+spec:
+  provider:
+    vault:
+      server: https://vault.invalid
+      auth:
+        tokenSecretRef:
+          name: app-secrets
+          key: token
+status:
+  conditions:
+    - type: Ready
+      status: "True"
+      reason: Valid
+      message: fixture cluster store is ready
+---
+apiVersion: external-secrets.io/v1beta1
+kind: ExternalSecret
+metadata:
+  name: payments-sync
+  namespace: k8s-gui-test
+spec:
+  refreshInterval: 1h
+  secretStoreRef:
+    name: vault
+    kind: SecretStore
+  target:
+    name: payments
+    creationPolicy: Owner
+    template:
+      data:
+        credential: supersecret-fixture-value
+status:
+  refreshTime: "2026-12-30T12:00:00Z"
+  conditions:
+    - type: Ready
+      status: "True"
+      reason: SecretSynced
+      message: SecretSynced
+---
+apiVersion: external-secrets.io/v1beta1
+kind: ExternalSecret
+metadata:
+  name: payments-failing
+  namespace: k8s-gui-test
+spec:
+  refreshInterval: 1h
+  secretStoreRef:
+    name: vault
+    kind: SecretStore
+  target:
+    name: missing-payments
+    creationPolicy: Owner
+    template:
+      data:
+        credential: should-never-be-rendered
+status:
+  conditions:
+    - type: Ready
+      status: "False"
+      reason: SecretSyncedError
+      message: could not read remote key from fixture provider
+---
+apiVersion: external-secrets.io/v1beta1
+kind: ExternalSecret
+metadata:
+  name: payments-global
+  namespace: k8s-gui-test
+spec:
+  secretStoreRef:
+    name: global-vault
+    kind: ClusterSecretStore
+  target:
+    name: payments-global
+    creationPolicy: None
+status:
+  conditions:
+    - type: Ready
+      status: "Unknown"
+      reason: WaitingForProvider
+      message: provider was not contacted by the fixture
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: payments
+  namespace: k8s-gui-test
+type: Opaque
+stringData:
+  token: fixture-value-must-not-be-rendered
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: external-secret-waiting
+  namespace: k8s-gui-test
+spec:
+  restartPolicy: Never
+  containers:
+    - name: main
+      image: busybox:1.36
+      command: ["sh", "-c", "sleep 3600"]
+      envFrom:
+        - secretRef:
+            name: missing-payments

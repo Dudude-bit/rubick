@@ -292,6 +292,11 @@ export const ru: Catalogue = {
     contents: "Содержимое",
     gwWeightZero: "вес 0: намеренно не получает трафик",
     gwSectionNamed: "секция {name}",
+    externalSecrets: "External Secrets",
+    secretProducers: "Производители Secret",
+    secretStores: "Хранилища Secret",
+    externalSecretsPageHint:
+      "какой ExternalSecret должен записать каждый Secret и почему этого не произошло",
   },
   columns: {
     govNow: "Сейчас",
@@ -547,6 +552,14 @@ export const ru: Catalogue = {
     backendService: "Service бэкенда",
     backendPort: "Порт бэкенда",
     secretType: "Тип Secret",
+    targetSecret: "Целевой Secret",
+    secretStore: "Хранилище Secret",
+    secretStoreKind: "Тип хранилища",
+    provider: "Провайдер",
+    refreshTime: "Последнее обновление",
+    creationPolicy: "Политика создания",
+    controllerMessage: "Сообщение контроллера",
+    controllerReason: "Причина контроллера",
     name: "Имя",
     namespace: "Пространство имён",
     age: "Возраст",
@@ -4669,6 +4682,8 @@ export const ru: Catalogue = {
       "какая pod identity к каким подам привязана и что ingress App Gateway велено не трогать",
     certManagerGives:
       "почему сертификат не обновился, прямо с того объекта, на котором всё сорвалось",
+    externalSecretsGives:
+      "какой ExternalSecret должен записать Secret и почему синхронизация не завершилась",
     fluxGives:
       "что Flux применяет, откуда применяет и где остановившаяся выгрузка тихо заморозила кластер",
     googleCloudGives:
@@ -5097,6 +5112,8 @@ export const ru: Catalogue = {
     relGovernedBy: "подчиняется",
     relIssuedBy: "выпущен",
     relIssuesInto: "выпускает в",
+    relSyncsInto: "синхронизирует в",
+    relUsesStore: "использует",
     relServing: "обслуживает",
     relMountedNotCovering: "смонтирован, но не покрывает",
     relControlledBy: "управляется",
@@ -7522,6 +7539,22 @@ export const ru: Catalogue = {
     objectMissing: "{kind} с именем {name} нет",
     objectMissingBody:
       "Кластер обслуживает этот вид ресурсов и ответил, что такого объекта нет.",
+    noExternalSecretProducer:
+      "Ни один ExternalSecret не указывает на этот Secret.",
+    missingSecretProducerFor: "Отсутствующий Secret {name}",
+    externalSecretProducerUnread:
+      "Не удалось прочитать производителя ExternalSecret: {error}",
+    externalSecretProducerUnknown:
+      "Неизвестно, создаёт ли ExternalSecret этот Secret: оператор не ответил при проверке.",
+    readingExternalSecretProducers: "Читаем производителей ExternalSecret…",
+    externalSecretNotReady: "ExternalSecret ещё не Ready",
+    externalSecretReady: "ExternalSecret готов",
+    externalSecretsCouldNotRead:
+      "Не удалось прочитать ресурсы External Secrets: {error}",
+    externalSecretsCouldNotReadTitle: "Не удалось прочитать External Secrets",
+    externalSecretsCouldNotReadBody:
+      "Каждая строка на этой странице берётся из объектов External Secrets в этом API-сервере, а этот запрос не удался, поэтому список был бы догадкой, а не ответом.",
+    readingExternalSecrets: "Читаем External Secrets…",
     printedMore: "Показаны первые {count}. В кластере есть ещё.",
     showMore: "Показать ещё",
     showLess: "Свернуть",
@@ -11893,6 +11926,12 @@ export const ru: Catalogue = {
       few: "{n} сертификата",
       many: "{n} сертификатов",
       other: "{n} сертификата",
+    },
+    externalSecrets: {
+      one: "{n} ExternalSecret",
+      few: "{n} ExternalSecret",
+      many: "{n} ExternalSecret",
+      other: "{n} ExternalSecret",
     },
     annotations: {
       one: "{n} аннотация",

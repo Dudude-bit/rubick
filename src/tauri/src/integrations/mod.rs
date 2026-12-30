@@ -86,6 +86,7 @@ const MARKERS: &[(&str, &[&str])] = &[
     // by whoever installed it and its CRD is not.
     ("cloudnativepg", &["clusters.postgresql.cnpg.io"]),
     ("scylla", &["scyllaclusters.scylla.scylladb.com"]),
+    ("external-secrets", &["externalsecrets.external-secrets.io"]),
     // Any of the operator's three kinds is the install; a bare CRD apply
     // without the operator still counts, which is right: the monitors exist
     // and nothing reads them. The same vendor also takes an address, see

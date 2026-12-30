@@ -5,6 +5,7 @@
 //! need different scenes says so in its header — `live_drain` does.
 
 mod cross_cluster_search;
+mod external_secrets;
 mod live_checks;
 mod live_compat;
 mod live_connections;
