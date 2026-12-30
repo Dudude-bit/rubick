@@ -11,7 +11,11 @@ import type {
   SecretStoreKind,
 } from "../registry";
 
-export type { SecretProducer, SecretProducerCondition, SecretProducerStore } from "../registry";
+export type {
+  SecretProducer,
+  SecretProducerCondition,
+  SecretProducerStore,
+} from "../registry";
 
 export type ExternalSecretRow = Omit<SecretProducer, "store">;
 
@@ -62,8 +66,7 @@ export function externalSecretRow(resource: Resource): ExternalSecretRow {
   return {
     name: resource.name,
     namespace: resource.namespace ?? "",
-    targetName:
-      text(at(resource, "spec.target.name")) ?? resource.name,
+    targetName: text(at(resource, "spec.target.name")) ?? resource.name,
     storeName: text(at(resource, "spec.secretStoreRef.name")),
     storeKind,
     ready: condition(resource),

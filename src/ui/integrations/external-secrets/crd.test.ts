@@ -12,9 +12,14 @@ import { crd } from "./crd";
 
 const en: T = (section, key, values) => translate("en", section, key, values);
 const drawn = (node: unknown) =>
-  render(createElement(Fragment, null, node as ReactNode)).container.textContent;
+  render(createElement(Fragment, null, node as ReactNode)).container
+    .textContent;
 
-function resource(kind: string, spec: unknown, status: unknown): CustomResourceInfo {
+function resource(
+  kind: string,
+  spec: unknown,
+  status: unknown
+): CustomResourceInfo {
   return {
     name: "payments-sync",
     namespace: kind === "ClusterSecretStore" ? null : "shop",
@@ -54,7 +59,9 @@ describe("External Secrets CRD view", () => {
     );
     const columns = crd.columnsFor("ExternalSecret");
     const values = columns.map((column) =>
-      drawn(column.cell?.(column.accessor(row, en), en) ?? column.accessor(row, en))
+      drawn(
+        column.cell?.(column.accessor(row, en), en) ?? column.accessor(row, en)
+      )
     );
 
     expect(values.join(" ")).toContain("payments");

@@ -5,9 +5,7 @@ import { describe, expect, it, vi } from "vite-plus/test";
 
 import type { EventInfo } from "@/generated/types";
 
-import {
-  SecretProducerDiagnosis,
-} from "./secret-producer-diagnosis";
+import { SecretProducerDiagnosis } from "./secret-producer-diagnosis";
 import { secretNameFromMissingReference } from "./secret-producer-diagnosis-model";
 
 vi.mock("@/hooks/useSecretProducers", () => ({
@@ -62,13 +60,21 @@ describe("SecretProducerDiagnosis", () => {
   it("extracts a missing Secret from the kubelet anchor", () => {
     expect(
       secretNameFromMissingReference(
-        [event('MountVolume.SetUp failed for volume "cfg" : secret "payments" not found')],
+        [
+          event(
+            'MountVolume.SetUp failed for volume "cfg" : secret "payments" not found'
+          ),
+        ],
         { name: "worker", namespace: "shop" }
       )
     ).toEqual({ kind: "Secret", name: "payments", namespace: "shop" });
     expect(
       secretNameFromMissingReference(
-        [event('MountVolume.SetUp failed for volume "cfg" : configmap "payments" not found')],
+        [
+          event(
+            'MountVolume.SetUp failed for volume "cfg" : configmap "payments" not found'
+          ),
+        ],
         { name: "worker", namespace: "shop" }
       )
     ).toBeNull();

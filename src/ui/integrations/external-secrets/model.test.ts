@@ -115,7 +115,9 @@ describe("External Secrets metadata model", () => {
     );
 
     expect(producer.creationPolicy).toBe("None");
-    expect(JSON.stringify(producer)).not.toContain("never-crosses-the-boundary");
+    expect(JSON.stringify(producer)).not.toContain(
+      "never-crosses-the-boundary"
+    );
     expect(JSON.stringify(producer)).not.toContain("template");
   });
 

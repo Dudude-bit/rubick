@@ -46,7 +46,10 @@ describe("External Secrets reads", () => {
   /** The producer lookup must ask only the requested namespace and all fields stay bounded. */
   it("matches explicit and default targets in the requested namespace", async () => {
     vi.mocked(commands.listCustomResources).mockResolvedValue([
-      resource({ name: "payments-sync", spec: { secretStoreRef: { name: "vault" } } }),
+      resource({
+        name: "payments-sync",
+        spec: { secretStoreRef: { name: "vault" } },
+      }),
       resource({ name: "other", spec: { target: { name: "other-secret" } } }),
     ] as never);
     vi.mocked(commands.getCustomResource).mockResolvedValue({
@@ -83,7 +86,9 @@ describe("External Secrets reads", () => {
 
   /** A missing store is a real missing relation, while a refused store remains unread. */
   it("keeps the producer when its store is not found and propagates a refusal", async () => {
-    vi.mocked(commands.listCustomResources).mockResolvedValue([resource()] as never);
+    vi.mocked(commands.listCustomResources).mockResolvedValue([
+      resource(),
+    ] as never);
     vi.mocked(commands.getCustomResource).mockRejectedValueOnce(
       Object.assign(new Error("not found"), { code: "NOT_FOUND" })
     );
@@ -101,16 +106,14 @@ describe("External Secrets reads", () => {
 describe("External Secrets page picture", () => {
   /** The page keeps each kind's read separate so one refusal does not become an empty list. */
   it("reads the three CRD lists and marks a refused kind unread", async () => {
-    vi.mocked(commands.listCustomResources).mockImplementation(
-      async (crd) => {
-        if (crd === SECRET_STORES_CRD)
-          throw Object.assign(new Error("forbidden"), {
-            code: "PERMISSION_DENIED",
-          });
-        if (crd === EXTERNAL_SECRETS_CRD) return [resource()] as never;
-        return [] as never;
-      }
-    );
+    vi.mocked(commands.listCustomResources).mockImplementation(async (crd) => {
+      if (crd === SECRET_STORES_CRD)
+        throw Object.assign(new Error("forbidden"), {
+          code: "PERMISSION_DENIED",
+        });
+      if (crd === EXTERNAL_SECRETS_CRD) return [resource()] as never;
+      return [] as never;
+    });
 
     const picture = await fetchPicture();
 

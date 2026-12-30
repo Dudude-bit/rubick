@@ -7,7 +7,11 @@ vi.mock("@/hooks", async (importOriginal) => ({
   useResourceDetail: vi.fn(),
 }));
 vi.mock("@/hooks/useCertificateIssuance", () => ({
-  useCertificateIssuance: () => ({ available: false, stories: new Map(), error: null }),
+  useCertificateIssuance: () => ({
+    available: false,
+    stories: new Map(),
+    error: null,
+  }),
 }));
 vi.mock("@/hooks/useTlsCertificates", () => ({
   useTlsCertificates: () => undefined,

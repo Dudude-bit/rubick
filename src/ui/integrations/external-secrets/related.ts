@@ -57,7 +57,12 @@ async function storeIsReadable(
 }
 
 async function externalSecretsIn(namespace: string | null) {
-  return commands.listCustomResources(EXTERNAL_SECRETS_CRD, namespace, null, null);
+  return commands.listCustomResources(
+    EXTERNAL_SECRETS_CRD,
+    namespace,
+    null,
+    null
+  );
 }
 
 export async function relatedTo(subject: {
