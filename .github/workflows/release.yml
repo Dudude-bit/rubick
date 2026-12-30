@@ -139,6 +139,65 @@ jobs:
           chmod 600 "$KEY_PATH"
           echo "APPLE_API_KEY_PATH=$KEY_PATH" >> "$GITHUB_ENV"
 
+      # Windows signing is ready for the certificate without making an
+      # unsigned release depend on a secret that has not been provisioned yet.
+      # The certificate itself and its password stay in Actions secrets. The
+      # thumbprint and timestamp service are repository variables because they
+      # identify the public certificate and its public timestamp endpoint.
+      - name: Prepare Windows signing
+        if: matrix.is_windows
+        shell: pwsh
+        env:
+          WINDOWS_CERTIFICATE: ${{ secrets.WINDOWS_CERTIFICATE }}
+          WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+          WINDOWS_CERTIFICATE_THUMBPRINT: ${{ vars.WINDOWS_CERTIFICATE_THUMBPRINT }}
+          WINDOWS_TIMESTAMP_URL: ${{ vars.WINDOWS_TIMESTAMP_URL }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:WINDOWS_CERTIFICATE)) {
+            Write-Warning "WINDOWS_CERTIFICATE is unset — building unsigned Windows artifacts."
+            exit 0
+          }
+          foreach ($name in @(
+            "WINDOWS_CERTIFICATE_PASSWORD",
+            "WINDOWS_CERTIFICATE_THUMBPRINT",
+            "WINDOWS_TIMESTAMP_URL"
+          )) {
+            if ([string]::IsNullOrWhiteSpace((Get-Item "Env:$name").Value)) {
+              throw "$name must be set when WINDOWS_CERTIFICATE is set."
+            }
+          }
+
+          $certificateDir = Join-Path $env:RUNNER_TEMP "rubick-certificate"
+          New-Item -ItemType Directory -Force -Path $certificateDir | Out-Null
+          $encoded = Join-Path $certificateDir "certificate.txt"
+          $pfx = Join-Path $certificateDir "certificate.pfx"
+          Set-Content -Path $encoded -Value $env:WINDOWS_CERTIFICATE -NoNewline
+          certutil.exe -f -decode $encoded $pfx | Out-Host
+          Remove-Item -Force $encoded
+          Import-PfxCertificate `
+            -FilePath $pfx `
+            -CertStoreLocation Cert:\CurrentUser\My `
+            -Password (ConvertTo-SecureString $env:WINDOWS_CERTIFICATE_PASSWORD -AsPlainText -Force) `
+            | Out-Null
+          Remove-Item -Force $pfx
+
+          $thumbprint = $env:WINDOWS_CERTIFICATE_THUMBPRINT -replace "\s", ""
+          if ($thumbprint -notmatch "^[0-9a-fA-F]{40}$") {
+            throw "WINDOWS_CERTIFICATE_THUMBPRINT must be a 40-character SHA-1 thumbprint."
+          }
+          $signingConfig = @{
+            bundle = @{
+              windows = @{
+                certificateThumbprint = $thumbprint
+                digestAlgorithm = "sha256"
+                timestampUrl = $env:WINDOWS_TIMESTAMP_URL
+                tsp = $true
+              }
+            }
+          } | ConvertTo-Json -Depth 5
+          Set-Content -Path "src/tauri/tauri.windows.conf.json" -Value $signingConfig -Encoding utf8
+          Write-Output "Windows signing configuration prepared."
+
       - name: Build, sign, and release
         uses: tauri-apps/tauri-action@1deb371b0cd8bd54025b384f1cd735e725c4060f  # action-v1.0.0
         env:
@@ -182,6 +241,29 @@ jobs:
           # Renamed from `includeUpdaterJson` in tauri-action v1.0.0.
           uploadUpdaterJson: true
           args: --target ${{ matrix.target }}
+
+      - name: Verify Windows signatures
+        if: matrix.is_windows
+        shell: pwsh
+        env:
+          WINDOWS_CERTIFICATE: ${{ secrets.WINDOWS_CERTIFICATE }}
+        run: |
+          $files = Get-ChildItem "target/${{ matrix.target }}/release/bundle" -Recurse -File |
+            Where-Object { $_.Extension -in @(".exe", ".msi") }
+          if ($files.Count -eq 0) {
+            throw "No Windows .exe or .msi artifacts were produced."
+          }
+          if ([string]::IsNullOrWhiteSpace($env:WINDOWS_CERTIFICATE)) {
+            Write-Warning "Windows artifacts are unsigned because WINDOWS_CERTIFICATE is unset."
+            exit 0
+          }
+          foreach ($file in $files) {
+            $signature = Get-AuthenticodeSignature -FilePath $file.FullName
+            if ($signature.Status -ne "Valid") {
+              throw "Invalid Authenticode signature on $($file.Name): $($signature.Status)"
+            }
+            Write-Output "$($file.Name): $($signature.SignerCertificate.Subject)"
+          }
 
       # After the upload, so a failure leaves the draft to be fixed, not
       # published.
