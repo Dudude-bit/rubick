@@ -4,6 +4,7 @@ import type { ContextInfo } from "@/generated/types";
 import { useClusterHealth } from "@/hooks/useClusterHealth";
 import { useNowEvery } from "@/hooks/useNow";
 import { clusterHealthView, clusterHealthWords } from "@/lib/cluster-health";
+import { errorToShow } from "@/lib/error-utils";
 import { useT } from "@/i18n/useT";
 import { cn, formatSince } from "@/lib/utils";
 import { useClusterStore } from "@/stores/clusterStore";
@@ -81,14 +82,15 @@ function ClusterHealthRow({
   t: ReturnType<typeof useT>;
 }) {
   const failed = error !== null;
+  const errorReason = error ? errorToShow(error) : null;
   const tone = failed
-    ? { tone: "failed" as const, reason: error.message }
+    ? { tone: "failed" as const, reason: errorReason }
     : summary
       ? clusterHealthView(summary)
       : { tone: "unknown" as const, reason: null };
   const attentionReason = summary?.attention[0]?.reason;
   const reason = failed
-    ? error.message
+    ? errorReason
     : [attentionReason, summary?.reason].filter(Boolean).join(" · ") || null;
   const words = failed
     ? { status: t("cluster", "healthFailed"), reason }
