@@ -1,0 +1,20 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.10.0.schema.json
+PackageIdentifier: Dudude-bit.Rubick
+PackageVersion: 5.4.0
+PackageLocale: en-US
+Publisher: Rubick Team
+PublisherUrl: https://github.com/Dudude-bit/rubick
+PublisherSupportUrl: https://github.com/Dudude-bit/rubick/issues
+PackageName: Rubick
+PackageUrl: https://github.com/Dudude-bit/rubick
+License: MIT
+LicenseUrl: https://github.com/Dudude-bit/rubick/blob/main/LICENSE
+ShortDescription: Kubernetes GUI client
+Description: A desktop Kubernetes client for inspecting workloads, networking, logs and cluster health.
+Moniker: rubick
+Tags:
+- kubernetes
+- kubernetes-client
+- developer-tools
+ManifestType: defaultLocale
+ManifestVersion: 1.10.0
