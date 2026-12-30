@@ -411,6 +411,60 @@ export interface SecretProducer {
   store: SecretProducerStore | null;
 }
 
+/** A workload the scaler capability was asked about. */
+export interface WorkloadScaleSubject {
+  kind: string;
+  namespace: string;
+  name: string;
+}
+
+/** A safe trigger summary with no provider metadata values. */
+export interface ScalerTriggerSummary {
+  type: string;
+  name: string | null;
+  failures: number | null;
+  status: string | null;
+}
+
+/** A controller condition with its verbatim Kubernetes type. */
+export interface ScalerCondition {
+  type: string;
+  status: string;
+  reason: string | null;
+  message: string | null;
+  lastTransitionTime: string | null;
+}
+
+/** A current/target metric only where the HPA wrote both values. */
+export interface ScalerMetricSummary {
+  name: string;
+  current: string | null;
+  target: string | null;
+}
+
+export interface ScalerHpaSummary {
+  name: string;
+  namespace: string;
+  currentReplicas: number | null;
+  desiredReplicas: number | null;
+  metrics: ScalerMetricSummary[];
+}
+
+/** Vendor-neutral safe story about a scaler that governs one workload. */
+export interface WorkloadScaleStory {
+  sourceKind: string;
+  sourceName: string;
+  sourceNamespace: string;
+  targetKind: string;
+  targetName: string;
+  targetApiVersion: string | null;
+  paused: boolean | null;
+  conditions: ScalerCondition[];
+  triggers: ScalerTriggerSummary[];
+  lastActiveTime: string | null;
+  hpa: ScalerHpaSummary | null;
+}
+
 /**
  * One object a custom resource points at, and what the pointing means.
  *
@@ -568,6 +622,10 @@ export interface Capabilities {
     namespace: string;
     secretName: string;
   }) => Promise<SecretProducer[]>;
+  /** Safe scaler stories for one workload, or an empty confirmed answer. */
+  "workload.scaler": (
+    input: WorkloadScaleSubject
+  ) => Promise<WorkloadScaleStory[]>;
   /**
    * Whether this Service is a proxy the vendor owns — and what stands
    * behind it, for the surface looking at the object in front of it. A

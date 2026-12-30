@@ -87,6 +87,7 @@ const MARKERS: &[(&str, &[&str])] = &[
     ("cloudnativepg", &["clusters.postgresql.cnpg.io"]),
     ("scylla", &["scyllaclusters.scylla.scylladb.com"]),
     ("external-secrets", &["externalsecrets.external-secrets.io"]),
+    ("keda", &["scaledobjects.keda.sh"]),
     // Any of the operator's three kinds is the install; a bare CRD apply
     // without the operator still counts, which is right: the monitors exist
     // and nothing reads them. The same vendor also takes an address, see

@@ -1,0 +1,165 @@
+import { describe, expect, it } from "vite-plus/test";
+
+import type { CustomResourceInfo } from "@/generated/types";
+
+import {
+  hpaSummaryOf,
+  conditionRows,
+  pausedOf,
+  scaledJobRow,
+  scaledObjectRow,
+  triggerSummaries,
+} from "./model";
+
+let uid = 0;
+
+function resource(over: Partial<CustomResourceInfo> = {}): CustomResourceInfo {
+  return {
+    name: "payments-scaler",
+    namespace: "shop",
+    uid: `uid-${++uid}`,
+    apiVersion: "keda.sh/v1alpha1",
+    kind: "ScaledObject",
+    spec: {},
+    status: null,
+    labels: {},
+    annotations: {},
+    createdAt: null,
+    ownerReferences: [],
+    generation: null,
+    ...over,
+  };
+}
+
+describe("KEDA metadata model", () => {
+  /** ScaledObject target names are the workload the reader needs to open. */
+  it("keeps explicit and missing ScaledObject targets distinct", () => {
+    expect(
+      scaledObjectRow(
+        resource({
+          spec: {
+            scaleTargetRef: { name: "payments", kind: "Deployment" },
+          },
+        })
+      )
+    ).toMatchObject({ targetName: "payments", targetKind: "Deployment" });
+    expect(scaledObjectRow(resource()).targetName).toBeNull();
+  });
+
+  /** A paused annotation is a distinct state from an unread annotation. */
+  it("reads pause annotations as true false or unknown", () => {
+    expect(
+      pausedOf(
+        resource({ annotations: { "autoscaling.keda.sh/paused": "true" } })
+      )
+    ).toBe(true);
+    expect(
+      pausedOf(
+        resource({ annotations: { "autoscaling.keda.sh/paused": "false" } })
+      )
+    ).toBe(false);
+    expect(pausedOf(resource())).toBeNull();
+  });
+
+  /** Condition type and status stay together so Ready and Active do not collapse. */
+  it("keeps KEDA condition precedence inputs with their types", () => {
+    expect(
+      conditionRows(
+        resource({
+          status: {
+            conditions: [
+              { type: "Ready", status: "False", reason: "AuthFailed" },
+              { type: "Active", status: "Unknown", reason: "NoMetrics" },
+              { type: "Fallback", status: "True", reason: "Fallback" },
+            ],
+          },
+        })
+      )
+    ).toMatchObject([
+      { type: "Ready", status: "False" },
+      { type: "Active", status: "Unknown" },
+      { type: "Fallback", status: "True" },
+    ]);
+  });
+
+  /** Trigger metadata can contain credentials and never crosses the model. */
+  it("keeps trigger identity and health without trigger metadata values", () => {
+    const row = resource({
+      spec: {
+        triggers: [
+          {
+            type: "kafka",
+            name: "orders",
+            metadata: {
+              bootstrapServers: "kafka.shop:9092",
+              password: "trigger-secret-value",
+            },
+          },
+        ],
+      },
+      status: {
+        health: { orders: { numberOfFailures: 2, status: "Failing" } },
+      },
+    });
+    expect(triggerSummaries(row)).toEqual([
+      { type: "kafka", name: "orders", failures: 2, status: "Failing" },
+    ]);
+    expect(JSON.stringify(triggerSummaries(row))).not.toContain(
+      "trigger-secret-value"
+    );
+  });
+
+  /** Current and target values are unknown until the HPA writes them. */
+  it("keeps HPA metric values only when the API supplied them", () => {
+    expect(
+      hpaSummaryOf({
+        name: "keda-hpa-payments",
+        namespace: "shop",
+        spec: {
+          minReplicas: 1,
+          maxReplicas: 10,
+          metrics: [
+            {
+              type: "External",
+              external: {
+                metric: { name: "orders" },
+                target: { type: "Value", value: "10" },
+              },
+            },
+          ],
+        },
+        status: {
+          currentReplicas: 3,
+          desiredReplicas: 5,
+          currentMetrics: [
+            {
+              type: "External",
+              external: {
+                metric: { name: "orders" },
+                current: { value: "7" },
+              },
+            },
+          ],
+        },
+      })
+    ).toMatchObject({
+      name: "keda-hpa-payments",
+      currentReplicas: 3,
+      desiredReplicas: 5,
+      metrics: [{ name: "orders", current: "7", target: "10" }],
+    });
+    expect(hpaSummaryOf(null)).toBeNull();
+  });
+
+  /** ScaledJob keeps its target shape without pretending it is a Deployment. */
+  it("reads a ScaledJob jobTargetRef", () => {
+    expect(
+      scaledJobRow(
+        resource({
+          kind: "ScaledJob",
+          spec: { jobTargetRef: { name: "worker" } },
+        })
+      )
+    ).toMatchObject({ targetName: "worker", targetKind: "Job" });
+  });
+});

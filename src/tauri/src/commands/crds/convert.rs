@@ -186,6 +186,93 @@ pub(super) fn redact_external_secrets_value(object: &mut serde_json::Value) {
     redact_external_secrets_spec(spec, kind.as_str());
 }
 
+/// KEDA trigger metadata and authentication specs contain provider values and
+/// references to Secrets. Keep only the fields needed to identify a scaler,
+/// and never let generic CRD pages or YAML expose provider configuration.
+pub(super) fn redact_keda_value(object: &mut serde_json::Value) {
+    let Some(fields) = object.as_object_mut() else {
+        return;
+    };
+    let group = fields
+        .get("apiVersion")
+        .and_then(serde_json::Value::as_str)
+        .and_then(|version| version.split_once('/').map(|(group, _)| group));
+    if group != Some("keda.sh") {
+        return;
+    }
+    let kind = fields
+        .get("kind")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    match kind.as_str() {
+        "ScaledObject" | "ScaledJob" => redact_keda_spec_fields(fields, kind.as_str()),
+        "TriggerAuthentication" | "ClusterTriggerAuthentication" => {
+            redact_keda_spec_fields(fields, kind.as_str())
+        }
+        _ => {}
+    }
+}
+
+fn redact_keda_spec_fields(fields: &mut serde_json::Map<String, serde_json::Value>, kind: &str) {
+    let Some(spec) = fields.get_mut("spec") else {
+        return;
+    };
+    match kind {
+        "ScaledObject" | "ScaledJob" => redact_keda_scaler_spec(spec),
+        "TriggerAuthentication" | "ClusterTriggerAuthentication" => {
+            redact_keda_authentication_spec(spec)
+        }
+        _ => {}
+    }
+}
+
+fn redact_keda_scaler_spec(spec: &mut serde_json::Value) {
+    let Some(spec) = spec.as_object_mut() else {
+        return;
+    };
+    let Some(triggers) = spec
+        .get_mut("triggers")
+        .and_then(serde_json::Value::as_array_mut)
+    else {
+        return;
+    };
+    for trigger in triggers {
+        let Some(trigger) = trigger.as_object_mut() else {
+            continue;
+        };
+        trigger.remove("metadata");
+        trigger.remove("authenticationRef");
+    }
+}
+
+fn redact_keda_authentication_spec(spec: &mut serde_json::Value) {
+    let mut names = Vec::new();
+    collect_keda_names(spec, &mut names);
+    names.sort();
+    names.dedup();
+    *spec = serde_json::json!({ "names": names });
+}
+
+fn collect_keda_names(value: &serde_json::Value, names: &mut Vec<String>) {
+    match value {
+        serde_json::Value::Object(fields) => {
+            if let Some(name) = fields.get("name").and_then(serde_json::Value::as_str) {
+                names.push(name.to_string());
+            }
+            for child in fields.values() {
+                collect_keda_names(child, names);
+            }
+        }
+        serde_json::Value::Array(values) => {
+            for child in values {
+                collect_keda_names(child, names);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn redact_external_secrets_spec(spec: &mut serde_json::Value, kind: &str) {
     let Some(spec) = spec.as_object_mut() else {
         return;
@@ -264,6 +351,20 @@ fn extract_common_fields(obj: &DynamicObject) -> CommonResourceFields {
             .unwrap_or_default();
         if let Some(spec) = rest.get_mut("spec") {
             redact_external_secrets_spec(spec, kind);
+        }
+    }
+    let group = obj
+        .types
+        .as_ref()
+        .and_then(|types| types.api_version.split_once('/').map(|(group, _)| group));
+    if group == Some("keda.sh") {
+        let kind = obj
+            .types
+            .as_ref()
+            .map(|types| types.kind.as_str())
+            .unwrap_or_default();
+        if let Some(fields) = rest.as_object_mut() {
+            redact_keda_spec_fields(fields, kind);
         }
     }
     let mut take = |field: &str| rest.as_object_mut().and_then(|fields| fields.remove(field));
@@ -485,5 +586,48 @@ mod tests {
         assert!(!handed.contains("supersecret-fixture-value"));
         assert!(!handed.contains("provider-secret-value"));
         assert!(!handed.contains("remote-secret"));
+    }
+
+    /// KEDA trigger metadata and authentication specs can contain credentials,
+    /// even when their values do not look like PEM keys. Generic CRD responses
+    /// must remove them before list, detail or YAML reaches the webview.
+    #[test]
+    fn a_keda_object_never_hands_trigger_or_authentication_values_to_the_screen() {
+        let obj: DynamicObject = serde_json::from_value(json!({
+            "apiVersion": "keda.sh/v1alpha1",
+            "kind": "ScaledObject",
+            "metadata": {"name": "payments-scaler", "namespace": "shop"},
+            "spec": {
+                "scaleTargetRef": {"name": "payments"},
+                "triggers": [{
+                    "type": "kafka",
+                    "metadata": {"bootstrapServers": "kafka.shop:9092", "password": "keda-trigger-secret"},
+                    "authenticationRef": {"name": "payments-auth"}
+                }]
+            }
+        }))
+        .expect("a KEDA fixture");
+
+        let row = dynamic_object_to_custom_resource_info(&obj);
+        let detail = dynamic_object_to_detail_info(&obj);
+        let handed = format!("{row:?}{detail:?}");
+        assert!(!handed.contains("keda-trigger-secret"));
+        assert!(!handed.contains("kafka.shop:9092"));
+        let mut yaml_value = serde_json::to_value(&obj).expect("object JSON");
+        redact_keda_value(&mut yaml_value);
+        let yaml = serde_json::to_string(&yaml_value).expect("redacted JSON");
+        assert!(!yaml.contains("keda-trigger-secret"));
+        assert!(!yaml.contains("kafka.shop:9092"));
+
+        let auth: DynamicObject = serde_json::from_value(json!({
+            "apiVersion": "keda.sh/v1alpha1",
+            "kind": "TriggerAuthentication",
+            "metadata": {"name": "payments-auth", "namespace": "shop"},
+            "spec": {"secretTargetRef": [{"parameter": "password", "name": "payments", "key": "token"}]}
+        }))
+        .expect("a TriggerAuthentication fixture");
+        let auth_detail = dynamic_object_to_detail_info(&auth);
+        assert!(!format!("{auth_detail:?}").contains("secretTargetRef"));
+        assert!(format!("{auth_detail:?}").contains("payments"));
     }
 }
