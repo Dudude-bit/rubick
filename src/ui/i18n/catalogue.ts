@@ -5753,6 +5753,12 @@ export const en = {
     freshPollingNote:
       "No watch on this view: it re-reads the cluster on a timer.",
     clustersInKubeconfig: "Clusters in the kubeconfig",
+    healthAllClusters: "Cluster health",
+    healthAllClustersHint:
+      "Each cluster is read independently. An unread cluster is never shown as healthy.",
+    healthLastRead: "read",
+    healthNeverRead: "not read yet",
+    healthRetry: "Read {context} again",
     healthHealthy: "healthy",
     healthAttention: "needs attention",
     healthUnread: "could not be fully read",

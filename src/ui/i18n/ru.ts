@@ -6402,6 +6402,12 @@ export const ru: Catalogue = {
     freshPollingNote:
       "На этом экране нет слежения: он перечитывает кластер по таймеру.",
     clustersInKubeconfig: "Кластеры из kubeconfig",
+    healthAllClusters: "Состояние кластеров",
+    healthAllClustersHint:
+      "Каждый кластер читается отдельно. Нечитаемый кластер не показывается исправным.",
+    healthLastRead: "прочитан",
+    healthNeverRead: "ещё не читался",
+    healthRetry: "Прочитать {context} ещё раз",
     healthHealthy: "всё в порядке",
     healthAttention: "требует внимания",
     healthUnread: "прочитано не полностью",

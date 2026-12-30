@@ -39,6 +39,7 @@ import {
   useConnectionError,
 } from "@/components/cluster/connect-failure";
 import { useT, type T } from "@/i18n/useT";
+import { ClusterHealthPanel } from "./ClusterHealthPanel";
 
 /**
  * The first screen anyone sees.
@@ -136,6 +137,11 @@ export function ClusterFrontDoor() {
 
   return (
     <Door>
+      {error === null &&
+        kubeconfig.source !== undefined &&
+        kubeconfig.source.error == null && (
+          <ClusterHealthPanel contexts={contexts} onSelect={openCluster} />
+        )}
       <Heading
         title={t("cluster", "connectACluster")}
         sub={subheading(t, cluster)}
