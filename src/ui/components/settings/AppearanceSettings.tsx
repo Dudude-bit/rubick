@@ -20,6 +20,8 @@ import { isTranslated, LOCALES, LOCALE_NAMES, type Locale } from "@/i18n";
 import { useT } from "@/i18n/useT";
 import { SettingRow, SettingsGroup } from "./settings-row";
 import { toastError } from "@/lib/toast-error";
+import { Switch } from "@/components/ui/switch";
+import { usePinnedServiceNotificationsStore } from "@/stores/pinnedServiceNotificationsStore";
 
 const THEMES = [
   { value: "light", k: "themeLight", Icon: Sun },
@@ -40,6 +42,12 @@ export function AppearanceSettings() {
   const { theme, setTheme, fontSize, setFontSize } = useThemeStore();
   const { resourceColouring, setResourceColouring } = useDisplaySettingsStore();
   const { choice, setChoice } = useLocaleStore();
+  const notifyPinnedServices = usePinnedServiceNotificationsStore(
+    (state) => state.all
+  );
+  const setNotifyPinnedServices = usePinnedServiceNotificationsStore(
+    (state) => state.setAll
+  );
   const t = useT();
 
   return (
@@ -169,6 +177,20 @@ export function AppearanceSettings() {
               </div>
             ))}
           </RadioGroup>
+        }
+      />
+      <SettingRow
+        label={t("settings", "pinnedServiceNotifications")}
+        hint={t("settings", "pinnedServiceNotificationsHint")}
+        htmlFor="setting-pinned-service-notifications"
+        keywords={t("settings", "searchPinnedServiceNotificationsWords")}
+        control={
+          <Switch
+            id="setting-pinned-service-notifications"
+            checked={notifyPinnedServices}
+            onCheckedChange={setNotifyPinnedServices}
+            aria-label={t("settings", "pinnedServiceNotifications")}
+          />
         }
       />
     </SettingsGroup>

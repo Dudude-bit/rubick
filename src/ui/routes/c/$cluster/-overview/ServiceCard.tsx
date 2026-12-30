@@ -1,5 +1,5 @@
 import { useMemo, useState } from "react";
-import { ExternalLink, PinOff } from "lucide-react";
+import { Bell, BellOff, ExternalLink, PinOff } from "lucide-react";
 
 import { ObjectLink } from "@/components/object/ResourceRef";
 import { useShareSection } from "@/components/share/screen-share";
@@ -42,6 +42,7 @@ import { ASK_SHORT } from "@/lib/tell-me-when";
 import { useTimeline } from "@/hooks/useTimeline";
 import { rowWords } from "@/lib/changes";
 import { useTellMeWhenStore } from "@/stores/tellMeWhenStore";
+import { usePinnedServiceNotificationsStore } from "@/stores/pinnedServiceNotificationsStore";
 import { useT, type T } from "@/i18n/useT";
 
 /** How far back a card looks for its service's last change: as far as the timeline keeps. */
@@ -103,6 +104,12 @@ export function ServiceCard({
     show: "changes",
   });
   const watches = useTellMeWhenStore((s) => s.watches);
+  const notificationsEnabled = usePinnedServiceNotificationsStore((s) =>
+    s.enabledFor(pin)
+  );
+  const setNotificationOverride = usePinnedServiceNotificationsStore(
+    (s) => s.setOverride
+  );
 
   const state = stateOf(
     connections.data,
@@ -153,6 +160,34 @@ export function ServiceCard({
           {pin.namespace}
         </span>
         <StateWords state={state} verdict={waysVerdict(ways)} t={t} />
+        <button
+          type="button"
+          aria-label={t(
+            "services",
+            pin.kind === "CronJob"
+              ? "notifyUnsupported"
+              : notificationsEnabled
+                ? "notifyOff"
+                : "notifyOn"
+          )}
+          title={t(
+            "services",
+            pin.kind === "CronJob"
+              ? "notifyUnsupported"
+              : notificationsEnabled
+                ? "notifyOff"
+                : "notifyOn"
+          )}
+          disabled={pin.kind === "CronJob"}
+          onClick={() => setNotificationOverride(pin, !notificationsEnabled)}
+          className="-my-2 flex h-10 w-10 flex-none items-center justify-center rounded text-fg-fnt transition-colors hover:bg-hover hover:text-fg-mut active:scale-[0.96] focus-visible:outline-hidden focus-visible:ring-1 focus-visible:ring-info disabled:cursor-not-allowed disabled:opacity-50"
+        >
+          {notificationsEnabled && pin.kind !== "CronJob" ? (
+            <Bell aria-hidden="true" className="h-3.5 w-3.5" />
+          ) : (
+            <BellOff aria-hidden="true" className="h-3.5 w-3.5" />
+          )}
+        </button>
         <button
           type="button"
           aria-label={t("services", "unpin")}

@@ -13,6 +13,7 @@ import { usePortForwardEvents } from "@/hooks/usePortForwardEvents";
 import { useDrainEndings } from "@/hooks/useDrainEndings";
 import { PreviousDrains } from "@/components/DrainLive";
 import { useTellMeWhen } from "@/hooks/useTellMeWhen";
+import { usePinnedServiceNotifications } from "@/hooks/usePinnedServiceNotifications";
 import { forgetOldJournal, useTimelineFollow } from "@/hooks/useTimeline";
 import { usePortForwardAutoStart } from "@/hooks/usePortForwardAutoStart";
 import { useAutoUpdater } from "@/hooks/useAutoUpdater";
@@ -57,6 +58,7 @@ export default function App() {
   useWatchForRenewals();
   useWatchForKubeconfig();
   useTellMeWhen();
+  usePinnedServiceNotifications();
   useEffect(forgetOldJournal, []);
   useTimelineFollow();
   usePortForwardAutoStart();
