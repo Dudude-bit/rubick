@@ -56,13 +56,12 @@ async fn read_context_health(context: String, state: &AppState) -> Result<Cluste
         (*client).clone()
     };
     let overview = listed_overview_for_client(&client).await?;
-    let events_unread = !overview.warnings_short.is_empty();
-    let status = status_for(
-        overview.problems.is_empty(),
-        overview.unread.is_empty(),
-        overview.unconfirmed.is_empty(),
-        events_unread,
-    );
+    let status = status_for(HealthSignals {
+        problems: overview.problems.len(),
+        unread: overview.unread.len(),
+        unconfirmed: overview.unconfirmed.len(),
+        events_unread: overview.warnings_short.len(),
+    });
     let reason = overview
         .unread
         .first()
@@ -71,14 +70,15 @@ async fn read_context_health(context: String, state: &AppState) -> Result<Cluste
             overview
                 .warnings_short
                 .iter()
-                .find_map(|warning| match warning {
+                .map(|warning| match warning {
                     crate::commands::overview::EventsShort::Failed { message, .. } => {
-                        Some(message.clone())
+                        message.clone()
                     }
                     crate::commands::overview::EventsShort::Capped { .. } => {
-                        Some("Warning events were only partially read".to_string())
+                        "Warning events were only partially read".to_string()
                     }
                 })
+                .next()
         })
         .or_else(|| {
             (!overview.unconfirmed.is_empty())
@@ -96,15 +96,17 @@ async fn read_context_health(context: String, state: &AppState) -> Result<Cluste
     })
 }
 
-fn status_for(
-    no_problems: bool,
-    no_unread: bool,
-    no_unconfirmed: bool,
-    no_events_unread: bool,
-) -> ClusterHealthStatus {
-    if !no_problems {
+struct HealthSignals {
+    problems: usize,
+    unread: usize,
+    unconfirmed: usize,
+    events_unread: usize,
+}
+
+fn status_for(signals: HealthSignals) -> ClusterHealthStatus {
+    if signals.problems > 0 {
         ClusterHealthStatus::Attention
-    } else if no_unread && no_unconfirmed && no_events_unread {
+    } else if signals.unread == 0 && signals.unconfirmed == 0 && signals.events_unread == 0 {
         ClusterHealthStatus::Healthy
     } else {
         ClusterHealthStatus::Unread
@@ -348,15 +350,30 @@ mod tests {
     #[test]
     fn partial_read_with_attention_stays_attention_and_not_complete() {
         assert_eq!(
-            status_for(false, false, true, true),
+            status_for(HealthSignals {
+                problems: 1,
+                unread: 1,
+                unconfirmed: 0,
+                events_unread: 0,
+            }),
             ClusterHealthStatus::Attention
         );
         assert_eq!(
-            status_for(true, false, true, true),
+            status_for(HealthSignals {
+                problems: 0,
+                unread: 1,
+                unconfirmed: 0,
+                events_unread: 0,
+            }),
             ClusterHealthStatus::Unread
         );
         assert_eq!(
-            status_for(true, true, true, false),
+            status_for(HealthSignals {
+                problems: 0,
+                unread: 0,
+                unconfirmed: 0,
+                events_unread: 1,
+            }),
             ClusterHealthStatus::Unread
         );
     }
