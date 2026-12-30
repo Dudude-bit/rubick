@@ -3672,12 +3672,11 @@ async fn by_listing(
 /// active context's watches, holders and cache so a cross-context dashboard
 /// cannot overwrite the page the reader is using.
 pub(crate) async fn listed_overview_for_client(client: &Client) -> Result<ClusterOverview> {
-    let (counts, _partial) = side_counts(client, None, &RefusedCounts::default()).await;
     by_listing(
         client,
         None,
         Sides {
-            counts,
+            counts: ResourceCounts::default(),
             usage_by_node: None,
         },
         None,

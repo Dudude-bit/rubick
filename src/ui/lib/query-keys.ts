@@ -384,10 +384,10 @@ export const queryKeys = {
 
   // Contexts and what is bound to them
   contexts: (): string[] => ["contexts"],
-  clusterHealth: (contexts: readonly string[]): string[] => [
-    "cluster-health",
-    ...contexts,
-  ],
+  clusterHealth: (
+    contexts: readonly string[],
+    kubeconfigRevision = 0
+  ): string[] => ["cluster-health", String(kubeconfigRevision), ...contexts],
   // The kubeconfig files read, pinned or found, and where they came from.
   kubeconfigPaths: (): string[] => ["kubeconfig-paths"],
   kubeconfigSource: (): string[] => ["kubeconfig-source"],

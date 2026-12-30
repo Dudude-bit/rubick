@@ -6,6 +6,7 @@ import { useNowEvery } from "@/hooks/useNow";
 import { clusterHealthView, clusterHealthWords } from "@/lib/cluster-health";
 import { useT } from "@/i18n/useT";
 import { cn, formatSince } from "@/lib/utils";
+import { useClusterStore } from "@/stores/clusterStore";
 
 const TONE = {
   ok: { text: "text-ok", Icon: CheckCircle2 },
@@ -25,6 +26,7 @@ export function ClusterHealthPanel({
   const names = contexts.map((context) => context.name);
   const health = useClusterHealth(names);
   const now = useNowEvery(1_000);
+  const live = useClusterStore((state) => state.live);
   const byContext = new Map(
     health.data.map((summary) => [summary.context, summary])
   );
@@ -46,6 +48,9 @@ export function ClusterHealthPanel({
             onSelect={onSelect}
             onRetry={health.refetch}
             now={now}
+            connected={live.includes(context.name)}
+            error={health.error}
+            pending={health.isPending}
             t={t}
           />
         ))}
@@ -60,6 +65,9 @@ function ClusterHealthRow({
   onSelect,
   onRetry,
   now,
+  connected,
+  error,
+  pending,
   t,
 }: {
   context: ContextInfo;
@@ -67,17 +75,31 @@ function ClusterHealthRow({
   onSelect: (context: string) => void;
   onRetry: () => void;
   now: number;
+  connected: boolean;
+  error: Error | null;
+  pending: boolean;
   t: ReturnType<typeof useT>;
 }) {
-  const tone = summary
-    ? clusterHealthView(summary)
-    : { tone: "unknown" as const, reason: null };
-  const words = summary
-    ? clusterHealthWords(summary, t)
-    : { status: t("cluster", "healthUnread"), reason: null };
+  const failed = error !== null;
+  const tone = failed
+    ? { tone: "failed" as const, reason: error.message }
+    : summary
+      ? clusterHealthView(summary)
+      : { tone: "unknown" as const, reason: null };
+  const attentionReason = summary?.attention[0]?.reason;
+  const reason = failed
+    ? error.message
+    : [attentionReason, summary?.reason].filter(Boolean).join(" · ") || null;
+  const words = failed
+    ? { status: t("cluster", "healthFailed"), reason }
+    : pending && !summary
+      ? { status: t("cluster", "healthReading"), reason: null }
+      : summary
+        ? clusterHealthWords(summary, t)
+        : { status: t("cluster", "healthUnread"), reason: null };
   const Icon = TONE[tone.tone].Icon;
   const needsRetry =
-    summary?.status === "failed" || summary?.status === "unread";
+    failed || summary?.status === "failed" || summary?.status === "unread";
 
   return (
     <div className="flex items-center gap-2 rounded border border-hair px-2.5 py-2">
@@ -95,9 +117,14 @@ function ClusterHealthRow({
           <span className="block truncate font-medium text-fg">
             {context.name}
           </span>
+          <span className="block truncate text-caption text-fg-fnt">
+            {connected
+              ? t("cluster", "healthConnected")
+              : t("cluster", "healthNotConnected")}
+          </span>
           <span className="mt-0.5 block truncate text-caption text-fg-mut">
             {words.status}
-            {summary?.reason ? ` · ${summary.reason}` : ""}
+            {reason ? ` · ${reason}` : ""}
           </span>
         </span>
         <span className="flex-none text-caption text-fg-fnt">
@@ -106,7 +133,9 @@ function ClusterHealthRow({
                 Date.parse(summary.lastRead),
                 now
               )}`
-            : t("cluster", "healthNeverRead")}
+            : failed
+              ? t("cluster", "healthReadFailed")
+              : t("cluster", "healthNeverRead")}
         </span>
       </button>
       {needsRetry && (

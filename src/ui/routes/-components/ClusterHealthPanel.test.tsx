@@ -8,14 +8,16 @@ import { renderWithRouter } from "@/test/render";
 const health = vi.hoisted(() => ({
   data: [] as unknown[],
   refetch: vi.fn(),
+  error: null as Error | null,
+  isPending: false,
 }));
 
 vi.mock("@/hooks/useClusterHealth", () => ({
   useClusterHealth: () => ({
     data: health.data,
-    isPending: false,
+    isPending: health.isPending,
     isFetching: false,
-    error: null,
+    error: health.error,
     refetch: health.refetch,
   }),
 }));
@@ -25,6 +27,39 @@ import { ClusterHealthPanel } from "./ClusterHealthPanel";
 const context = (name: string) => ({ name }) as ContextInfo;
 
 describe("cluster health panel", () => {
+  it("shows reading before the first batch answer", async () => {
+    health.data = [];
+    health.error = null;
+    health.isPending = true;
+
+    await renderWithRouter(
+      <ClusterHealthPanel contexts={[context("prod")]} onSelect={() => {}} />,
+      { at: "/", route: "/" }
+    );
+
+    expect(screen.getByText("reading")).toBeVisible();
+    health.isPending = false;
+  });
+
+  it("shows a batch error and keeps retry available", async () => {
+    health.data = [];
+    health.error = new Error("kubeconfig unavailable");
+    health.isPending = false;
+    health.refetch.mockClear();
+
+    await renderWithRouter(
+      <ClusterHealthPanel contexts={[context("prod")]} onSelect={() => {}} />,
+      { at: "/", route: "/" }
+    );
+
+    expect(screen.getByText(/kubeconfig unavailable/)).toBeVisible();
+    await userEvent.click(
+      screen.getByRole("button", { name: "Read prod again" })
+    );
+    expect(health.refetch).toHaveBeenCalledTimes(1);
+    health.error = null;
+  });
+
   it("keeps healthy, attention, unread and failed contexts visibly distinct", async () => {
     health.data = [
       {
@@ -39,9 +74,24 @@ describe("cluster health panel", () => {
       {
         context: "stage",
         status: "attention",
-        attention: [],
+        attention: [
+          {
+            severity: "warning",
+            kind: "Pod",
+            name: "api-0",
+            namespace: "shop",
+            reason: "CrashLoopBackOff",
+            detail: null,
+            since: null,
+            restarts: 3,
+            foldedPods: null,
+            replaced: false,
+            workload: null,
+            node: null,
+          },
+        ],
         unconfirmed: [],
-        reason: "CrashLoopBackOff",
+        reason: null,
         lastRead: "2026-12-30T00:00:00Z",
         complete: false,
       },

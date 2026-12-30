@@ -15,6 +15,7 @@ import type { Catalogue } from "./catalogue";
  */
 export const ru: Catalogue = {
   nav: {
+    clusterHealth: "Состояние всех кластеров",
     apiResources: "API-ресурсы",
     myAccess: "Ваш доступ",
     audit: "Аудит",
@@ -6407,6 +6408,10 @@ export const ru: Catalogue = {
       "Каждый кластер читается отдельно. Нечитаемый кластер не показывается исправным.",
     healthLastRead: "прочитан",
     healthNeverRead: "ещё не читался",
+    healthReadFailed: "чтение не удалось",
+    healthReading: "читается",
+    healthConnected: "подключён",
+    healthNotConnected: "не подключён",
     healthRetry: "Прочитать {context} ещё раз",
     healthHealthy: "всё в порядке",
     healthAttention: "требует внимания",

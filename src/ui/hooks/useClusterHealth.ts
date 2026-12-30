@@ -4,6 +4,7 @@ import type { ClusterHealthSummary } from "@/generated/types";
 import { useLiveQueries } from "@/hooks/useLiveQuery";
 import { commands } from "@/lib/commands";
 import { queryKeys } from "@/lib/query-keys";
+import { useClusterStore } from "@/stores/clusterStore";
 
 export function useClusterHealth(contexts: readonly string[]): {
   data: ClusterHealthSummary[];
@@ -13,10 +14,13 @@ export function useClusterHealth(contexts: readonly string[]): {
   refetch: () => void;
 } {
   const names = useMemo(() => [...contexts], [contexts]);
+  const kubeconfigRevision = useClusterStore(
+    (state) => state.kubeconfigRevision
+  );
   const query = useLiveQueries<ClusterHealthSummary[]>({
     queries: [
       {
-        queryKey: queryKeys.clusterHealth(names),
+        queryKey: queryKeys.clusterHealth(names, kubeconfigRevision),
         queryFn: () => commands.getClusterHealth(names),
         enabled: names.length > 0,
         staleTime: 5_000,
@@ -25,7 +29,9 @@ export function useClusterHealth(contexts: readonly string[]): {
     ],
     refresh: "shell",
   });
-  const data = query.data[0] ?? [];
+  const raw = query.data[0];
+  const current = useMemo(() => raw ?? [], [raw]);
+  const data = current;
   return {
     data,
     isPending: query.isLoading && data.length === 0,

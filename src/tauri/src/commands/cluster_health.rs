@@ -3,7 +3,7 @@ use crate::commands::overview::{listed_overview_for_client, ClusterProblem};
 use crate::error::{Error, Result};
 use crate::state::AppState;
 use chrono::{DateTime, Utc};
-use futures::Future;
+use futures::{Future, StreamExt};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -40,21 +40,46 @@ pub(crate) fn normalize_contexts(contexts: Vec<String>) -> Vec<String> {
         .collect()
 }
 
-async fn read_context_health(
-    context: String,
-    client_manager: Arc<K8sClientManager>,
-) -> Result<ClusterHealthSummary> {
-    let client = client_manager.temporary_client(&context).await?;
+async fn read_context_health(context: String, state: &AppState) -> Result<ClusterHealthSummary> {
+    let client = if let Some(client) = state.client_manager.get_client(&context) {
+        (*client).clone()
+    } else {
+        let kubeconfig = state.client_manager.kubeconfig_clone().await?;
+        let prepared = crate::auth::prepare_kubeconfig_for_context(
+            state,
+            kubeconfig,
+            &context,
+            crate::auth::AuthMode::Silent,
+        )
+        .await?;
+        let client = K8sClientManager::prepared_client(&context, prepared.kubeconfig).await?;
+        (*client).clone()
+    };
     let overview = listed_overview_for_client(&client).await?;
+    let events_unread = !overview.warnings_short.is_empty();
     let status = status_for(
         overview.problems.is_empty(),
         overview.unread.is_empty(),
         overview.unconfirmed.is_empty(),
+        events_unread,
     );
     let reason = overview
         .unread
         .first()
         .map(|entry| entry.message.clone())
+        .or_else(|| {
+            overview
+                .warnings_short
+                .iter()
+                .find_map(|warning| match warning {
+                    crate::commands::overview::EventsShort::Failed { message, .. } => {
+                        Some(message.clone())
+                    }
+                    crate::commands::overview::EventsShort::Capped { .. } => {
+                        Some("Warning events were only partially read".to_string())
+                    }
+                })
+        })
         .or_else(|| {
             (!overview.unconfirmed.is_empty())
                 .then(|| "Some workload states are unconfirmed".to_string())
@@ -71,10 +96,15 @@ async fn read_context_health(
     })
 }
 
-fn status_for(no_problems: bool, no_unread: bool, no_unconfirmed: bool) -> ClusterHealthStatus {
+fn status_for(
+    no_problems: bool,
+    no_unread: bool,
+    no_unconfirmed: bool,
+    no_events_unread: bool,
+) -> ClusterHealthStatus {
     if !no_problems {
         ClusterHealthStatus::Attention
-    } else if no_unread && no_unconfirmed {
+    } else if no_unread && no_unconfirmed && no_events_unread {
         ClusterHealthStatus::Healthy
     } else {
         ClusterHealthStatus::Unread
@@ -100,36 +130,40 @@ async fn fan_out_contexts<F, Fut>(
     read: F,
 ) -> Vec<ClusterHealthSummary>
 where
-    F: Fn(String) -> Fut + Send + Sync + 'static,
-    Fut: Future<Output = std::result::Result<ClusterHealthSummary, String>> + Send + 'static,
+    F: Fn(String) -> Fut + Send + Sync,
+    Fut: Future<Output = std::result::Result<ClusterHealthSummary, String>> + Send,
 {
     let semaphore = Arc::new(Semaphore::new(limit.max(1)));
-    let read = Arc::new(read);
-    let tasks = contexts.into_iter().map(|context| {
+    let tasks = contexts.into_iter().enumerate().map(|(index, context)| {
         let semaphore = semaphore.clone();
-        let read = read.clone();
-        tokio::spawn(async move {
+        let future = read(context.clone());
+        async move {
             let permit = semaphore.acquire_owned().await;
             if permit.is_err() {
-                return failed_summary(context, "health reader stopped".to_string());
+                return (
+                    index,
+                    failed_summary(context, "health reader stopped".to_string()),
+                );
             }
-            match timeout(deadline, read(context.clone())).await {
+            match timeout(deadline, future).await {
                 Ok(Ok(mut summary)) => {
                     summary.context = context;
-                    summary
+                    (index, summary)
                 }
-                Ok(Err(reason)) => failed_summary(context, reason),
-                Err(_) => failed_summary(context, "read deadline exceeded".to_string()),
+                Ok(Err(reason)) => (index, failed_summary(context, reason)),
+                Err(_) => (
+                    index,
+                    failed_summary(context, "read deadline exceeded".to_string()),
+                ),
             }
-        })
+        }
     });
-    let mut rows = Vec::new();
-    for task in futures::future::join_all(tasks).await {
-        rows.push(
-            task.unwrap_or_else(|error| failed_summary("unknown".to_string(), error.to_string())),
-        );
-    }
-    rows
+    let mut rows = futures::stream::iter(tasks)
+        .buffer_unordered(limit.max(1))
+        .collect::<Vec<_>>()
+        .await;
+    rows.sort_by_key(|(index, _)| *index);
+    rows.into_iter().map(|(_, summary)| summary).collect()
 }
 
 /// Return one honest placeholder per requested context until the temporary
@@ -149,18 +183,18 @@ pub async fn get_cluster_health(
                 "Unknown kubeconfig context '{unknown}'"
             )));
         }
-        let client_manager = state.client_manager.clone();
-        Ok(
-            fan_out_contexts(contexts, 3, Duration::from_secs(20), move |context| {
-                let client_manager = client_manager.clone();
-                async move {
-                    read_context_health(context, client_manager)
-                        .await
-                        .map_err(|error| error.said())
-                }
-            })
-            .await,
+        let state = &*state;
+        Ok(fan_out_contexts(
+            contexts,
+            3,
+            Duration::from_secs(20),
+            move |context| async move {
+                read_context_health(context, state)
+                    .await
+                    .map_err(|error| error.said())
+            },
         )
+        .await)
     })
     .await
 }
@@ -314,9 +348,16 @@ mod tests {
     #[test]
     fn partial_read_with_attention_stays_attention_and_not_complete() {
         assert_eq!(
-            status_for(false, false, true),
+            status_for(false, false, true, true),
             ClusterHealthStatus::Attention
         );
-        assert_eq!(status_for(true, false, true), ClusterHealthStatus::Unread);
+        assert_eq!(
+            status_for(true, false, true, true),
+            ClusterHealthStatus::Unread
+        );
+        assert_eq!(
+            status_for(true, true, true, false),
+            ClusterHealthStatus::Unread
+        );
     }
 }

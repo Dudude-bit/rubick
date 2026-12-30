@@ -332,6 +332,10 @@ export function clusterLink(cluster?: string): AppLink {
   return { to: "/c/$cluster", params: inCluster({}, cluster) } as AppLink;
 }
 
+export function clusterHealthLink(): AppLink {
+  return { to: "/cluster-health" } as AppLink;
+}
+
 export function pageLink(
   page:
     | "events"
