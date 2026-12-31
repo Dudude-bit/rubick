@@ -128,7 +128,9 @@ async function workloadRelations(subject: {
   const reads = await Promise.all(
     [
       listScaler(SCALED_OBJECTS_CRD, subject.namespace),
-      listScaler(SCALED_JOBS_CRD, subject.namespace),
+      subject.kind === "Job"
+        ? listScaler(SCALED_JOBS_CRD, subject.namespace)
+        : Promise.resolve([]),
       subject.kind === "Job"
         ? commands
             .getJob(subject.name, subject.namespace ?? "")

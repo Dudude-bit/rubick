@@ -32,7 +32,9 @@ struct FixtureGuard {
 
 impl Drop for FixtureGuard {
     fn drop(&mut self) {
-        let _ = self.cleanup();
+        if let Err(error) = self.cleanup() {
+            eprintln!("KEDA fixture cleanup failed: {error}");
+        }
     }
 }
 
@@ -46,8 +48,10 @@ impl FixtureGuard {
     }
 
     fn cleanup(&mut self) -> Result<(), String> {
+        let mut errors = Vec::new();
+        let mut keep_manifest = false;
         if self.cleanup_cluster {
-            let deleted = Command::new("kubectl")
+            let result = Command::new("kubectl")
                 .args([
                     "--context",
                     &self.context,
@@ -56,18 +60,25 @@ impl FixtureGuard {
                     "-f",
                     self.path.to_string_lossy().as_ref(),
                 ])
-                .output()
-                .map_err(|error| format!("could not delete KEDA fixture: {error}"))?;
-            if !deleted.status.success() {
-                return Err(format!(
-                    "could not delete KEDA fixture: {}",
-                    String::from_utf8_lossy(&deleted.stderr)
-                ));
+                .output();
+            match result {
+                Ok(deleted) if deleted.status.success() => {}
+                Ok(deleted) => {
+                    keep_manifest = true;
+                    errors.push(format!(
+                        "could not delete KEDA fixture: {}",
+                        String::from_utf8_lossy(&deleted.stderr)
+                    ));
+                }
+                Err(error) => {
+                    keep_manifest = true;
+                    errors.push(format!("could not delete KEDA fixture: {error}"));
+                }
             }
             self.cleanup_cluster = false;
         }
         if self.namespace_created {
-            let deleted = Command::new("kubectl")
+            let result = Command::new("kubectl")
                 .args([
                     "--context",
                     &self.context,
@@ -75,19 +86,32 @@ impl FixtureGuard {
                     "namespace",
                     &self.namespace,
                 ])
-                .output()
-                .map_err(|error| format!("could not delete fixture namespace: {error}"))?;
-            if !deleted.status.success() {
-                return Err(format!(
+                .output();
+            match result {
+                Ok(deleted) if deleted.status.success() => {}
+                Ok(deleted) => errors.push(format!(
                     "could not delete fixture namespace: {}",
                     String::from_utf8_lossy(&deleted.stderr)
-                ));
+                )),
+                Err(error) => {
+                    errors.push(format!("could not delete fixture namespace: {error}"));
+                }
             }
             self.namespace_created = false;
         }
-        Self::remove_file_if_present(&self.path, "KEDA fixture manifest")?;
-        Self::remove_file_if_present(&self.crd_path, "KEDA CRD manifest")?;
-        Ok(())
+        if !keep_manifest {
+            if let Err(error) = Self::remove_file_if_present(&self.path, "KEDA fixture manifest") {
+                errors.push(error);
+            }
+        }
+        if let Err(error) = Self::remove_file_if_present(&self.crd_path, "KEDA CRD manifest") {
+            errors.push(error);
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors.join("; "))
+        }
     }
 }
 

@@ -9,6 +9,7 @@ vi.mock("@/lib/commands", () => ({
   },
 }));
 import { commands } from "@/lib/commands";
+import { RelatedShort } from "../registry";
 import { relatedTo } from "./related";
 
 beforeEach(() => vi.clearAllMocks());
@@ -43,6 +44,13 @@ describe("KEDA relations", () => {
       kind: "ScaledObject",
       group: "keda.sh",
     });
+    expect(commands.listCustomResources).toHaveBeenCalledTimes(1);
+    expect(commands.listCustomResources).toHaveBeenCalledWith(
+      "scaledobjects.keda.sh",
+      "shop",
+      null,
+      null
+    );
   });
 
   /** KEDA does not own unrelated objects and must return null for them. */
@@ -90,6 +98,73 @@ describe("KEDA relations", () => {
         name: "payments-auth",
         namespace: "shop",
       })
+    );
+  });
+
+  /** An HPA refusal keeps the scaler's already known edges and names the refusal. */
+  it("keeps scaler edges when its HPA cannot be read", async () => {
+    const forbidden = Object.assign(new Error("hpa forbidden"), {
+      code: "PERMISSION_DENIED",
+    });
+    vi.mocked(commands.getCustomResource)
+      .mockResolvedValueOnce({
+        name: "payments-a",
+        namespace: "shop",
+        kind: "ScaledObject",
+        spec: { scaleTargetRef: { name: "payments", kind: "Deployment" } },
+        status: { hpaName: "keda-hpa-payments" },
+        annotations: {},
+      } as never)
+      .mockRejectedValueOnce(forbidden);
+    const thrown = await relatedTo({
+      group: "keda.sh",
+      kind: "ScaledObject",
+      namespace: "shop",
+      name: "payments-a",
+    }).catch((error: unknown) => error);
+
+    expect(thrown).toBeInstanceOf(RelatedShort);
+    expect((thrown as RelatedShort).cause).toBe(forbidden);
+    expect((thrown as RelatedShort).related).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ kind: "Deployment", name: "payments" }),
+        expect.objectContaining({
+          kind: "HorizontalPodAutoscaler",
+          name: "keda-hpa-payments",
+        }),
+      ])
+    );
+  });
+
+  /** A missing HPA is an ordinary absent edge, unlike a refused HPA read. */
+  it("keeps ordinary scaler relations when its HPA is not found", async () => {
+    vi.mocked(commands.getCustomResource)
+      .mockResolvedValueOnce({
+        name: "payments-a",
+        namespace: "shop",
+        kind: "ScaledObject",
+        spec: { scaleTargetRef: { name: "payments", kind: "Deployment" } },
+        status: { hpaName: "keda-hpa-payments" },
+        annotations: {},
+      } as never)
+      .mockRejectedValueOnce(
+        Object.assign(new Error("hpa missing"), { code: "NOT_FOUND" })
+      );
+    await expect(
+      relatedTo({
+        group: "keda.sh",
+        kind: "ScaledObject",
+        namespace: "shop",
+        name: "payments-a",
+      })
+    ).resolves.toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ kind: "Deployment", name: "payments" }),
+        expect.objectContaining({
+          kind: "HorizontalPodAutoscaler",
+          name: "keda-hpa-payments",
+        }),
+      ])
     );
   });
 
