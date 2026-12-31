@@ -557,16 +557,21 @@ fn redact_keda_object(object: &mut serde_json::Value, annotations: bool) {
         .unwrap_or_default()
         .to_string();
     let mut keda_metadata_values = Vec::new();
+    let mut has_keda_trigger_metadata = false;
     if let Some(spec) = fields.get_mut("spec") {
         match kind.as_str() {
-            "ScaledObject" | "ScaledJob" => keda_metadata_values = redact_keda_scaler_spec(spec),
+            "ScaledObject" | "ScaledJob" => {
+                let (values, has_metadata) = redact_keda_scaler_spec(spec);
+                keda_metadata_values = values;
+                has_keda_trigger_metadata = has_metadata;
+            }
             "TriggerAuthentication" | "ClusterTriggerAuthentication" => {
                 redact_keda_authentication_spec(spec);
             }
             _ => {}
         }
     }
-    if !keda_metadata_values.is_empty() {
+    if has_keda_trigger_metadata || !keda_metadata_values.is_empty() {
         if let Some(conditions) = fields
             .get_mut("status")
             .and_then(serde_json::Value::as_object_mut)
@@ -608,10 +613,10 @@ fn redact_keda_object(object: &mut serde_json::Value, annotations: bool) {
     }
 }
 
-fn redact_keda_scaler_spec(spec: &mut serde_json::Value) -> Vec<String> {
+fn redact_keda_scaler_spec(spec: &mut serde_json::Value) -> (Vec<String>, bool) {
     let mut values = Vec::new();
     let Some(fields) = spec.as_object_mut() else {
-        return values;
+        return (values, false);
     };
     if let Some(job_target_ref) = fields.get_mut("jobTargetRef") {
         collect_keda_strings(job_target_ref, &mut values);
@@ -621,13 +626,15 @@ fn redact_keda_scaler_spec(spec: &mut serde_json::Value) -> Vec<String> {
         .get_mut("triggers")
         .and_then(serde_json::Value::as_array_mut)
     else {
-        return values;
+        return (values, false);
     };
+    let mut has_metadata = false;
     for trigger in triggers {
         let Some(trigger) = trigger.as_object_mut() else {
             continue;
         };
         if let Some(metadata) = trigger.get_mut("metadata") {
+            has_metadata = true;
             collect_keda_strings(metadata, &mut values);
             redact_keda_metadata(metadata);
         }
@@ -638,7 +645,7 @@ fn redact_keda_scaler_spec(spec: &mut serde_json::Value) -> Vec<String> {
             authentication.retain(|key, _| key == "name" || key == "kind");
         }
     }
-    values
+    (values, has_metadata)
 }
 
 fn redact_keda_job_target_ref(value: &mut serde_json::Value) {
@@ -807,7 +814,7 @@ mod tests {
                 "spec": {
                     "triggers": [{
                         "type": "kafka",
-                        "metadata": { "password": "new-provider-secret" }
+                        "metadata": { "threshold": 10 }
                     }]
                 },
                 "status": {
