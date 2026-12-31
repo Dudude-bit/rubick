@@ -7,6 +7,7 @@ import type { T } from "@/i18n/useT";
 import { renderWithRouter } from "@/test/render";
 import { useClusterStore } from "@/stores/clusterStore";
 import { commands } from "@/lib/commands";
+import { ERROR_CODES } from "@/lib/error-utils";
 import KedaPage from "./page";
 import { Unread } from "./page";
 import { hpaReading } from "./page-state";
@@ -51,9 +52,27 @@ describe("KEDA page", () => {
 
   /** A refused HPA read is visible instead of becoming a missing metric. */
   it("marks an HPA read refusal as unread", () => {
-    expect(hpaReading({ error: new Error("forbidden") }, t)).toContain(
-      "Not looked at"
-    );
+    expect(
+      hpaReading(
+        {
+          error: Object.assign(new Error("forbidden"), {
+            code: ERROR_CODES.PERMISSION,
+          }),
+        },
+        t
+      )
+    ).toContain("Not looked at");
+    expect(
+      hpaReading(
+        {
+          error: Object.assign(new Error("gone"), {
+            code: ERROR_CODES.NOT_FOUND,
+          }),
+        },
+        t,
+        "keda-hpa-payments"
+      )
+    ).toContain(translate("en", "share", "notWrittenYet"));
     expect(hpaReading({ data: null }, t, "keda-hpa-payments")).toContain(
       "HPA keda-hpa-payments"
     );

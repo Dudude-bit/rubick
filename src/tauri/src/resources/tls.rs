@@ -467,7 +467,7 @@ pub fn redact_private_keys(object: &mut serde_json::Value) -> Vec<String> {
 /// own letters, or the one escape JSON can spell a letter with. A record
 /// inside a record keeps them under its added backslashes. The few kilobytes
 /// every applied Deployment carries have none, and are never parsed.
-const SPELLS_A_KEY_MAP: [&str; 3] = ["\"data", "Data", "\\u"];
+const SPELLS_A_KEY_MAP: [&str; 4] = ["\"data", "Data", "\\u", "keda.sh"];
 
 /// The object an annotation's value is, where it is one written as JSON
 /// that could hold a key map, a key in any other string, or the placeholder
@@ -489,8 +489,10 @@ fn embedded_object(text: &str) -> Option<serde_json::Value> {
 /// blanked: that value is left byte for byte.
 fn redact_embedded(text: &str) -> Option<(String, Vec<String>)> {
     let mut object = embedded_object(text)?;
+    let before = object.clone();
     let keys = redact_private_keys(&mut object);
-    if keys.is_empty() {
+    redact_keda_value(&mut object);
+    if keys.is_empty() && object == before {
         return None;
     }
     // kubectl ends its record with a newline, and the YAML keeps its shape.
@@ -570,14 +572,17 @@ fn redact_keda_object(object: &mut serde_json::Value, annotations: bool) {
             .and_then(|metadata| metadata.get_mut("annotations"))
             .and_then(serde_json::Value::as_object_mut)
         {
-            if let Some(value) = map.get_mut("kubectl.kubernetes.io/last-applied-configuration") {
-                if let Some(text) = value.as_str() {
-                    if let Ok(mut embedded) = serde_json::from_str::<serde_json::Value>(text) {
-                        redact_keda_object(&mut embedded, false);
-                        let tail = &text[text.trim_end().len()..];
-                        if let Ok(serialized) = serde_json::to_string(&embedded) {
-                            *value = serde_json::Value::String(format!("{serialized}{tail}"));
-                        }
+            for value in map.values_mut() {
+                let Some(text) = value.as_str() else { continue };
+                let Ok(mut embedded) = serde_json::from_str::<serde_json::Value>(text) else {
+                    continue;
+                };
+                let before = embedded.clone();
+                redact_keda_object(&mut embedded, false);
+                if embedded != before {
+                    let tail = &text[text.trim_end().len()..];
+                    if let Ok(serialized) = serde_json::to_string(&embedded) {
+                        *value = serde_json::Value::String(format!("{serialized}{tail}"));
                     }
                 }
             }
@@ -589,6 +594,9 @@ fn redact_keda_scaler_spec(spec: &mut serde_json::Value) {
     let Some(fields) = spec.as_object_mut() else {
         return;
     };
+    if let Some(job_target_ref) = fields.get_mut("jobTargetRef") {
+        redact_keda_metadata(job_target_ref);
+    }
     let Some(triggers) = fields
         .get_mut("triggers")
         .and_then(serde_json::Value::as_array_mut)

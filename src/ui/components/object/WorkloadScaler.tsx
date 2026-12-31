@@ -3,34 +3,12 @@ import { ResourceRef } from "@/components/object/ResourceRef";
 import { Section, SectionHeader } from "@/components/ui/section";
 import { Unknown } from "@/components/ui/unknown";
 import { useT } from "@/i18n/useT";
-import type { WorkloadScaleStory } from "@/integrations";
+import { toneOf, type WorkloadScaleStory } from "@/integrations";
 import type { WorkloadScalerState } from "@/hooks/useWorkloadScaler";
 
 export interface WorkloadScalerProps {
   subject: { kind: string; namespace: string; name: string };
   state: WorkloadScalerState;
-}
-
-function toneOf(
-  story: WorkloadScaleStory
-): "text-ok" | "text-warn" | "text-err" | "text-fg-mut" {
-  if (story.paused === true) return "text-warn";
-  if (
-    story.conditions.some(
-      (condition) =>
-        (condition.type === "Ready" && condition.status === "False") ||
-        (condition.type === "Active" && condition.status === "Unknown") ||
-        (condition.type === "Fallback" && condition.status === "True")
-    )
-  )
-    return "text-err";
-  if (
-    story.conditions.length === 0 ||
-    story.conditions.some((condition) => condition.status === "Unknown") ||
-    story.hpa?.metrics.some((metric) => metric.current === null) === true
-  )
-    return "text-fg-mut";
-  return "text-ok";
 }
 
 function conditionText(story: WorkloadScaleStory, t: ReturnType<typeof useT>) {

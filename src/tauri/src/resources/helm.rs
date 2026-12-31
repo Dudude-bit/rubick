@@ -276,14 +276,35 @@ fn withhold_in_document(document: &mut Value) -> Vec<String> {
     for item in items.into_iter().flatten() {
         keys.extend(withhold_in_document(item));
     }
+    let before_redactions = document.clone();
     keys.extend(redact_private_keys(document));
     let before_keda = document.clone();
     redact_keda_value(document);
-    if *document != before_keda {
+    if *document != before_redactions || *document != before_keda {
         keys.extend(still_withheld(document));
-        keys.push("metadata.annotations.kubectl.kubernetes.io/last-applied-configuration".into());
+        keys.extend(changed_annotation_keys(&before_redactions, document));
+        keys.extend(changed_annotation_keys(&before_keda, document));
     }
+    let mut seen = std::collections::HashSet::new();
+    keys.retain(|key| seen.insert(key.clone()));
     keys
+}
+
+fn changed_annotation_keys(before: &Value, after: &Value) -> Vec<String> {
+    let before = before
+        .pointer("/metadata/annotations")
+        .and_then(Value::as_object);
+    let Some(after) = after
+        .pointer("/metadata/annotations")
+        .and_then(Value::as_object)
+    else {
+        return Vec::new();
+    };
+    after
+        .iter()
+        .filter(|(key, value)| before.and_then(|map| map.get(*key)) != Some(*value))
+        .map(|(key, _)| format!("metadata.annotations.{key}"))
+        .collect()
 }
 
 /// The key a line of a block mapping opens with: as written, and as named.

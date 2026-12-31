@@ -133,6 +133,30 @@ fn apply_fixture(context: &str) -> FixtureGuard {
         assert!(created.success(), "could not create fixture namespace");
         guard.namespace_created = true;
     }
+    let existing_hpa = Command::new("kubectl")
+        .args([
+            "--context",
+            context,
+            "get",
+            "hpa",
+            "keda-hpa-healthy",
+            "--namespace",
+            &selected_namespace,
+            "--ignore-not-found",
+            "-o",
+            "name",
+        ])
+        .output()
+        .expect("kubectl get KEDA fixture HPA");
+    assert!(
+        existing_hpa.status.success(),
+        "could not read KEDA fixture HPA: {}",
+        String::from_utf8_lossy(&existing_hpa.stderr)
+    );
+    assert!(
+        existing_hpa.stdout.is_empty(),
+        "KEDA fixture HPA keda-hpa-healthy already exists"
+    );
     guard.cleanup_cluster = true;
     let crds = fs::read_to_string(&path)
         .expect("read KEDA fixture")

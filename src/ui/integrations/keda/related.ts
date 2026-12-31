@@ -99,24 +99,36 @@ async function workloadRelations(subject: {
   namespace: string | null;
   name: string;
 }) {
-  const [objects, jobs, owners] = await Promise.all([
-    listScaler(SCALED_OBJECTS_CRD, subject.namespace),
-    listScaler(SCALED_JOBS_CRD, subject.namespace),
-    subject.kind === "Job"
-      ? commands
-          .getJob(subject.name, subject.namespace ?? "")
-          .then((job) => job.ownerReferences)
-      : Promise.resolve([]),
-  ]);
+  const reads = await Promise.all(
+    [
+      listScaler(SCALED_OBJECTS_CRD, subject.namespace),
+      listScaler(SCALED_JOBS_CRD, subject.namespace),
+      subject.kind === "Job"
+        ? commands
+            .getJob(subject.name, subject.namespace ?? "")
+            .then((job) => job.ownerReferences)
+        : Promise.resolve([]),
+    ].map((read) =>
+      read.then((value) => ({ value })).catch((error) => ({ error }))
+    )
+  );
+  const failed = reads.find(
+    (read): read is { error: unknown } =>
+      "error" in read && errorCode(read.error) !== ERROR_CODES.NOT_FOUND
+  );
+  const objects = "error" in reads[0] ? [] : reads[0].value;
+  const jobs = "error" in reads[1] ? [] : reads[1].value;
+  const owners = "error" in reads[2] ? [] : reads[2].value;
   const seen = new Set<string>();
-  return [...objects, ...jobs]
-    .map(rowFor)
+  const related = [...objects, ...jobs]
+    .map((resource) => rowFor(resource as Parameters<typeof rowFor>[0]))
     .filter((row) =>
       row.kind === "ScaledJob"
         ? subject.kind === "Job" &&
           row.namespace === subject.namespace &&
           owners.some(
             (owner) =>
+              "controller" in owner &&
               owner.controller === true &&
               owner.kind === "ScaledJob" &&
               owner.api_version.startsWith(`${GROUP}/`) &&
@@ -141,6 +153,8 @@ async function workloadRelations(subject: {
       namespace: row.namespace,
       group: GROUP,
     }));
+  if (failed) throw new RelatedShort(related, failed.error);
+  return related;
 }
 
 async function authenticationRelations(subject: {
@@ -150,11 +164,21 @@ async function authenticationRelations(subject: {
 }) {
   const namespace =
     subject.kind === "ClusterTriggerAuthentication" ? null : subject.namespace;
-  const [objects, jobs] = await Promise.all([
-    listScaler(SCALED_OBJECTS_CRD, namespace),
-    listScaler(SCALED_JOBS_CRD, namespace),
-  ]);
-  return [...objects, ...jobs]
+  const reads = await Promise.all(
+    [
+      listScaler(SCALED_OBJECTS_CRD, namespace),
+      listScaler(SCALED_JOBS_CRD, namespace),
+    ].map((read) =>
+      read.then((value) => ({ value })).catch((error) => ({ error }))
+    )
+  );
+  const failed = reads.find(
+    (read): read is { error: unknown } => "error" in read
+  );
+  const [objects, jobs] = reads.map((read) =>
+    "error" in read ? [] : read.value
+  );
+  const related = [...objects, ...jobs]
     .map(rowFor)
     .filter((row) =>
       row.authenticationRefs.some(
@@ -172,6 +196,8 @@ async function authenticationRelations(subject: {
       namespace: row.namespace,
       group: GROUP,
     }));
+  if (failed) throw new RelatedShort(related, failed.error);
+  return related;
 }
 
 export async function relatedTo(subject: {

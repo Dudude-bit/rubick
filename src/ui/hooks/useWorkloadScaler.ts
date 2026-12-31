@@ -27,8 +27,7 @@ export function useWorkloadScaler(
   const suppliers = capability.providers.map(
     ({ capability: supplier }) => supplier
   );
-  const unread =
-    capability.unknown || (!!capability.scan.error && !capability.scan.data);
+  const unread = capability.unknown || !!capability.scan.error;
   const controller = ownerReferences?.find((owner) => owner.controller);
   const query = useLiveQuery({
     queryKey: queryKeys.integrationData(
@@ -61,10 +60,14 @@ export function useWorkloadScaler(
     refresh: "resourceList",
   });
   return {
-    available: suppliers.length > 0 || unread,
+    available:
+      suppliers.length > 0 ||
+      unread ||
+      (query.data?.length ?? 0) > 0 ||
+      query.error !== null,
     pending: query.isPending && suppliers.length > 0,
     unread,
     stories: query.data ?? [],
-    error: (query.error as Error) ?? null,
+    error: (query.error as Error) ?? (capability.scan.error as Error) ?? null,
   };
 }

@@ -210,6 +210,9 @@ fn redact_keda_scaler_spec(spec: &mut serde_json::Value) {
     let Some(spec) = spec.as_object_mut() else {
         return;
     };
+    if let Some(job_target_ref) = spec.get_mut("jobTargetRef") {
+        redact_keda_metadata(job_target_ref);
+    }
     let Some(triggers) = spec
         .get_mut("triggers")
         .and_then(serde_json::Value::as_array_mut)
@@ -635,6 +638,7 @@ mod tests {
             "metadata": {"name": "payments-scaler", "namespace": "shop"},
             "spec": {
                 "scaleTargetRef": {"name": "payments"},
+                "jobTargetRef": {"template": {"spec": {"containers": [{"image": "private-image"}]}}},
                 "triggers": [{
                     "type": "kafka",
                     "metadata": {"bootstrapServers": "kafka.shop:9092", "password": "keda-trigger-secret"},
@@ -649,12 +653,14 @@ mod tests {
         let handed = format!("{row:?}{detail:?}");
         assert!(!handed.contains("keda-trigger-secret"));
         assert!(!handed.contains("kafka.shop:9092"));
+        assert!(!handed.contains("private-image"));
         assert!(handed.contains("payments-auth"));
         let mut yaml_value = serde_json::to_value(&obj).expect("object JSON");
         redact_keda_value(&mut yaml_value);
         let yaml = serde_json::to_string(&yaml_value).expect("redacted JSON");
         assert!(!yaml.contains("keda-trigger-secret"));
         assert!(!yaml.contains("kafka.shop:9092"));
+        assert!(!yaml.contains("private-image"));
 
         let auth: DynamicObject = serde_json::from_value(json!({
             "apiVersion": "keda.sh/v1alpha1",

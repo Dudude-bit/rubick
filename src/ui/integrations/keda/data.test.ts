@@ -114,6 +114,23 @@ describe("KEDA bounded reads", () => {
     ).resolves.toHaveLength(1);
   });
 
+  /** A refused workload scaler list remains an error instead of becoming an empty answer. */
+  it("keeps a refused ScaledObject list as an error", async () => {
+    vi.mocked(commands.listCustomResources).mockRejectedValue(
+      Object.assign(new Error("forbidden"), { code: "PERMISSION_DENIED" })
+    );
+    await expect(
+      scalersFor({ kind: "Deployment", namespace: "shop", name: "payments" })
+    ).rejects.toMatchObject({ code: "PERMISSION_DENIED" });
+    expect(commands.listCustomResources).toHaveBeenCalledTimes(1);
+    expect(commands.listCustomResources).toHaveBeenCalledWith(
+      SCALED_OBJECTS_CRD,
+      "shop",
+      null,
+      null
+    );
+  });
+
   /** A known HPA name survives a refused HPA read as an explicit unknown. */
   it("keeps the scaler and HPA name when the HPA read is refused", async () => {
     vi.mocked(commands.listCustomResources).mockImplementation(async (crd) => {

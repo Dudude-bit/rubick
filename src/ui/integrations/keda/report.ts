@@ -3,7 +3,8 @@ import type { T } from "@/i18n/useT";
 import { refOf } from "@/lib/report-parts";
 import type { ReportSection, ReportValue } from "@/lib/report";
 import { iconSvg } from "@/lib/icon-svg";
-import { conditionFromStatus } from "../kit";
+import { conditionRole } from "@/lib/condition-health";
+import { conditionFromStatus, conditionsFromStatus } from "../kit";
 import { GROUP, SCALED_JOBS_CRD, SCALED_OBJECTS_CRD } from "./data";
 import { scaledJobRow, scaledObjectRow } from "./model";
 
@@ -35,6 +36,7 @@ function reportFor(
     generation: null,
   } as Parameters<typeof scaledObjectRow>[0];
   const row = rowFor(resource);
+  const conditions = conditionsFromStatus(object.status);
   const condition =
     conditionFromStatus(object.status, "Ready") ??
     conditionFromStatus(object.status, "Active") ??
@@ -48,6 +50,8 @@ function reportFor(
             ? `${condition.type}: ${condition.status}`
             : t("share", "notWrittenYet"),
           quiet: !condition,
+          unread: !condition || condition.status === "Unknown",
+          role: condition ? conditionRole(condition, conditions) : undefined,
         },
       ],
     },
@@ -75,9 +79,20 @@ function reportFor(
   if (row.triggers.length > 0)
     rows.push({
       label: t("columns", "triggers"),
-      values: row.triggers.map((trigger) => ({
-        text: trigger.name ? `${trigger.type}/${trigger.name}` : trigger.type,
-      })),
+      values: row.triggers.map((trigger) => {
+        const name = trigger.name
+          ? `${trigger.type}/${trigger.name}`
+          : trigger.type;
+        const status = trigger.status ?? t("share", "notWrittenYet");
+        const failures =
+          trigger.failures === null
+            ? t("share", "notWrittenYet")
+            : t("count", "failures", { n: trigger.failures });
+        return {
+          text: `${name} · ${failures} · ${status}`,
+          unread: trigger.status === null || trigger.failures === null,
+        };
+      }),
     });
   if (row.hpaName)
     rows.push({

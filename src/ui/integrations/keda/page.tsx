@@ -15,6 +15,7 @@ import { useSearchParam } from "@/hooks/useSearchParam";
 import { useT } from "@/i18n/useT";
 import { queryKeys } from "@/lib/query-keys";
 import { commands } from "@/lib/commands";
+import { ERROR_CODES, errorCode } from "@/lib/error-utils";
 import { useClusterStore } from "@/stores/clusterStore";
 import { VendorReadFailure } from "../page-kit";
 import { failedWithNothing } from "../kit";
@@ -27,7 +28,7 @@ import {
   TRIGGER_AUTHENTICATIONS_CRD,
   type KedaPicture,
 } from "./data";
-import { hpaSummaryOf, scaledJobRow, scaledObjectRow } from "./model";
+import { hpaSummaryOf, scaledJobRow, scaledObjectRow, toneOf } from "./model";
 import { hpaReading } from "./page-state";
 
 function ObjectsTab({
@@ -107,6 +108,10 @@ function ObjectsTab({
                 `${entry.type}: ${entry.status}${entry.reason ? ` · ${entry.reason}` : ""}${entry.message ? ` · ${entry.message}` : ""}`
             )
             .join(" · ");
+          const hpaQuery = hpas[index];
+          const hpaUnread =
+            hpaQuery?.isError === true &&
+            errorCode(hpaQuery.error) !== ERROR_CODES.NOT_FOUND;
           return (
             <div
               key={`${resource.namespace ?? ""}/${resource.name}`}
@@ -120,7 +125,13 @@ function ObjectsTab({
                 showKind={false}
                 showNamespace
               />
-              <span className="text-caption text-fg-mut">
+              <span
+                className={`text-caption ${toneOf({
+                  ...row,
+                  hpa: hpaQuery?.data ?? null,
+                  hpaUnread,
+                })}`}
+              >
                 {row.targetKind}/{row.targetName ?? t("share", "notWrittenYet")}
                 {row.paused === true ? ` · ${t("columns", "paused")}` : ""}
                 {conditionText
@@ -210,12 +221,7 @@ function hasFailure(rows: CustomResourceInfo[]) {
       resource.kind === "ScaledJob"
         ? scaledJobRow(resource)
         : scaledObjectRow(resource);
-    return row.conditions.some(
-      (condition) =>
-        (condition.type === "Ready" && condition.status === "False") ||
-        (condition.type === "Active" && condition.status === "Unknown") ||
-        (condition.type === "Fallback" && condition.status === "True")
-    );
+    return toneOf(row) === "text-err";
   });
 }
 

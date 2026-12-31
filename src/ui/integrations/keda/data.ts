@@ -161,13 +161,15 @@ function storyOf(
 export async function scalersFor(
   subject: WorkloadScaleSubject
 ): Promise<WorkloadScaleStory[]> {
-  const [objects, jobs] = await Promise.all([
-    listScaler(SCALED_OBJECTS_CRD, subject.namespace),
-    listScaler(SCALED_JOBS_CRD, subject.namespace),
-  ]);
-  const rows = [
-    ...objects.map(scaledObjectRow),
-    ...jobs.map(scaledJobRow),
-  ].filter((row) => matchesTarget(row, subject));
-  return Promise.all(rows.map(async (row) => storyOf(row, await hpaFor(row))));
+  const rows = await listScaler(
+    subject.kind === "Job" ? SCALED_JOBS_CRD : SCALED_OBJECTS_CRD,
+    subject.namespace
+  ).then((items) =>
+    items.map(subject.kind === "Job" ? scaledJobRow : scaledObjectRow)
+  );
+  return Promise.all(
+    rows
+      .filter((row) => matchesTarget(row, subject))
+      .map(async (row) => storyOf(row, await hpaFor(row)))
+  );
 }

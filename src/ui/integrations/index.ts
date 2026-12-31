@@ -127,6 +127,7 @@ export {
   RelatedShort,
   USAGE_RANGES,
 } from "./registry";
+export { toneOf } from "./keda/model";
 export type {
   CapabilityKey,
   CapabilityState,
