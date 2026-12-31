@@ -1,0 +1,145 @@
+import type { CustomResourceInfo } from "@/generated/types";
+import { commands } from "@/lib/commands";
+import { ERROR_CODES, errorCode, errorToShow } from "@/lib/error-utils";
+import type { WorkloadScaleStory, WorkloadScaleSubject } from "../registry";
+import {
+  hpaSummaryOf,
+  scaledJobRow,
+  scaledObjectRow,
+  type KedaScalerRow,
+} from "./model";
+
+export const GROUP = "keda.sh";
+export const SCALED_OBJECTS_CRD = `scaledobjects.${GROUP}`;
+export const SCALED_JOBS_CRD = `scaledjobs.${GROUP}`;
+export const TRIGGER_AUTHENTICATIONS_CRD = `triggerauthentications.${GROUP}`;
+export const CLUSTER_TRIGGER_AUTHENTICATIONS_CRD = `clustertriggerauthentications.${GROUP}`;
+export const PICTURE_KEY = ["keda", "picture"] as const;
+const HPA_CRD = "horizontalpodautoscalers.autoscaling";
+
+export interface UnreadKind {
+  kind: string;
+  crd: string;
+  reason: string;
+}
+
+export interface KedaPicture {
+  scaledObjects: CustomResourceInfo[];
+  scaledJobs: CustomResourceInfo[];
+  triggerAuthentications: CustomResourceInfo[];
+  clusterTriggerAuthentications: CustomResourceInfo[];
+  unread: UnreadKind[];
+}
+
+interface KindRead {
+  items: CustomResourceInfo[];
+  unread: UnreadKind | null;
+}
+
+async function readKind(
+  kind: string,
+  crd: string,
+  namespace: string | null = null
+): Promise<KindRead> {
+  try {
+    return {
+      items: await commands.listCustomResources(crd, namespace, null, null),
+      unread: null,
+    };
+  } catch (error) {
+    if (errorCode(error) === ERROR_CODES.NOT_FOUND)
+      return { items: [], unread: null };
+    return { items: [], unread: { kind, crd, reason: errorToShow(error) } };
+  }
+}
+
+export async function fetchPicture(): Promise<KedaPicture> {
+  const [objects, jobs, auth, clusterAuth] = await Promise.all([
+    readKind("ScaledObject", SCALED_OBJECTS_CRD),
+    readKind("ScaledJob", SCALED_JOBS_CRD),
+    readKind("TriggerAuthentication", TRIGGER_AUTHENTICATIONS_CRD),
+    readKind(
+      "ClusterTriggerAuthentication",
+      CLUSTER_TRIGGER_AUTHENTICATIONS_CRD
+    ),
+  ]);
+  return {
+    scaledObjects: objects.items,
+    scaledJobs: jobs.items,
+    triggerAuthentications: auth.items,
+    clusterTriggerAuthentications: clusterAuth.items,
+    unread: [
+      objects.unread,
+      jobs.unread,
+      auth.unread,
+      clusterAuth.unread,
+    ].filter((entry): entry is UnreadKind => entry !== null),
+  };
+}
+
+function matchesTarget(row: KedaScalerRow, subject: WorkloadScaleSubject) {
+  return (
+    row.targetName === subject.name &&
+    row.targetKind === subject.kind &&
+    row.namespace === subject.namespace
+  );
+}
+
+async function hpaFor(row: KedaScalerRow) {
+  if (!row.hpaName) return null;
+  try {
+    const hpa = await commands.getCustomResource(
+      HPA_CRD,
+      row.hpaName,
+      row.namespace
+    );
+    return hpaSummaryOf(hpa);
+  } catch (error) {
+    if (errorCode(error) === ERROR_CODES.NOT_FOUND) return null;
+    throw error;
+  }
+}
+
+function storyOf(
+  row: KedaScalerRow,
+  hpa: WorkloadScaleStory["hpa"]
+): WorkloadScaleStory {
+  return {
+    sourceKind: row.kind,
+    sourceName: row.name,
+    sourceNamespace: row.namespace,
+    targetKind: row.targetKind,
+    targetName: row.targetName ?? "",
+    targetApiVersion: row.targetApiVersion,
+    paused: row.paused,
+    conditions: row.conditions,
+    triggers: row.triggers,
+    lastActiveTime: row.lastActiveTime,
+    hpa,
+  };
+}
+
+/** Return every scaler for a workload. A failed list or HPA read remains an error. */
+export async function scalersFor(
+  subject: WorkloadScaleSubject
+): Promise<WorkloadScaleStory[]> {
+  const [objects, jobs] = await Promise.all([
+    commands.listCustomResources(
+      SCALED_OBJECTS_CRD,
+      subject.namespace,
+      null,
+      null
+    ),
+    commands.listCustomResources(
+      SCALED_JOBS_CRD,
+      subject.namespace,
+      null,
+      null
+    ),
+  ]);
+  const rows = [
+    ...objects.map(scaledObjectRow),
+    ...jobs.map(scaledJobRow),
+  ].filter((row) => matchesTarget(row, subject));
+  return Promise.all(rows.map(async (row) => storyOf(row, await hpaFor(row))));
+}

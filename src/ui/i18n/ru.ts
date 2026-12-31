@@ -297,6 +297,9 @@ export const ru: Catalogue = {
     secretStores: "Хранилища Secret",
     externalSecretsPageHint:
       "какой ExternalSecret должен записать каждый Secret и почему этого не произошло",
+    keda: "KEDA",
+    kedaPageHint:
+      "какие нагрузки масштабирует KEDA, что сообщает scaler и где не хватает метрик",
   },
   columns: {
     govNow: "Сейчас",
@@ -560,6 +563,10 @@ export const ru: Catalogue = {
     creationPolicy: "Политика создания",
     controllerMessage: "Сообщение контроллера",
     controllerReason: "Причина контроллера",
+    paused: "На паузе",
+    targetWorkload: "Целевая нагрузка",
+    triggers: "Триггеры",
+    hpa: "HPA",
     name: "Имя",
     namespace: "Пространство имён",
     age: "Возраст",
@@ -4684,6 +4691,8 @@ export const ru: Catalogue = {
       "почему сертификат не обновился, прямо с того объекта, на котором всё сорвалось",
     externalSecretsGives:
       "какой ExternalSecret должен записать Secret и почему синхронизация не завершилась",
+    kedaGives:
+      "какие нагрузки масштабирует KEDA, условия и триггеры scaler и есть ли у его HPA текущие метрики",
     fluxGives:
       "что Flux применяет, откуда применяет и где остановившаяся выгрузка тихо заморозила кластер",
     googleCloudGives:
@@ -7555,6 +7564,11 @@ export const ru: Catalogue = {
     externalSecretsCouldNotReadBody:
       "Каждая строка на этой странице берётся из объектов External Secrets в этом API-сервере, а этот запрос не удался, поэтому список был бы догадкой, а не ответом.",
     readingExternalSecrets: "Читаем External Secrets…",
+    kedaCouldNotReadTitle: "Не удалось прочитать KEDA",
+    kedaCouldNotReadBody:
+      "Объекты KEDA не удалось прочитать, поэтому страница оставляет ответ неизвестным, а не называет его пустым.",
+    readingKeda: "Читаем KEDA…",
+    kedaScalerFailed: "KEDA сообщает об ошибке scaler",
     printedMore: "Показаны первые {count}. В кластере есть ещё.",
     showMore: "Показать ещё",
     showLess: "Свернуть",

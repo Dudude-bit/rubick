@@ -58,6 +58,7 @@ import aws, { awsLoadBalancerController } from "./aws";
 import azure, { aksAddons } from "./azure";
 import certManager from "./cert-manager";
 import externalSecrets from "./external-secrets";
+import keda from "./keda";
 import cilium from "./cilium";
 import flux, { helmReleaseObjectLink } from "./flux";
 import googleCloud, { gkeIngress } from "./google-cloud";
@@ -201,6 +202,7 @@ export type {
 const VENDORS: Vendor[] = [
   certManager,
   externalSecrets,
+  keda,
   traefik,
   ingressNginx,
   argocd,

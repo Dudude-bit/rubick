@@ -1,0 +1,143 @@
+import { Gauge } from "lucide-react";
+import type { T } from "@/i18n/useT";
+import { refOf } from "@/lib/report-parts";
+import type { ReportSection, ReportValue } from "@/lib/report";
+import { iconSvg } from "@/lib/icon-svg";
+import { conditionFromStatus } from "../kit";
+import { GROUP, SCALED_JOBS_CRD, SCALED_OBJECTS_CRD } from "./data";
+import { scaledJobRow, scaledObjectRow } from "./model";
+
+function rowFor(object: Parameters<typeof scaledObjectRow>[0]) {
+  return object.kind === "ScaledJob"
+    ? scaledJobRow(object)
+    : scaledObjectRow(object);
+}
+
+function reportFor(
+  object: {
+    kind: string;
+    namespace: string | null;
+    name: string;
+    spec: unknown;
+    status: unknown;
+  },
+  t: T
+): ReportSection {
+  const resource = {
+    ...object,
+    uid: "",
+    apiVersion: `${GROUP}/v1alpha1`,
+    labels: {},
+    annotations: {},
+    createdAt: null,
+    ownerReferences: [],
+    generation: null,
+  } as Parameters<typeof scaledObjectRow>[0];
+  const row = rowFor(resource);
+  const condition =
+    conditionFromStatus(object.status, "Ready") ??
+    conditionFromStatus(object.status, "Active") ??
+    conditionFromStatus(object.status, "Fallback");
+  const rows: { label: string; values: ReportValue[] }[] = [
+    {
+      label: t("columns", "status"),
+      values: [
+        {
+          text: condition?.status ?? t("share", "notWrittenYet"),
+          quiet: !condition,
+        },
+      ],
+    },
+  ];
+  if (row.targetName) {
+    rows.push({
+      label: t("columns", "targetWorkload"),
+      values: [
+        {
+          text: row.targetName,
+          ref: refOf({
+            kind: row.targetKind,
+            name: row.targetName,
+            namespace: row.namespace,
+          }),
+        },
+      ],
+    });
+  }
+  if (row.paused !== null)
+    rows.push({
+      label: t("columns", "paused"),
+      values: [{ text: String(row.paused) }],
+    });
+  if (row.triggers.length > 0)
+    rows.push({
+      label: t("columns", "triggers"),
+      values: row.triggers.map((trigger) => ({
+        text: trigger.name ? `${trigger.type}/${trigger.name}` : trigger.type,
+      })),
+    });
+  if (row.hpaName)
+    rows.push({
+      label: t("columns", "hpa"),
+      values: [
+        {
+          text: row.hpaName,
+          ref: refOf({
+            kind: "HorizontalPodAutoscaler",
+            name: row.hpaName,
+            namespace: row.namespace,
+          }),
+        },
+      ],
+    });
+  if (condition?.reason)
+    rows.push({
+      label: t("columns", "controllerReason"),
+      values: [{ text: condition.reason }],
+    });
+  if (condition?.message)
+    rows.push({
+      label: t("columns", "controllerMessage"),
+      values: [{ text: condition.message }],
+    });
+  return {
+    id: `keda-${object.kind.toLowerCase()}`,
+    title: object.kind,
+    icon: iconSvg(Gauge),
+    body: { type: "facts", rows },
+  };
+}
+
+export function reportOf(
+  object: {
+    group: string;
+    kind: string;
+    namespace: string | null;
+    name: string;
+    spec: unknown;
+    status: unknown;
+  },
+  t: T
+): ReportSection[] | null {
+  if (object.group !== GROUP) return null;
+  if (object.kind === "ScaledObject" || object.kind === "ScaledJob") {
+    return [reportFor(object, t)];
+  }
+  if (
+    object.kind === "TriggerAuthentication" ||
+    object.kind === "ClusterTriggerAuthentication"
+  ) {
+    return [
+      {
+        id: `keda-${object.kind.toLowerCase()}`,
+        title: object.kind,
+        icon: iconSvg(Gauge),
+        body: { type: "facts", rows: [] },
+      },
+    ];
+  }
+  return null;
+}
+
+export const crdForKind = (kind: string) =>
+  kind === "ScaledJob" ? SCALED_JOBS_CRD : SCALED_OBJECTS_CRD;

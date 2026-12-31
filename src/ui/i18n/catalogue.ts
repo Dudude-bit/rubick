@@ -317,6 +317,9 @@ export const en = {
     secretStores: "Secret stores",
     externalSecretsPageHint:
       "which ExternalSecret should write each Secret, and why it has not",
+    keda: "KEDA",
+    kedaPageHint:
+      "which workloads KEDA scales, what the scaler reports, and where metrics are missing",
   },
   /**
    * Table column headers.
@@ -587,6 +590,10 @@ export const en = {
     creationPolicy: "Creation policy",
     controllerMessage: "Controller message",
     controllerReason: "Controller reason",
+    paused: "Paused",
+    targetWorkload: "Target workload",
+    triggers: "Triggers",
+    hpa: "HPA",
     name: "Name",
     namespace: "Namespace",
     age: "Age",
@@ -4364,6 +4371,8 @@ export const en = {
       "why a certificate has not renewed, from the object that failed",
     externalSecretsGives:
       "which ExternalSecret should write a Secret, and why its sync has not finished",
+    kedaGives:
+      "which workloads KEDA scales, the scaler conditions and triggers, and whether its HPA has current metrics",
     fluxGives:
       "what Flux is applying, what it is applying from, and where a stopped fetch has quietly frozen the cluster",
     googleCloudGives:
@@ -6835,6 +6844,11 @@ export const en = {
     externalSecretsCouldNotReadBody:
       "Every row on this page comes from External Secrets objects in this API server, and that request failed, so the list would be a guess rather than an answer.",
     readingExternalSecrets: "Reading External Secrets…",
+    kedaCouldNotReadTitle: "Could not read KEDA",
+    kedaCouldNotReadBody:
+      "KEDA objects could not be read, so this page keeps the answer unknown instead of calling it empty.",
+    readingKeda: "Reading KEDA…",
+    kedaScalerFailed: "KEDA scaler reports a failure",
     printedMore: "Showing the first {count}. The cluster has more.",
     showMore: "Show more",
     showLess: "Show less",

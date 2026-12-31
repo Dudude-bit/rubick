@@ -65,7 +65,7 @@ export function conditionRows(resource: Resource): ScalerCondition[] {
 }
 
 export function pausedOf(resource: Resource): boolean | null {
-  const value = resource.annotations["autoscaling.keda.sh/paused"];
+  const value = resource.annotations?.["autoscaling.keda.sh/paused"];
   if (value === "true") return true;
   if (value === "false") return false;
   return null;
@@ -165,7 +165,7 @@ function metricList(value: unknown): Record<string, unknown>[] {
 export function hpaSummaryOf(
   resource: {
     name: string;
-    namespace: string;
+    namespace: string | null;
     spec?: unknown;
     status?: unknown;
   } | null
@@ -222,7 +222,7 @@ export function hpaSummaryOf(
   });
   return {
     name: resource.name,
-    namespace: resource.namespace,
+    namespace: resource.namespace ?? "",
     currentReplicas: number(status.currentReplicas),
     desiredReplicas: number(status.desiredReplicas),
     metrics,

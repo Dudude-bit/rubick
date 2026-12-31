@@ -1,0 +1,103 @@
+import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
+
+vi.mock("@/lib/commands", () => ({
+  commands: {
+    listCustomResources: vi.fn(),
+    getCustomResource: vi.fn(),
+  },
+}));
+
+import { commands } from "@/lib/commands";
+import {
+  CLUSTER_TRIGGER_AUTHENTICATIONS_CRD,
+  SCALED_JOBS_CRD,
+  SCALED_OBJECTS_CRD,
+  fetchPicture,
+  scalersFor,
+} from "./data";
+
+function resource(over: Record<string, unknown> = {}) {
+  return {
+    name: "payments-scaler",
+    namespace: "shop",
+    uid: "uid-1",
+    apiVersion: "keda.sh/v1alpha1",
+    kind: "ScaledObject",
+    spec: {
+      scaleTargetRef: { name: "payments", kind: "Deployment" },
+      triggers: [
+        { type: "kafka", name: "orders", metadata: { password: "secret" } },
+      ],
+    },
+    status: {
+      conditions: [{ type: "Ready", status: "True" }],
+      hpaName: "keda-hpa-payments",
+    },
+    labels: {},
+    annotations: {},
+    createdAt: null,
+    ownerReferences: [],
+    generation: null,
+    ...over,
+  };
+}
+
+beforeEach(() => vi.clearAllMocks());
+
+describe("KEDA bounded reads", () => {
+  /** One refused CRD remains unread while the other answers stay visible. */
+  it("keeps per-kind unread state and reads cluster auth without a namespace", async () => {
+    vi.mocked(commands.listCustomResources).mockImplementation(async (crd) => {
+      if (crd === SCALED_JOBS_CRD)
+        throw Object.assign(new Error("forbidden"), {
+          code: "PERMISSION_DENIED",
+        });
+      return crd === SCALED_OBJECTS_CRD
+        ? ([resource()] as never)
+        : ([] as never);
+    });
+    const picture = await fetchPicture();
+    expect(picture.scaledObjects).toHaveLength(1);
+    expect(picture.scaledJobs).toEqual([]);
+    expect(picture.unread.map((entry) => entry.crd)).toContain(SCALED_JOBS_CRD);
+    expect(commands.listCustomResources).toHaveBeenCalledWith(
+      CLUSTER_TRIGGER_AUTHENTICATIONS_CRD,
+      null,
+      null,
+      null
+    );
+  });
+
+  /** A workload can have multiple independent scalers and the HPA read is bounded by status.hpaName. */
+  it("returns all matching scalers and only asks for the named HPA", async () => {
+    vi.mocked(commands.listCustomResources).mockImplementation(async (crd) => {
+      if (crd === SCALED_OBJECTS_CRD)
+        return [
+          resource(),
+          resource({
+            name: "other-scaler",
+            spec: { scaleTargetRef: { name: "payments" } },
+          }),
+        ] as never;
+      return [] as never;
+    });
+    vi.mocked(commands.getCustomResource).mockResolvedValue({
+      name: "keda-hpa-payments",
+      namespace: "shop",
+      spec: { metrics: [] },
+      status: { currentReplicas: 2 },
+    } as never);
+    const stories = await scalersFor({
+      kind: "Deployment",
+      namespace: "shop",
+      name: "payments",
+    });
+    expect(stories).toHaveLength(2);
+    expect(commands.getCustomResource).toHaveBeenCalledWith(
+      "horizontalpodautoscalers.autoscaling",
+      "keda-hpa-payments",
+      "shop"
+    );
+    expect(JSON.stringify(stories)).not.toContain("secret");
+  });
+});
