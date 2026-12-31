@@ -18,6 +18,7 @@ const story: WorkloadScaleStory = {
   sourceName: "payments-scaler",
   sourceNamespace: "shop",
   sourceCrd: "scaledobjects.keda.sh",
+  hpaApplicable: true,
   targetKind: "Deployment",
   targetName: "payments",
   targetApiVersion: null,

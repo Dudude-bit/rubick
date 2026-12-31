@@ -31,4 +31,26 @@ describe("KEDA object report", () => {
     expect(text).toContain("AuthFailed");
     expect(text).not.toContain("secret");
   });
+
+  /** Diagnostic priority is stable when Kubernetes returns conditions in another order. */
+  it("prioritizes fallback and ready failures over active condition order", () => {
+    const sections = reportOf(
+      {
+        group: "keda.sh",
+        kind: "ScaledObject",
+        namespace: "shop",
+        name: "payments-scaler",
+        spec: { scaleTargetRef: { name: "payments" } },
+        status: {
+          conditions: [
+            { type: "Active", status: "False" },
+            { type: "Ready", status: "False", reason: "AuthFailed" },
+            { type: "Fallback", status: "True", reason: "Fallback" },
+          ],
+        },
+      },
+      t
+    );
+    expect(JSON.stringify(sections)).toContain("Fallback: True");
+  });
 });

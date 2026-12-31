@@ -38,6 +38,14 @@ function isWorkload(kind: string) {
   ].includes(kind);
 }
 
+type ControllerOwner = {
+  api_version: string;
+  kind: string;
+  name: string;
+  uid: string;
+  controller?: boolean;
+};
+
 function rowFor(resource: Parameters<typeof scaledObjectRow>[0]) {
   return resource.kind === "ScaledJob"
     ? scaledJobRow(resource)
@@ -125,7 +133,11 @@ async function workloadRelations(subject: {
         ? commands
             .getJob(subject.name, subject.namespace ?? "")
             .then((job) => job.ownerReferences)
-        : Promise.resolve([]),
+        : subject.kind === "ReplicaSet"
+          ? commands
+              .getReplicaset(subject.name, subject.namespace)
+              .then((replicaSet) => replicaSet.ownerReferences)
+          : Promise.resolve([]),
     ].map((read) =>
       read.then((value) => ({ value })).catch((error) => ({ error }))
     )
@@ -136,7 +148,18 @@ async function workloadRelations(subject: {
   );
   const objects = "error" in reads[0] ? [] : reads[0].value;
   const jobs = "error" in reads[1] ? [] : reads[1].value;
-  const owners = "error" in reads[2] ? [] : reads[2].value;
+  const owners = (
+    "error" in reads[2] ? [] : reads[2].value
+  ) as ControllerOwner[];
+  const replicaSetOwner =
+    subject.kind === "ReplicaSet"
+      ? owners.find(
+          (owner) =>
+            owner.controller === true &&
+            owner.kind === "Deployment" &&
+            owner.api_version.startsWith("apps/")
+        )
+      : null;
   const seen = new Set<string>();
   const related = [...objects, ...jobs]
     .map((resource) => rowFor(resource as Parameters<typeof rowFor>[0]))
@@ -153,10 +176,17 @@ async function workloadRelations(subject: {
               owner.name === row.name &&
               owner.uid === row.uid
           )
-        : row.targetKind === subject.kind &&
-          row.targetName === subject.name &&
-          row.namespace === subject.namespace &&
-          targetGroup(row.targetKind, row.targetApiVersion) === subject.group
+        : row.namespace === subject.namespace &&
+          (subject.kind === "ReplicaSet"
+            ? replicaSetOwner != null &&
+              row.targetKind === replicaSetOwner.kind &&
+              row.targetName === replicaSetOwner.name &&
+              targetGroup(row.targetKind, row.targetApiVersion) ===
+                subject.group
+            : row.targetKind === subject.kind &&
+              row.targetName === subject.name &&
+              targetGroup(row.targetKind, row.targetApiVersion) ===
+                subject.group)
     )
     .filter((row) => {
       const key = `${row.kind}/${row.namespace}/${row.name}`;

@@ -16,6 +16,7 @@ const story: WorkloadScaleStory = {
   sourceName: "payments-scaler",
   sourceNamespace: "shop",
   sourceCrd: "scaledobjects.keda.sh",
+  hpaApplicable: true,
   targetKind: "Deployment",
   targetName: "payments",
   targetApiVersion: null,
@@ -191,5 +192,38 @@ describe("WorkloadScaler", () => {
     };
     expect(toneOf(unknown)).toBe("text-fg-mut");
     expect(toneOf(known)).toBe("text-ok");
+  });
+
+  /** A directional pause remains visible even when the paused boolean is unknown. */
+  it("warns on a directional pause with an unknown paused value", () => {
+    expect(toneOf({ ...story, paused: null, pausedDirection: "in" })).toBe(
+      "text-warn"
+    );
+  });
+
+  /** ScaledJob does not claim an HPA row when the provider says HPA is inapplicable. */
+  it("does not invent an HPA for a scaler without HPA applicability", () => {
+    const { container } = render(
+      <WorkloadScaler
+        subject={subject}
+        state={{
+          available: true,
+          pending: false,
+          unread: false,
+          stories: [
+            {
+              ...story,
+              sourceKind: "ScaledJob",
+              sourceCrd: "scaledjobs.keda.sh",
+              hpaApplicable: false,
+              hpaName: "unexpected-hpa",
+              hpa: null,
+            },
+          ],
+          error: null,
+        }}
+      />
+    );
+    expect(container.textContent).not.toContain("HPA");
   });
 });

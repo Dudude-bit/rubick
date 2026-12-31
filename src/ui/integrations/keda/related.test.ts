@@ -5,6 +5,7 @@ vi.mock("@/lib/commands", () => ({
     listCustomResources: vi.fn(),
     getCustomResource: vi.fn(),
     getJob: vi.fn(),
+    getReplicaset: vi.fn(),
   },
 }));
 import { commands } from "@/lib/commands";
@@ -127,6 +128,45 @@ describe("KEDA relations", () => {
     });
     expect(related).toContainEqual(
       expect.objectContaining({ kind: "ScaledJob", name: "worker-scaler" })
+    );
+  });
+
+  /** A ReplicaSet inherits the scaler that targets its controlling Deployment. */
+  it("links a ReplicaSet to the scaler of its Deployment owner", async () => {
+    vi.mocked(commands.listCustomResources).mockImplementation(async (crd) =>
+      crd === "scaledobjects.keda.sh"
+        ? ([
+            {
+              name: "payments-scaler",
+              namespace: "shop",
+              kind: "ScaledObject",
+              spec: {
+                scaleTargetRef: { name: "payments", kind: "Deployment" },
+              },
+              status: {},
+            },
+          ] as never)
+        : ([] as never)
+    );
+    vi.mocked(commands.getReplicaset).mockResolvedValue({
+      ownerReferences: [
+        {
+          api_version: "apps/v1",
+          kind: "Deployment",
+          name: "payments",
+          uid: "deployment-uid",
+          controller: true,
+        },
+      ],
+    } as never);
+    const related = await relatedTo({
+      group: "apps",
+      kind: "ReplicaSet",
+      namespace: "shop",
+      name: "payments-abc123",
+    });
+    expect(related).toContainEqual(
+      expect.objectContaining({ kind: "ScaledObject", name: "payments-scaler" })
     );
   });
 });

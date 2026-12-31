@@ -470,6 +470,7 @@ export interface WorkloadScaleStory {
   sourceName: string;
   sourceNamespace: string;
   sourceCrd: string;
+  hpaApplicable: boolean;
   targetKind: string;
   targetName: string;
   targetApiVersion: string | null;
@@ -489,11 +490,12 @@ export type ScalerTone = "text-ok" | "text-warn" | "text-err" | "text-fg-mut";
 export function toneOf(story: {
   kind?: string;
   paused: boolean | null;
+  pausedDirection?: "in" | "out" | null;
   conditions: ScalerCondition[];
   hpaUnread?: boolean;
   hpa?: ScalerHpaSummary | null;
 }): ScalerTone {
-  if (story.paused === true) return "text-warn";
+  if (story.paused === true || story.pausedDirection) return "text-warn";
   if (
     story.conditions.some(
       (condition) =>

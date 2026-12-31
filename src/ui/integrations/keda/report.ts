@@ -40,10 +40,13 @@ function reportFor(
   const conditions = conditionsFromStatus(object.status);
   const condition =
     conditions.find(
-      (entry) =>
-        (entry.type === "Fallback" && entry.status === "True") ||
-        (entry.type === "Active" && entry.status !== "True") ||
-        (entry.type === "Ready" && entry.status === "False")
+      (entry) => entry.type === "Fallback" && entry.status === "True"
+    ) ??
+    conditions.find(
+      (entry) => entry.type === "Ready" && entry.status === "False"
+    ) ??
+    conditions.find(
+      (entry) => entry.type === "Active" && entry.status !== "True"
     ) ??
     conditions.find((entry) => entry.type === "Ready") ??
     conditions.find((entry) => entry.type === "Active") ??
