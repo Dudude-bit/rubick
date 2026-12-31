@@ -192,3 +192,6 @@ current `WorkloadOverview` spacing. No new palette or font is introduced.
   authentication sentinels in converted output.
 - Browser smoke and WebKit have not run yet. The live test emitted the existing
   macOS linker warning about `__eh_frame` size, with exit code `0`.
+- Final focused recheck after independent review passed `9` files and `36`
+  frontend tests, plus the Rust redaction test `1/1`, with lint and TypeScript
+  clean. The final review approved the branch at `ec678111`.
