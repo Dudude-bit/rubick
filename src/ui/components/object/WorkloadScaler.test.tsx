@@ -33,6 +33,7 @@ const story: WorkloadScaleStory = {
   authenticationRefs: [],
   lastActiveTime: null,
   hpaName: "keda-hpa-payments",
+  hpaUnread: false,
   hpa: {
     name: "keda-hpa-payments",
     namespace: "shop",

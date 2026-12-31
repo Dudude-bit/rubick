@@ -111,7 +111,7 @@ function ObjectsTab({
                 {row.triggers.length > 0
                   ? ` · ${row.triggers.map((trigger) => (trigger.name ? `${trigger.type}/${trigger.name}` : trigger.type)).join(", ")}`
                   : ""}
-                {hpaReading(hpas[index] ?? {}, t)}
+                {hpaReading(hpas[index] ?? {}, t, row.hpaName)}
               </span>
             </div>
           );

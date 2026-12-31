@@ -470,6 +470,7 @@ export interface WorkloadScaleStory {
   authenticationRefs: ScalerAuthenticationRef[];
   lastActiveTime: string | null;
   hpaName: string | null;
+  hpaUnread: boolean;
   hpa: ScalerHpaSummary | null;
 }
 

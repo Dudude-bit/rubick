@@ -86,17 +86,18 @@ function matchesTarget(row: KedaScalerRow, subject: WorkloadScaleSubject) {
 }
 
 async function hpaFor(row: KedaScalerRow) {
-  if (!row.hpaName) return null;
+  if (!row.hpaName) return { hpa: null, unread: false };
   try {
     const hpa = await commands.getCustomResource(
       HPA_CRD,
       row.hpaName,
       row.namespace
     );
-    return hpaSummaryOf(hpa);
+    return { hpa: hpaSummaryOf(hpa), unread: false };
   } catch (error) {
-    if (errorCode(error) === ERROR_CODES.NOT_FOUND) return null;
-    throw error;
+    if (errorCode(error) === ERROR_CODES.NOT_FOUND)
+      return { hpa: null, unread: false };
+    return { hpa: null, unread: true };
   }
 }
 
@@ -113,7 +114,7 @@ async function listScaler(crd: string, namespace: string) {
 
 function storyOf(
   row: KedaScalerRow,
-  hpa: WorkloadScaleStory["hpa"]
+  hpaRead: { hpa: WorkloadScaleStory["hpa"]; unread: boolean }
 ): WorkloadScaleStory {
   return {
     sourceKind: row.kind,
@@ -129,7 +130,8 @@ function storyOf(
     authenticationRefs: row.authenticationRefs,
     lastActiveTime: row.lastActiveTime,
     hpaName: row.hpaName,
-    hpa,
+    hpaUnread: hpaRead.unread,
+    hpa: hpaRead.hpa,
   };
 }
 

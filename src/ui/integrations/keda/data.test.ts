@@ -113,4 +113,25 @@ describe("KEDA bounded reads", () => {
       scalersFor({ kind: "Deployment", namespace: "shop", name: "payments" })
     ).resolves.toHaveLength(1);
   });
+
+  /** A known HPA name survives a refused HPA read as an explicit unknown. */
+  it("keeps the scaler and HPA name when the HPA read is refused", async () => {
+    vi.mocked(commands.listCustomResources).mockImplementation(async (crd) => {
+      if (crd === SCALED_OBJECTS_CRD) return [resource()] as never;
+      return [] as never;
+    });
+    vi.mocked(commands.getCustomResource).mockRejectedValue(
+      Object.assign(new Error("forbidden"), { code: "PERMISSION_DENIED" })
+    );
+    const stories = await scalersFor({
+      kind: "Deployment",
+      namespace: "shop",
+      name: "payments",
+    });
+    expect(stories[0]).toMatchObject({
+      hpaName: "keda-hpa-payments",
+      hpaUnread: true,
+      hpa: null,
+    });
+  });
 });

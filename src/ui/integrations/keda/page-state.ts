@@ -3,14 +3,16 @@ import type { ScalerHpaSummary } from "../registry";
 
 export function hpaReading(
   query: { data?: ScalerHpaSummary | null; error?: unknown },
-  t: T
+  t: T,
+  hpaName: string | null = null
 ) {
-  if (query.error) return ` · ${t("nav", "notLookedAt")}`;
-  if (!query.data) return "";
-  return query.data.metrics
+  const prefix = hpaName ? ` · HPA ${hpaName}` : "";
+  if (query.error) return `${prefix} · ${t("nav", "notLookedAt")}`;
+  if (!query.data) return prefix;
+  return `${prefix}${query.data.metrics
     .map(
       (metric) =>
         ` · ${metric.name}: ${metric.current ?? t("share", "notWrittenYet")}/${metric.target ?? t("share", "notWrittenYet")}`
     )
-    .join("");
+    .join("")}`;
 }

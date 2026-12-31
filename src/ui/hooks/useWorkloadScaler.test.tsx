@@ -35,6 +35,7 @@ const story: WorkloadScaleStory = {
   authenticationRefs: [],
   lastActiveTime: null,
   hpaName: null,
+  hpaUnread: false,
   hpa: null,
 };
 

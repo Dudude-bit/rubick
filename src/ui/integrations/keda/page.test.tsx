@@ -24,6 +24,9 @@ describe("KEDA page", () => {
     expect(hpaReading({ error: new Error("forbidden") }, t)).toContain(
       "Not looked at"
     );
+    expect(hpaReading({ data: null }, t, "keda-hpa-payments")).toContain(
+      "HPA keda-hpa-payments"
+    );
   });
 
   /** Every tab keeps its own refused CRD visible. */
