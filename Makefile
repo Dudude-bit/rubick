@@ -133,7 +133,7 @@ apply-test-manifests:
 	kubectl apply -f tests/manifests/external-secrets-crds.yaml
 	kubectl apply -f tests/manifests/keda-crds.yaml
 	@for crd in externalsecrets.external-secrets.io secretstores.external-secrets.io clustersecretstores.external-secrets.io scaledobjects.keda.sh scaledjobs.keda.sh triggerauthentications.keda.sh clustertriggerauthentications.keda.sh; do \
-		kubectl wait --for=condition=Established --timeout=60s "crd/$$crd"; \
+		kubectl wait --for=condition=Established --timeout=60s "crd/$$crd" || exit 1; \
 	done
 	kubectl apply -f tests/manifests/k8s-gui-all.yaml
 

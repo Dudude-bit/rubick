@@ -133,6 +133,41 @@ describe("WorkloadScaler", () => {
     expect(container.textContent).toContain("not written yet");
   });
 
+  /** A healthy story from one provider stays cautionary while another provider read is refused. */
+  it("does not paint a partial provider answer as healthy", () => {
+    const healthy = {
+      ...story,
+      conditions: [
+        ...story.conditions,
+        {
+          type: "Active",
+          status: "True",
+          reason: null,
+          message: null,
+          lastTransitionTime: null,
+        },
+      ],
+      hpa: {
+        ...story.hpa!,
+        metrics: [{ name: "orders", current: "7", target: "10" }],
+      },
+    };
+    const { container } = render(
+      <WorkloadScaler
+        subject={subject}
+        state={{
+          available: true,
+          pending: false,
+          unread: false,
+          stories: [healthy],
+          error: new Error("second provider refused"),
+        }}
+      />
+    );
+    expect(container.querySelector(".text-warn")).toBeTruthy();
+    expect(container.querySelector(".text-ok")).toBeNull();
+  });
+
   /** Unread without a query error remains unknown instead of becoming no scalers. */
   it("keeps an unread empty answer visible", () => {
     const { container } = render(

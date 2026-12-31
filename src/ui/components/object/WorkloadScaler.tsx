@@ -92,7 +92,14 @@ export function WorkloadScaler({ subject, state }: WorkloadScalerProps) {
               showKind
               showNamespace
             />
-            <span className={toneOf({ ...story, kind: story.sourceKind })}>
+            <span
+              className={
+                state.error &&
+                toneOf({ ...story, kind: story.sourceKind }) === "text-ok"
+                  ? "text-warn"
+                  : toneOf({ ...story, kind: story.sourceKind })
+              }
+            >
               {conditionText(story, t)}
               {` · ${t("columns", "lastActive")}: ${story.lastActiveTime ?? t("share", "notWrittenYet")}`}
               {story.paused === true || story.pausedDirection

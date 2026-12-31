@@ -271,10 +271,10 @@ export default function KedaPage() {
       id: "scaledobjects",
       label: "ScaledObject",
       glyph: viewGlyph(Gauge),
-      mark: unreadFor(picture, SCALED_OBJECTS_CRD)
-        ? severityMark("warn", t("nav", "notLookedAt"))
-        : hasFailure(picture.scaledObjects)
-          ? severityMark("err", t("empty", "kedaScalerFailed"))
+      mark: hasFailure(picture.scaledObjects)
+        ? severityMark("err", t("empty", "kedaScalerFailed"))
+        : unreadFor(picture, SCALED_OBJECTS_CRD)
+          ? severityMark("warn", t("nav", "notLookedAt"))
           : countMark(picture.scaledObjects.length),
       content: (
         <>
@@ -292,10 +292,10 @@ export default function KedaPage() {
       id: "scaledjobs",
       label: "ScaledJob",
       glyph: viewGlyph(ListChecks),
-      mark: unreadFor(picture, SCALED_JOBS_CRD)
-        ? severityMark("warn", t("nav", "notLookedAt"))
-        : hasFailure(picture.scaledJobs)
-          ? severityMark("err", t("empty", "kedaScalerFailed"))
+      mark: hasFailure(picture.scaledJobs)
+        ? severityMark("err", t("empty", "kedaScalerFailed"))
+        : unreadFor(picture, SCALED_JOBS_CRD)
+          ? severityMark("warn", t("nav", "notLookedAt"))
           : countMark(picture.scaledJobs.length),
       content: (
         <>

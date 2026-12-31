@@ -261,6 +261,11 @@ kubectl apply -f keda-crds.yaml
 kubectl apply -f crd-resources-test.yaml
 ```
 
+When installed manually, remove the disposable definitions with
+`kubectl delete --ignore-not-found -f external-secrets-crds.yaml` and
+`kubectl delete --ignore-not-found -f keda-crds.yaml`. The live harness deletes
+only CRDs it installed itself.
+
 ### What that creates
 
 | CRD group               | Resources                                              |
