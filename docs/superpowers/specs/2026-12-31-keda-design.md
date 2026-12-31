@@ -176,4 +176,19 @@ current `WorkloadOverview` spacing. No new palette or font is introduced.
 
 ## Verification evidence
 
-This section is filled after implementation and final live checks.
+- Task 1 focused model tests passed: `6` tests. Rust redaction test passed: `1`
+  test. `bunx tsc --noEmit` passed.
+- Task 2 focused integration tests passed: `6` files, `14` tests. `bun run
+  lint` and `bunx tsc --noEmit` passed.
+- Task 3 hook, component and overview tests passed: `3` files, `17` tests.
+  `bun run lint` and `bunx tsc --noEmit` passed.
+- Live build passed with
+  `cargo test -p k8s-gui --test live keda:: --no-run -j 2`.
+- Live kind scenario passed with
+  `K8S_GUI_INIT_CONTEXT=kind-rubick-gui K8S_GUI_INIT_NAMESPACE=k8s-gui-test
+  cargo test -p k8s-gui --test live keda:: -- --ignored --nocapture
+  --test-threads=1`. It applied and removed only the KEDA block, checked real
+  Ready/Active/paused status, HPA current metrics, and found no trigger or
+  authentication sentinels in converted output.
+- Browser smoke and WebKit have not run yet. The live test emitted the existing
+  macOS linker warning about `__eh_frame` size, with exit code `0`.

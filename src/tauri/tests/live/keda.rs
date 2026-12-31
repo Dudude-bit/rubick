@@ -1,0 +1,285 @@
+//! KEDA-shaped CRDs against a real kind cluster.
+//!
+//! The fixture deliberately has no operator. The app's diagnosis is built from
+//! the API objects and must remain useful while the controller is absent.
+
+use std::{fs, path::PathBuf, process::Command};
+
+use kube::api::{ApiResource, DynamicObject, GroupVersionKind, ListParams, Patch, PatchParams};
+use kube::config::{KubeConfigOptions, Kubeconfig};
+use kube::{Api, Client, Config, ResourceExt};
+
+const GROUP: &str = "keda.sh";
+const VERSION: &str = "v1alpha1";
+const FIXTURE_MARKER: &str = "# KEDA scaling diagnosis fixtures";
+
+fn context() -> String {
+    std::env::var("K8S_GUI_INIT_CONTEXT").unwrap_or_else(|_| "kind-rubick-gui".into())
+}
+
+fn namespace() -> String {
+    std::env::var("K8S_GUI_INIT_NAMESPACE").unwrap_or_else(|_| "k8s-gui-test".into())
+}
+
+struct FixtureGuard {
+    path: PathBuf,
+    context: String,
+}
+
+impl Drop for FixtureGuard {
+    fn drop(&mut self) {
+        let _ = Command::new("kubectl")
+            .args([
+                "--context",
+                &self.context,
+                "delete",
+                "--ignore-not-found",
+                "-f",
+                self.path.to_string_lossy().as_ref(),
+            ])
+            .status();
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+fn apply_fixture(context: &str) -> FixtureGuard {
+    let manifest = include_str!("../../../../tests/manifests/k8s-gui-all.yaml");
+    let block = manifest
+        .split_once(FIXTURE_MARKER)
+        .map(|(_, rest)| format!("{FIXTURE_MARKER}{rest}"))
+        .expect("KEDA fixture marker");
+    let path = std::env::temp_dir().join(format!("rubick-keda-{}.yaml", std::process::id()));
+    fs::write(&path, block).expect("write KEDA fixture");
+    let crd_path =
+        std::env::temp_dir().join(format!("rubick-keda-crds-{}.yaml", std::process::id()));
+    let crds = fs::read_to_string(&path)
+        .expect("read KEDA fixture")
+        .split("---")
+        .filter(|document| document.contains("kind: CustomResourceDefinition"))
+        .collect::<Vec<_>>()
+        .join("---");
+    fs::write(&crd_path, crds).expect("write KEDA CRDs");
+    let crd_apply = Command::new("kubectl")
+        .args([
+            "--context",
+            context,
+            "apply",
+            "-f",
+            crd_path.to_string_lossy().as_ref(),
+        ])
+        .output()
+        .expect("kubectl apply KEDA CRDs");
+    assert!(
+        crd_apply.status.success(),
+        "kubectl apply KEDA CRDs failed: {}",
+        String::from_utf8_lossy(&crd_apply.stderr)
+    );
+    for crd in [
+        "scaledobjects.keda.sh",
+        "scaledjobs.keda.sh",
+        "triggerauthentications.keda.sh",
+        "clustertriggerauthentications.keda.sh",
+    ] {
+        let waited = Command::new("kubectl")
+            .args([
+                "--context",
+                context,
+                "wait",
+                "--for=condition=Established",
+                "--timeout=60s",
+                "crd",
+                crd,
+            ])
+            .status()
+            .expect("kubectl wait KEDA CRD");
+        assert!(waited.success(), "KEDA CRD {crd} was not established");
+    }
+    let output = Command::new("kubectl")
+        .args([
+            "--context",
+            context,
+            "apply",
+            "-f",
+            path.to_string_lossy().as_ref(),
+        ])
+        .output()
+        .expect("kubectl apply");
+    assert!(
+        output.status.success(),
+        "kubectl apply failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let _ = fs::remove_file(&crd_path);
+    FixtureGuard {
+        path,
+        context: context.to_string(),
+    }
+}
+
+async fn client() -> Client {
+    k8s_gui_lib::tls::provider();
+    let config = Config::from_custom_kubeconfig(
+        Kubeconfig::read().expect("kubeconfig"),
+        &KubeConfigOptions {
+            context: Some(context()),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("kubeconfig context");
+    Client::try_from(config).expect("client")
+}
+
+fn resources(client: Client, plural: &str, kind: &str, namespaced: bool) -> Api<DynamicObject> {
+    let resource = ApiResource::from_gvk(&GroupVersionKind::gvk(GROUP, VERSION, kind));
+    if namespaced {
+        Api::namespaced_with(client, &namespace(), &resource)
+    } else {
+        let _ = plural;
+        Api::all_with(client, &resource)
+    }
+}
+
+fn field(object: &DynamicObject, path: &[&str]) -> Option<serde_json::Value> {
+    let mut value = serde_json::to_value(&object.data).ok()?;
+    for key in path {
+        value = if let Some(items) = value.as_array() {
+            items.get(key.parse::<usize>().ok()?)?.clone()
+        } else {
+            value.get(*key)?.clone()
+        };
+    }
+    Some(value)
+}
+
+#[tokio::test]
+#[ignore = "needs the KEDA-shaped fixture on a live kind cluster"]
+async fn keda_fixture_keeps_scaling_status_and_redacts_provider_values() {
+    let context = context();
+    let _fixture = apply_fixture(&context);
+    let client = client().await;
+    let ns = namespace();
+
+    let scaled_objects = resources(client.clone(), "scaledobjects", "ScaledObject", true);
+    let objects = scaled_objects
+        .list(&ListParams::default())
+        .await
+        .expect("ScaledObject list")
+        .items;
+    let names: Vec<_> = objects.iter().map(ResourceExt::name_any).collect();
+    assert!(names.iter().any(|name| name == "keda-healthy"));
+    assert!(names.iter().any(|name| name == "keda-paused"));
+
+    let healthy = scaled_objects
+        .get("keda-healthy")
+        .await
+        .expect("healthy ScaledObject");
+    assert_eq!(
+        field(&healthy, &["spec", "scaleTargetRef", "name"]),
+        Some(serde_json::json!("keda-healthy-target"))
+    );
+    assert_eq!(
+        field(&healthy, &["status", "hpaName"]),
+        Some(serde_json::json!("keda-hpa-healthy"))
+    );
+    let healthy_info =
+        k8s_gui_lib::commands::crds::dynamic_object_to_custom_resource_info(&healthy);
+    let handed = serde_json::to_string(&healthy_info).expect("safe ScaledObject JSON");
+    assert!(!handed.contains("keda-trigger-secret"));
+    assert!(!handed.contains("kafka.shop:9092"));
+
+    let paused = scaled_objects
+        .get("keda-paused")
+        .await
+        .expect("paused ScaledObject");
+    assert_eq!(
+        paused.annotations().get("autoscaling.keda.sh/paused"),
+        Some(&"true".to_string())
+    );
+
+    let scaled_jobs = resources(client.clone(), "scaledjobs", "ScaledJob", true);
+    let failing = scaled_jobs
+        .get("keda-failing")
+        .await
+        .expect("failing ScaledJob");
+    assert_eq!(
+        field(&failing, &["status", "conditions", "0", "status"]),
+        Some(serde_json::json!("False"))
+    );
+    let failing_info =
+        k8s_gui_lib::commands::crds::dynamic_object_to_custom_resource_info(&failing);
+    let handed = serde_json::to_string(&failing_info).expect("safe ScaledJob JSON");
+    assert!(!handed.contains("keda-job-secret"));
+
+    let hpa_api: Api<DynamicObject> = Api::namespaced_with(
+        client.clone(),
+        &ns,
+        &ApiResource::from_gvk(&GroupVersionKind::gvk(
+            "autoscaling",
+            "v2",
+            "HorizontalPodAutoscaler",
+        )),
+    );
+    hpa_api
+        .patch_status(
+            "keda-hpa-healthy",
+            &PatchParams::default(),
+            &Patch::Merge(serde_json::json!({
+                "status": {
+                    "currentReplicas": 2,
+                    "desiredReplicas": 3,
+                    "currentMetrics": [{
+                        "type": "External",
+                        "external": {
+                            "metric": { "name": "orders" },
+                            "current": { "value": "7" }
+                        }
+                    }]
+                }
+            })),
+        )
+        .await
+        .expect("patch HPA status");
+    let hpa = hpa_api.get("keda-hpa-healthy").await.expect("fixture HPA");
+    assert_eq!(
+        field(
+            &hpa,
+            &[
+                "status",
+                "currentMetrics",
+                "0",
+                "external",
+                "current",
+                "value"
+            ]
+        ),
+        Some(serde_json::json!("7"))
+    );
+
+    let auth = resources(
+        client.clone(),
+        "triggerauthentications",
+        "TriggerAuthentication",
+        true,
+    )
+    .get("keda-auth")
+    .await
+    .expect("namespaced TriggerAuthentication");
+    let auth_info = k8s_gui_lib::commands::crds::dynamic_object_to_detail_info(&auth);
+    let handed = serde_json::to_string(&auth_info).expect("safe TriggerAuthentication JSON");
+    assert!(!handed.contains("keda-auth-secret-value"));
+    assert!(!handed.contains("secretTargetRef"));
+
+    let cluster_auth = resources(
+        client,
+        "clustertriggerauthentications",
+        "ClusterTriggerAuthentication",
+        false,
+    )
+    .get("keda-cluster-auth")
+    .await
+    .expect("cluster TriggerAuthentication");
+    let cluster_info = k8s_gui_lib::commands::crds::dynamic_object_to_detail_info(&cluster_auth);
+    let handed = serde_json::to_string(&cluster_info).expect("safe cluster authentication JSON");
+    assert!(!handed.contains("keda-cluster-secret-value"));
+}

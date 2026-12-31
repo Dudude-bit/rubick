@@ -3288,3 +3288,215 @@ spec:
       envFrom:
         - secretRef:
             name: missing-payments
+---
+# KEDA scaling diagnosis fixtures. This block is self-contained so the live
+# harness can apply and delete only these CRDs and objects.
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: scaledobjects.keda.sh
+spec:
+  group: keda.sh
+  scope: Namespaced
+  names:
+    plural: scaledobjects
+    singular: scaledobject
+    kind: ScaledObject
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+      schema:
+        openAPIV3Schema:
+          type: object
+          x-kubernetes-preserve-unknown-fields: true
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: scaledjobs.keda.sh
+spec:
+  group: keda.sh
+  scope: Namespaced
+  names:
+    plural: scaledjobs
+    singular: scaledjob
+    kind: ScaledJob
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+      schema:
+        openAPIV3Schema:
+          type: object
+          x-kubernetes-preserve-unknown-fields: true
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: triggerauthentications.keda.sh
+spec:
+  group: keda.sh
+  scope: Namespaced
+  names:
+    plural: triggerauthentications
+    singular: triggerauthentication
+    kind: TriggerAuthentication
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+      schema:
+        openAPIV3Schema:
+          type: object
+          x-kubernetes-preserve-unknown-fields: true
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: clustertriggerauthentications.keda.sh
+spec:
+  group: keda.sh
+  scope: Cluster
+  names:
+    plural: clustertriggerauthentications
+    singular: clustertriggerauthentication
+    kind: ClusterTriggerAuthentication
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+      schema:
+        openAPIV3Schema:
+          type: object
+          x-kubernetes-preserve-unknown-fields: true
+---
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata:
+  name: keda-healthy
+  namespace: k8s-gui-test
+spec:
+  scaleTargetRef:
+    name: keda-healthy-target
+    kind: Deployment
+  minReplicaCount: 1
+  maxReplicaCount: 5
+  triggers:
+    - type: kafka
+      name: orders
+      metadata:
+        bootstrapServers: kafka.shop:9092
+        password: keda-trigger-secret
+      authenticationRef:
+        name: keda-auth
+status:
+  hpaName: keda-hpa-healthy
+  lastActiveTime: "2026-12-31T00:00:00Z"
+  conditions:
+    - type: Ready
+      status: "True"
+      reason: Ready
+      message: fixture scaler is ready
+    - type: Active
+      status: "True"
+      reason: TriggerActive
+      message: orders has activity
+---
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata:
+  name: keda-paused
+  namespace: k8s-gui-test
+  annotations:
+    autoscaling.keda.sh/paused: "true"
+spec:
+  scaleTargetRef:
+    name: keda-paused-target
+    kind: Deployment
+  triggers:
+    - type: cpu
+      name: cpu
+      metadata:
+        value: "80"
+status:
+  conditions:
+    - type: Ready
+      status: "True"
+      reason: Paused
+      message: fixture scaler is paused
+---
+apiVersion: keda.sh/v1alpha1
+kind: ScaledJob
+metadata:
+  name: keda-failing
+  namespace: k8s-gui-test
+spec:
+  jobTargetRef:
+    name: keda-failing-job
+  triggers:
+    - type: aws-sqs-queue
+      name: queue
+      metadata:
+        queueURL: https://sqs.example.invalid/fixture
+        accessKey: keda-job-secret
+status:
+  conditions:
+    - type: Ready
+      status: "False"
+      reason: TriggerAuthenticationNotFound
+      message: fixture authentication is missing
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: keda-hpa-healthy
+  namespace: k8s-gui-test
+spec:
+  minReplicas: 1
+  maxReplicas: 5
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: keda-healthy-target
+  metrics:
+    - type: External
+      external:
+        metric:
+          name: orders
+        target:
+          type: Value
+          value: "10"
+status:
+  currentReplicas: 2
+  desiredReplicas: 3
+  currentMetrics:
+    - type: External
+      external:
+        metric:
+          name: orders
+        current:
+          value: "7"
+---
+apiVersion: keda.sh/v1alpha1
+kind: TriggerAuthentication
+metadata:
+  name: keda-auth
+  namespace: k8s-gui-test
+spec:
+  secretTargetRef:
+    - parameter: password
+      name: keda-auth-secret
+      key: token
+      value: keda-auth-secret-value
+---
+apiVersion: keda.sh/v1alpha1
+kind: ClusterTriggerAuthentication
+metadata:
+  name: keda-cluster-auth
+spec:
+  secretTargetRef:
+    - parameter: password
+      name: keda-cluster-secret
+      key: token
+      value: keda-cluster-secret-value

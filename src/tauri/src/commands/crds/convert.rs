@@ -414,7 +414,7 @@ pub fn dynamic_object_to_custom_resource_info(obj: &DynamicObject) -> CustomReso
     }
 }
 
-pub(super) fn dynamic_object_to_detail_info(obj: &DynamicObject) -> CustomResourceDetailInfo {
+pub fn dynamic_object_to_detail_info(obj: &DynamicObject) -> CustomResourceDetailInfo {
     let f = extract_common_fields(obj);
     CustomResourceDetailInfo {
         name: f.name,

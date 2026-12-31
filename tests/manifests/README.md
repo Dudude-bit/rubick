@@ -121,6 +121,21 @@ kubectl delete pdb held-pdb -n draintest
 
 ## What there is to check
 
+## KEDA scaling diagnosis
+
+The end of `k8s-gui-all.yaml` contains a self-contained KEDA-shaped block. It
+serves the four CRDs without an operator and includes healthy, paused and
+failing scalers, a named HPA and both namespaced and cluster authentication
+objects. The live harness applies only this block and removes it on exit.
+
+```bash
+K8S_GUI_INIT_CONTEXT=kind-rubick-gui K8S_GUI_INIT_NAMESPACE=k8s-gui-test \
+  cargo test -p k8s-gui --test live keda:: -- --ignored --nocapture --test-threads=1
+```
+
+Trigger metadata and authentication fields contain credential-shaped sentinels
+on purpose. They must be absent from every converted object handed to the UI.
+
 ### Lists
 
 - [ ] Pods — several states at once (Running, CrashLoopBackOff, Init)
