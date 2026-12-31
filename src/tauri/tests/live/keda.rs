@@ -62,7 +62,9 @@ impl FixtureGuard {
                 ])
                 .output();
             match result {
-                Ok(deleted) if deleted.status.success() => {}
+                Ok(deleted) if deleted.status.success() => {
+                    self.cleanup_cluster = false;
+                }
                 Ok(deleted) => {
                     keep_manifest = true;
                     errors.push(format!(
@@ -75,7 +77,6 @@ impl FixtureGuard {
                     errors.push(format!("could not delete KEDA fixture: {error}"));
                 }
             }
-            self.cleanup_cluster = false;
         }
         if self.namespace_created {
             let result = Command::new("kubectl")
@@ -88,7 +89,9 @@ impl FixtureGuard {
                 ])
                 .output();
             match result {
-                Ok(deleted) if deleted.status.success() => {}
+                Ok(deleted) if deleted.status.success() => {
+                    self.namespace_created = false;
+                }
                 Ok(deleted) => errors.push(format!(
                     "could not delete fixture namespace: {}",
                     String::from_utf8_lossy(&deleted.stderr)
@@ -97,7 +100,6 @@ impl FixtureGuard {
                     errors.push(format!("could not delete fixture namespace: {error}"));
                 }
             }
-            self.namespace_created = false;
         }
         if !keep_manifest {
             if let Err(error) = Self::remove_file_if_present(&self.path, "KEDA fixture manifest") {
