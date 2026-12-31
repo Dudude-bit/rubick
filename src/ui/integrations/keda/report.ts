@@ -43,6 +43,16 @@ function reportFor(
       (entry.type === "Ready" && entry.status === "False") ||
       (entry.type === "Fallback" && entry.status === "True")
   );
+  const unknownCondition =
+    conditions.find(
+      (entry) => entry.type === "Fallback" && entry.status === "Unknown"
+    ) ??
+    conditions.find(
+      (entry) => entry.type === "Ready" && entry.status === "Unknown"
+    ) ??
+    conditions.find(
+      (entry) => entry.type === "Active" && entry.status === "Unknown"
+    );
   const condition =
     conditions.find(
       (entry) => entry.type === "Fallback" && entry.status === "True"
@@ -50,6 +60,7 @@ function reportFor(
     conditions.find(
       (entry) => entry.type === "Ready" && entry.status === "False"
     ) ??
+    unknownCondition ??
     conditions.find(
       (entry) => entry.type === "Active" && entry.status !== "True"
     ) ??

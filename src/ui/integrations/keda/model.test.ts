@@ -178,6 +178,48 @@ describe("KEDA metadata model", () => {
     expect(hpaSummaryOf(null)).toBeNull();
   });
 
+  /** A stale HPA status must not be shown for a different scaler with the same metric name. */
+  it("keeps current HPA metric unknown when selectors belong to another scaler", () => {
+    expect(
+      hpaSummaryOf({
+        name: "keda-hpa-payments",
+        namespace: "shop",
+        spec: {
+          metrics: [
+            {
+              type: "External",
+              external: {
+                metric: {
+                  name: "orders",
+                  selector: {
+                    matchLabels: { "scaledobject.keda.sh/name": "new-scaler" },
+                  },
+                },
+                target: { type: "Value", value: "10" },
+              },
+            },
+          ],
+        },
+        status: {
+          currentMetrics: [
+            {
+              type: "External",
+              external: {
+                metric: {
+                  name: "orders",
+                  selector: {
+                    matchLabels: { "scaledobject.keda.sh/name": "old-scaler" },
+                  },
+                },
+                current: { value: "7" },
+              },
+            },
+          ],
+        },
+      })?.metrics[0].current
+    ).toBeNull();
+  });
+
   /** HPA AverageValue and Resource metrics use their own value fields. */
   it("keeps average and resource metric readings", () => {
     expect(

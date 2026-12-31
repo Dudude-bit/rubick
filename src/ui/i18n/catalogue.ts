@@ -6854,7 +6854,7 @@ export const en = {
     readingScaler: "Reading scaler…",
     kedaScalerFailed: "KEDA scaler reports a failure",
     scalerCouldNotRead: "The scaler could not be read",
-    noScalers: "No scaler governs this workload.",
+    noScalers: "No scaler was found among the checked integrations.",
     printedMore: "Showing the first {count}. The cluster has more.",
     showMore: "Show more",
     showLess: "Show less",

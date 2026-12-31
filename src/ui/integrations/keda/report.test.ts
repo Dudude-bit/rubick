@@ -119,6 +119,54 @@ describe("KEDA object report", () => {
     expect(text).toContain('"unread":true');
   });
 
+  /** An unknown Fallback must remain visible beside otherwise healthy conditions. */
+  it("keeps unknown Fallback visible instead of reporting Ready as healthy", () => {
+    const sections = reportOf(
+      {
+        group: "keda.sh",
+        kind: "ScaledObject",
+        namespace: "shop",
+        name: "payments-scaler",
+        spec: { scaleTargetRef: { name: "payments" } },
+        status: {
+          conditions: [
+            { type: "Ready", status: "True" },
+            { type: "Active", status: "True" },
+            { type: "Fallback", status: "Unknown" },
+          ],
+        },
+      },
+      t
+    );
+    const text = JSON.stringify(sections);
+    expect(text).toContain("Fallback: Unknown");
+    expect(text).toContain('"unread":true');
+    expect(text).not.toContain('"role":"ok"');
+  });
+
+  /** An unknown Ready must win over Active=False so the report keeps the unread state. */
+  it("keeps unknown Ready visible instead of reporting Active failure", () => {
+    const sections = reportOf(
+      {
+        group: "keda.sh",
+        kind: "ScaledObject",
+        namespace: "shop",
+        name: "payments-scaler",
+        spec: { scaleTargetRef: { name: "payments" } },
+        status: {
+          conditions: [
+            { type: "Active", status: "False" },
+            { type: "Ready", status: "Unknown" },
+          ],
+        },
+      },
+      t
+    );
+    const text = JSON.stringify(sections);
+    expect(text).toContain("Ready: Unknown");
+    expect(text).toContain('"unread":true');
+  });
+
   /** The backend marker is translated before a condition message reaches the reader. */
   it("translates a withheld condition message", () => {
     const sections = reportOf(

@@ -265,6 +265,29 @@ function metricList(value: unknown): Record<string, unknown>[] {
     : [];
 }
 
+function normalizedMetricSelector(value: unknown): string | null {
+  if (!value || typeof value !== "object") return null;
+  const normalize = (entry: unknown): unknown => {
+    if (Array.isArray(entry)) {
+      return entry
+        .map(normalize)
+        .sort((left, right) =>
+          JSON.stringify(left).localeCompare(JSON.stringify(right))
+        );
+    }
+    if (entry && typeof entry === "object") {
+      const object = entry as Record<string, unknown>;
+      return Object.fromEntries(
+        Object.keys(object)
+          .sort()
+          .map((key) => [key, normalize(object[key])])
+      );
+    }
+    return entry;
+  };
+  return JSON.stringify(normalize(value));
+}
+
 export function hpaSummaryOf(
   resource: {
     name: string;
@@ -296,13 +319,19 @@ export function hpaSummaryOf(
       ? (metric[source] as Record<string, unknown>)
       : null;
     if (!descriptor) return [];
+    const metricDescriptor = descriptor.metric;
     const metricName =
-      descriptor.metric && typeof descriptor.metric === "object"
-        ? text((descriptor.metric as Record<string, unknown>).name)
+      metricDescriptor && typeof metricDescriptor === "object"
+        ? text((metricDescriptor as Record<string, unknown>).name)
         : descriptor.name && typeof descriptor.name === "string"
           ? descriptor.name
           : null;
     if (!metricName) return [];
+    const metricSelector = normalizedMetricSelector(
+      metricDescriptor && typeof metricDescriptor === "object"
+        ? (metricDescriptor as Record<string, unknown>).selector
+        : null
+    );
     const target =
       descriptor.target && typeof descriptor.target === "object"
         ? metricValueForTarget(descriptor.target as Record<string, unknown>)
@@ -323,8 +352,14 @@ export function hpaSummaryOf(
         currentMetric && typeof currentMetric === "object"
           ? (currentMetric as Record<string, unknown>).name
           : currentDescriptor.name;
+      const currentSelector = normalizedMetricSelector(
+        currentMetric && typeof currentMetric === "object"
+          ? (currentMetric as Record<string, unknown>).selector
+          : null
+      );
       return (
         currentName === metricName &&
+        currentSelector === metricSelector &&
         (source !== "containerResource" ||
           currentDescriptor.container === descriptor.container)
       );

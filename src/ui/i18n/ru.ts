@@ -7574,7 +7574,8 @@ export const ru: Catalogue = {
     readingScaler: "Читаем scaler…",
     kedaScalerFailed: "KEDA сообщает об ошибке scaler",
     scalerCouldNotRead: "Не удалось прочитать scaler",
-    noScalers: "Этой нагрузкой не управляет scaler.",
+    noScalers:
+      "Среди проверенных интеграций scaler для этой нагрузки не найден.",
     printedMore: "Показаны первые {count}. В кластере есть ещё.",
     showMore: "Показать ещё",
     showLess: "Свернуть",
