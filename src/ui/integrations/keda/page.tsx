@@ -128,6 +128,7 @@ function ObjectsTab({
               <span
                 className={`text-caption ${toneOf({
                   ...row,
+                  kind: row.kind,
                   hpa: hpaQuery?.data ?? null,
                   hpaUnread,
                 })}`}

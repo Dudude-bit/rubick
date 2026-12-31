@@ -3,7 +3,7 @@
 import { createElement } from "react";
 import { render } from "@testing-library/react";
 import { describe, expect, it, vi } from "vite-plus/test";
-import type { WorkloadScaleStory } from "@/integrations";
+import { toneOf, type WorkloadScaleStory } from "@/integrations";
 import { WorkloadScaler } from "./WorkloadScaler";
 
 vi.mock("@/components/object/ResourceRef", () => ({
@@ -166,5 +166,30 @@ describe("WorkloadScaler", () => {
     );
     expect(container.querySelector(".text-fg-mut")).toBeTruthy();
     expect(container.querySelector(".text-ok")).toBeNull();
+  });
+
+  it("keeps metric uncertainty distinct from a known active metric", () => {
+    const unknown = {
+      ...story,
+      conditions: [
+        ...story.conditions,
+        {
+          type: "Active",
+          status: "True",
+          reason: null,
+          message: null,
+          lastTransitionTime: null,
+        },
+      ],
+    };
+    const known = {
+      ...unknown,
+      hpa: {
+        ...story.hpa!,
+        metrics: [{ name: "orders", current: "4", target: "10" }],
+      },
+    };
+    expect(toneOf(unknown)).toBe("text-fg-mut");
+    expect(toneOf(known)).toBe("text-ok");
   });
 });

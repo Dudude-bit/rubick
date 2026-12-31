@@ -5116,6 +5116,7 @@ export const ru: Catalogue = {
       other: "{n} пространства имён",
     },
     relReadsFrom: "читает из",
+    relUsedBy: "используется объектом",
     relWaitsFor: "ждёт",
     relManages: "управляет",
     relGovernedBy: "подчиняется",

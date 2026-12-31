@@ -43,17 +43,17 @@ impl Drop for FixtureGuard {
                     self.path.to_string_lossy().as_ref(),
                 ])
                 .status();
-            if self.namespace_created {
-                let _ = Command::new("kubectl")
-                    .args([
-                        "--context",
-                        &self.context,
-                        "delete",
-                        "namespace",
-                        &self.namespace,
-                    ])
-                    .status();
-            }
+        }
+        if self.namespace_created {
+            let _ = Command::new("kubectl")
+                .args([
+                    "--context",
+                    &self.context,
+                    "delete",
+                    "namespace",
+                    &self.namespace,
+                ])
+                .status();
         }
         let _ = fs::remove_file(&self.path);
         let _ = fs::remove_file(&self.crd_path);

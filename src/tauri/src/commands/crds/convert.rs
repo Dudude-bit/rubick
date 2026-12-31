@@ -193,124 +193,6 @@ pub(super) fn redact_keda_value(object: &mut serde_json::Value) {
     crate::resources::redact_keda_value(object);
 }
 
-fn redact_keda_spec_fields(fields: &mut serde_json::Map<String, serde_json::Value>, kind: &str) {
-    let Some(spec) = fields.get_mut("spec") else {
-        return;
-    };
-    match kind {
-        "ScaledObject" | "ScaledJob" => redact_keda_scaler_spec(spec),
-        "TriggerAuthentication" | "ClusterTriggerAuthentication" => {
-            redact_keda_authentication_spec(spec);
-        }
-        _ => {}
-    }
-}
-
-fn redact_keda_scaler_spec(spec: &mut serde_json::Value) {
-    let Some(spec) = spec.as_object_mut() else {
-        return;
-    };
-    if let Some(job_target_ref) = spec.get_mut("jobTargetRef") {
-        redact_keda_metadata(job_target_ref);
-    }
-    let Some(triggers) = spec
-        .get_mut("triggers")
-        .and_then(serde_json::Value::as_array_mut)
-    else {
-        return;
-    };
-    for trigger in triggers {
-        let Some(trigger) = trigger.as_object_mut() else {
-            continue;
-        };
-        if let Some(metadata) = trigger.get_mut("metadata") {
-            redact_keda_metadata(metadata);
-        }
-        if let Some(authentication) = trigger
-            .get_mut("authenticationRef")
-            .and_then(serde_json::Value::as_object_mut)
-        {
-            let mut safe = serde_json::Map::new();
-            if let Some(name) = authentication
-                .get("name")
-                .and_then(serde_json::Value::as_str)
-            {
-                safe.insert(
-                    "name".to_string(),
-                    serde_json::Value::String(name.to_string()),
-                );
-            }
-            if let Some(kind) = authentication
-                .get("kind")
-                .and_then(serde_json::Value::as_str)
-            {
-                safe.insert(
-                    "kind".to_string(),
-                    serde_json::Value::String(kind.to_string()),
-                );
-            }
-            trigger.insert(
-                "authenticationRef".to_string(),
-                serde_json::Value::Object(safe),
-            );
-        }
-    }
-}
-
-fn redact_keda_metadata(value: &mut serde_json::Value) {
-    match value {
-        serde_json::Value::Object(fields) => {
-            for child in fields.values_mut() {
-                redact_keda_metadata(child);
-            }
-        }
-        serde_json::Value::Array(values) => {
-            for child in values {
-                redact_keda_metadata(child);
-            }
-        }
-        _ => *value = serde_json::Value::String(crate::resources::WITHHELD_MARKER.to_string()),
-    }
-}
-
-fn redact_keda_authentication_spec(spec: &mut serde_json::Value) {
-    let mut names = Vec::new();
-    collect_keda_names(spec, &mut names);
-    names.sort();
-    names.dedup();
-    *spec = serde_json::json!({
-        "names": names,
-        "withheld": crate::resources::WITHHELD_MARKER,
-    });
-}
-
-fn collect_keda_names(value: &serde_json::Value, names: &mut Vec<String>) {
-    match value {
-        serde_json::Value::Object(fields) => {
-            if let Some(name) = fields.get("name").and_then(serde_json::Value::as_str) {
-                names.push(name.to_string());
-            }
-            if let Some(values) = fields.get("names").and_then(serde_json::Value::as_array) {
-                names.extend(
-                    values
-                        .iter()
-                        .filter_map(serde_json::Value::as_str)
-                        .map(str::to_string),
-                );
-            }
-            for child in fields.values() {
-                collect_keda_names(child, names);
-            }
-        }
-        serde_json::Value::Array(values) => {
-            for child in values {
-                collect_keda_names(child, names);
-            }
-        }
-        _ => {}
-    }
-}
-
 fn redact_external_secrets_spec(spec: &mut serde_json::Value, kind: &str) {
     let Some(spec) = spec.as_object_mut() else {
         return;
@@ -375,7 +257,24 @@ fn extract_common_fields(obj: &DynamicObject) -> CommonResourceFields {
     // What the object says, judged once by the rule that withholds a private
     // key: a key map at the top level, and every string of `spec` and `status`.
     let mut rest = obj.data.clone();
+    if let Some(fields) = rest.as_object_mut() {
+        if let Some(types) = &obj.types {
+            fields.insert(
+                "apiVersion".to_string(),
+                serde_json::Value::String(types.api_version.clone()),
+            );
+            fields.insert(
+                "kind".to_string(),
+                serde_json::Value::String(types.kind.clone()),
+            );
+        }
+    }
     crate::resources::redact_private_keys(&mut rest);
+    crate::resources::redact_keda_value(&mut rest);
+    if let Some(fields) = rest.as_object_mut() {
+        fields.remove("apiVersion");
+        fields.remove("kind");
+    }
     if obj
         .types
         .as_ref()
@@ -389,20 +288,6 @@ fn extract_common_fields(obj: &DynamicObject) -> CommonResourceFields {
             .unwrap_or_default();
         if let Some(spec) = rest.get_mut("spec") {
             redact_external_secrets_spec(spec, kind);
-        }
-    }
-    let group = obj
-        .types
-        .as_ref()
-        .and_then(|types| types.api_version.split_once('/').map(|(group, _)| group));
-    if group == Some("keda.sh") {
-        let kind = obj
-            .types
-            .as_ref()
-            .map(|types| types.kind.as_str())
-            .unwrap_or_default();
-        if let Some(fields) = rest.as_object_mut() {
-            redact_keda_spec_fields(fields, kind);
         }
     }
     let mut take = |field: &str| rest.as_object_mut().and_then(|fields| fields.remove(field));

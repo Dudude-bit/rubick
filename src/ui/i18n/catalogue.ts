@@ -4703,6 +4703,7 @@ export const en = {
     argoThisCluster: "this cluster",
     argoNamespaceCount: { one: "{n} namespace", other: "{n} namespaces" },
     relReadsFrom: "reads from",
+    relUsedBy: "used by",
     relWaitsFor: "waits for",
     relManages: "manages",
     relGovernedBy: "governed by",

@@ -34,41 +34,7 @@ export interface KedaScalerRow {
   hpaName: string | null;
 }
 
-export interface ScalerToneInput {
-  paused: boolean | null;
-  conditions: ScalerCondition[];
-  hpaUnread?: boolean;
-  hpa?: ScalerHpaSummary | null;
-}
-
-export type ScalerTone = "text-ok" | "text-warn" | "text-err" | "text-fg-mut";
-
-/** One verdict shared by the workload block, the KEDA page and reports. */
-export function toneOf(story: ScalerToneInput): ScalerTone {
-  if (
-    story.conditions.some(
-      (condition) =>
-        (condition.type === "Ready" && condition.status === "False") ||
-        (condition.type === "Active" && condition.status === "Unknown") ||
-        (condition.type === "Fallback" && condition.status === "True")
-    )
-  )
-    return "text-err";
-  if (story.paused === true || story.hpaUnread === true) return "text-warn";
-  if (
-    story.conditions.length === 0 ||
-    story.conditions.some((condition) => condition.status === "Unknown") ||
-    story.conditions.some(
-      (condition) => condition.type === "Active" && condition.status !== "True"
-    ) ||
-    !story.conditions.some(
-      (condition) => condition.type === "Active" && condition.status === "True"
-    ) ||
-    story.hpa?.metrics.some((metric) => metric.current === null) === true
-  )
-    return "text-fg-mut";
-  return "text-ok";
-}
+export { toneOf } from "../registry";
 
 function at(resource: Resource, path: string): unknown {
   return getValueByPath(resource, path);

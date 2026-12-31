@@ -17,8 +17,14 @@ async function listScaler(crd: string, namespace: string | null) {
 }
 
 function targetGroup(kind: string, apiVersion: string | null) {
-  if (apiVersion?.includes("/")) return apiVersion.split("/", 1)[0];
-  return kind === "CronJob" || kind === "Job" ? "batch" : "apps";
+  if (!apiVersion)
+    return kind === "ReplicationController"
+      ? ""
+      : kind === "CronJob" || kind === "Job"
+        ? "batch"
+        : "apps";
+  if (apiVersion.includes("/")) return apiVersion.split("/", 1)[0];
+  return "";
 }
 
 function isWorkload(kind: string) {
@@ -60,6 +66,18 @@ async function scalerRelations(subject: {
     });
   }
   for (const authentication of row.authenticationRefs) {
+    if (
+      related.some(
+        (entry) =>
+          entry.kind === authentication.kind &&
+          entry.name === authentication.name &&
+          entry.namespace ===
+            (authentication.kind === "ClusterTriggerAuthentication"
+              ? null
+              : row.namespace)
+      )
+    )
+      continue;
     related.push({
       relation: "relReadsFrom",
       kind: authentication.kind,
@@ -190,7 +208,7 @@ async function authenticationRelations(subject: {
       )
     )
     .map((row): RelatedObject => ({
-      relation: "relReadsFrom",
+      relation: "relUsedBy",
       kind: row.kind,
       name: row.name,
       namespace: row.namespace,

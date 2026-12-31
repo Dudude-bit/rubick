@@ -482,6 +482,45 @@ export interface WorkloadScaleStory {
   hpa: ScalerHpaSummary | null;
 }
 
+export type ScalerTone = "text-ok" | "text-warn" | "text-err" | "text-fg-mut";
+
+export function toneOf(story: {
+  kind?: string;
+  paused: boolean | null;
+  conditions: ScalerCondition[];
+  hpaUnread?: boolean;
+  hpa?: ScalerHpaSummary | null;
+}): ScalerTone {
+  if (
+    story.conditions.some(
+      (condition) =>
+        (condition.type === "Ready" && condition.status === "False") ||
+        (condition.type === "Active" && condition.status === "Unknown") ||
+        (condition.type === "Fallback" && condition.status === "True")
+    )
+  )
+    return "text-err";
+  if (story.paused === true || story.hpaUnread === true) return "text-warn";
+  if (
+    story.kind === "ScaledObject" &&
+    (!story.hpa || story.hpa.metrics.length === 0)
+  )
+    return "text-fg-mut";
+  if (
+    story.conditions.length === 0 ||
+    story.conditions.some((condition) => condition.status === "Unknown") ||
+    story.conditions.some(
+      (condition) => condition.type === "Active" && condition.status !== "True"
+    ) ||
+    !story.conditions.some(
+      (condition) => condition.type === "Active" && condition.status === "True"
+    ) ||
+    story.hpa?.metrics.some((metric) => metric.current === null) === true
+  )
+    return "text-fg-mut";
+  return "text-ok";
+}
+
 /**
  * One object a custom resource points at, and what the pointing means.
  *

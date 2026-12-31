@@ -4,7 +4,7 @@ import { refOf } from "@/lib/report-parts";
 import type { ReportSection, ReportValue } from "@/lib/report";
 import { iconSvg } from "@/lib/icon-svg";
 import { conditionRole } from "@/lib/condition-health";
-import { conditionFromStatus, conditionsFromStatus } from "../kit";
+import { conditionsFromStatus } from "../kit";
 import { GROUP, SCALED_JOBS_CRD, SCALED_OBJECTS_CRD } from "./data";
 import { scaledJobRow, scaledObjectRow } from "./model";
 
@@ -38,9 +38,15 @@ function reportFor(
   const row = rowFor(resource);
   const conditions = conditionsFromStatus(object.status);
   const condition =
-    conditionFromStatus(object.status, "Ready") ??
-    conditionFromStatus(object.status, "Active") ??
-    conditionFromStatus(object.status, "Fallback");
+    conditions.find(
+      (entry) =>
+        (entry.type === "Fallback" && entry.status === "True") ||
+        (entry.type === "Active" && entry.status !== "True") ||
+        (entry.type === "Ready" && entry.status === "False")
+    ) ??
+    conditions.find((entry) => entry.type === "Ready") ??
+    conditions.find((entry) => entry.type === "Active") ??
+    conditions.find((entry) => entry.type === "Fallback");
   const rows: { label: string; values: ReportValue[] }[] = [
     {
       label: t("columns", "status"),

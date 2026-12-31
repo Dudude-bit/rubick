@@ -2,6 +2,8 @@ import type { CrdColumn } from "../kit";
 import { matchMultiple, orNone, orNotWritten } from "../kit";
 import type { CrdView } from "../registry";
 import { scaledJobRow, scaledObjectRow, type KedaScalerRow } from "./model";
+import { toneOf } from "./model";
+import { hrefOf, objectLink } from "@/lib/links";
 
 const GROUP = "keda.sh";
 
@@ -40,11 +42,24 @@ const scalerColumns: CrdColumn[] = [
     header: "ready",
     accessor: (resource) => {
       const current = conditions(rowFor(resource));
-      return current.length > 0
-        ? current.map((entry) => `${entry.type}: ${entry.status}`).join(", ")
-        : null;
+      return {
+        row: rowFor(resource),
+        text:
+          current.length > 0
+            ? current
+                .map((entry) => `${entry.type}: ${entry.status}`)
+                .join(", ")
+            : null,
+      };
     },
-    cell: orNotWritten,
+    cell: (value, t) => {
+      const state = value as { row: KedaScalerRow; text: string | null } | null;
+      if (!state?.text)
+        return (
+          <span className="text-fg-mut">{t("share", "notWrittenYet")}</span>
+        );
+      return <span className={toneOf(state.row)}>{state.text}</span>;
+    },
   },
   {
     id: "reason",
@@ -69,8 +84,22 @@ const scalerColumns: CrdColumn[] = [
   {
     id: "hpa",
     header: "hpa",
-    accessor: (resource) => rowFor(resource).hpaName,
-    cell: orNone,
+    accessor: (resource) => rowFor(resource),
+    cell: (value, t) => {
+      const row = value as KedaScalerRow;
+      if (!row.hpaName)
+        return <span className="text-fg-mut">{t("empty", "noneLower")}</span>;
+      const link = objectLink({
+        kind: "HorizontalPodAutoscaler",
+        name: row.hpaName,
+        namespace: row.namespace,
+      });
+      return link ? (
+        <a href={hrefOf(link)}>{row.hpaName}</a>
+      ) : (
+        <span>{row.hpaName}</span>
+      );
+    },
   },
 ];
 
