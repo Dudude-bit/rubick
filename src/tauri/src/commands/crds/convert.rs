@@ -190,28 +190,7 @@ pub(super) fn redact_external_secrets_value(object: &mut serde_json::Value) {
 /// references to Secrets. Keep only the fields needed to identify a scaler,
 /// and never let generic CRD pages or YAML expose provider configuration.
 pub(super) fn redact_keda_value(object: &mut serde_json::Value) {
-    let Some(fields) = object.as_object_mut() else {
-        return;
-    };
-    let group = fields
-        .get("apiVersion")
-        .and_then(serde_json::Value::as_str)
-        .and_then(|version| version.split_once('/').map(|(group, _)| group));
-    if group != Some("keda.sh") {
-        return;
-    }
-    let kind = fields
-        .get("kind")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or_default()
-        .to_string();
-    match kind.as_str() {
-        "ScaledObject" | "ScaledJob" => redact_keda_spec_fields(fields, kind.as_str()),
-        "TriggerAuthentication" | "ClusterTriggerAuthentication" => {
-            redact_keda_spec_fields(fields, kind.as_str());
-        }
-        _ => {}
-    }
+    crate::resources::redact_keda_value(object);
 }
 
 fn redact_keda_spec_fields(fields: &mut serde_json::Map<String, serde_json::Value>, kind: &str) {
@@ -241,7 +220,9 @@ fn redact_keda_scaler_spec(spec: &mut serde_json::Value) {
         let Some(trigger) = trigger.as_object_mut() else {
             continue;
         };
-        trigger.remove("metadata");
+        if let Some(metadata) = trigger.get_mut("metadata") {
+            redact_keda_metadata(metadata);
+        }
         if let Some(authentication) = trigger
             .get_mut("authenticationRef")
             .and_then(serde_json::Value::as_object_mut)
@@ -270,6 +251,22 @@ fn redact_keda_scaler_spec(spec: &mut serde_json::Value) {
                 serde_json::Value::Object(safe),
             );
         }
+    }
+}
+
+fn redact_keda_metadata(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::Object(fields) => {
+            for child in fields.values_mut() {
+                redact_keda_metadata(child);
+            }
+        }
+        serde_json::Value::Array(values) => {
+            for child in values {
+                redact_keda_metadata(child);
+            }
+        }
+        _ => *value = serde_json::Value::String(crate::resources::WITHHELD_MARKER.to_string()),
     }
 }
 

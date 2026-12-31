@@ -134,4 +134,36 @@ describe("KEDA bounded reads", () => {
       hpa: null,
     });
   });
+
+  /** A Job created by KEDA is matched through its controller owner. */
+  it("finds the ScaledJob that owns a Job", async () => {
+    vi.mocked(commands.listCustomResources).mockImplementation(async (crd) =>
+      crd === SCALED_JOBS_CRD
+        ? ([
+            resource({
+              kind: "ScaledJob",
+              name: "worker-scaler",
+              spec: { jobTargetRef: { template: { spec: {} } } },
+              status: {},
+            }),
+          ] as never)
+        : ([] as never)
+    );
+    const stories = await scalersFor({
+      kind: "Job",
+      namespace: "shop",
+      name: "worker-abc",
+      ownerReferences: [
+        {
+          api_version: "keda.sh/v1alpha1",
+          kind: "ScaledJob",
+          name: "worker-scaler",
+          uid: "uid-1",
+          controller: true,
+        },
+      ],
+    });
+    expect(stories).toHaveLength(1);
+    expect(stories[0].sourceName).toBe("worker-scaler");
+  });
 });

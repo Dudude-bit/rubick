@@ -47,7 +47,18 @@ export interface WorkloadOverviewProps {
   /** What it uses. */
   usage?: ReactNode;
   /** The workload identity used to ask detected scaling providers. */
-  scalingSubject?: { kind: string; namespace: string; name: string };
+  scalingSubject?: {
+    kind: string;
+    namespace: string;
+    name: string;
+    ownerReferences?: {
+      api_version: string;
+      kind: string;
+      name: string;
+      uid: string;
+      controller?: boolean;
+    }[];
+  };
   /** How it is reached. */
   traffic?: ReactNode;
   /** Who calls it and whom it calls, where something measures flows. */
@@ -61,12 +72,13 @@ export interface WorkloadOverviewProps {
 function WorkloadScaling({
   subject,
 }: {
-  subject: { kind: string; namespace: string; name: string };
+  subject: NonNullable<WorkloadOverviewProps["scalingSubject"]>;
 }) {
   const state = useWorkloadScaler(
     subject.kind,
     subject.namespace,
-    subject.name
+    subject.name,
+    subject.ownerReferences
   );
   return <WorkloadScaler subject={subject} state={state} />;
 }

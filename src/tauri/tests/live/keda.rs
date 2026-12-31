@@ -23,7 +23,10 @@ fn namespace() -> String {
 
 struct FixtureGuard {
     path: PathBuf,
+    crd_path: PathBuf,
     context: String,
+    namespace: String,
+    namespace_created: bool,
 }
 
 impl Drop for FixtureGuard {
@@ -38,7 +41,19 @@ impl Drop for FixtureGuard {
                 self.path.to_string_lossy().as_ref(),
             ])
             .status();
+        if self.namespace_created {
+            let _ = Command::new("kubectl")
+                .args([
+                    "--context",
+                    &self.context,
+                    "delete",
+                    "namespace",
+                    &self.namespace,
+                ])
+                .status();
+        }
         let _ = fs::remove_file(&self.path);
+        let _ = fs::remove_file(&self.crd_path);
     }
 }
 
@@ -48,10 +63,58 @@ fn apply_fixture(context: &str) -> FixtureGuard {
         .split_once(FIXTURE_MARKER)
         .map(|(_, rest)| format!("{FIXTURE_MARKER}{rest}"))
         .expect("KEDA fixture marker");
+    let selected_namespace = namespace();
+    let block = block.replace(
+        "namespace: k8s-gui-test",
+        &format!("namespace: {selected_namespace}"),
+    );
     let path = std::env::temp_dir().join(format!("rubick-keda-{}.yaml", std::process::id()));
-    fs::write(&path, block).expect("write KEDA fixture");
     let crd_path =
         std::env::temp_dir().join(format!("rubick-keda-crds-{}.yaml", std::process::id()));
+    let mut guard = FixtureGuard {
+        path: path.clone(),
+        crd_path: crd_path.clone(),
+        context: context.to_string(),
+        namespace: selected_namespace.clone(),
+        namespace_created: false,
+    };
+    fs::write(&path, block).expect("write KEDA fixture");
+    let namespace_exists = Command::new("kubectl")
+        .args([
+            "--context",
+            context,
+            "get",
+            "namespace",
+            &selected_namespace,
+        ])
+        .status()
+        .expect("kubectl get namespace");
+    if !namespace_exists.success() {
+        let created = Command::new("kubectl")
+            .args([
+                "--context",
+                context,
+                "create",
+                "namespace",
+                &selected_namespace,
+            ])
+            .status()
+            .expect("kubectl create namespace");
+        assert!(created.success(), "could not create fixture namespace");
+        guard.namespace_created = true;
+    }
+    for crd in [
+        "scaledobjects.keda.sh",
+        "scaledjobs.keda.sh",
+        "triggerauthentications.keda.sh",
+        "clustertriggerauthentications.keda.sh",
+    ] {
+        let existing = Command::new("kubectl")
+            .args(["--context", context, "get", "crd", crd])
+            .status()
+            .expect("kubectl get KEDA CRD");
+        assert!(!existing.success(), "KEDA CRD {crd} already exists");
+    }
     let crds = fs::read_to_string(&path)
         .expect("read KEDA fixture")
         .split("---")
@@ -110,10 +173,7 @@ fn apply_fixture(context: &str) -> FixtureGuard {
         String::from_utf8_lossy(&output.stderr)
     );
     let _ = fs::remove_file(&crd_path);
-    FixtureGuard {
-        path,
-        context: context.to_string(),
-    }
+    guard
 }
 
 async fn client() -> Client {

@@ -138,6 +138,34 @@ mod tests {
         )
     }
 
+    /// KEDA values are withheld on every YAML boundary, including the
+    /// kubectl last-applied record used by dry-run previews.
+    #[test]
+    fn a_keda_yaml_keeps_trigger_shape_without_provider_values() {
+        let value = serde_json::json!({
+            "apiVersion": "keda.sh/v1alpha1",
+            "kind": "ScaledObject",
+            "metadata": {
+                "name": "payments",
+                "annotations": {
+                    "kubectl.kubernetes.io/last-applied-configuration":
+                        "{\"apiVersion\":\"keda.sh/v1alpha1\",\"kind\":\"ScaledObject\",\"spec\":{\"triggers\":[{\"metadata\":{\"password\":\"old-secret\"}}]}}"
+                }
+            },
+            "spec": {
+                "triggers": [{
+                    "type": "kafka",
+                    "metadata": {"password": "live-secret", "topic": "orders"}
+                }]
+            }
+        });
+        let yaml = editor_yaml(&value).expect("yaml");
+        assert!(!yaml.contains("live-secret"));
+        assert!(!yaml.contains("old-secret"));
+        assert!(yaml.contains(WITHHELD_MARKER));
+        assert!(yaml.contains("password:"));
+    }
+
     /// The Manifest tab of a release drew `tls.key` in full, with Copy. Fails
     /// if the key leaves, if the document it was in is not named, or if any
     /// byte of the documents around it, comments and spacing, is not the

@@ -1,6 +1,7 @@
 import {
   useCapabilityProviders,
   type WorkloadScaleStory,
+  type WorkloadScaleSubject,
 } from "@/integrations";
 import { useLiveQuery } from "@/hooks/useLiveQuery";
 import { queryKeys } from "@/lib/query-keys";
@@ -17,7 +18,8 @@ export interface WorkloadScalerState {
 export function useWorkloadScaler(
   kind: string | undefined,
   namespace: string | undefined,
-  name: string | undefined
+  name: string | undefined,
+  ownerReferences?: WorkloadScaleSubject["ownerReferences"]
 ): WorkloadScalerState {
   const context = useClusterStore((state) => state.currentContext);
   const capability = useCapabilityProviders("workload.scaler");
@@ -37,7 +39,12 @@ export function useWorkloadScaler(
     queryFn: async () => {
       const answers = await Promise.all(
         suppliers.map((supplier) =>
-          supplier({ kind: kind!, namespace: namespace!, name: name! })
+          supplier({
+            kind: kind!,
+            namespace: namespace!,
+            name: name!,
+            ownerReferences,
+          })
         )
       );
       return answers.flat();

@@ -1,22 +1,52 @@
 // @vitest-environment jsdom
 
-import { render } from "@testing-library/react";
-import { describe, expect, it } from "vite-plus/test";
+import { fireEvent, screen, waitFor } from "@testing-library/react";
+import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import { translate } from "@/i18n";
 import type { T } from "@/i18n/useT";
+import { renderWithRouter } from "@/test/render";
+import { useClusterStore } from "@/stores/clusterStore";
+import { commands } from "@/lib/commands";
+import KedaPage from "./page";
 import { Unread } from "./page";
 import { hpaReading } from "./page-state";
+
+vi.mock("@/lib/commands", () => ({
+  commands: {
+    listCustomResources: vi.fn(),
+    getCustomResource: vi.fn(),
+  },
+}));
 
 const t: T = (section, key, values) => translate("en", section, key, values);
 
 describe("KEDA page", () => {
-  /** The page is intentionally covered by the focused data and CRD contracts until router integration is mounted. */
-  it("keeps a test seam for the three KEDA tabs", () => {
-    expect([
-      "scaledobjects",
-      "scaledjobs",
-      "triggerauthentications",
-    ]).toHaveLength(3);
+  beforeEach(() => {
+    useClusterStore.setState({ currentContext: "test" });
+    vi.clearAllMocks();
+    vi.mocked(commands.listCustomResources).mockResolvedValue([] as never);
+  });
+
+  /** The page exposes all tabs and updates the router search when a tab changes. */
+  it("renders and switches its KEDA tabs", async () => {
+    const { router } = await renderWithRouter(<KedaPage />, {
+      at: "/c/test/integrations/keda",
+      route: "/c/$cluster/$",
+    });
+
+    expect(
+      await screen.findByRole("tab", { name: /ScaledObject/ })
+    ).toBeTruthy();
+    expect(screen.getByRole("tab", { name: /ScaledJob/ })).toBeTruthy();
+    expect(
+      screen.getByRole("tab", { name: /TriggerAuthentication/ })
+    ).toBeTruthy();
+    const scaledJobTab = screen.getByRole("tab", { name: /ScaledJob/ });
+    scaledJobTab.focus();
+    fireEvent.keyDown(scaledJobTab, { key: "Enter", code: "Enter" });
+    await waitFor(() =>
+      expect(router.state.location.search).toMatchObject({ tab: "scaledjobs" })
+    );
   });
 
   /** A refused HPA read is visible instead of becoming a missing metric. */
@@ -30,8 +60,8 @@ describe("KEDA page", () => {
   });
 
   /** Every tab keeps its own refused CRD visible. */
-  it("draws unread CRD state for any KEDA tab", () => {
-    const { container } = render(
+  it("draws unread CRD state for any KEDA tab", async () => {
+    const { container } = await renderWithRouter(
       <Unread
         picture={{
           scaledObjects: [],
@@ -46,7 +76,8 @@ describe("KEDA page", () => {
             },
           ],
         }}
-      />
+      />,
+      { at: "/c/test/integrations/keda", route: "/c/$cluster/$" }
     );
     expect(container.textContent).toContain("scaledjobs.keda.sh");
   });

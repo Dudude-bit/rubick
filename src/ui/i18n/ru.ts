@@ -566,6 +566,7 @@ export const ru: Catalogue = {
     paused: "На паузе",
     targetWorkload: "Целевая нагрузка",
     triggers: "Триггеры",
+    failures: "сбоев",
     hpa: "HPA",
     name: "Имя",
     namespace: "Пространство имён",

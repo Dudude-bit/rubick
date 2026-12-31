@@ -4,6 +4,7 @@ vi.mock("@/lib/commands", () => ({
   commands: {
     listCustomResources: vi.fn(),
     getCustomResource: vi.fn(),
+    getJob: vi.fn(),
   },
 }));
 import { commands } from "@/lib/commands";
@@ -88,6 +89,44 @@ describe("KEDA relations", () => {
         name: "payments-auth",
         namespace: "shop",
       })
+    );
+  });
+
+  /** A generated Job name still links back to its controller ScaledJob. */
+  it("links a Job to its owning ScaledJob", async () => {
+    vi.mocked(commands.listCustomResources).mockImplementation(async (crd) =>
+      crd === "scaledjobs.keda.sh"
+        ? ([
+            {
+              name: "worker-scaler",
+              namespace: "shop",
+              kind: "ScaledJob",
+              uid: "scaledjob-uid",
+              spec: { jobTargetRef: { template: { spec: {} } } },
+              status: {},
+            },
+          ] as never)
+        : ([] as never)
+    );
+    vi.mocked(commands.getJob).mockResolvedValue({
+      ownerReferences: [
+        {
+          api_version: "keda.sh/v1alpha1",
+          kind: "ScaledJob",
+          name: "worker-scaler",
+          uid: "scaledjob-uid",
+          controller: true,
+        },
+      ],
+    } as never);
+    const related = await relatedTo({
+      group: "batch",
+      kind: "Job",
+      namespace: "shop",
+      name: "worker-abc",
+    });
+    expect(related).toContainEqual(
+      expect.objectContaining({ kind: "ScaledJob", name: "worker-scaler" })
     );
   });
 });

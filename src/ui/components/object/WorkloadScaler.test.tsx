@@ -113,7 +113,7 @@ describe("WorkloadScaler", () => {
               ...story,
               conditions: [
                 {
-                  type: "Active",
+                  type: "Ready",
                   status: "False",
                   reason: null,
                   message: null,
@@ -130,5 +130,41 @@ describe("WorkloadScaler", () => {
     expect(container.querySelector(".text-err")).toBeTruthy();
     expect(container.textContent).toContain("The scaler could not be read");
     expect(container.textContent).toContain("not written yet");
+  });
+
+  /** Unread without a query error remains unknown instead of becoming no scalers. */
+  it("keeps an unread empty answer visible", () => {
+    const { container } = render(
+      <WorkloadScaler
+        subject={subject}
+        state={{
+          available: true,
+          pending: false,
+          unread: true,
+          stories: [],
+          error: null,
+        }}
+      />
+    );
+    expect(container.querySelector(".text-warn")).toBeTruthy();
+    expect(container.textContent).not.toContain("no scalers");
+  });
+
+  /** A missing current metric is neutral even when Ready is true. */
+  it("does not paint an unknown metric as healthy", () => {
+    const { container } = render(
+      <WorkloadScaler
+        subject={subject}
+        state={{
+          available: true,
+          pending: false,
+          unread: false,
+          stories: [story],
+          error: null,
+        }}
+      />
+    );
+    expect(container.querySelector(".text-fg-mut")).toBeTruthy();
+    expect(container.querySelector(".text-ok")).toBeNull();
   });
 });

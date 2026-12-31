@@ -129,6 +129,8 @@ failing scalers, a named HPA and both namespaced and cluster authentication
 objects. The live harness applies only this block and removes it on exit.
 
 ```bash
+kubectl --context kind-rubick-gui create namespace k8s-gui-test \
+  --dry-run=client -o yaml | kubectl --context kind-rubick-gui apply -f -
 K8S_GUI_INIT_CONTEXT=kind-rubick-gui K8S_GUI_INIT_NAMESPACE=k8s-gui-test \
   cargo test -p k8s-gui --test live keda:: -- --ignored --nocapture --test-threads=1
 ```

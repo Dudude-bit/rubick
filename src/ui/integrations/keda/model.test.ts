@@ -59,6 +59,13 @@ describe("KEDA metadata model", () => {
       )
     ).toBe(false);
     expect(pausedOf(resource())).toBeNull();
+    expect(
+      pausedOf(
+        resource({
+          annotations: { "autoscaling.keda.sh/paused-replicas": "0" },
+        })
+      )
+    ).toBe(true);
   });
 
   /** Condition type and status stay together so Ready and Active do not collapse. */
@@ -98,7 +105,10 @@ describe("KEDA metadata model", () => {
         ],
       },
       status: {
-        health: { orders: { numberOfFailures: 2, status: "Failing" } },
+        externalMetricNames: ["s0-prometheus"],
+        health: {
+          "s0-prometheus": { numberOfFailures: 2, status: "Failing" },
+        },
       },
     });
     expect(triggerSummaries(row)).toEqual([
@@ -151,15 +161,68 @@ describe("KEDA metadata model", () => {
     expect(hpaSummaryOf(null)).toBeNull();
   });
 
+  /** HPA AverageValue and Resource metrics use their own value fields. */
+  it("keeps average and resource metric readings", () => {
+    expect(
+      hpaSummaryOf({
+        name: "keda-hpa-payments",
+        namespace: "shop",
+        spec: {
+          metrics: [
+            {
+              type: "External",
+              external: {
+                metric: { name: "orders" },
+                target: { type: "AverageValue", averageValue: "10" },
+              },
+            },
+            {
+              type: "Resource",
+              resource: {
+                name: "cpu",
+                target: { type: "Utilization", averageUtilization: 70 },
+              },
+            },
+          ],
+        },
+        status: {
+          currentMetrics: [
+            {
+              type: "External",
+              external: {
+                metric: { name: "orders" },
+                current: { averageValue: "7" },
+              },
+            },
+            {
+              type: "Resource",
+              resource: {
+                name: "cpu",
+                current: { averageUtilization: 40 },
+              },
+            },
+          ],
+        },
+      })
+    ).toMatchObject({
+      metrics: [
+        { name: "orders", current: "7", target: "10" },
+        { name: "cpu", current: "40", target: "70" },
+      ],
+    });
+  });
+
   /** ScaledJob keeps its target shape without pretending it is a Deployment. */
   it("reads a ScaledJob jobTargetRef", () => {
     expect(
       scaledJobRow(
         resource({
           kind: "ScaledJob",
-          spec: { jobTargetRef: { name: "worker" } },
+          spec: {
+            jobTargetRef: { template: { spec: { restartPolicy: "Never" } } },
+          },
         })
       )
-    ).toMatchObject({ targetName: "worker", targetKind: "Job" });
+    ).toMatchObject({ targetName: null, targetKind: "Job" });
   });
 });

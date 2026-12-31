@@ -4,6 +4,7 @@ import { crd } from "./crd";
 import {
   fetchPicture,
   PICTURE_KEY,
+  SCALED_JOBS_CRD,
   SCALED_OBJECTS_CRD,
   scalersFor,
 } from "./data";
@@ -28,7 +29,12 @@ export default defineVendor({
       queryKey: PICTURE_KEY,
       queryFn: () => fetchPicture(),
       select: (picture) =>
-        picture.scaledObjects.length + picture.scaledJobs.length,
+        picture.unread.some(
+          (entry) =>
+            entry.crd === SCALED_OBJECTS_CRD || entry.crd === SCALED_JOBS_CRD
+        )
+          ? null
+          : picture.scaledObjects.length + picture.scaledJobs.length,
       tone: (picture) => (picture.unread.length > 0 ? "unchecked" : null),
       staleTime: 60_000,
     }),

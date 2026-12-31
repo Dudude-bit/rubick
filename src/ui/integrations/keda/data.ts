@@ -78,6 +78,19 @@ export async function fetchPicture(): Promise<KedaPicture> {
 }
 
 function matchesTarget(row: KedaScalerRow, subject: WorkloadScaleSubject) {
+  if (row.kind === "ScaledJob" && subject.kind === "Job") {
+    return (
+      row.namespace === subject.namespace &&
+      subject.ownerReferences?.some(
+        (owner) =>
+          owner.controller === true &&
+          owner.kind === "ScaledJob" &&
+          owner.api_version.startsWith(`${GROUP}/`) &&
+          owner.name === row.name &&
+          owner.uid === row.uid
+      ) === true
+    );
+  }
   return (
     row.targetName === subject.name &&
     row.targetKind === subject.kind &&

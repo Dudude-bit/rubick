@@ -20,6 +20,7 @@ function reportFor(
     name: string;
     spec: unknown;
     status: unknown;
+    annotations?: Record<string, string>;
   },
   t: T
 ): ReportSection {
@@ -28,7 +29,7 @@ function reportFor(
     uid: "",
     apiVersion: `${GROUP}/v1alpha1`,
     labels: {},
-    annotations: {},
+    annotations: object.annotations ?? {},
     createdAt: null,
     ownerReferences: [],
     generation: null,
@@ -43,7 +44,9 @@ function reportFor(
       label: t("columns", "status"),
       values: [
         {
-          text: condition?.status ?? t("share", "notWrittenYet"),
+          text: condition
+            ? `${condition.type}: ${condition.status}`
+            : t("share", "notWrittenYet"),
           quiet: !condition,
         },
       ],
@@ -116,6 +119,7 @@ export function reportOf(
     name: string;
     spec: unknown;
     status: unknown;
+    annotations?: Record<string, string>;
   },
   t: T
 ): ReportSection[] | null {

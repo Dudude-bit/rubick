@@ -15,21 +15,36 @@ function toneOf(
   story: WorkloadScaleStory
 ): "text-ok" | "text-warn" | "text-err" | "text-fg-mut" {
   if (story.paused === true) return "text-warn";
-  const condition =
-    story.conditions.find((entry) => entry.type === "Ready") ??
-    story.conditions.find((entry) => entry.type === "Active") ??
-    story.conditions.find((entry) => entry.type === "Fallback");
-  if (condition?.status === "False") return "text-err";
-  if (condition?.status === "Unknown" || !condition) return "text-fg-mut";
+  if (
+    story.conditions.some(
+      (condition) =>
+        (condition.type === "Ready" && condition.status === "False") ||
+        (condition.type === "Active" && condition.status === "Unknown") ||
+        (condition.type === "Fallback" && condition.status === "True")
+    )
+  )
+    return "text-err";
+  if (
+    story.conditions.length === 0 ||
+    story.conditions.some((condition) => condition.status === "Unknown") ||
+    story.hpa?.metrics.some((metric) => metric.current === null) === true
+  )
+    return "text-fg-mut";
   return "text-ok";
 }
 
 function conditionText(story: WorkloadScaleStory, t: ReturnType<typeof useT>) {
-  const ready =
-    story.conditions.find((condition) => condition.type === "Ready") ??
-    story.conditions.find((condition) => condition.type === "Active") ??
-    story.conditions.find((condition) => condition.type === "Fallback");
-  return ready ? `${ready.type}: ${ready.status}` : t("share", "notWrittenYet");
+  const conditions = story.conditions.filter((condition) =>
+    ["Ready", "Active", "Fallback"].includes(condition.type)
+  );
+  return conditions.length > 0
+    ? conditions
+        .map(
+          (condition) =>
+            `${condition.type}: ${condition.status}${condition.reason ? ` · ${condition.reason}` : ""}${condition.message ? ` · ${condition.message}` : ""}`
+        )
+        .join(" · ")
+    : t("share", "notWrittenYet");
 }
 
 export function WorkloadScaler({ subject, state }: WorkloadScalerProps) {

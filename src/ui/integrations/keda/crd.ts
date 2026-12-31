@@ -13,12 +13,9 @@ function rowFor(
     : scaledObjectRow(resource);
 }
 
-function condition(row: KedaScalerRow) {
-  return (
-    row.conditions.find((entry) => entry.type === "Ready") ??
-    row.conditions.find((entry) => entry.type === "Active") ??
-    row.conditions.find((entry) => entry.type === "Fallback") ??
-    null
+function conditions(row: KedaScalerRow) {
+  return row.conditions.filter((entry) =>
+    ["Ready", "Active", "Fallback"].includes(entry.type)
   );
 }
 
@@ -42,15 +39,20 @@ const scalerColumns: CrdColumn[] = [
     id: "condition",
     header: "ready",
     accessor: (resource) => {
-      const current = condition(rowFor(resource));
-      return current ? `${current.type}: ${current.status}` : null;
+      const current = conditions(rowFor(resource));
+      return current.length > 0
+        ? current.map((entry) => `${entry.type}: ${entry.status}`).join(", ")
+        : null;
     },
     cell: orNotWritten,
   },
   {
     id: "reason",
     header: "controllerReason",
-    accessor: (resource) => condition(rowFor(resource))?.reason ?? null,
+    accessor: (resource) =>
+      conditions(rowFor(resource))
+        .flatMap((entry) => (entry.reason ? [entry.reason] : []))
+        .join(", ") || null,
     cell: orNone,
   },
   {

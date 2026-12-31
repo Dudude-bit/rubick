@@ -527,7 +527,131 @@ pub fn shown<T: Serialize>(object: &T) -> serde_json::Result<serde_json::Value> 
 #[must_use]
 pub fn shown_value(mut value: serde_json::Value) -> serde_json::Value {
     redact_private_keys(&mut value);
+    redact_keda_value(&mut value);
     value
+}
+
+/// KEDA stores provider credentials in trigger metadata and authentication
+/// specs. Keep the shape needed by the editor, but replace every value with
+/// the same marker so the edited manifest can never be applied unchanged.
+pub fn redact_keda_value(object: &mut serde_json::Value) {
+    redact_keda_object(object, true);
+}
+
+fn redact_keda_object(object: &mut serde_json::Value, annotations: bool) {
+    let Some(fields) = object.as_object_mut() else {
+        return;
+    };
+    let group = fields
+        .get("apiVersion")
+        .and_then(serde_json::Value::as_str)
+        .and_then(|version| version.split_once('/').map(|(group, _)| group));
+    if group != Some("keda.sh") {
+        return;
+    }
+    let kind = fields
+        .get("kind")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    if let Some(spec) = fields.get_mut("spec") {
+        match kind.as_str() {
+            "ScaledObject" | "ScaledJob" => redact_keda_scaler_spec(spec),
+            "TriggerAuthentication" | "ClusterTriggerAuthentication" => {
+                redact_keda_authentication_spec(spec);
+            }
+            _ => {}
+        }
+    }
+    if annotations {
+        if let Some(map) = fields
+            .get_mut("metadata")
+            .and_then(serde_json::Value::as_object_mut)
+            .and_then(|metadata| metadata.get_mut("annotations"))
+            .and_then(serde_json::Value::as_object_mut)
+        {
+            if let Some(value) = map.get_mut("kubectl.kubernetes.io/last-applied-configuration") {
+                if let Some(text) = value.as_str() {
+                    if let Ok(mut embedded) = serde_json::from_str::<serde_json::Value>(text) {
+                        redact_keda_object(&mut embedded, false);
+                        let tail = &text[text.trim_end().len()..];
+                        if let Ok(serialized) = serde_json::to_string(&embedded) {
+                            *value = serde_json::Value::String(format!("{serialized}{tail}"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn redact_keda_scaler_spec(spec: &mut serde_json::Value) {
+    let Some(fields) = spec.as_object_mut() else {
+        return;
+    };
+    let Some(triggers) = fields
+        .get_mut("triggers")
+        .and_then(serde_json::Value::as_array_mut)
+    else {
+        return;
+    };
+    for trigger in triggers {
+        let Some(trigger) = trigger.as_object_mut() else {
+            continue;
+        };
+        if let Some(metadata) = trigger.get_mut("metadata") {
+            redact_keda_metadata(metadata);
+        }
+        if let Some(authentication) = trigger
+            .get_mut("authenticationRef")
+            .and_then(serde_json::Value::as_object_mut)
+        {
+            authentication.retain(|key, _| key == "name" || key == "kind");
+        }
+    }
+}
+
+fn redact_keda_metadata(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::Object(fields) => {
+            for child in fields.values_mut() {
+                redact_keda_metadata(child);
+            }
+        }
+        serde_json::Value::Array(values) => {
+            for child in values {
+                redact_keda_metadata(child);
+            }
+        }
+        _ => *value = serde_json::Value::String(WITHHELD_MARKER.to_string()),
+    }
+}
+
+fn redact_keda_authentication_spec(spec: &mut serde_json::Value) {
+    let mut names = Vec::new();
+    collect_keda_names(spec, &mut names);
+    names.sort();
+    names.dedup();
+    *spec = serde_json::json!({ "names": names });
+}
+
+fn collect_keda_names(value: &serde_json::Value, names: &mut Vec<String>) {
+    match value {
+        serde_json::Value::Object(fields) => {
+            if let Some(name) = fields.get("name").and_then(serde_json::Value::as_str) {
+                names.push(name.to_string());
+            }
+            for child in fields.values() {
+                collect_keda_names(child, names);
+            }
+        }
+        serde_json::Value::Array(values) => {
+            for child in values {
+                collect_keda_names(child, names);
+            }
+        }
+        _ => {}
+    }
 }
 
 fn redact_key_maps(object: &mut serde_json::Value) -> Vec<String> {

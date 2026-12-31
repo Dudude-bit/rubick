@@ -416,6 +416,13 @@ export interface WorkloadScaleSubject {
   kind: string;
   namespace: string;
   name: string;
+  ownerReferences?: {
+    api_version: string;
+    kind: string;
+    name: string;
+    uid: string;
+    controller?: boolean;
+  }[];
 }
 
 /** A safe trigger summary with no provider metadata values. */
@@ -935,6 +942,7 @@ export interface Capabilities {
       name: string;
       spec: unknown;
       status: unknown;
+      annotations?: Record<string, string>;
     },
     t: T
   ) => ReportSection[] | null;

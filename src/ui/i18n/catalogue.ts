@@ -593,6 +593,7 @@ export const en = {
     paused: "Paused",
     targetWorkload: "Target workload",
     triggers: "Triggers",
+    failures: "failures",
     hpa: "HPA",
     name: "Name",
     namespace: "Namespace",

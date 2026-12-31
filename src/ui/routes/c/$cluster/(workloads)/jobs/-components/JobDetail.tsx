@@ -168,6 +168,7 @@ export function JobDetail() {
                 kind: "Job",
                 namespace: namespace ?? "",
                 name: name ?? "",
+                ownerReferences: held?.ownerReferences,
               }}
               alerts={
                 <AlertsAbout
@@ -380,6 +381,7 @@ export function JobDetail() {
       events,
       t,
       job,
+      held?.ownerReferences,
       pods,
       podsError,
       refetchPods,

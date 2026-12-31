@@ -16,7 +16,8 @@ async function listScaler(crd: string, namespace: string | null) {
   }
 }
 
-function targetGroup(kind: string) {
+function targetGroup(kind: string, apiVersion: string | null) {
+  if (apiVersion?.includes("/")) return apiVersion.split("/", 1)[0];
   return kind === "CronJob" || kind === "Job" ? "batch" : "apps";
 }
 
@@ -55,7 +56,7 @@ async function scalerRelations(subject: {
       kind: row.targetKind,
       name: row.targetName,
       namespace: row.namespace,
-      group: targetGroup(row.targetKind),
+      group: targetGroup(row.targetKind, row.targetApiVersion),
     });
   }
   for (const authentication of row.authenticationRefs) {
@@ -97,18 +98,33 @@ async function workloadRelations(subject: {
   namespace: string | null;
   name: string;
 }) {
-  const [objects, jobs] = await Promise.all([
+  const [objects, jobs, owners] = await Promise.all([
     listScaler(SCALED_OBJECTS_CRD, subject.namespace),
     listScaler(SCALED_JOBS_CRD, subject.namespace),
+    subject.kind === "Job"
+      ? commands
+          .getJob(subject.name, subject.namespace ?? "")
+          .then((job) => job.ownerReferences)
+      : Promise.resolve([]),
   ]);
   const seen = new Set<string>();
   return [...objects, ...jobs]
     .map(rowFor)
-    .filter(
-      (row) =>
-        row.targetKind === subject.kind &&
-        row.targetName === subject.name &&
-        row.namespace === subject.namespace
+    .filter((row) =>
+      row.kind === "ScaledJob"
+        ? subject.kind === "Job" &&
+          row.namespace === subject.namespace &&
+          owners.some(
+            (owner) =>
+              owner.controller === true &&
+              owner.kind === "ScaledJob" &&
+              owner.api_version.startsWith(`${GROUP}/`) &&
+              owner.name === row.name &&
+              owner.uid === row.uid
+          )
+        : row.targetKind === subject.kind &&
+          row.targetName === subject.name &&
+          row.namespace === subject.namespace
     )
     .filter((row) => {
       const key = `${row.kind}/${row.namespace}/${row.name}`;

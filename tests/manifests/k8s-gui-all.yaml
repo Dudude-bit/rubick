@@ -3433,7 +3433,13 @@ metadata:
   namespace: k8s-gui-test
 spec:
   jobTargetRef:
-    name: keda-failing-job
+    template:
+      spec:
+        restartPolicy: Never
+        containers:
+          - name: worker
+            image: busybox:1.36
+            command: ["sh", "-c", "echo fixture"]
   triggers:
     - type: aws-sqs-queue
       name: queue

@@ -34,10 +34,12 @@ function ObjectsTab({
   rows,
   kind,
   crd,
+  unread,
 }: {
   rows: CustomResourceInfo[];
   kind: string;
   crd: string;
+  unread: boolean;
 }) {
   const t = useT();
   const context = useClusterStore((state) => state.currentContext);
@@ -67,6 +69,12 @@ function ObjectsTab({
       };
     }),
   });
+  if (rows.length === 0 && unread)
+    return (
+      <Section>
+        <p className="text-xs text-warn">{t("nav", "notLookedAt")}</p>
+      </Section>
+    );
   if (rows.length === 0)
     return (
       <Section>
@@ -77,17 +85,28 @@ function ObjectsTab({
     );
   return (
     <Section>
-      <SectionHeader title={kind} count={String(rows.length)} />
+      <SectionHeader
+        title={kind}
+        count={unread ? undefined : String(rows.length)}
+      />
+      {unread && (
+        <p className="mb-3 text-xs text-warn">{t("nav", "notLookedAt")}</p>
+      )}
       <div className="flex flex-col gap-2">
         {rows.map((resource, index) => {
           const row =
             kind === "ScaledJob"
               ? scaledJobRow(resource)
               : scaledObjectRow(resource);
-          const condition =
-            row.conditions.find((entry) => entry.type === "Ready") ??
-            row.conditions.find((entry) => entry.type === "Active") ??
-            row.conditions.find((entry) => entry.type === "Fallback");
+          const conditions = row.conditions.filter((entry) =>
+            ["Ready", "Active", "Fallback"].includes(entry.type)
+          );
+          const conditionText = conditions
+            .map(
+              (entry) =>
+                `${entry.type}: ${entry.status}${entry.reason ? ` · ${entry.reason}` : ""}${entry.message ? ` · ${entry.message}` : ""}`
+            )
+            .join(" · ");
           return (
             <div
               key={`${resource.namespace ?? ""}/${resource.name}`}
@@ -104,12 +123,16 @@ function ObjectsTab({
               <span className="text-caption text-fg-mut">
                 {row.targetKind}/{row.targetName ?? t("share", "notWrittenYet")}
                 {row.paused === true ? ` · ${t("columns", "paused")}` : ""}
-                {condition
-                  ? ` · ${condition.type}: ${condition.status}`
+                {conditionText
+                  ? ` · ${conditionText}`
                   : ` · ${t("share", "notWrittenYet")}`}
-                {condition?.reason ? ` · ${condition.reason}` : ""}
                 {row.triggers.length > 0
-                  ? ` · ${row.triggers.map((trigger) => (trigger.name ? `${trigger.type}/${trigger.name}` : trigger.type)).join(", ")}`
+                  ? ` · ${row.triggers
+                      .map(
+                        (trigger) =>
+                          `${trigger.name ? `${trigger.type}/${trigger.name}` : trigger.type} · ${trigger.failures ?? t("share", "notWrittenYet")} ${t("columns", "failures")} · ${trigger.status ?? t("share", "notWrittenYet")}`
+                      )
+                      .join(", ")}`
                   : ""}
                 {hpaReading(hpas[index] ?? {}, t, row.hpaName)}
               </span>
@@ -125,16 +148,23 @@ function AuthTab({
   rows,
   kind,
   crd,
+  unread,
 }: {
   rows: CustomResourceInfo[];
   kind: string;
   crd: string;
+  unread: boolean;
 }) {
   const t = useT();
   return (
     <Section>
-      <SectionHeader title={kind} count={String(rows.length)} />
-      {rows.length === 0 ? (
+      <SectionHeader
+        title={kind}
+        count={unread ? undefined : String(rows.length)}
+      />
+      {rows.length === 0 && unread ? (
+        <p className="text-xs text-warn">{t("nav", "notLookedAt")}</p>
+      ) : rows.length === 0 ? (
         <p className="text-xs text-fg-mut">
           {t("empty", "noResourcesInScope")}
         </p>
@@ -180,8 +210,17 @@ function hasFailure(rows: CustomResourceInfo[]) {
       resource.kind === "ScaledJob"
         ? scaledJobRow(resource)
         : scaledObjectRow(resource);
-    return row.conditions.some((condition) => condition.status === "False");
+    return row.conditions.some(
+      (condition) =>
+        (condition.type === "Ready" && condition.status === "False") ||
+        (condition.type === "Active" && condition.status === "Unknown") ||
+        (condition.type === "Fallback" && condition.status === "True")
+    );
   });
+}
+
+function unreadFor(picture: KedaPicture, crd: string) {
+  return picture.unread.some((entry) => entry.crd === crd);
 }
 
 export default function KedaPage() {
@@ -210,15 +249,18 @@ export default function KedaPage() {
       id: "scaledobjects",
       label: "ScaledObject",
       glyph: viewGlyph(Gauge),
-      mark: hasFailure(picture.scaledObjects)
-        ? severityMark("err", t("empty", "kedaScalerFailed"))
-        : countMark(picture.scaledObjects.length),
+      mark: unreadFor(picture, SCALED_OBJECTS_CRD)
+        ? severityMark("warn", t("nav", "notLookedAt"))
+        : hasFailure(picture.scaledObjects)
+          ? severityMark("err", t("empty", "kedaScalerFailed"))
+          : countMark(picture.scaledObjects.length),
       content: (
         <>
           <ObjectsTab
             rows={picture.scaledObjects}
             kind="ScaledObject"
             crd={SCALED_OBJECTS_CRD}
+            unread={unreadFor(picture, SCALED_OBJECTS_CRD)}
           />
           <Unread picture={picture} />
         </>
@@ -228,15 +270,18 @@ export default function KedaPage() {
       id: "scaledjobs",
       label: "ScaledJob",
       glyph: viewGlyph(ListChecks),
-      mark: hasFailure(picture.scaledJobs)
-        ? severityMark("err", t("empty", "kedaScalerFailed"))
-        : countMark(picture.scaledJobs.length),
+      mark: unreadFor(picture, SCALED_JOBS_CRD)
+        ? severityMark("warn", t("nav", "notLookedAt"))
+        : hasFailure(picture.scaledJobs)
+          ? severityMark("err", t("empty", "kedaScalerFailed"))
+          : countMark(picture.scaledJobs.length),
       content: (
         <>
           <ObjectsTab
             rows={picture.scaledJobs}
             kind="ScaledJob"
             crd={SCALED_JOBS_CRD}
+            unread={unreadFor(picture, SCALED_JOBS_CRD)}
           />
           <Unread picture={picture} />
         </>
@@ -246,18 +291,27 @@ export default function KedaPage() {
       id: "triggerauthentications",
       label: "TriggerAuthentication",
       glyph: viewGlyph(KeyRound),
-      mark: countMark(picture.triggerAuthentications.length),
+      mark:
+        unreadFor(picture, TRIGGER_AUTHENTICATIONS_CRD) ||
+        unreadFor(picture, CLUSTER_TRIGGER_AUTHENTICATIONS_CRD)
+          ? severityMark("warn", t("nav", "notLookedAt"))
+          : countMark(
+              picture.triggerAuthentications.length +
+                picture.clusterTriggerAuthentications.length
+            ),
       content: (
         <>
           <AuthTab
             rows={picture.triggerAuthentications}
             kind="TriggerAuthentication"
             crd={TRIGGER_AUTHENTICATIONS_CRD}
+            unread={unreadFor(picture, TRIGGER_AUTHENTICATIONS_CRD)}
           />
           <AuthTab
             rows={picture.clusterTriggerAuthentications}
             kind="ClusterTriggerAuthentication"
             crd={CLUSTER_TRIGGER_AUTHENTICATIONS_CRD}
+            unread={unreadFor(picture, CLUSTER_TRIGGER_AUTHENTICATIONS_CRD)}
           />
           <Unread picture={picture} />
         </>

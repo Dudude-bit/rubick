@@ -15,6 +15,7 @@ import type {
 export type Resource = CustomResourceInfo | CustomResourceDetailInfo;
 
 export interface KedaScalerRow {
+  uid: string;
   kind: string;
   name: string;
   namespace: string;
@@ -67,6 +68,10 @@ export function conditionRows(resource: Resource): ScalerCondition[] {
 }
 
 export function pausedOf(resource: Resource): boolean | null {
+  const pausedReplicas =
+    resource.annotations?.["autoscaling.keda.sh/paused-replicas"];
+  if (typeof pausedReplicas === "string" && pausedReplicas.length > 0)
+    return true;
   const value = resource.annotations?.["autoscaling.keda.sh/paused"];
   if (value === "true") return true;
   if (value === "false") return false;
@@ -80,14 +85,19 @@ export function triggerSummaries(resource: Resource): ScalerTriggerSummary[] {
     health && typeof health === "object" && !Array.isArray(health)
       ? (health as Record<string, unknown>)
       : {};
+  const metricNames = at(resource, "status.externalMetricNames");
   if (!Array.isArray(raw)) return [];
-  return raw.flatMap((entry) => {
+  return raw.flatMap((entry, index) => {
     if (!entry || typeof entry !== "object") return [];
     const value = entry as Record<string, unknown>;
     const type = text(value.type);
     if (!type) return [];
     const name = text(value.name);
-    const healthEntry = name ? healthMap[name] : null;
+    const metricName =
+      Array.isArray(metricNames) && typeof metricNames[index] === "string"
+        ? metricNames[index]
+        : name;
+    const healthEntry = metricName ? healthMap[metricName] : null;
     const healthValue =
       healthEntry && typeof healthEntry === "object"
         ? (healthEntry as Record<string, unknown>)
@@ -129,6 +139,7 @@ export function authenticationRefs(
 
 function targetRef(resource: Resource, path: string, defaultKind: string) {
   return {
+    uid: resource.uid,
     targetName: text(at(resource, `${path}.name`)),
     targetKind: text(at(resource, `${path}.kind`)) ?? defaultKind,
     targetApiVersion: text(at(resource, `${path}.apiVersion`)),
@@ -156,8 +167,13 @@ export function scaledObjectRow(resource: Resource): KedaScalerRow {
 }
 
 export function scaledJobRow(resource: Resource): KedaScalerRow {
-  const target = targetRef(resource, "spec.jobTargetRef", "Job");
+  const target = {
+    targetName: null,
+    targetKind: "Job",
+    targetApiVersion: "batch/v1",
+  };
   return {
+    uid: resource.uid,
     kind: resource.kind,
     name: resource.name,
     namespace: resource.namespace ?? "",
@@ -210,40 +226,60 @@ export function hpaSummaryOf(
   const specMetrics = metricList(spec.metrics);
   const currentMetrics = metricList(status.currentMetrics);
   const metrics: ScalerMetricSummary[] = specMetrics.flatMap((metric) => {
-    const external = metric.external;
-    if (!external || typeof external !== "object") return [];
-    const ext = external as Record<string, unknown>;
+    const descriptor =
+      metric.external && typeof metric.external === "object"
+        ? (metric.external as Record<string, unknown>)
+        : metric.resource && typeof metric.resource === "object"
+          ? (metric.resource as Record<string, unknown>)
+          : null;
+    if (!descriptor) return [];
     const metricName =
-      ext.metric && typeof ext.metric === "object"
-        ? text((ext.metric as Record<string, unknown>).name)
-        : null;
+      descriptor.metric && typeof descriptor.metric === "object"
+        ? text((descriptor.metric as Record<string, unknown>).name)
+        : descriptor.name && typeof descriptor.name === "string"
+          ? descriptor.name
+          : null;
     if (!metricName) return [];
     const target =
-      ext.target && typeof ext.target === "object"
-        ? metricValue((ext.target as Record<string, unknown>).value)
+      descriptor.target && typeof descriptor.target === "object"
+        ? metricValueForTarget(descriptor.target as Record<string, unknown>)
+        : null;
+    const targetType =
+      descriptor.target && typeof descriptor.target === "object"
+        ? text((descriptor.target as Record<string, unknown>).type)
         : null;
     const current = currentMetrics.find((entry) => {
-      const currentExternal = entry.external;
-      if (!currentExternal || typeof currentExternal !== "object") return false;
-      const currentMetric = (currentExternal as Record<string, unknown>).metric;
-      return (
-        !!currentMetric &&
-        typeof currentMetric === "object" &&
-        (currentMetric as Record<string, unknown>).name === metricName
-      );
+      const currentDescriptor =
+        entry.external && typeof entry.external === "object"
+          ? (entry.external as Record<string, unknown>)
+          : entry.resource && typeof entry.resource === "object"
+            ? (entry.resource as Record<string, unknown>)
+            : null;
+      if (!currentDescriptor) return false;
+      const currentMetric = currentDescriptor.metric;
+      const currentName =
+        currentMetric && typeof currentMetric === "object"
+          ? (currentMetric as Record<string, unknown>).name
+          : currentDescriptor.name;
+      return currentName === metricName;
     });
-    const currentExternal = current?.external;
+    const currentDescriptor =
+      current?.external && typeof current.external === "object"
+        ? (current.external as Record<string, unknown>)
+        : current?.resource && typeof current.resource === "object"
+          ? (current.resource as Record<string, unknown>)
+          : null;
     const currentValue =
-      currentExternal && typeof currentExternal === "object"
-        ? (currentExternal as Record<string, unknown>).current
+      currentDescriptor && typeof currentDescriptor.current === "object"
+        ? metricValueForTarget(
+            currentDescriptor.current as Record<string, unknown>,
+            targetType
+          )
         : null;
     return [
       {
         name: metricName,
-        current:
-          currentValue && typeof currentValue === "object"
-            ? metricValue((currentValue as Record<string, unknown>).value)
-            : null,
+        current: currentValue,
         target,
       },
     ];
@@ -255,4 +291,17 @@ export function hpaSummaryOf(
     desiredReplicas: number(status.desiredReplicas),
     metrics,
   };
+}
+
+function metricValueForTarget(
+  value: Record<string, unknown>,
+  type: string | null = text(value.type)
+): string | null {
+  if (type === "AverageValue") return metricValue(value.averageValue);
+  if (type === "Utilization") return metricValue(value.averageUtilization);
+  return (
+    metricValue(value.value) ??
+    metricValue(value.averageValue) ??
+    metricValue(value.averageUtilization)
+  );
 }
