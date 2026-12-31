@@ -70,6 +70,20 @@ describe("useWorkloadScaler", () => {
     });
   });
 
+  /** Detection in flight is visible as loading, while a completed empty scan remains absent. */
+  it("keeps detection pending separate from confirmed absence", () => {
+    vi.mocked(useCapabilityProviders).mockReturnValue({
+      providers: [],
+      unknown: false,
+      scan: { data: undefined, error: null, isPending: true },
+    } as never);
+    const { result } = renderHook(() =>
+      useWorkloadScaler("Deployment", "shop", "payments")
+    );
+    expect(result.current.available).toBe(true);
+    expect(result.current.pending).toBe(true);
+  });
+
   /** Detection refusal is distinct from a confirmed empty provider answer. */
   it("keeps detection unread", () => {
     vi.mocked(useCapabilityProviders).mockReturnValue({

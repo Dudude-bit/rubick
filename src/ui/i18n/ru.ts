@@ -565,6 +565,7 @@ export const ru: Catalogue = {
     controllerReason: "Причина контроллера",
     paused: "На паузе",
     targetWorkload: "Целевая нагрузка",
+    lastActive: "Последняя активность",
     triggers: "Триггеры",
     hpa: "HPA",
     name: "Имя",

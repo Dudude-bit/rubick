@@ -166,6 +166,23 @@ describe("KEDA bounded reads", () => {
     expect(commands.listCustomResources).not.toHaveBeenCalled();
   });
 
+  /** Job reads treat a missing optional CRD as absence but preserve refusals. */
+  it("keeps Job scaler absence distinct from a refused list", async () => {
+    vi.mocked(commands.listCustomResources).mockRejectedValue(
+      Object.assign(new Error("missing"), { code: "NOT_FOUND" })
+    );
+    await expect(
+      scalersFor({ kind: "Job", namespace: "shop", name: "payments" })
+    ).resolves.toEqual([]);
+
+    vi.mocked(commands.listCustomResources).mockRejectedValue(
+      Object.assign(new Error("forbidden"), { code: "PERMISSION_DENIED" })
+    );
+    await expect(
+      scalersFor({ kind: "Job", namespace: "shop", name: "payments" })
+    ).rejects.toMatchObject({ code: "PERMISSION_DENIED" });
+  });
+
   /** A known HPA name survives a refused HPA read as an explicit unknown. */
   it("keeps the scaler and HPA name when the HPA read is refused", async () => {
     vi.mocked(commands.listCustomResources).mockImplementation(async (crd) => {

@@ -495,7 +495,6 @@ export function toneOf(story: {
   hpaUnread?: boolean;
   hpa?: ScalerHpaSummary | null;
 }): ScalerTone {
-  if (story.paused === true || story.pausedDirection) return "text-warn";
   if (
     story.conditions.some(
       (condition) =>
@@ -504,6 +503,7 @@ export function toneOf(story: {
     )
   )
     return "text-err";
+  if (story.paused === true || story.pausedDirection) return "text-warn";
   if (story.hpaUnread === true) return "text-warn";
   if (
     story.kind === "ScaledObject" &&

@@ -40,7 +40,8 @@ export default defineVendor({
   page: {
     count: pageCount({
       queryKey: PICTURE_KEY,
-      queryFn: () => fetchPicture(),
+      queryFn: (scope) => fetchPicture(scope),
+      scoped: true,
       select: selectKedaCount,
       tone: (picture) =>
         picture.unread.length > 0

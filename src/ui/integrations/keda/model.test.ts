@@ -9,6 +9,7 @@ import {
   scaledJobRow,
   scaledObjectRow,
   triggerSummaries,
+  toneOf,
 } from "./model";
 
 let uid = 0;
@@ -330,5 +331,26 @@ describe("KEDA metadata model", () => {
         })
       )
     ).toMatchObject({ targetName: null, targetKind: "Job" });
+  });
+
+  /** A real Ready failure remains red even when the scaler is also paused. */
+  it("prioritizes scaler failure over pause", () => {
+    expect(
+      toneOf({
+        kind: "ScaledObject",
+        paused: true,
+        pausedDirection: null,
+        conditions: [
+          {
+            type: "Ready",
+            status: "False",
+            reason: null,
+            message: null,
+            lastTransitionTime: null,
+          },
+        ],
+        hpa: null,
+      })
+    ).toBe("text-err");
   });
 });

@@ -540,13 +540,22 @@ pub fn redact_keda_value(object: &mut serde_json::Value) {
     redact_keda_object(object, true);
 }
 
-const KEDA_SAFE_CONDITION_MESSAGES: [&str; 6] = [
+const KEDA_SAFE_CONDITION_MESSAGES: [&str; 15] = [
     "ScaledObject is defined correctly and is ready for scaling",
     "ScaledJob is defined correctly and is ready to scaling",
     "ScaledObject is paused",
     "ScaledJob is paused",
     "ScaledJob is unpaused",
     "No fallbacks are active on this scaled object",
+    "Some triggers defined in ScaledObject are not working correctly",
+    "Triggers defined in ScaledObject are not working correctly",
+    "Some triggers defined in ScaledJob are not working correctly",
+    "Triggers defined in ScaledJob are not working correctly",
+    "HPA is actively scaling",
+    "HPA is not actively scaling: metrics not available",
+    "HPA is not actively scaling: unable to get metrics",
+    "HPA is not actively scaling: unable to compute replica count",
+    "no triggers defined in the ScaledObject/ScaledJob",
 ];
 
 fn redact_keda_object(object: &mut serde_json::Value, annotations: bool) {
@@ -865,6 +874,22 @@ mod tests {
             assert_eq!(
                 object["status"]["conditions"][1]["message"],
                 "ScaledObject is paused"
+            );
+
+            object["status"]["conditions"][1]["message"] =
+                "Triggers defined in ScaledObject are not working correctly".into();
+            redact_keda_value(&mut object);
+            assert_eq!(
+                object["status"]["conditions"][1]["message"],
+                "Triggers defined in ScaledObject are not working correctly"
+            );
+
+            object["status"]["conditions"][1]["message"] =
+                "dynamic provider error with secret".into();
+            redact_keda_value(&mut object);
+            assert_eq!(
+                object["status"]["conditions"][1]["message"],
+                WITHHELD_MARKER
             );
         }
     }

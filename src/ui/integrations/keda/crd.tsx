@@ -86,6 +86,12 @@ const scalerColumns: CrdColumn[] = [
     cell: orNone,
   },
   {
+    id: "lastActive",
+    header: "lastActive",
+    accessor: (resource) => rowFor(resource).lastActiveTime,
+    cell: orNotWritten,
+  },
+  {
     id: "hpa",
     header: "hpa",
     accessor: (resource) => rowFor(resource),

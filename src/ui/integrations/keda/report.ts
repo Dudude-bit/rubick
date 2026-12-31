@@ -6,7 +6,6 @@ import { iconSvg } from "@/lib/icon-svg";
 import { conditionRole } from "@/lib/condition-health";
 import { statusRole } from "@/lib/status-role";
 import { WITHHELD_MARKER } from "@/lib/withheld";
-import { conditionsFromStatus } from "../kit";
 import { GROUP, SCALED_JOBS_CRD, SCALED_OBJECTS_CRD } from "./data";
 import { scaledJobRow, scaledObjectRow } from "./model";
 
@@ -38,7 +37,12 @@ function reportFor(
     generation: null,
   } as Parameters<typeof scaledObjectRow>[0];
   const row = rowFor(resource);
-  const conditions = conditionsFromStatus(object.status);
+  const conditions = row.conditions;
+  const explicitFailure = conditions.some(
+    (entry) =>
+      (entry.type === "Ready" && entry.status === "False") ||
+      (entry.type === "Fallback" && entry.status === "True")
+  );
   const condition =
     conditions.find(
       (entry) => entry.type === "Fallback" && entry.status === "True"
@@ -62,11 +66,13 @@ function reportFor(
             : t("share", "notWrittenYet"),
           quiet: !condition,
           unread: !condition || condition.status === "Unknown",
-          role: !condition
-            ? "warn"
-            : row.paused === true || row.pausedDirection
+          role: explicitFailure
+            ? "err"
+            : !condition
               ? "warn"
-              : conditionRole(condition, conditions),
+              : row.paused === true || row.pausedDirection
+                ? "warn"
+                : conditionRole(condition, conditions),
         },
       ],
     },
@@ -86,6 +92,10 @@ function reportFor(
       ],
     });
   }
+  rows.push({
+    label: t("columns", "lastActive"),
+    values: [{ text: row.lastActiveTime ?? t("share", "notWrittenYet") }],
+  });
   if (row.paused !== null || row.pausedDirection)
     rows.push({
       label: t("columns", "paused"),

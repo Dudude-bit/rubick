@@ -98,9 +98,19 @@ clean:
 # Apply Kubernetes test manifests (CRDs first).
 apply-test-manifests:
 	@for crd in scaledobjects.keda.sh scaledjobs.keda.sh triggerauthentications.keda.sh clustertriggerauthentications.keda.sh; do \
-		if kubectl get crd "$$crd" >/dev/null 2>&1; then \
-			echo "error: $$crd already exists; refusing to apply KEDA-shaped test manifests to an installed operator"; \
+		existing=$$(kubectl get crd "$$crd" --ignore-not-found -o name) || { \
+			echo "error: could not check $$crd; refusing to apply test manifests"; \
 			exit 1; \
+		}; \
+		if [ -n "$$existing" ]; then \
+			owner=$$(kubectl get crd "$$crd" -o jsonpath='{.metadata.labels.rubick\.dudude-bit\.dev/fixture}') || { \
+				echo "error: could not read ownership of $$crd; refusing to apply test manifests"; \
+				exit 1; \
+			}; \
+			if [ "$$owner" != "keda" ]; then \
+				echo "error: $$crd already exists without the Rubick KEDA fixture label"; \
+				exit 1; \
+			fi; \
 		fi; \
 	done
 	kubectl apply -f tests/manifests/k8s-gui-crds.yaml

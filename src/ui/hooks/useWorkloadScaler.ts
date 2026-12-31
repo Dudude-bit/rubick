@@ -31,6 +31,7 @@ export function useWorkloadScaler(
     ({ capability: supplier }) => supplier
   );
   const unread = capability.unknown || !!capability.scan.error;
+  const detectionPending = capability.scan.isPending === true;
   const controller = ownerReferences?.find((owner) => owner.controller);
   const hasProviders = suppliers.length > 0;
   const query = useLiveQuery({
@@ -68,8 +69,8 @@ export function useWorkloadScaler(
     refresh: "resourceList",
   });
   return {
-    available: hasProviders || unread,
-    pending: query.isPending && hasProviders,
+    available: hasProviders || unread || detectionPending,
+    pending: detectionPending || (query.isPending && hasProviders),
     unread,
     stories: hasProviders ? (query.data ?? []) : [],
     error: hasProviders

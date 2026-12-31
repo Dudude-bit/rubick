@@ -389,6 +389,20 @@ async fn keda_fixture_keeps_scaling_status_and_redacts_provider_values() {
         ),
         Some(serde_json::json!("7"))
     );
+    let hpa_info = k8s_gui_lib::commands::crds::dynamic_object_to_detail_info(&hpa);
+    let handed_hpa = serde_json::to_value(&hpa_info).expect("safe HPA JSON");
+    assert_eq!(
+        handed_hpa["spec"]["metrics"][0]["external"]["metric"]["name"],
+        "orders"
+    );
+    assert_eq!(
+        handed_hpa["status"]["currentMetrics"][0]["external"]["current"]["value"],
+        "7"
+    );
+    assert_eq!(
+        handed_hpa["spec"]["metrics"][0]["external"]["target"]["value"],
+        "10"
+    );
 
     let auth = resources(
         client.clone(),

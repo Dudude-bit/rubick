@@ -151,6 +151,7 @@ function ObjectsTab({
                   row.targetName,
                   t("share", "notWrittenYet")
                 )}
+                {` · ${t("columns", "lastActive")}: ${row.lastActiveTime ?? t("share", "notWrittenYet")}`}
                 {row.paused === true || row.pausedDirection
                   ? ` · ${t("columns", "paused")}${row.pausedDirection ? ` (${row.pausedDirection})` : ""}`
                   : ""}

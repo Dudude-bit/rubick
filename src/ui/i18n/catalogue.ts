@@ -592,6 +592,7 @@ export const en = {
     controllerReason: "Controller reason",
     paused: "Paused",
     targetWorkload: "Target workload",
+    lastActive: "Last active",
     triggers: "Triggers",
     hpa: "HPA",
     name: "Name",
