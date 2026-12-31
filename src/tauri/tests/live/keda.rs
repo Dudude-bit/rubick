@@ -37,6 +37,14 @@ impl Drop for FixtureGuard {
 }
 
 impl FixtureGuard {
+    fn remove_file_if_present(path: &PathBuf, label: &str) -> Result<(), String> {
+        match fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(format!("could not remove {label}: {error}")),
+        }
+    }
+
     fn cleanup(&mut self) -> Result<(), String> {
         if self.cleanup_cluster {
             let deleted = Command::new("kubectl")
@@ -77,10 +85,8 @@ impl FixtureGuard {
             }
             self.namespace_created = false;
         }
-        fs::remove_file(&self.path)
-            .map_err(|error| format!("could not remove KEDA fixture manifest: {error}"))?;
-        fs::remove_file(&self.crd_path)
-            .map_err(|error| format!("could not remove KEDA CRD manifest: {error}"))?;
+        Self::remove_file_if_present(&self.path, "KEDA fixture manifest")?;
+        Self::remove_file_if_present(&self.crd_path, "KEDA CRD manifest")?;
         Ok(())
     }
 }
