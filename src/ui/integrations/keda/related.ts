@@ -94,6 +94,7 @@ async function scalerRelations(subject: {
 }
 
 async function workloadRelations(subject: {
+  group: string;
   kind: string;
   namespace: string | null;
   name: string;
@@ -124,7 +125,8 @@ async function workloadRelations(subject: {
           )
         : row.targetKind === subject.kind &&
           row.targetName === subject.name &&
-          row.namespace === subject.namespace
+          row.namespace === subject.namespace &&
+          targetGroup(row.targetKind, row.targetApiVersion) === subject.group
     )
     .filter((row) => {
       const key = `${row.kind}/${row.namespace}/${row.name}`;

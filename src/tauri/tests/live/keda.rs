@@ -90,10 +90,24 @@ fn apply_fixture(context: &str) -> FixtureGuard {
         "clustertriggerauthentications.keda.sh",
     ] {
         let existing = Command::new("kubectl")
-            .args(["--context", context, "get", "crd", crd])
-            .status()
+            .args([
+                "--context",
+                context,
+                "get",
+                "crd",
+                crd,
+                "--ignore-not-found",
+                "-o",
+                "name",
+            ])
+            .output()
             .expect("kubectl get KEDA CRD");
-        assert!(!existing.success(), "KEDA CRD {crd} already exists");
+        assert!(
+            existing.status.success(),
+            "could not read KEDA CRD {crd}: {}",
+            String::from_utf8_lossy(&existing.stderr)
+        );
+        assert!(existing.stdout.is_empty(), "KEDA CRD {crd} already exists");
     }
     let namespace_exists = Command::new("kubectl")
         .args([

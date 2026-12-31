@@ -281,6 +281,7 @@ fn withhold_in_document(document: &mut Value) -> Vec<String> {
     redact_keda_value(document);
     if *document != before_keda {
         keys.extend(still_withheld(document));
+        keys.push("metadata.annotations.kubectl.kubernetes.io/last-applied-configuration".into());
     }
     keys
 }
@@ -455,6 +456,15 @@ mod tests {
         let text = "apiVersion: keda.sh/v1alpha1\nkind: ScaledObject\nmetadata:\n  name: payments\nspec:\n  triggers:\n    - type: kafka\n      metadata:\n        password: live-secret\n";
         let (shown, _) = crate::commands::helpers::shown_manifest(text);
         assert!(!shown.contains("live-secret"));
+        assert!(shown.contains(WITHHELD_MARKER));
+    }
+
+    /// KEDA values stored only in kubectl's annotation are also redacted.
+    #[test]
+    fn a_keda_annotation_does_not_hand_provider_values_to_the_screen() {
+        let text = "apiVersion: keda.sh/v1alpha1\nkind: ScaledObject\nmetadata:\n  name: payments\n  annotations:\n    kubectl.kubernetes.io/last-applied-configuration: '{\"apiVersion\":\"keda.sh/v1alpha1\",\"kind\":\"ScaledObject\",\"spec\":{\"triggers\":[{\"metadata\":{\"password\":\"annotation-secret\"}}]}}'\nspec:\n  triggers: []\n";
+        let (shown, _) = crate::commands::helpers::shown_manifest(text);
+        assert!(!shown.contains("annotation-secret"));
         assert!(shown.contains(WITHHELD_MARKER));
     }
 
