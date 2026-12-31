@@ -6848,6 +6848,7 @@ export const en = {
     kedaCouldNotReadBody:
       "KEDA objects could not be read, so this page keeps the answer unknown instead of calling it empty.",
     readingKeda: "Reading KEDA…",
+    readingScaler: "Reading scaler…",
     kedaScalerFailed: "KEDA scaler reports a failure",
     scalerCouldNotRead: "The scaler could not be read",
     noScalers: "No scaler governs this workload.",

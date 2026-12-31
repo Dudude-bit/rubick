@@ -100,4 +100,17 @@ describe("KEDA bounded reads", () => {
     );
     expect(JSON.stringify(stories)).not.toContain("secret");
   });
+
+  /** A KEDA version without ScaledJob is absence, while ScaledObject remains usable. */
+  it("keeps ScaledObject stories when the optional ScaledJob CRD is not served", async () => {
+    vi.mocked(commands.listCustomResources).mockImplementation(async (crd) => {
+      if (crd === SCALED_OBJECTS_CRD) return [resource()] as never;
+      if (crd === SCALED_JOBS_CRD)
+        throw Object.assign(new Error("missing"), { code: "NOT_FOUND" });
+      return [] as never;
+    });
+    await expect(
+      scalersFor({ kind: "Deployment", namespace: "shop", name: "payments" })
+    ).resolves.toHaveLength(1);
+  });
 });

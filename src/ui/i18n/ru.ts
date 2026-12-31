@@ -7568,6 +7568,7 @@ export const ru: Catalogue = {
     kedaCouldNotReadBody:
       "Объекты KEDA не удалось прочитать, поэтому страница оставляет ответ неизвестным, а не называет его пустым.",
     readingKeda: "Читаем KEDA…",
+    readingScaler: "Читаем scaler…",
     kedaScalerFailed: "KEDA сообщает об ошибке scaler",
     scalerCouldNotRead: "Не удалось прочитать scaler",
     noScalers: "Этой нагрузкой не управляет scaler.",

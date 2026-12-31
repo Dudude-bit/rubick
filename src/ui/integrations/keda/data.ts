@@ -100,6 +100,17 @@ async function hpaFor(row: KedaScalerRow) {
   }
 }
 
+async function listScaler(crd: string, namespace: string) {
+  try {
+    return await commands.listCustomResources(crd, namespace, null, null);
+  } catch (error) {
+    // Older KEDA installs may not serve ScaledJob. That is a real absence,
+    // while a refusal or transport failure must remain an unread answer.
+    if (errorCode(error) === ERROR_CODES.NOT_FOUND) return [];
+    throw error;
+  }
+}
+
 function storyOf(
   row: KedaScalerRow,
   hpa: WorkloadScaleStory["hpa"]
@@ -125,18 +136,8 @@ export async function scalersFor(
   subject: WorkloadScaleSubject
 ): Promise<WorkloadScaleStory[]> {
   const [objects, jobs] = await Promise.all([
-    commands.listCustomResources(
-      SCALED_OBJECTS_CRD,
-      subject.namespace,
-      null,
-      null
-    ),
-    commands.listCustomResources(
-      SCALED_JOBS_CRD,
-      subject.namespace,
-      null,
-      null
-    ),
+    listScaler(SCALED_OBJECTS_CRD, subject.namespace),
+    listScaler(SCALED_JOBS_CRD, subject.namespace),
   ]);
   const rows = [
     ...objects.map(scaledObjectRow),

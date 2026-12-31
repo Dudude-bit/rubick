@@ -51,7 +51,7 @@ export function WorkloadScaler({ subject, state }: WorkloadScalerProps) {
     return (
       <Section>
         <SectionHeader title={t("nav", "autoscaling")} />
-        <p className="text-xs text-fg-fnt">{t("empty", "readingKeda")}</p>
+        <p className="text-xs text-fg-fnt">{t("empty", "readingScaler")}</p>
       </Section>
     );
   if (state.error && state.stories.length === 0)
