@@ -593,9 +593,9 @@ fn redact_keda_object(object: &mut serde_json::Value, annotations: bool) {
                             let start = from + offset;
                             let end = start + value.len();
                             let boundary = |byte: Option<u8>| {
-                                byte.map(|byte| {
-                                    (byte as char).is_ascii_alphanumeric() || byte == b'_'
-                                }) != Some(true)
+                                byte.is_none_or(|byte| {
+                                    !((byte as char).is_ascii_alphanumeric() || byte == b'_')
+                                })
                             };
                             if boundary(redacted.as_bytes().get(start.wrapping_sub(1)).copied())
                                 && boundary(redacted.as_bytes().get(end).copied())
