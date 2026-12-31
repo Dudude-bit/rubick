@@ -236,6 +236,35 @@ describe("WorkloadScaler", () => {
     );
   });
 
+  /** An unread pause value remains explicit instead of disappearing from the workload row. */
+  it("shows an unknown pause value", () => {
+    const { container } = render(
+      <WorkloadScaler
+        subject={subject}
+        state={{
+          available: true,
+          pending: false,
+          unread: false,
+          stories: [
+            {
+              ...story,
+              paused: null,
+              pausedDirection: null,
+              lastActiveTime: "2026-12-31T23:00:00Z",
+              triggers: [],
+              hpa: {
+                ...story.hpa!,
+                metrics: [{ name: "orders", current: "4", target: "10" }],
+              },
+            },
+          ],
+          error: null,
+        }}
+      />
+    );
+    expect(container.textContent).toContain("not written yet");
+  });
+
   /** ScaledJob does not claim an HPA row when the provider says HPA is inapplicable. */
   it("does not invent an HPA for a scaler without HPA applicability", () => {
     const { container } = render(

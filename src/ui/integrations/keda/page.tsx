@@ -12,6 +12,7 @@ import {
 import { Reading } from "@/components/ui/states";
 import { Section, SectionHeader } from "@/components/ui/section";
 import { useSearchParam } from "@/hooks/useSearchParam";
+import { pauseText } from "@/lib/scaler-pause";
 import { useT } from "@/i18n/useT";
 import { scopeCacheKey } from "@/lib/namespace-scope";
 import { queryKeys } from "@/lib/query-keys";
@@ -152,9 +153,7 @@ function ObjectsTab({
                   t("share", "notWrittenYet")
                 )}
                 {` · ${t("columns", "lastActive")}: ${row.lastActiveTime ?? t("share", "notWrittenYet")}`}
-                {row.paused === true || row.pausedDirection
-                  ? ` · ${t("columns", "paused")}${row.pausedDirection ? ` (${row.pausedDirection})` : ""}`
-                  : ""}
+                {pauseText(row.paused, row.pausedDirection, t)}
                 {conditionText
                   ? ` · ${conditionText}`
                   : ` · ${t("share", "notWrittenYet")}`}

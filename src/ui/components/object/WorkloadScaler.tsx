@@ -5,6 +5,7 @@ import { Unknown } from "@/components/ui/unknown";
 import { useT } from "@/i18n/useT";
 import { WITHHELD_MARKER } from "@/lib/withheld";
 import { toneOf, type WorkloadScaleStory } from "@/integrations";
+import { pauseText } from "@/lib/scaler-pause";
 import type { WorkloadScalerState } from "@/hooks/useWorkloadScaler";
 
 export interface WorkloadScalerProps {
@@ -102,9 +103,7 @@ export function WorkloadScaler({ subject, state }: WorkloadScalerProps) {
             >
               {conditionText(story, t)}
               {` · ${t("columns", "lastActive")}: ${story.lastActiveTime ?? t("share", "notWrittenYet")}`}
-              {story.paused === true || story.pausedDirection
-                ? ` · ${t("columns", "paused")}${story.pausedDirection ? ` (${story.pausedDirection})` : ""}`
-                : ""}
+              {pauseText(story.paused, story.pausedDirection, t)}
               {story.triggers.length > 0
                 ? ` · ${story.triggers.map((trigger) => `${trigger.name ? `${trigger.type}/${trigger.name}` : trigger.type} · ${trigger.failures === null ? t("share", "notWrittenYet") : t("count", "failures", { n: trigger.failures })} · ${trigger.status ?? t("share", "notWrittenYet")}`).join(", ")}`
                 : ""}

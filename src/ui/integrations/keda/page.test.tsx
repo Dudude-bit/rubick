@@ -3,6 +3,7 @@
 import { fireEvent, screen, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import { translate } from "@/i18n";
+import { pauseText } from "@/lib/scaler-pause";
 import type { T } from "@/i18n/useT";
 import { renderWithRouter } from "@/test/render";
 import { useClusterStore } from "@/stores/clusterStore";
@@ -55,6 +56,11 @@ describe("KEDA page", () => {
     await waitFor(() =>
       expect(router.state.location.search).toMatchObject({ tab: "scaledjobs" })
     );
+  });
+
+  /** A missing paused field stays visible so the page does not claim a known answer. */
+  it("renders an unknown pause value", () => {
+    expect(pauseText(null, null, t)).toBe(" · not written yet");
   });
 
   /** A refused HPA read is visible instead of becoming a missing metric. */
