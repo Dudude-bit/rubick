@@ -473,6 +473,7 @@ export interface WorkloadScaleStory {
   targetName: string;
   targetApiVersion: string | null;
   paused: boolean | null;
+  pausedDirection?: "in" | "out" | null;
   conditions: ScalerCondition[];
   triggers: ScalerTriggerSummary[];
   authenticationRefs: ScalerAuthenticationRef[];
@@ -510,7 +511,9 @@ export function toneOf(story: {
     story.conditions.length === 0 ||
     story.conditions.some(
       (condition) =>
-        condition.status === "Unknown" && condition.type !== "Active"
+        condition.status === "Unknown" &&
+        condition.type !== "Active" &&
+        condition.type !== "Paused"
     ) ||
     story.conditions.some(
       (condition) => condition.type === "Active" && condition.status !== "True"

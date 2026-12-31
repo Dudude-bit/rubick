@@ -93,9 +93,11 @@ export function WorkloadScaler({ subject, state }: WorkloadScalerProps) {
             />
             <span className={toneOf({ ...story, kind: story.sourceKind })}>
               {conditionText(story, t)}
-              {story.paused === true ? ` · ${t("columns", "paused")}` : ""}
+              {story.paused === true || story.pausedDirection
+                ? ` · ${t("columns", "paused")}${story.pausedDirection ? ` (${story.pausedDirection})` : ""}`
+                : ""}
               {story.triggers.length > 0
-                ? ` · ${story.triggers.map((trigger) => (trigger.name ? `${trigger.type}/${trigger.name}` : trigger.type)).join(", ")}`
+                ? ` · ${story.triggers.map((trigger) => `${trigger.name ? `${trigger.type}/${trigger.name}` : trigger.type} · ${trigger.failures === null ? t("share", "notWrittenYet") : t("count", "failures", { n: trigger.failures })} · ${trigger.status ?? t("share", "notWrittenYet")}`).join(", ")}`
                 : ""}
               {story.hpa || story.hpaName
                 ? ` · HPA ${story.hpa?.name ?? story.hpaName} · ${story.hpa ? "" : story.hpaUnread ? t("nav", "notLookedAt") : t("share", "notWrittenYet")}`

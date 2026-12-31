@@ -587,6 +587,26 @@ fn redact_keda_object(object: &mut serde_json::Value, annotations: bool) {
                 for value in &keda_metadata_values {
                     let quoted = serde_json::to_string(value).unwrap_or_default();
                     redacted = redacted.replace(&quoted, &marker);
+                    if value.len() > 1 {
+                        let mut from = 0;
+                        while let Some(offset) = redacted[from..].find(value) {
+                            let start = from + offset;
+                            let end = start + value.len();
+                            let boundary = |byte: Option<u8>| {
+                                byte.map(|byte| {
+                                    (byte as char).is_ascii_alphanumeric() || byte == b'_'
+                                }) != Some(true)
+                            };
+                            if boundary(redacted.as_bytes().get(start.wrapping_sub(1)).copied())
+                                && boundary(redacted.as_bytes().get(end).copied())
+                            {
+                                redacted.replace_range(start..end, WITHHELD_MARKER);
+                                from = start + WITHHELD_MARKER.len();
+                            } else {
+                                from = end;
+                            }
+                        }
+                    }
                 }
                 if let Some(entry) = condition.as_object_mut() {
                     entry.insert("message".into(), serde_json::Value::String(redacted));
@@ -626,7 +646,7 @@ fn redact_keda_scaler_spec(spec: &mut serde_json::Value) -> Vec<String> {
     };
     if let Some(job_target_ref) = fields.get_mut("jobTargetRef") {
         collect_keda_strings(job_target_ref, &mut values);
-        redact_keda_metadata(job_target_ref);
+        redact_keda_job_target_ref(job_target_ref);
     }
     let Some(triggers) = fields
         .get_mut("triggers")
@@ -650,6 +670,25 @@ fn redact_keda_scaler_spec(spec: &mut serde_json::Value) -> Vec<String> {
         }
     }
     values
+}
+
+fn redact_keda_job_target_ref(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::Object(fields) => {
+            for (key, child) in fields.iter_mut() {
+                if matches!(key.as_str(), "parallelism" | "backoffLimit") && child.is_number() {
+                    continue;
+                }
+                redact_keda_job_target_ref(child);
+            }
+        }
+        serde_json::Value::Array(values) => {
+            for child in values {
+                redact_keda_job_target_ref(child);
+            }
+        }
+        _ => *value = serde_json::Value::String(WITHHELD_MARKER.to_string()),
+    }
 }
 
 fn collect_keda_strings(value: &serde_json::Value, values: &mut Vec<String>) {

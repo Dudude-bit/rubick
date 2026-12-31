@@ -28,7 +28,13 @@ import {
   TRIGGER_AUTHENTICATIONS_CRD,
   type KedaPicture,
 } from "./data";
-import { hpaSummaryOf, scaledJobRow, scaledObjectRow, toneOf } from "./model";
+import {
+  hpaSummaryOf,
+  scaledJobRow,
+  scaledObjectRow,
+  toneOf,
+  hasFailure,
+} from "./model";
 import { hpaReading } from "./page-state";
 
 function ObjectsTab({
@@ -135,7 +141,9 @@ function ObjectsTab({
                 })}`}
               >
                 {row.targetKind}/{row.targetName ?? t("share", "notWrittenYet")}
-                {row.paused === true ? ` · ${t("columns", "paused")}` : ""}
+                {row.paused === true || row.pausedDirection
+                  ? ` · ${t("columns", "paused")}${row.pausedDirection ? ` (${row.pausedDirection})` : ""}`
+                  : ""}
                 {conditionText
                   ? ` · ${conditionText}`
                   : ` · ${t("share", "notWrittenYet")}`}
@@ -215,16 +223,6 @@ export function Unread({ picture }: { picture: KedaPicture }) {
       </div>
     </Section>
   );
-}
-
-function hasFailure(rows: CustomResourceInfo[]) {
-  return rows.some((resource) => {
-    const row =
-      resource.kind === "ScaledJob"
-        ? scaledJobRow(resource)
-        : scaledObjectRow(resource);
-    return toneOf(row) === "text-err";
-  });
 }
 
 function unreadFor(picture: KedaPicture, crd: string) {

@@ -10,6 +10,7 @@ import {
 } from "./data";
 import { relatedTo } from "./related";
 import { reportOf } from "./report";
+import { hasFailure } from "./model";
 
 export function selectKedaCount(
   picture: Awaited<ReturnType<typeof fetchPicture>>
@@ -20,6 +21,8 @@ export function selectKedaCount(
     ? null
     : picture.scaledObjects.length + picture.scaledJobs.length;
 }
+
+export { hasFailure };
 
 export default defineVendor({
   id: "keda",
@@ -39,7 +42,12 @@ export default defineVendor({
       queryKey: PICTURE_KEY,
       queryFn: () => fetchPicture(),
       select: selectKedaCount,
-      tone: (picture) => (picture.unread.length > 0 ? "unchecked" : null),
+      tone: (picture) =>
+        picture.unread.length > 0
+          ? "unchecked"
+          : hasFailure([...picture.scaledObjects, ...picture.scaledJobs])
+            ? "err"
+            : null,
       staleTime: 60_000,
     }),
     load: () => import("./page"),

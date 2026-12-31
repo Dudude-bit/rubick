@@ -161,6 +161,7 @@ function storyOf(
     targetName: row.targetName ?? "",
     targetApiVersion: row.targetApiVersion,
     paused: row.paused,
+    pausedDirection: row.pausedDirection,
     conditions: row.conditions,
     triggers: row.triggers,
     authenticationRefs: row.authenticationRefs,

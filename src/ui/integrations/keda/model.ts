@@ -32,8 +32,10 @@ export interface KedaScalerRow {
   authenticationRefs: ScalerAuthenticationRef[];
   lastActiveTime: string | null;
   hpaName: string | null;
+  pausedDirection: "in" | "out" | null;
 }
 
+import { toneOf } from "../registry";
 export { toneOf } from "../registry";
 
 function at(resource: Resource, path: string): unknown {
@@ -82,6 +84,14 @@ export function pausedOf(resource: Resource): boolean | null {
   return true;
 }
 
+export function pausedDirectionOf(resource: Resource): "in" | "out" | null {
+  if (resource.annotations?.["autoscaling.keda.sh/paused-scale-in"] === "true")
+    return "in";
+  if (resource.annotations?.["autoscaling.keda.sh/paused-scale-out"] === "true")
+    return "out";
+  return null;
+}
+
 export function triggerSummaries(resource: Resource): ScalerTriggerSummary[] {
   const raw = at(resource, "spec.triggers");
   const health = at(resource, "status.health");
@@ -112,6 +122,16 @@ export function triggerSummaries(resource: Resource): ScalerTriggerSummary[] {
         status: text(healthValue.status),
       },
     ];
+  });
+}
+
+export function hasFailure(resources: Resource[]): boolean {
+  return resources.some((resource) => {
+    const row =
+      resource.kind === "ScaledJob"
+        ? scaledJobRow(resource)
+        : scaledObjectRow(resource);
+    return toneOf(row) === "text-err";
   });
 }
 
@@ -165,6 +185,7 @@ export function scaledObjectRow(resource: Resource): KedaScalerRow {
     authenticationRefs: authenticationRefs(resource),
     lastActiveTime: text(at(resource, "status.lastActiveTime")),
     hpaName: text(at(resource, "status.hpaName")),
+    pausedDirection: pausedDirectionOf(resource),
   };
 }
 
@@ -190,6 +211,7 @@ export function scaledJobRow(resource: Resource): KedaScalerRow {
     authenticationRefs: authenticationRefs(resource),
     lastActiveTime: text(at(resource, "status.lastActiveTime")),
     hpaName: null,
+    pausedDirection: pausedDirectionOf(resource),
   };
 }
 
