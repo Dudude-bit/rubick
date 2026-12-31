@@ -58,6 +58,19 @@ export interface WorkloadOverviewProps {
   children?: ReactNode;
 }
 
+function WorkloadScaling({
+  subject,
+}: {
+  subject: { kind: string; namespace: string; name: string };
+}) {
+  const state = useWorkloadScaler(
+    subject.kind,
+    subject.namespace,
+    subject.name
+  );
+  return <WorkloadScaler subject={subject} state={state} />;
+}
+
 /**
  * `contents` rather than a column of its own: the detail frame already stacks
  * its children at the page's rhythm, and a wrapper with its own gap would put
@@ -73,18 +86,11 @@ export function WorkloadOverview({
   declared,
   children,
 }: WorkloadOverviewProps) {
-  const scalingState = useWorkloadScaler(
-    scalingSubject?.kind,
-    scalingSubject?.namespace,
-    scalingSubject?.name
-  );
   return (
     <div className="contents">
       {alerts}
       {count}
-      {scalingSubject && (
-        <WorkloadScaler subject={scalingSubject} state={scalingState} />
-      )}
+      {scalingSubject && <WorkloadScaling subject={scalingSubject} />}
       {usage}
       {traffic}
       {flows}
