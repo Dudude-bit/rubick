@@ -128,10 +128,16 @@ serves the four CRDs without an operator and includes healthy, paused and
 failing scalers, a named HPA and both namespaced and cluster authentication
 objects. The live harness applies only this block and removes it on exit.
 
+Run this test only against a fresh, dedicated kind context. The harness refuses
+to run when any KEDA CRD already exists because it deletes the fixture on exit.
+Create a separate context first, or choose another new cluster name if this one
+already exists:
+
 ```bash
-kubectl --context kind-rubick-gui create namespace k8s-gui-test \
-  --dry-run=client -o yaml | kubectl --context kind-rubick-gui apply -f -
-K8S_GUI_INIT_CONTEXT=kind-rubick-gui K8S_GUI_INIT_NAMESPACE=k8s-gui-test \
+kind create cluster --name rubick-keda
+kubectl --context kind-rubick-keda create namespace k8s-gui-test \
+  --dry-run=client -o yaml | kubectl --context kind-rubick-keda apply -f -
+K8S_GUI_INIT_CONTEXT=kind-rubick-keda K8S_GUI_INIT_NAMESPACE=k8s-gui-test \
   cargo test -p k8s-gui --test live keda:: -- --ignored --nocapture --test-threads=1
 ```
 

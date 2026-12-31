@@ -36,6 +36,7 @@ import {
   hasFailure,
 } from "./model";
 import { hpaReading } from "./page-state";
+import { HpaReference } from "./hpa-reference";
 
 function ObjectsTab({
   rows,
@@ -132,6 +133,9 @@ function ObjectsTab({
                 showKind={false}
                 showNamespace
               />
+              {row.hpaName ? (
+                <HpaReference name={row.hpaName} namespace={row.namespace} />
+              ) : null}
               <span
                 className={`text-caption ${toneOf({
                   ...row,
@@ -155,7 +159,7 @@ function ObjectsTab({
                       )
                       .join(", ")}`
                   : ""}
-                {hpaReading(hpas[index] ?? {}, t, row.kind, row.hpaName)}
+                {hpaReading(hpas[index] ?? {}, t, row.kind, row.hpaName, false)}
               </span>
             </div>
           );

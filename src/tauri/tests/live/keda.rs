@@ -32,8 +32,14 @@ struct FixtureGuard {
 
 impl Drop for FixtureGuard {
     fn drop(&mut self) {
+        let _ = self.cleanup();
+    }
+}
+
+impl FixtureGuard {
+    fn cleanup(&mut self) -> Result<(), String> {
         if self.cleanup_cluster {
-            let _ = Command::new("kubectl")
+            let deleted = Command::new("kubectl")
                 .args([
                     "--context",
                     &self.context,
@@ -42,10 +48,18 @@ impl Drop for FixtureGuard {
                     "-f",
                     self.path.to_string_lossy().as_ref(),
                 ])
-                .status();
+                .output()
+                .map_err(|error| format!("could not delete KEDA fixture: {error}"))?;
+            if !deleted.status.success() {
+                return Err(format!(
+                    "could not delete KEDA fixture: {}",
+                    String::from_utf8_lossy(&deleted.stderr)
+                ));
+            }
+            self.cleanup_cluster = false;
         }
         if self.namespace_created {
-            let _ = Command::new("kubectl")
+            let deleted = Command::new("kubectl")
                 .args([
                     "--context",
                     &self.context,
@@ -53,10 +67,21 @@ impl Drop for FixtureGuard {
                     "namespace",
                     &self.namespace,
                 ])
-                .status();
+                .output()
+                .map_err(|error| format!("could not delete fixture namespace: {error}"))?;
+            if !deleted.status.success() {
+                return Err(format!(
+                    "could not delete fixture namespace: {}",
+                    String::from_utf8_lossy(&deleted.stderr)
+                ));
+            }
+            self.namespace_created = false;
         }
-        let _ = fs::remove_file(&self.path);
-        let _ = fs::remove_file(&self.crd_path);
+        fs::remove_file(&self.path)
+            .map_err(|error| format!("could not remove KEDA fixture manifest: {error}"))?;
+        fs::remove_file(&self.crd_path)
+            .map_err(|error| format!("could not remove KEDA CRD manifest: {error}"))?;
+        Ok(())
     }
 }
 
@@ -259,7 +284,7 @@ fn field(object: &DynamicObject, path: &[&str]) -> Option<serde_json::Value> {
 #[ignore = "needs the KEDA-shaped fixture on a live kind cluster"]
 async fn keda_fixture_keeps_scaling_status_and_redacts_provider_values() {
     let context = context();
-    let _fixture = apply_fixture(&context);
+    let mut fixture = apply_fixture(&context);
     let client = client().await;
     let ns = namespace();
 
@@ -385,4 +410,7 @@ async fn keda_fixture_keeps_scaling_status_and_redacts_provider_values() {
     let cluster_info = k8s_gui_lib::commands::crds::dynamic_object_to_detail_info(&cluster_auth);
     let handed = serde_json::to_string(&cluster_info).expect("safe cluster authentication JSON");
     assert!(!handed.contains("keda-cluster-secret-value"));
+    fixture
+        .cleanup()
+        .expect("clean up KEDA fixture and manifests");
 }

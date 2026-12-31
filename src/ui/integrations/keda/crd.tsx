@@ -33,8 +33,11 @@ const scalerColumns: CrdColumn[] = [
     id: "paused",
     header: "paused",
     accessor: (resource) => {
-      const value = rowFor(resource).paused;
-      return value === null ? null : String(value);
+      const row = rowFor(resource);
+      if (row.paused === null && !row.pausedDirection) return null;
+      return row.paused === null
+        ? row.pausedDirection
+        : `${row.paused}${row.pausedDirection ? ` (${row.pausedDirection})` : ""}`;
     },
     cell: orNotWritten,
   },

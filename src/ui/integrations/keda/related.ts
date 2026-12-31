@@ -178,11 +178,15 @@ async function workloadRelations(subject: {
           )
         : row.namespace === subject.namespace &&
           (subject.kind === "ReplicaSet"
-            ? replicaSetOwner != null &&
-              row.targetKind === replicaSetOwner.kind &&
-              row.targetName === replicaSetOwner.name &&
-              targetGroup(row.targetKind, row.targetApiVersion) ===
-                subject.group
+            ? (row.targetKind === subject.kind &&
+                row.targetName === subject.name &&
+                targetGroup(row.targetKind, row.targetApiVersion) ===
+                  subject.group) ||
+              (replicaSetOwner != null &&
+                row.targetKind === replicaSetOwner.kind &&
+                row.targetName === replicaSetOwner.name &&
+                targetGroup(row.targetKind, row.targetApiVersion) ===
+                  subject.group)
             : row.targetKind === subject.kind &&
               row.targetName === subject.name &&
               targetGroup(row.targetKind, row.targetApiVersion) ===

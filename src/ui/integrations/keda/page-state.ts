@@ -6,17 +6,21 @@ export function hpaReading(
   query: { data?: ScalerHpaSummary | null; error?: unknown },
   t: T,
   kind: string = "ScaledJob",
-  hpaName: string | null = null
+  hpaName: string | null = null,
+  includeHpaName = true
 ) {
   if (kind !== "ScaledObject" && kind !== "ScaledJob" && hpaName === null) {
     hpaName = kind;
     kind = "ScaledJob";
   }
   const expected = kind === "ScaledObject";
-  const prefix = hpaName
-    ? ` · HPA ${hpaName}`
-    : expected
-      ? ` · HPA ${t("share", "notWrittenYet")}`
+  const prefix =
+    includeHpaName || hpaName === null
+      ? hpaName
+        ? ` · HPA ${hpaName}`
+        : expected
+          ? ` · HPA ${t("share", "notWrittenYet")}`
+          : ""
       : "";
   if (query.error)
     return `${prefix} · ${

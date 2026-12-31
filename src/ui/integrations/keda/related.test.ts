@@ -145,6 +145,18 @@ describe("KEDA relations", () => {
               },
               status: {},
             },
+            {
+              name: "replicaset-scaler",
+              namespace: "shop",
+              kind: "ScaledObject",
+              spec: {
+                scaleTargetRef: {
+                  name: "payments-abc123",
+                  kind: "ReplicaSet",
+                },
+              },
+              status: {},
+            },
           ] as never)
         : ([] as never)
     );
@@ -165,8 +177,8 @@ describe("KEDA relations", () => {
       namespace: "shop",
       name: "payments-abc123",
     });
-    expect(related).toContainEqual(
-      expect.objectContaining({ kind: "ScaledObject", name: "payments-scaler" })
+    expect(related?.map((row) => row.name)).toEqual(
+      expect.arrayContaining(["payments-scaler", "replicaset-scaler"])
     );
   });
 });

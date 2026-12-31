@@ -265,6 +265,43 @@ describe("KEDA metadata model", () => {
     });
   });
 
+  /** Existing HPAs distinguish an absent current metric from a real zero. */
+  it("keeps missing and zero current HPA values distinct", () => {
+    const hpa = {
+      name: "keda-hpa-payments",
+      namespace: "shop",
+      spec: {
+        metrics: [
+          {
+            type: "External",
+            external: {
+              metric: { name: "orders" },
+              target: { type: "Value", value: "10" },
+            },
+          },
+        ],
+      },
+      status: {},
+    };
+    expect(hpaSummaryOf(hpa)?.metrics[0].current).toBeNull();
+    expect(
+      hpaSummaryOf({
+        ...hpa,
+        status: {
+          currentMetrics: [
+            {
+              type: "External",
+              external: {
+                metric: { name: "orders" },
+                current: { value: "0" },
+              },
+            },
+          ],
+        },
+      })?.metrics[0].current
+    ).toBe("0");
+  });
+
   /** ScaledJob keeps its target shape without pretending it is a Deployment. */
   it("reads a ScaledJob jobTargetRef", () => {
     expect(

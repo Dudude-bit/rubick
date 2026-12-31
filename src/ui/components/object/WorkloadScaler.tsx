@@ -100,7 +100,7 @@ export function WorkloadScaler({ subject, state }: WorkloadScalerProps) {
                 ? ` · ${story.triggers.map((trigger) => `${trigger.name ? `${trigger.type}/${trigger.name}` : trigger.type} · ${trigger.failures === null ? t("share", "notWrittenYet") : t("count", "failures", { n: trigger.failures })} · ${trigger.status ?? t("share", "notWrittenYet")}`).join(", ")}`
                 : ""}
               {story.hpaApplicable
-                ? ` · HPA ${story.hpa?.name ?? story.hpaName ?? t("share", "notWrittenYet")} · ${story.hpa ? "" : story.hpaUnread ? t("nav", "notLookedAt") : t("share", "notWrittenYet")}`
+                ? ` · HPA ${story.hpa?.name ?? story.hpaName ?? t("share", "notWrittenYet")}${story.hpa ? "" : ` · ${story.hpaUnread ? t("nav", "notLookedAt") : t("share", "notWrittenYet")}`}`
                 : ""}
               {story.hpa?.metrics
                 .map(

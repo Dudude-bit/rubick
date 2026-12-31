@@ -53,4 +53,28 @@ describe("KEDA object report", () => {
     );
     expect(JSON.stringify(sections)).toContain("Fallback: True");
   });
+
+  /** Ready failure wins over an ordinary inactive condition without fallback. */
+  it("reports Ready failure and its reason before Active false", () => {
+    const sections = reportOf(
+      {
+        group: "keda.sh",
+        kind: "ScaledObject",
+        namespace: "shop",
+        name: "payments-scaler",
+        spec: { scaleTargetRef: { name: "payments" } },
+        status: {
+          conditions: [
+            { type: "Active", status: "False" },
+            { type: "Ready", status: "False", reason: "AuthFailed" },
+          ],
+        },
+      },
+      t
+    );
+    const text = JSON.stringify(sections);
+    expect(text).toContain("Ready: False");
+    expect(text).toContain('"role":"err"');
+    expect(text).toContain("AuthFailed");
+  });
 });
