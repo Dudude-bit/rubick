@@ -208,7 +208,7 @@ pub(super) fn redact_keda_value(object: &mut serde_json::Value) {
     match kind.as_str() {
         "ScaledObject" | "ScaledJob" => redact_keda_spec_fields(fields, kind.as_str()),
         "TriggerAuthentication" | "ClusterTriggerAuthentication" => {
-            redact_keda_spec_fields(fields, kind.as_str())
+            redact_keda_spec_fields(fields, kind.as_str());
         }
         _ => {}
     }
@@ -221,7 +221,7 @@ fn redact_keda_spec_fields(fields: &mut serde_json::Map<String, serde_json::Valu
     match kind {
         "ScaledObject" | "ScaledJob" => redact_keda_scaler_spec(spec),
         "TriggerAuthentication" | "ClusterTriggerAuthentication" => {
-            redact_keda_authentication_spec(spec)
+            redact_keda_authentication_spec(spec);
         }
         _ => {}
     }
@@ -414,6 +414,7 @@ pub fn dynamic_object_to_custom_resource_info(obj: &DynamicObject) -> CustomReso
     }
 }
 
+#[must_use]
 pub fn dynamic_object_to_detail_info(obj: &DynamicObject) -> CustomResourceDetailInfo {
     let f = extract_common_fields(obj);
     CustomResourceDetailInfo {
