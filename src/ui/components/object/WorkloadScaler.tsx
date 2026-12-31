@@ -105,7 +105,7 @@ export function WorkloadScaler({ subject, state }: WorkloadScalerProps) {
               {story.hpa?.metrics
                 .map(
                   (metric) =>
-                    ` · ${metric.name}: ${metric.current ?? t("share", "notWrittenYet")}/${metric.target ?? t("share", "notWrittenYet")}`
+                    ` · ${metric.name}${metric.container ? `/${metric.container}` : ""}: ${metric.current ?? t("share", "notWrittenYet")}/${metric.target ?? t("share", "notWrittenYet")}`
                 )
                 .join("") ?? ""}
             </span>

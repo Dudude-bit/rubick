@@ -72,6 +72,16 @@ export function conditionRows(resource: Resource): ScalerCondition[] {
 }
 
 export function pausedOf(resource: Resource): boolean | null {
+  if (resource.kind === "ScaledJob") {
+    const value = resource.annotations?.["autoscaling.keda.sh/paused"];
+    return value === "true"
+      ? true
+      : value === "false"
+        ? false
+        : value
+          ? true
+          : null;
+  }
   const pausedReplicas =
     resource.annotations?.["autoscaling.keda.sh/paused-replicas"];
   if (typeof pausedReplicas === "string" && pausedReplicas.length > 0)
@@ -85,6 +95,7 @@ export function pausedOf(resource: Resource): boolean | null {
 }
 
 export function pausedDirectionOf(resource: Resource): "in" | "out" | null {
+  if (resource.kind === "ScaledJob") return null;
   if (resource.annotations?.["autoscaling.keda.sh/paused-scale-in"] === "true")
     return "in";
   if (resource.annotations?.["autoscaling.keda.sh/paused-scale-out"] === "true")
@@ -309,6 +320,11 @@ export function hpaSummaryOf(
     return [
       {
         name: metricName,
+        container:
+          source === "containerResource" &&
+          typeof descriptor.container === "string"
+            ? descriptor.container
+            : null,
         current: currentValue,
         target,
       },

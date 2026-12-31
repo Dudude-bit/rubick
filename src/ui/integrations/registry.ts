@@ -451,6 +451,7 @@ export interface ScalerCondition {
 /** A current/target metric only where the HPA wrote both values. */
 export interface ScalerMetricSummary {
   name: string;
+  container?: string | null;
   current: string | null;
   target: string | null;
 }

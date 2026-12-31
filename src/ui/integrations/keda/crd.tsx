@@ -3,7 +3,8 @@ import { matchMultiple, orNone, orNotWritten } from "../kit";
 import type { CrdView } from "../registry";
 import { scaledJobRow, scaledObjectRow, type KedaScalerRow } from "./model";
 import { toneOf } from "./model";
-import { hrefOf, objectLink } from "@/lib/links";
+import { HpaReference } from "./hpa-reference";
+import { objectLink } from "@/lib/links";
 
 const GROUP = "keda.sh";
 
@@ -101,19 +102,11 @@ const scalerColumns: CrdColumn[] = [
         namespace: row.namespace,
       });
       return link ? (
-        <a href={hrefOf(link)}>{row.hpaName}</a>
+        <HpaReference name={row.hpaName} namespace={row.namespace} />
       ) : (
         <span>{row.hpaName}</span>
       );
     },
-  },
-];
-
-const authColumns: CrdColumn[] = [
-  {
-    id: "name",
-    header: "name",
-    accessor: (resource) => resource.name,
   },
 ];
 
@@ -128,11 +121,6 @@ export const crd: CrdView = {
   matches: match,
   columnsFor: (kind) => {
     if (kind === "ScaledObject" || kind === "ScaledJob") return scalerColumns;
-    if (
-      kind === "TriggerAuthentication" ||
-      kind === "ClusterTriggerAuthentication"
-    )
-      return authColumns;
     return [];
   },
 };

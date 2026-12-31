@@ -584,7 +584,12 @@ fn redact_keda_object(object: &mut serde_json::Value, annotations: bool) {
                     continue;
                 };
                 let mut redacted = message;
-                for value in &keda_metadata_values {
+                let mut values = keda_metadata_values.clone();
+                values.sort_by(|left, right| {
+                    right.len().cmp(&left.len()).then_with(|| left.cmp(right))
+                });
+                values.dedup();
+                for value in &values {
                     let quoted = serde_json::to_string(value).unwrap_or_default();
                     redacted = redacted.replace(&quoted, &marker);
                     if value.len() > 1 {
