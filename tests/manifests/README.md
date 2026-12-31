@@ -128,8 +128,13 @@ serves the four CRDs without an operator and includes healthy, paused and
 failing scalers, a named HPA and both namespaced and cluster authentication
 objects. The live harness applies only this block and removes it on exit.
 
-`make apply-test-manifests` refuses to apply the general fixture when any of
-these KEDA CRDs already exists, so it cannot overwrite an installed operator.
+`make apply-test-manifests` applies the External Secrets and KEDA CRDs first,
+waits for each to become `Established`, and then applies the objects. It
+refuses an existing CRD unless it carries the matching fixture label
+`rubick.dudude-bit.dev/fixture=keda` or
+`rubick.dudude-bit.dev/fixture=external-secrets`. The live KEDA harness is
+stricter and refuses any pre-existing KEDA CRD because it removes the fixture
+on exit.
 
 Run this test only against a fresh, dedicated kind context. The harness refuses
 to run when any KEDA CRD already exists because it deletes the fixture on exit.

@@ -113,7 +113,28 @@ apply-test-manifests:
 			fi; \
 		fi; \
 	done
+	@for crd in externalsecrets.external-secrets.io secretstores.external-secrets.io clustersecretstores.external-secrets.io; do \
+		existing=$$(kubectl get crd "$$crd" --ignore-not-found -o name) || { \
+			echo "error: could not check $$crd; refusing to apply test manifests"; \
+			exit 1; \
+		}; \
+		if [ -n "$$existing" ]; then \
+			owner=$$(kubectl get crd "$$crd" -o jsonpath='{.metadata.labels.rubick\.dudude-bit\.dev/fixture}') || { \
+				echo "error: could not read ownership of $$crd; refusing to apply test manifests"; \
+				exit 1; \
+			}; \
+			if [ "$$owner" != "external-secrets" ]; then \
+				echo "error: $$crd already exists without the Rubick External Secrets fixture label"; \
+				exit 1; \
+			fi; \
+		fi; \
+	done
 	kubectl apply -f tests/manifests/k8s-gui-crds.yaml
+	kubectl apply -f tests/manifests/external-secrets-crds.yaml
+	kubectl apply -f tests/manifests/keda-crds.yaml
+	@for crd in externalsecrets.external-secrets.io secretstores.external-secrets.io clustersecretstores.external-secrets.io scaledobjects.keda.sh scaledjobs.keda.sh triggerauthentications.keda.sh clustertriggerauthentications.keda.sh; do \
+		kubectl wait --for=condition=Established --timeout=60s "crd/$$crd"; \
+	done
 	kubectl apply -f tests/manifests/k8s-gui-all.yaml
 
 # A 10 000-pod cluster to measure against; docs/perf.md says how.
