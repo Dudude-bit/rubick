@@ -123,8 +123,26 @@ apply-test-manifests:
 				echo "error: could not read ownership of $$crd; refusing to apply test manifests"; \
 				exit 1; \
 			}; \
-			if [ "$$owner" != "external-secrets" ]; then \
-				echo "error: $$crd already exists without the Rubick External Secrets fixture label"; \
+			if [ -z "$$owner" ]; then \
+				case "$$crd" in \
+					externalsecrets.external-secrets.io) expected='external-secrets.io|Namespaced|ExternalSecret|v1beta1|true' ;; \
+					secretstores.external-secrets.io) expected='external-secrets.io|Namespaced|SecretStore|v1beta1|true' ;; \
+					clustersecretstores.external-secrets.io) expected='external-secrets.io|Cluster|ClusterSecretStore|v1beta1|true' ;; \
+				esac; \
+				shape=$$(kubectl get crd "$$crd" -o jsonpath='{.spec.group}|{.spec.scope}|{.spec.names.kind}|{.spec.versions[*].name}|{.spec.versions[0].schema.openAPIV3Schema.x-kubernetes-preserve-unknown-fields}') || { \
+					echo "error: could not verify legacy Rubick ownership of $$crd; refusing to apply test manifests"; \
+					exit 1; \
+				}; \
+				if [ "$$shape" != "$$expected" ]; then \
+					echo "error: $$crd has no fixture label and is not the legacy Rubick External Secrets shape; refusing to modify it"; \
+					exit 1; \
+				fi; \
+				kubectl label crd "$$crd" rubick.dudude-bit.dev/fixture=external-secrets --overwrite || { \
+					echo "error: could not mark legacy Rubick CRD $$crd; refusing to apply test manifests"; \
+					exit 1; \
+				}; \
+			elif [ "$$owner" != "external-secrets" ]; then \
+				echo "error: $$crd already exists with a different fixture owner; refusing to apply test manifests"; \
 				exit 1; \
 			fi; \
 		fi; \

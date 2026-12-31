@@ -136,6 +136,11 @@ refuses an existing CRD unless it carries the matching fixture label
 stricter and refuses any pre-existing KEDA CRD because it removes the fixture
 on exit.
 
+For an older Rubick checkout that created the three External Secrets fixture
+CRDs before labels were added, the Make target verifies their exact fixture
+shape and adds the `external-secrets` label before continuing. Any other
+unlabelled or differently labelled CRD is refused and left untouched.
+
 Run this test only against a fresh, dedicated kind context. The harness refuses
 to run when any KEDA CRD already exists because it deletes the fixture on exit.
 Create a separate context first, or choose another new cluster name if this one

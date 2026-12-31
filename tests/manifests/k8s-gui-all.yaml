@@ -3487,16 +3487,6 @@ spec:
         target:
           type: Value
           value: "10"
-status:
-  currentReplicas: 2
-  desiredReplicas: 3
-  currentMetrics:
-    - type: External
-      external:
-        metric:
-          name: orders
-        current:
-          value: "7"
 ---
 apiVersion: keda.sh/v1alpha1
 kind: TriggerAuthentication

@@ -395,4 +395,40 @@ describe("KEDA metadata model", () => {
       })
     ).toBe("text-err");
   });
+
+  /** A failing trigger is cautionary while the same healthy trigger is successful. */
+  it("marks failing trigger health as a warning", () => {
+    const healthy = {
+      kind: "ScaledJob",
+      paused: false,
+      pausedDirection: null,
+      conditions: [
+        {
+          type: "Ready",
+          status: "True",
+          reason: null,
+          message: null,
+          lastTransitionTime: null,
+        },
+        {
+          type: "Active",
+          status: "True",
+          reason: null,
+          message: null,
+          lastTransitionTime: null,
+        },
+      ],
+      triggers: [
+        { type: "kafka", name: null, failures: 0, status: "Happy" as const },
+      ],
+      hpa: null,
+    };
+    expect(toneOf(healthy)).toBe("text-ok");
+    expect(
+      toneOf({
+        ...healthy,
+        triggers: [{ ...healthy.triggers[0], status: "Failing" as const }],
+      })
+    ).toBe("text-warn");
+  });
 });
