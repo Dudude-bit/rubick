@@ -88,7 +88,13 @@ const scalerColumns: CrdColumn[] = [
     cell: (value, t) => {
       const row = value as KedaScalerRow;
       if (!row.hpaName)
-        return <span className="text-fg-mut">{t("empty", "noneLower")}</span>;
+        return (
+          <span className="text-fg-mut">
+            {row.kind === "ScaledObject"
+              ? t("share", "notWrittenYet")
+              : t("empty", "noneLower")}
+          </span>
+        );
       const link = objectLink({
         kind: "HorizontalPodAutoscaler",
         name: row.hpaName,

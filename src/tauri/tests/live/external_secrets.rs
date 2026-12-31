@@ -57,7 +57,8 @@ fn apply_fixture(context: &str) -> FixtureGuard {
     let manifest = include_str!("../../../../tests/manifests/k8s-gui-all.yaml");
     let block = manifest
         .split_once(FIXTURE_MARKER)
-        .map(|(_, rest)| format!("{FIXTURE_MARKER}{rest}"))
+        .and_then(|(_, rest)| rest.split_once("# KEDA scaling diagnosis fixtures"))
+        .map(|(rest, _)| format!("{FIXTURE_MARKER}{rest}"))
         .expect("External Secrets fixture marker");
     let path = std::env::temp_dir().join(format!(
         "rubick-external-secrets-{}.yaml",

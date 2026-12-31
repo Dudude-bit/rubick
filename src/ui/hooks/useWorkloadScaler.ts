@@ -29,6 +29,7 @@ export function useWorkloadScaler(
   );
   const unread = capability.unknown || !!capability.scan.error;
   const controller = ownerReferences?.find((owner) => owner.controller);
+  const hasProviders = suppliers.length > 0;
   const query = useLiveQuery({
     queryKey: queryKeys.integrationData(
       context,
@@ -54,20 +55,18 @@ export function useWorkloadScaler(
       );
       return answers.flat();
     },
-    enabled: suppliers.length > 0 && !!kind && !!namespace && !!name,
+    enabled: hasProviders && !!kind && !!namespace && !!name,
     retry: false,
     staleTime: 30_000,
     refresh: "resourceList",
   });
   return {
-    available:
-      suppliers.length > 0 ||
-      unread ||
-      (query.data?.length ?? 0) > 0 ||
-      query.error !== null,
-    pending: query.isPending && suppliers.length > 0,
+    available: hasProviders || unread,
+    pending: query.isPending && hasProviders,
     unread,
-    stories: query.data ?? [],
-    error: (query.error as Error) ?? (capability.scan.error as Error) ?? null,
+    stories: hasProviders ? (query.data ?? []) : [],
+    error: hasProviders
+      ? ((query.error as Error) ?? null)
+      : ((capability.scan.error as Error) ?? null),
   };
 }

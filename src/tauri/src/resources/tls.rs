@@ -556,13 +556,42 @@ fn redact_keda_object(object: &mut serde_json::Value, annotations: bool) {
         .and_then(serde_json::Value::as_str)
         .unwrap_or_default()
         .to_string();
+    let mut keda_metadata_values = Vec::new();
     if let Some(spec) = fields.get_mut("spec") {
         match kind.as_str() {
-            "ScaledObject" | "ScaledJob" => redact_keda_scaler_spec(spec),
+            "ScaledObject" | "ScaledJob" => keda_metadata_values = redact_keda_scaler_spec(spec),
             "TriggerAuthentication" | "ClusterTriggerAuthentication" => {
                 redact_keda_authentication_spec(spec);
             }
             _ => {}
+        }
+    }
+    if !keda_metadata_values.is_empty() {
+        if let Some(conditions) = fields
+            .get_mut("status")
+            .and_then(serde_json::Value::as_object_mut)
+            .and_then(|status| status.get_mut("conditions"))
+            .and_then(serde_json::Value::as_array_mut)
+        {
+            let marker = serde_json::to_string(WITHHELD_MARKER).unwrap_or_default();
+            for condition in conditions {
+                let Some(message) = condition
+                    .as_object_mut()
+                    .and_then(|entry| entry.get_mut("message"))
+                    .and_then(|value| value.as_str())
+                    .map(str::to_string)
+                else {
+                    continue;
+                };
+                let mut redacted = message;
+                for value in &keda_metadata_values {
+                    let quoted = serde_json::to_string(value).unwrap_or_default();
+                    redacted = redacted.replace(&quoted, &marker);
+                }
+                if let Some(entry) = condition.as_object_mut() {
+                    entry.insert("message".into(), serde_json::Value::String(redacted));
+                }
+            }
         }
     }
     if annotations {
@@ -590,24 +619,27 @@ fn redact_keda_object(object: &mut serde_json::Value, annotations: bool) {
     }
 }
 
-fn redact_keda_scaler_spec(spec: &mut serde_json::Value) {
+fn redact_keda_scaler_spec(spec: &mut serde_json::Value) -> Vec<String> {
+    let mut values = Vec::new();
     let Some(fields) = spec.as_object_mut() else {
-        return;
+        return values;
     };
     if let Some(job_target_ref) = fields.get_mut("jobTargetRef") {
+        collect_keda_strings(job_target_ref, &mut values);
         redact_keda_metadata(job_target_ref);
     }
     let Some(triggers) = fields
         .get_mut("triggers")
         .and_then(serde_json::Value::as_array_mut)
     else {
-        return;
+        return values;
     };
     for trigger in triggers {
         let Some(trigger) = trigger.as_object_mut() else {
             continue;
         };
         if let Some(metadata) = trigger.get_mut("metadata") {
+            collect_keda_strings(metadata, &mut values);
             redact_keda_metadata(metadata);
         }
         if let Some(authentication) = trigger
@@ -616,6 +648,24 @@ fn redact_keda_scaler_spec(spec: &mut serde_json::Value) {
         {
             authentication.retain(|key, _| key == "name" || key == "kind");
         }
+    }
+    values
+}
+
+fn collect_keda_strings(value: &serde_json::Value, values: &mut Vec<String>) {
+    match value {
+        serde_json::Value::String(value) => values.push(value.clone()),
+        serde_json::Value::Array(values_list) => {
+            for child in values_list {
+                collect_keda_strings(child, values);
+            }
+        }
+        serde_json::Value::Object(fields) => {
+            for child in fields.values() {
+                collect_keda_strings(child, values);
+            }
+        }
+        _ => {}
     }
 }
 

@@ -91,7 +91,7 @@ export function WorkloadScaler({ subject, state }: WorkloadScalerProps) {
               showKind
               showNamespace
             />
-            <span className={toneOf(story)}>
+            <span className={toneOf({ ...story, kind: story.sourceKind })}>
               {conditionText(story, t)}
               {story.paused === true ? ` · ${t("columns", "paused")}` : ""}
               {story.triggers.length > 0

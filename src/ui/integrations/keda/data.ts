@@ -99,6 +99,20 @@ function matchesTarget(row: KedaScalerRow, subject: WorkloadScaleSubject) {
       ) === true
     );
   }
+  if (
+    subject.kind === "ReplicaSet" &&
+    row.targetKind === "Deployment" &&
+    row.namespace === subject.namespace
+  ) {
+    return (
+      subject.ownerReferences?.some(
+        (owner) =>
+          owner.controller === true &&
+          owner.kind === "Deployment" &&
+          owner.name === row.targetName
+      ) === true
+    );
+  }
   return (
     row.targetName === subject.name &&
     row.targetKind === subject.kind &&

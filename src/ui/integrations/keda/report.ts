@@ -4,6 +4,7 @@ import { refOf } from "@/lib/report-parts";
 import type { ReportSection, ReportValue } from "@/lib/report";
 import { iconSvg } from "@/lib/icon-svg";
 import { conditionRole } from "@/lib/condition-health";
+import { statusRole } from "@/lib/status-role";
 import { conditionsFromStatus } from "../kit";
 import { GROUP, SCALED_JOBS_CRD, SCALED_OBJECTS_CRD } from "./data";
 import { scaledJobRow, scaledObjectRow } from "./model";
@@ -94,9 +95,11 @@ function reportFor(
           trigger.failures === null
             ? t("share", "notWrittenYet")
             : t("count", "failures", { n: trigger.failures });
+        const unread = trigger.status === null || trigger.failures === null;
         return {
           text: `${name} · ${failures} · ${status}`,
-          unread: trigger.status === null || trigger.failures === null,
+          unread,
+          role: unread ? "warn" : statusRole(trigger.status!),
         };
       }),
     });

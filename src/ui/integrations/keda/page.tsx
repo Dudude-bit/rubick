@@ -112,6 +112,7 @@ function ObjectsTab({
           const hpaUnread =
             hpaQuery?.isError === true &&
             errorCode(hpaQuery.error) !== ERROR_CODES.NOT_FOUND;
+          const hpa = hpaQuery?.isError ? null : (hpaQuery?.data ?? null);
           return (
             <div
               key={`${resource.namespace ?? ""}/${resource.name}`}
@@ -129,7 +130,7 @@ function ObjectsTab({
                 className={`text-caption ${toneOf({
                   ...row,
                   kind: row.kind,
-                  hpa: hpaQuery?.data ?? null,
+                  hpa,
                   hpaUnread,
                 })}`}
               >

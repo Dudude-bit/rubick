@@ -257,6 +257,7 @@ export function ReplicaSetDetail() {
               kind: "ReplicaSet",
               namespace: namespace ?? "",
               name: name ?? "",
+              ownerReferences: replicaSet?.ownerReferences,
             }}
             alerts={
               <AlertsAbout

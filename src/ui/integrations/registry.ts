@@ -491,16 +491,16 @@ export function toneOf(story: {
   hpaUnread?: boolean;
   hpa?: ScalerHpaSummary | null;
 }): ScalerTone {
+  if (story.paused === true) return "text-warn";
   if (
     story.conditions.some(
       (condition) =>
         (condition.type === "Ready" && condition.status === "False") ||
-        (condition.type === "Active" && condition.status === "Unknown") ||
         (condition.type === "Fallback" && condition.status === "True")
     )
   )
     return "text-err";
-  if (story.paused === true || story.hpaUnread === true) return "text-warn";
+  if (story.hpaUnread === true) return "text-warn";
   if (
     story.kind === "ScaledObject" &&
     (!story.hpa || story.hpa.metrics.length === 0)
@@ -508,7 +508,10 @@ export function toneOf(story: {
     return "text-fg-mut";
   if (
     story.conditions.length === 0 ||
-    story.conditions.some((condition) => condition.status === "Unknown") ||
+    story.conditions.some(
+      (condition) =>
+        condition.status === "Unknown" && condition.type !== "Active"
+    ) ||
     story.conditions.some(
       (condition) => condition.type === "Active" && condition.status !== "True"
     ) ||
