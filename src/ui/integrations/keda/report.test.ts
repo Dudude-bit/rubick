@@ -79,6 +79,24 @@ describe("KEDA object report", () => {
     expect(text).toContain("AuthFailed");
   });
 
+  /** An absent pause annotation remains an explicit unknown fact in the object report. */
+  it("shows an unknown pause value", () => {
+    const sections = reportOf(
+      {
+        group: "keda.sh",
+        kind: "ScaledObject",
+        namespace: "shop",
+        name: "payments-scaler",
+        spec: { scaleTargetRef: { name: "payments" } },
+        status: { conditions: [{ type: "Ready", status: "True" }] },
+      },
+      t
+    );
+    const text = JSON.stringify(sections);
+    expect(text).toContain('"label":"Paused"');
+    expect(text).toContain("not written yet");
+  });
+
   /** A paused scaler stays cautionary even when its conditions are healthy. */
   it("marks paused scalers as a warning", () => {
     const sections = reportOf(

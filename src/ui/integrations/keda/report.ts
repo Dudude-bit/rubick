@@ -107,15 +107,16 @@ function reportFor(
     label: t("columns", "lastActive"),
     values: [{ text: row.lastActiveTime ?? t("share", "notWrittenYet") }],
   });
-  if (row.paused !== null || row.pausedDirection)
+  if (row.paused !== false || row.pausedDirection)
     rows.push({
       label: t("columns", "paused"),
       values: [
         {
           text:
             row.paused === null
-              ? row.pausedDirection!
+              ? (row.pausedDirection ?? t("share", "notWrittenYet"))
               : `${row.paused}${row.pausedDirection ? ` (${row.pausedDirection})` : ""}`,
+          unread: row.paused === null && !row.pausedDirection,
         },
       ],
     });
