@@ -30,6 +30,8 @@ import { KeyValueList } from "../../-object/detail-kv";
 import { governanceRows } from "./governance";
 import type { KeyValue } from "@/components/object/key-values";
 import type { ConnectionsRead } from "@/hooks/useConnections";
+import { useWorkloadScaler } from "@/hooks/useWorkloadScaler";
+import { WorkloadScaler } from "@/components/object/WorkloadScaler";
 
 export interface WorkloadOverviewProps {
   /**
@@ -44,6 +46,8 @@ export interface WorkloadOverviewProps {
   alerts?: ReactNode;
   /** What it uses. */
   usage?: ReactNode;
+  /** The workload identity used to ask detected scaling providers. */
+  scalingSubject?: { kind: string; namespace: string; name: string };
   /** How it is reached. */
   traffic?: ReactNode;
   /** Who calls it and whom it calls, where something measures flows. */
@@ -63,15 +67,24 @@ export function WorkloadOverview({
   count,
   alerts,
   usage,
+  scalingSubject,
   traffic,
   flows,
   declared,
   children,
 }: WorkloadOverviewProps) {
+  const scalingState = useWorkloadScaler(
+    scalingSubject?.kind,
+    scalingSubject?.namespace,
+    scalingSubject?.name
+  );
   return (
     <div className="contents">
       {alerts}
       {count}
+      {scalingSubject && (
+        <WorkloadScaler subject={scalingSubject} state={scalingState} />
+      )}
       {usage}
       {traffic}
       {flows}

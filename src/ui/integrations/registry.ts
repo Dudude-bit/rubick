@@ -455,6 +455,7 @@ export interface WorkloadScaleStory {
   sourceKind: string;
   sourceName: string;
   sourceNamespace: string;
+  sourceCrd: string;
   targetKind: string;
   targetName: string;
   targetApiVersion: string | null;

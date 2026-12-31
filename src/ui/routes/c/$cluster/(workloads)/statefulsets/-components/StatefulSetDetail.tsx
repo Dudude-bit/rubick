@@ -293,6 +293,11 @@ export function StatefulSetDetail() {
         content: (
           <>
             <WorkloadOverview
+              scalingSubject={{
+                kind: "StatefulSet",
+                namespace: namespace ?? "",
+                name: name ?? "",
+              }}
               alerts={
                 <AlertsAbout
                   kind={ResourceType.StatefulSet}

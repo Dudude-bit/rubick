@@ -116,6 +116,8 @@ import type {
   SecretProducerCondition,
   SecretProducerStore,
   SecretStoreKind,
+  WorkloadScaleStory,
+  WorkloadScaleSubject,
 } from "./registry";
 
 export {
@@ -163,6 +165,8 @@ export type {
   SecretProducerCondition,
   SecretProducerStore,
   SecretStoreKind,
+  WorkloadScaleStory,
+  WorkloadScaleSubject,
 };
 
 /**

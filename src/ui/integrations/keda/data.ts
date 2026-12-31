@@ -108,6 +108,7 @@ function storyOf(
     sourceKind: row.kind,
     sourceName: row.name,
     sourceNamespace: row.namespace,
+    sourceCrd: row.kind === "ScaledJob" ? SCALED_JOBS_CRD : SCALED_OBJECTS_CRD,
     targetKind: row.targetKind,
     targetName: row.targetName ?? "",
     targetApiVersion: row.targetApiVersion,

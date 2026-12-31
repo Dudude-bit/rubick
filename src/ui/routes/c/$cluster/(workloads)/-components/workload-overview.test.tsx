@@ -1,7 +1,7 @@
-import { afterEach, describe, it, expect } from "vite-plus/test";
+import { afterEach, describe, it, expect, vi } from "vite-plus/test";
 import { screen } from "@testing-library/react";
 
-import { CountBlock } from "./workload-overview";
+import { WorkloadOverview, CountBlock } from "./workload-overview";
 import { useGovernanceFindings } from "./use-governance-findings";
 import { FindingsBlock } from "../../-object/ProblemTone";
 import { Composition } from "@/components/object/detail-blocks";
@@ -10,6 +10,19 @@ import type { ObjectFacts, ResourceConnections } from "@/generated/types";
 import { useLocaleStore } from "@/stores/localeStore";
 import { renderWithRouter } from "@/test/render";
 import { cannotAllowOf } from "@/lib/governance";
+
+vi.mock("@/hooks/useWorkloadScaler", () => ({
+  useWorkloadScaler: vi.fn(() => ({
+    available: true,
+    pending: false,
+    unread: false,
+    stories: [],
+    error: null,
+  })),
+}));
+vi.mock("@/components/object/WorkloadScaler", () => ({
+  WorkloadScaler: () => <div data-testid="workload-scaler" />,
+}));
 
 const subject = {
   kind: "StatefulSet",
@@ -208,6 +221,25 @@ describe("CountBlock", () => {
     expect(
       screen.getByText(/is below its own floor: 1 healthy, 2 required/)
     ).toBeInTheDocument();
+  });
+});
+
+describe("WorkloadOverview scaling seam", () => {
+  /** The shared overview owns the provider block while ordinary content keeps its order. */
+  it("renders the scaling seam for a workload subject", async () => {
+    await renderWithRouter(
+      <WorkloadOverview
+        scalingSubject={{
+          kind: "Deployment",
+          namespace: "shop",
+          name: "payments",
+        }}
+        count={<div>count</div>}
+      />,
+      { at: "/c/prod/deployments/shop/payments", route: "/c/$cluster/$" }
+    );
+    expect(screen.getByTestId("workload-scaler")).toBeInTheDocument();
+    expect(screen.getByText("count")).toBeInTheDocument();
   });
 });
 

@@ -253,6 +253,11 @@ export function ReplicaSetDetail() {
         <>
           {ownerIssue && <RevisionOwnerNotice issue={ownerIssue} />}
           <WorkloadOverview
+            scalingSubject={{
+              kind: "ReplicaSet",
+              namespace: namespace ?? "",
+              name: name ?? "",
+            }}
             alerts={
               <AlertsAbout
                 kind={ResourceType.ReplicaSet}

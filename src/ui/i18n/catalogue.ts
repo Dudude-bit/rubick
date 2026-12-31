@@ -6849,6 +6849,8 @@ export const en = {
       "KEDA objects could not be read, so this page keeps the answer unknown instead of calling it empty.",
     readingKeda: "Reading KEDA…",
     kedaScalerFailed: "KEDA scaler reports a failure",
+    scalerCouldNotRead: "The scaler could not be read",
+    noScalers: "No scaler governs this workload.",
     printedMore: "Showing the first {count}. The cluster has more.",
     showMore: "Show more",
     showLess: "Show less",

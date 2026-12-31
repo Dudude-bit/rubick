@@ -164,6 +164,11 @@ export function JobDetail() {
         content: (
           <>
             <WorkloadOverview
+              scalingSubject={{
+                kind: "Job",
+                namespace: namespace ?? "",
+                name: name ?? "",
+              }}
               alerts={
                 <AlertsAbout
                   kind={ResourceType.Job}

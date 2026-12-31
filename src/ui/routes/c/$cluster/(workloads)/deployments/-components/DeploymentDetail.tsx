@@ -486,6 +486,11 @@ export function DeploymentDetail() {
           )}
 
           <WorkloadOverview
+            scalingSubject={{
+              kind: "Deployment",
+              namespace: namespace ?? "",
+              name: name ?? "",
+            }}
             alerts={
               <AlertsAbout
                 kind={ResourceType.Deployment}

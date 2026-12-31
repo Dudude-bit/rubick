@@ -1,0 +1,57 @@
+import {
+  useCapabilityProviders,
+  type WorkloadScaleStory,
+} from "@/integrations";
+import { useLiveQuery } from "@/hooks/useLiveQuery";
+import { queryKeys } from "@/lib/query-keys";
+import { useClusterStore } from "@/stores/clusterStore";
+
+export interface WorkloadScalerState {
+  available: boolean;
+  pending: boolean;
+  unread: boolean;
+  stories: WorkloadScaleStory[];
+  error: Error | null;
+}
+
+export function useWorkloadScaler(
+  kind: string | undefined,
+  namespace: string | undefined,
+  name: string | undefined
+): WorkloadScalerState {
+  const context = useClusterStore((state) => state.currentContext);
+  const capability = useCapabilityProviders("workload.scaler");
+  const suppliers = capability.providers.map(
+    ({ capability: supplier }) => supplier
+  );
+  const unread =
+    capability.unknown || (!!capability.scan.error && !capability.scan.data);
+  const query = useLiveQuery({
+    queryKey: queryKeys.integrationData(
+      context,
+      "workload-scaler",
+      kind ?? "",
+      namespace ?? "",
+      name ?? ""
+    ),
+    queryFn: async () => {
+      const answers = await Promise.all(
+        suppliers.map((supplier) =>
+          supplier({ kind: kind!, namespace: namespace!, name: name! })
+        )
+      );
+      return answers.flat();
+    },
+    enabled: suppliers.length > 0 && !!kind && !!namespace && !!name,
+    retry: false,
+    staleTime: 30_000,
+    refresh: "resourceList",
+  });
+  return {
+    available: suppliers.length > 0 || unread,
+    pending: query.isPending && suppliers.length > 0,
+    unread,
+    stories: query.data ?? [],
+    error: (query.error as Error) ?? null,
+  };
+}
