@@ -5,9 +5,19 @@ import type { ScalerHpaSummary } from "../registry";
 export function hpaReading(
   query: { data?: ScalerHpaSummary | null; error?: unknown },
   t: T,
+  kind: string = "ScaledJob",
   hpaName: string | null = null
 ) {
-  const prefix = hpaName ? ` · HPA ${hpaName}` : "";
+  if (kind !== "ScaledObject" && kind !== "ScaledJob" && hpaName === null) {
+    hpaName = kind;
+    kind = "ScaledJob";
+  }
+  const expected = kind === "ScaledObject";
+  const prefix = hpaName
+    ? ` · HPA ${hpaName}`
+    : expected
+      ? ` · HPA ${t("share", "notWrittenYet")}`
+      : "";
   if (query.error)
     return `${prefix} · ${
       errorCode(query.error) === ERROR_CODES.NOT_FOUND

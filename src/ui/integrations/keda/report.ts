@@ -78,10 +78,17 @@ function reportFor(
       ],
     });
   }
-  if (row.paused !== null)
+  if (row.paused !== null || row.pausedDirection)
     rows.push({
       label: t("columns", "paused"),
-      values: [{ text: String(row.paused) }],
+      values: [
+        {
+          text:
+            row.paused === null
+              ? row.pausedDirection!
+              : `${row.paused}${row.pausedDirection ? ` (${row.pausedDirection})` : ""}`,
+        },
+      ],
     });
   if (row.triggers.length > 0)
     rows.push({

@@ -109,7 +109,10 @@ function matchesTarget(row: KedaScalerRow, subject: WorkloadScaleSubject) {
         (owner) =>
           owner.controller === true &&
           owner.kind === "Deployment" &&
-          owner.name === row.targetName
+          owner.name === row.targetName &&
+          (row.targetApiVersion?.includes("/")
+            ? row.targetApiVersion.split("/", 1)[0]
+            : "apps") === owner.api_version.split("/", 1)[0]
       ) === true
     );
   }

@@ -155,7 +155,7 @@ function ObjectsTab({
                       )
                       .join(", ")}`
                   : ""}
-                {hpaReading(hpas[index] ?? {}, t, row.hpaName)}
+                {hpaReading(hpas[index] ?? {}, t, row.kind, row.hpaName)}
               </span>
             </div>
           );

@@ -99,8 +99,8 @@ export function WorkloadScaler({ subject, state }: WorkloadScalerProps) {
               {story.triggers.length > 0
                 ? ` · ${story.triggers.map((trigger) => `${trigger.name ? `${trigger.type}/${trigger.name}` : trigger.type} · ${trigger.failures === null ? t("share", "notWrittenYet") : t("count", "failures", { n: trigger.failures })} · ${trigger.status ?? t("share", "notWrittenYet")}`).join(", ")}`
                 : ""}
-              {story.hpa || story.hpaName
-                ? ` · HPA ${story.hpa?.name ?? story.hpaName} · ${story.hpa ? "" : story.hpaUnread ? t("nav", "notLookedAt") : t("share", "notWrittenYet")}`
+              {story.hpa || story.hpaName || story.sourceKind === "ScaledObject"
+                ? ` · HPA ${story.hpa?.name ?? story.hpaName ?? t("share", "notWrittenYet")} · ${story.hpa ? "" : story.hpaUnread ? t("nav", "notLookedAt") : t("share", "notWrittenYet")}`
                 : ""}
               {story.hpa?.metrics
                 .map(

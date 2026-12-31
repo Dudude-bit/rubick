@@ -51,7 +51,7 @@ export default defineVendor({
       staleTime: 60_000,
     }),
     load: () => import("./page"),
-    gate: { crd: SCALED_OBJECTS_CRD, namespaced: true },
+    gate: null,
     answers: { "workload.scaler": "?tab=scaledobjects" },
   },
   crd,
