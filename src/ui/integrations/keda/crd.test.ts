@@ -43,6 +43,7 @@ describe("KEDA CRD view", () => {
     expect(crd.matches("keda.sh", "ClusterTriggerAuthentication")).toBe(true);
     expect(crd.matches("keda.sh", "ScaledJob")).toBe(true);
     expect(crd.matches("other.example", "ScaledObject")).toBe(false);
+    expect(crd.columnsFor("KindNobodyDescribes")).toEqual([]);
   });
 
   /** Columns expose target and condition state but never provider metadata. */

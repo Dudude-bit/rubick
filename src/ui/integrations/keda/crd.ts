@@ -89,8 +89,13 @@ const match = matchMultiple([
 
 export const crd: CrdView = {
   matches: match,
-  columnsFor: (kind) =>
-    kind === "ScaledObject" || kind === "ScaledJob"
-      ? scalerColumns
-      : authColumns,
+  columnsFor: (kind) => {
+    if (kind === "ScaledObject" || kind === "ScaledJob") return scalerColumns;
+    if (
+      kind === "TriggerAuthentication" ||
+      kind === "ClusterTriggerAuthentication"
+    )
+      return authColumns;
+    return [];
+  },
 };
