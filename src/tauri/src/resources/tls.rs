@@ -573,48 +573,12 @@ fn redact_keda_object(object: &mut serde_json::Value, annotations: bool) {
             .and_then(|status| status.get_mut("conditions"))
             .and_then(serde_json::Value::as_array_mut)
         {
-            let marker = serde_json::to_string(WITHHELD_MARKER).unwrap_or_default();
             for condition in conditions {
-                let Some(message) = condition
-                    .as_object_mut()
-                    .and_then(|entry| entry.get_mut("message"))
-                    .and_then(|value| value.as_str())
-                    .map(str::to_string)
-                else {
-                    continue;
-                };
-                let mut redacted = message;
-                let mut values = keda_metadata_values.clone();
-                values.sort_by(|left, right| {
-                    right.len().cmp(&left.len()).then_with(|| left.cmp(right))
-                });
-                values.dedup();
-                for value in &values {
-                    let quoted = serde_json::to_string(value).unwrap_or_default();
-                    redacted = redacted.replace(&quoted, &marker);
-                    if value.len() > 1 {
-                        let mut from = 0;
-                        while let Some(offset) = redacted[from..].find(value) {
-                            let start = from + offset;
-                            let end = start + value.len();
-                            let boundary = |byte: Option<u8>| {
-                                byte.is_none_or(|byte| {
-                                    !((byte as char).is_ascii_alphanumeric() || byte == b'_')
-                                })
-                            };
-                            if boundary(redacted.as_bytes().get(start.wrapping_sub(1)).copied())
-                                && boundary(redacted.as_bytes().get(end).copied())
-                            {
-                                redacted.replace_range(start..end, WITHHELD_MARKER);
-                                from = start + WITHHELD_MARKER.len();
-                            } else {
-                                from = end;
-                            }
-                        }
-                    }
-                }
                 if let Some(entry) = condition.as_object_mut() {
-                    entry.insert("message".into(), serde_json::Value::String(redacted));
+                    entry.insert(
+                        "message".into(),
+                        serde_json::Value::String(WITHHELD_MARKER.to_string()),
+                    );
                 }
             }
         }
@@ -829,6 +793,51 @@ mod tests {
         assert!(facts.not_after.starts_with("2036-"));
         assert!(facts.self_signed);
         assert_eq!(facts.chain_length, 1);
+    }
+
+    /// Would break if an old controller message could retain a trigger value
+    /// after the current spec no longer contains that value.
+    #[test]
+    fn keda_status_messages_are_withheld_with_trigger_metadata() {
+        for kind in ["ScaledObject", "ScaledJob"] {
+            let old_value = "old-provider-secret";
+            let mut object = serde_json::json!({
+                "apiVersion": "keda.sh/v1alpha1",
+                "kind": kind,
+                "spec": {
+                    "triggers": [{
+                        "type": "kafka",
+                        "metadata": { "password": "new-provider-secret" }
+                    }]
+                },
+                "status": {
+                    "conditions": [
+                        {
+                            "type": "Ready",
+                            "status": "False",
+                            "message": format!("provider rejected {old_value}")
+                        },
+                        {
+                            "type": "Active",
+                            "status": "False",
+                            "message": "no trigger value here"
+                        }
+                    ]
+                }
+            });
+
+            redact_keda_value(&mut object);
+
+            assert_eq!(
+                object["status"]["conditions"][0]["message"],
+                WITHHELD_MARKER
+            );
+            assert_eq!(
+                object["status"]["conditions"][1]["message"],
+                WITHHELD_MARKER
+            );
+            assert!(!object.to_string().contains(old_value));
+        }
     }
 
     /// The issuer a public CA actually writes: a cryptic intermediate CN —

@@ -84,6 +84,24 @@ describe("useWorkloadScaler", () => {
     expect(result.current.unread).toBe(true);
   });
 
+  /** A failed installed-state scan remains unread even when detection says no provider is installed. */
+  it("keeps an installed false scan error unread", () => {
+    vi.mocked(useCapabilityProviders).mockReturnValue({
+      providers: [],
+      unknown: false,
+      scan: {
+        data: [{ id: "keda", installed: false }],
+        error: new Error("scan unavailable"),
+      },
+    } as never);
+    const { result } = renderHook(() =>
+      useWorkloadScaler("Deployment", "shop", "payments")
+    );
+    expect(result.current.available).toBe(true);
+    expect(result.current.unread).toBe(true);
+    expect(result.current.error?.message).toBe("scan unavailable");
+  });
+
   /** A provider error remains visible, and two provider stories remain two stories. */
   it("returns stories and preserves a refused read", () => {
     const supplier = vi.fn();

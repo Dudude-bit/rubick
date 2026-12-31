@@ -2,6 +2,15 @@ import type { T } from "@/i18n/useT";
 import { ERROR_CODES, errorCode } from "@/lib/error-utils";
 import type { ScalerHpaSummary } from "../registry";
 
+export function targetLabel(
+  targetKind: string,
+  targetName: string | null,
+  notWrittenYet: string
+) {
+  if (targetKind === "Job" && targetName === null) return targetKind;
+  return `${targetKind}/${targetName ?? notWrittenYet}`;
+}
+
 export function hpaReading(
   query: { data?: ScalerHpaSummary | null; error?: unknown },
   t: T,

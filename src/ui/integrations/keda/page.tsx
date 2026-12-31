@@ -35,7 +35,7 @@ import {
   toneOf,
   hasFailure,
 } from "./model";
-import { hpaReading } from "./page-state";
+import { hpaReading, targetLabel } from "./page-state";
 import { HpaReference } from "./hpa-reference";
 
 function ObjectsTab({
@@ -144,7 +144,11 @@ function ObjectsTab({
                   hpaUnread,
                 })}`}
               >
-                {row.targetKind}/{row.targetName ?? t("share", "notWrittenYet")}
+                {targetLabel(
+                  row.targetKind,
+                  row.targetName,
+                  t("share", "notWrittenYet")
+                )}
                 {row.paused === true || row.pausedDirection
                   ? ` · ${t("columns", "paused")}${row.pausedDirection ? ` (${row.pausedDirection})` : ""}`
                   : ""}

@@ -8,9 +8,8 @@ import { renderWithRouter } from "@/test/render";
 import { useClusterStore } from "@/stores/clusterStore";
 import { commands } from "@/lib/commands";
 import { ERROR_CODES } from "@/lib/error-utils";
-import KedaPage from "./page";
-import { Unread } from "./page";
-import { hpaReading } from "./page-state";
+import KedaPage, { Unread } from "./page";
+import { hpaReading, targetLabel } from "./page-state";
 
 vi.mock("@/lib/commands", () => ({
   commands: {
@@ -26,6 +25,14 @@ describe("KEDA page", () => {
     useClusterStore.setState({ currentContext: "test" });
     vi.clearAllMocks();
     vi.mocked(commands.listCustomResources).mockResolvedValue([] as never);
+  });
+
+  /** A ScaledJob has no single target name and should say only Job. */
+  it("does not invent a missing ScaledJob target name", () => {
+    expect(targetLabel("Job", null, "Not written yet")).toBe("Job");
+    expect(targetLabel("Deployment", null, "Not written yet")).toBe(
+      "Deployment/Not written yet"
+    );
   });
 
   /** The page exposes all tabs and updates the router search when a tab changes. */

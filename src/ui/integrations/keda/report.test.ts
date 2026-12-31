@@ -77,4 +77,44 @@ describe("KEDA object report", () => {
     expect(text).toContain('"role":"err"');
     expect(text).toContain("AuthFailed");
   });
+
+  /** A paused scaler stays cautionary even when its conditions are healthy. */
+  it("marks paused scalers as a warning", () => {
+    const sections = reportOf(
+      {
+        group: "keda.sh",
+        kind: "ScaledObject",
+        namespace: "shop",
+        name: "payments-scaler",
+        annotations: { "autoscaling.keda.sh/paused-scale-in": "true" },
+        spec: { scaleTargetRef: { name: "payments" } },
+        status: {
+          conditions: [
+            { type: "Ready", status: "True" },
+            { type: "Active", status: "True" },
+          ],
+        },
+      },
+      t
+    );
+    expect(JSON.stringify(sections)).toContain('"role":"warn"');
+  });
+
+  /** Missing KEDA conditions mean the controller was not read, not that it is healthy. */
+  it("marks a missing condition as unread warning", () => {
+    const sections = reportOf(
+      {
+        group: "keda.sh",
+        kind: "ScaledObject",
+        namespace: "shop",
+        name: "payments-scaler",
+        spec: { scaleTargetRef: { name: "payments" } },
+        status: {},
+      },
+      t
+    );
+    const text = JSON.stringify(sections);
+    expect(text).toContain('"role":"warn"');
+    expect(text).toContain('"unread":true');
+  });
 });

@@ -61,7 +61,11 @@ function reportFor(
             : t("share", "notWrittenYet"),
           quiet: !condition,
           unread: !condition || condition.status === "Unknown",
-          role: condition ? conditionRole(condition, conditions) : undefined,
+          role: !condition
+            ? "warn"
+            : row.paused === true || row.pausedDirection
+              ? "warn"
+              : conditionRole(condition, conditions),
         },
       ],
     },
