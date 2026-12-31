@@ -119,6 +119,22 @@ describe("KEDA metadata model", () => {
     );
   });
 
+  /** Multiple metrics for one trigger contribute their worst health and highest failure count. */
+  it("combines all indexed trigger health entries", () => {
+    const row = resource({
+      spec: { triggers: [{ type: "kafka", name: "orders" }] },
+      status: {
+        health: {
+          "s0-orders-a": { numberOfFailures: 1, status: "Happy" },
+          "s0-orders-b": { numberOfFailures: 3, status: "Failing" },
+        },
+      },
+    });
+    expect(triggerSummaries(row)).toEqual([
+      { type: "kafka", name: "orders", failures: 3, status: "Failing" },
+    ]);
+  });
+
   /** Current and target values are unknown until the HPA writes them. */
   it("keeps HPA metric values only when the API supplied them", () => {
     expect(

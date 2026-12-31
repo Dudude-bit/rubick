@@ -540,6 +540,15 @@ pub fn redact_keda_value(object: &mut serde_json::Value) {
     redact_keda_object(object, true);
 }
 
+const KEDA_SAFE_CONDITION_MESSAGES: [&str; 6] = [
+    "ScaledObject is defined correctly and is ready for scaling",
+    "ScaledJob is defined correctly and is ready to scaling",
+    "ScaledObject is paused",
+    "ScaledJob is paused",
+    "ScaledJob is unpaused",
+    "No fallbacks are active on this scaled object",
+];
+
 fn redact_keda_object(object: &mut serde_json::Value, annotations: bool) {
     let Some(fields) = object.as_object_mut() else {
         return;
@@ -580,10 +589,16 @@ fn redact_keda_object(object: &mut serde_json::Value, annotations: bool) {
         {
             for condition in conditions {
                 if let Some(entry) = condition.as_object_mut() {
-                    entry.insert(
-                        "message".into(),
-                        serde_json::Value::String(WITHHELD_MARKER.to_string()),
-                    );
+                    let Some(message) = entry.get("message").and_then(serde_json::Value::as_str)
+                    else {
+                        continue;
+                    };
+                    if !KEDA_SAFE_CONDITION_MESSAGES.contains(&message) {
+                        entry.insert(
+                            "message".into(),
+                            serde_json::Value::String(WITHHELD_MARKER.to_string()),
+                        );
+                    }
                 }
             }
         }
@@ -844,6 +859,13 @@ mod tests {
                 WITHHELD_MARKER
             );
             assert!(!object.to_string().contains(old_value));
+
+            object["status"]["conditions"][1]["message"] = "ScaledObject is paused".into();
+            redact_keda_value(&mut object);
+            assert_eq!(
+                object["status"]["conditions"][1]["message"],
+                "ScaledObject is paused"
+            );
         }
     }
 

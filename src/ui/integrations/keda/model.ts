@@ -117,20 +117,44 @@ export function triggerSummaries(resource: Resource): ScalerTriggerSummary[] {
     const type = text(value.type);
     if (!type) return [];
     const name = text(value.name);
-    const indexedMetric = Object.keys(healthMap).find((key) =>
-      key.startsWith(`s${index}-`)
-    );
-    const healthEntry = healthMap[indexedMetric ?? name ?? ""];
-    const healthValue =
-      healthEntry && typeof healthEntry === "object"
-        ? (healthEntry as Record<string, unknown>)
-        : {};
+    const indexedEntries = Object.entries(healthMap)
+      .filter(([key]) => key.startsWith(`s${index}-`))
+      .map(([, entry]) =>
+        entry && typeof entry === "object"
+          ? (entry as Record<string, unknown>)
+          : {}
+      );
+    const healthEntries =
+      indexedEntries.length > 0
+        ? indexedEntries
+        : [
+            healthMap[name ?? ""] && typeof healthMap[name ?? ""] === "object"
+              ? (healthMap[name ?? ""] as Record<string, unknown>)
+              : {},
+          ];
+    const failures = healthEntries.reduce<number | null>((highest, entry) => {
+      const current = number(entry.numberOfFailures);
+      return current === null
+        ? highest
+        : highest === null
+          ? current
+          : Math.max(highest, current);
+    }, null);
+    const statuses = healthEntries
+      .map((entry) => text(entry.status))
+      .filter((entry): entry is string => entry !== null);
+    const status = statuses.some((entry) => entry === "Failing")
+      ? "Failing"
+      : statuses.length === healthEntries.length &&
+          statuses.every((entry) => entry === "Happy")
+        ? "Happy"
+        : null;
     return [
       {
         type,
         name,
-        failures: number(healthValue.numberOfFailures),
-        status: text(healthValue.status),
+        failures,
+        status,
       },
     ];
   });

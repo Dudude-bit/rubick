@@ -689,7 +689,8 @@ export interface Capabilities {
   }) => Promise<SecretProducer[]>;
   /** Safe scaler stories for one workload, or an empty confirmed answer. */
   "workload.scaler": (
-    input: WorkloadScaleSubject
+    input: WorkloadScaleSubject,
+    options?: { signal?: AbortSignal }
   ) => Promise<WorkloadScaleStory[]>;
   /**
    * Whether this Service is a proxy the vendor owns — and what stands

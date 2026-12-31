@@ -128,6 +128,9 @@ serves the four CRDs without an operator and includes healthy, paused and
 failing scalers, a named HPA and both namespaced and cluster authentication
 objects. The live harness applies only this block and removes it on exit.
 
+`make apply-test-manifests` refuses to apply the general fixture when any of
+these KEDA CRDs already exists, so it cannot overwrite an installed operator.
+
 Run this test only against a fresh, dedicated kind context. The harness refuses
 to run when any KEDA CRD already exists because it deletes the fixture on exit.
 Create a separate context first, or choose another new cluster name if this one

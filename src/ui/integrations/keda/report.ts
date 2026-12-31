@@ -5,6 +5,7 @@ import type { ReportSection, ReportValue } from "@/lib/report";
 import { iconSvg } from "@/lib/icon-svg";
 import { conditionRole } from "@/lib/condition-health";
 import { statusRole } from "@/lib/status-role";
+import { WITHHELD_MARKER } from "@/lib/withheld";
 import { conditionsFromStatus } from "../kit";
 import { GROUP, SCALED_JOBS_CRD, SCALED_OBJECTS_CRD } from "./data";
 import { scaledJobRow, scaledObjectRow } from "./model";
@@ -139,7 +140,14 @@ function reportFor(
   if (condition?.message)
     rows.push({
       label: t("columns", "controllerMessage"),
-      values: [{ text: condition.message }],
+      values: [
+        {
+          text:
+            condition.message === WITHHELD_MARKER
+              ? t("share", "textHidden")
+              : condition.message,
+        },
+      ],
     });
   return {
     id: `keda-${object.kind.toLowerCase()}`,

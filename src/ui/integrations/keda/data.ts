@@ -53,11 +53,33 @@ async function readKind(
   }
 }
 
-export async function fetchPicture(): Promise<KedaPicture> {
+async function readScopedKind(
+  kind: string,
+  crd: string,
+  namespaceScope: readonly string[]
+): Promise<KindRead> {
+  const namespaces: Array<string | null> =
+    namespaceScope.length === 0 ? [null] : [...namespaceScope];
+  const reads = await Promise.all(
+    namespaces.map((namespace) => readKind(kind, crd, namespace))
+  );
+  return {
+    items: reads.flatMap((read) => read.items),
+    unread: reads.find((read) => read.unread)?.unread ?? null,
+  };
+}
+
+export async function fetchPicture(
+  namespaceScope: readonly string[] = []
+): Promise<KedaPicture> {
   const [objects, jobs, auth, clusterAuth] = await Promise.all([
-    readKind("ScaledObject", SCALED_OBJECTS_CRD),
-    readKind("ScaledJob", SCALED_JOBS_CRD),
-    readKind("TriggerAuthentication", TRIGGER_AUTHENTICATIONS_CRD),
+    readScopedKind("ScaledObject", SCALED_OBJECTS_CRD, namespaceScope),
+    readScopedKind("ScaledJob", SCALED_JOBS_CRD, namespaceScope),
+    readScopedKind(
+      "TriggerAuthentication",
+      TRIGGER_AUTHENTICATIONS_CRD,
+      namespaceScope
+    ),
     readKind(
       "ClusterTriggerAuthentication",
       CLUSTER_TRIGGER_AUTHENTICATIONS_CRD
@@ -124,7 +146,15 @@ function matchesTarget(row: KedaScalerRow, subject: WorkloadScaleSubject) {
   );
 }
 
-async function hpaFor(row: KedaScalerRow) {
+function abortIfNeeded(signal?: AbortSignal) {
+  if (!signal?.aborted) return;
+  const error = new Error("KEDA scaler read was cancelled");
+  error.name = "AbortError";
+  throw error;
+}
+
+async function hpaFor(row: KedaScalerRow, signal?: AbortSignal) {
+  abortIfNeeded(signal);
   if (!row.hpaName) return { hpa: null, unread: false };
   try {
     const hpa = await commands.getCustomResource(
@@ -132,18 +162,33 @@ async function hpaFor(row: KedaScalerRow) {
       row.hpaName,
       row.namespace
     );
+    abortIfNeeded(signal);
     return { hpa: hpaSummaryOf(hpa), unread: false };
   } catch (error) {
+    abortIfNeeded(signal);
     if (errorCode(error) === ERROR_CODES.NOT_FOUND)
       return { hpa: null, unread: false };
     return { hpa: null, unread: true };
   }
 }
 
-async function listScaler(crd: string, namespace: string) {
+async function listScaler(
+  crd: string,
+  namespace: string,
+  signal?: AbortSignal
+) {
+  abortIfNeeded(signal);
   try {
-    return await commands.listCustomResources(crd, namespace, null, null);
+    const items = await commands.listCustomResources(
+      crd,
+      namespace,
+      null,
+      null
+    );
+    abortIfNeeded(signal);
+    return items;
   } catch (error) {
+    abortIfNeeded(signal);
     // Older KEDA installs may not serve ScaledJob. That is a real absence,
     // while a refusal or transport failure must remain an unread answer.
     if (errorCode(error) === ERROR_CODES.NOT_FOUND) return [];
@@ -178,17 +223,21 @@ function storyOf(
 
 /** Return every scaler for a workload. A failed list or HPA read remains an error. */
 export async function scalersFor(
-  subject: WorkloadScaleSubject
+  subject: WorkloadScaleSubject,
+  options: { signal?: AbortSignal } = {}
 ): Promise<WorkloadScaleStory[]> {
+  abortIfNeeded(options.signal);
   const rows = await listScaler(
     subject.kind === "Job" ? SCALED_JOBS_CRD : SCALED_OBJECTS_CRD,
-    subject.namespace
+    subject.namespace,
+    options.signal
   ).then((items) =>
     items.map(subject.kind === "Job" ? scaledJobRow : scaledObjectRow)
   );
+  abortIfNeeded(options.signal);
   return Promise.all(
     rows
       .filter((row) => matchesTarget(row, subject))
-      .map(async (row) => storyOf(row, await hpaFor(row)))
+      .map(async (row) => storyOf(row, await hpaFor(row, options.signal)))
   );
 }

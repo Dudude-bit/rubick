@@ -23,6 +23,9 @@ export function useWorkloadScaler(
   ownerReferences?: WorkloadScaleSubject["ownerReferences"]
 ): WorkloadScalerState {
   const context = useClusterStore((state) => state.currentContext);
+  const connectionAttemptId = useClusterStore(
+    (state) => state.connectionAttemptId
+  );
   const capability = useCapabilityProviders("workload.scaler");
   const suppliers = capability.providers.map(
     ({ capability: supplier }) => supplier
@@ -34,6 +37,7 @@ export function useWorkloadScaler(
     queryKey: queryKeys.integrationData(
       context,
       "workload-scaler",
+      connectionAttemptId,
       kind ?? "",
       namespace ?? "",
       name ?? "",
@@ -41,16 +45,19 @@ export function useWorkloadScaler(
       controller?.name ?? "",
       controller?.uid ?? ""
     ),
-    queryFn: async () => {
+    queryFn: async ({ signal }) => {
       const answers = await Promise.all(
         suppliers.map((supplier) =>
-          supplier({
-            kind: kind!,
-            namespace: namespace!,
-            name: name!,
-            group,
-            ownerReferences,
-          })
+          supplier(
+            {
+              kind: kind!,
+              namespace: namespace!,
+              name: name!,
+              group,
+              ownerReferences,
+            },
+            { signal }
+          )
         )
       );
       return answers.flat();

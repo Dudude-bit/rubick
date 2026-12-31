@@ -10,6 +10,7 @@ vi.mock("@/lib/commands", () => ({
 import { commands } from "@/lib/commands";
 import {
   CLUSTER_TRIGGER_AUTHENTICATIONS_CRD,
+  TRIGGER_AUTHENTICATIONS_CRD,
   SCALED_JOBS_CRD,
   SCALED_OBJECTS_CRD,
   fetchPicture,
@@ -66,6 +67,27 @@ describe("KEDA bounded reads", () => {
       null,
       null
     );
+  });
+
+  /** A namespace scope fans namespaced KEDA reads out while cluster auth stays global. */
+  it("reads scoped KEDA kinds per namespace", async () => {
+    vi.mocked(commands.listCustomResources).mockResolvedValue([] as never);
+    await fetchPicture(["shop", "tools"]);
+    const calls = vi.mocked(commands.listCustomResources).mock.calls;
+    expect(calls).toContainEqual([SCALED_OBJECTS_CRD, "shop", null, null]);
+    expect(calls).toContainEqual([SCALED_OBJECTS_CRD, "tools", null, null]);
+    expect(calls).toContainEqual([
+      TRIGGER_AUTHENTICATIONS_CRD,
+      "shop",
+      null,
+      null,
+    ]);
+    expect(calls).toContainEqual([
+      CLUSTER_TRIGGER_AUTHENTICATIONS_CRD,
+      null,
+      null,
+      null,
+    ]);
   });
 
   /** A workload can have multiple independent scalers and the HPA read is bounded by status.hpaName. */
@@ -129,6 +151,19 @@ describe("KEDA bounded reads", () => {
       null,
       null
     );
+  });
+
+  /** A query cancelled during a cluster switch cannot publish a stale scaler answer. */
+  it("stops a scaler read when its query signal is aborted", async () => {
+    const controller = new AbortController();
+    controller.abort();
+    await expect(
+      scalersFor(
+        { kind: "Deployment", namespace: "shop", name: "payments" },
+        { signal: controller.signal }
+      )
+    ).rejects.toMatchObject({ name: "AbortError" });
+    expect(commands.listCustomResources).not.toHaveBeenCalled();
   });
 
   /** A known HPA name survives a refused HPA read as an explicit unknown. */

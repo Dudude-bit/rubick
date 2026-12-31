@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vite-plus/test";
 import { translate } from "@/i18n";
 import type { T } from "@/i18n/useT";
+import { WITHHELD_MARKER } from "@/lib/withheld";
 import { reportOf } from "./report";
 
 const t: T = (section, key, values) => translate("en", section, key, values);
@@ -116,5 +117,31 @@ describe("KEDA object report", () => {
     const text = JSON.stringify(sections);
     expect(text).toContain('"role":"warn"');
     expect(text).toContain('"unread":true');
+  });
+
+  /** The backend marker is translated before a condition message reaches the reader. */
+  it("translates a withheld condition message", () => {
+    const sections = reportOf(
+      {
+        group: "keda.sh",
+        kind: "ScaledObject",
+        namespace: "shop",
+        name: "payments-scaler",
+        spec: { scaleTargetRef: { name: "payments" } },
+        status: {
+          conditions: [
+            {
+              type: "Ready",
+              status: "False",
+              message: WITHHELD_MARKER,
+            },
+          ],
+        },
+      },
+      t
+    );
+    const text = JSON.stringify(sections);
+    expect(text).toContain("text hidden");
+    expect(text).not.toContain(WITHHELD_MARKER);
   });
 });

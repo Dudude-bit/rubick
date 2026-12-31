@@ -3308,6 +3308,7 @@ export const en = {
     wlFailed: "Failed",
     wlUpToDate: "Up to date",
     notWrittenYet: "not written yet",
+    textHidden: "text hidden",
     cmNotAfter: "Expires",
     cmIssuer: "Issuer",
     cmDnsNames: "DNS names",

@@ -60,4 +60,41 @@ describe("KEDA CRD view", () => {
     expect(values.join(" ")).toContain("AuthFailed");
     expect(values.join(" ")).not.toContain("secret");
   });
+
+  /** Condition and HPA columns keep their own unknown and absent states. */
+  it("draws unknown conditions and kind-specific HPA absence", () => {
+    const noConditions = {
+      ...(resource("ScaledObject") as Record<string, unknown>),
+      status: {},
+    } as never;
+    const columns = crd.columnsFor("ScaledObject");
+    const condition = columns.find((column) => column.id === "condition");
+    const hpa = columns.find((column) => column.id === "hpa");
+    expect(condition).toBeDefined();
+    expect(hpa).toBeDefined();
+    if (!condition || !hpa) throw new Error("KEDA columns missing");
+    expect(
+      drawn(
+        condition?.cell?.(condition.accessor(noConditions, t), t) ??
+          condition?.accessor(noConditions, t)
+      )
+    ).toContain("not written yet");
+    expect(
+      drawn(
+        hpa?.cell?.(hpa.accessor(noConditions, t), t) ??
+          hpa?.accessor(noConditions, t)
+      )
+    ).toContain("not written yet");
+
+    const scaledJob = {
+      ...(resource("ScaledJob") as Record<string, unknown>),
+      status: {},
+    } as never;
+    expect(
+      drawn(
+        hpa?.cell?.(hpa.accessor(scaledJob, t), t) ??
+          hpa?.accessor(scaledJob, t)
+      )
+    ).toContain("none");
+  });
 });

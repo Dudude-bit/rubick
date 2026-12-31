@@ -3506,6 +3506,7 @@ export const ru: Catalogue = {
     wlFailed: "Неудачные",
     wlUpToDate: "Актуально",
     notWrittenYet: "ещё не записано",
+    textHidden: "текст скрыт",
     cmNotAfter: "Истекает",
     cmIssuer: "Издатель",
     cmDnsNames: "DNS-имена",

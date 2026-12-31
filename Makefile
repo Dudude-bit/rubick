@@ -97,6 +97,12 @@ clean:
 
 # Apply Kubernetes test manifests (CRDs first).
 apply-test-manifests:
+	@for crd in scaledobjects.keda.sh scaledjobs.keda.sh triggerauthentications.keda.sh clustertriggerauthentications.keda.sh; do \
+		if kubectl get crd "$$crd" >/dev/null 2>&1; then \
+			echo "error: $$crd already exists; refusing to apply KEDA-shaped test manifests to an installed operator"; \
+			exit 1; \
+		fi; \
+	done
 	kubectl apply -f tests/manifests/k8s-gui-crds.yaml
 	kubectl apply -f tests/manifests/k8s-gui-all.yaml
 

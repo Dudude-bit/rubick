@@ -3,6 +3,7 @@ import { ResourceRef } from "@/components/object/ResourceRef";
 import { Section, SectionHeader } from "@/components/ui/section";
 import { Unknown } from "@/components/ui/unknown";
 import { useT } from "@/i18n/useT";
+import { WITHHELD_MARKER } from "@/lib/withheld";
 import { toneOf, type WorkloadScaleStory } from "@/integrations";
 import type { WorkloadScalerState } from "@/hooks/useWorkloadScaler";
 
@@ -19,7 +20,7 @@ function conditionText(story: WorkloadScaleStory, t: ReturnType<typeof useT>) {
     ? conditions
         .map(
           (condition) =>
-            `${condition.type}: ${condition.status}${condition.reason ? ` · ${condition.reason}` : ""}${condition.message ? ` · ${condition.message}` : ""}`
+            `${condition.type}: ${condition.status}${condition.reason ? ` · ${condition.reason}` : ""}${condition.message ? ` · ${condition.message === WITHHELD_MARKER ? t("share", "textHidden") : condition.message}` : ""}`
         )
         .join(" · ")
     : t("share", "notWrittenYet");

@@ -13,7 +13,9 @@ import { Reading } from "@/components/ui/states";
 import { Section, SectionHeader } from "@/components/ui/section";
 import { useSearchParam } from "@/hooks/useSearchParam";
 import { useT } from "@/i18n/useT";
+import { scopeCacheKey } from "@/lib/namespace-scope";
 import { queryKeys } from "@/lib/query-keys";
+import { WITHHELD_MARKER } from "@/lib/withheld";
 import { commands } from "@/lib/commands";
 import { ERROR_CODES, errorCode } from "@/lib/error-utils";
 import { useClusterStore } from "@/stores/clusterStore";
@@ -112,7 +114,7 @@ function ObjectsTab({
           const conditionText = conditions
             .map(
               (entry) =>
-                `${entry.type}: ${entry.status}${entry.reason ? ` · ${entry.reason}` : ""}${entry.message ? ` · ${entry.message}` : ""}`
+                `${entry.type}: ${entry.status}${entry.reason ? ` · ${entry.reason}` : ""}${entry.message ? ` · ${entry.message === WITHHELD_MARKER ? t("share", "textHidden") : entry.message}` : ""}`
             )
             .join(" · ");
           const hpaQuery = hpas[index];
@@ -240,10 +242,15 @@ function unreadFor(picture: KedaPicture, crd: string) {
 export default function KedaPage() {
   const t = useT();
   const context = useClusterStore((state) => state.currentContext);
+  const namespaceScope = useClusterStore((state) => state.namespaceScope);
   const [tab, setTab] = useSearchParam("tab", "scaledobjects");
   const query = useQuery({
-    queryKey: queryKeys.integrationData(context, ...PICTURE_KEY),
-    queryFn: fetchPicture,
+    queryKey: queryKeys.integrationData(
+      context,
+      ...PICTURE_KEY,
+      scopeCacheKey(namespaceScope)
+    ),
+    queryFn: () => fetchPicture(namespaceScope),
     staleTime: 60_000,
   });
   const picture = query.data;
