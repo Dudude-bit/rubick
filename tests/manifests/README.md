@@ -250,6 +250,9 @@ kubectl delete namespace helm-test
 ```bash
 # The CRDs alone — no controllers, so nothing acts on these objects
 kubectl apply -f crds-traefik-istio.yaml
+kubectl apply -f external-secrets-crds.yaml
+# KEDA's four CRDs are kept separate because the live harness owns their cleanup.
+kubectl apply -f keda-crds.yaml
 ```
 
 ### Create some objects
