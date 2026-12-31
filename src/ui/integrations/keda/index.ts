@@ -11,6 +11,16 @@ import {
 import { relatedTo } from "./related";
 import { reportOf } from "./report";
 
+export function selectKedaCount(
+  picture: Awaited<ReturnType<typeof fetchPicture>>
+) {
+  return picture.unread.some(
+    (entry) => entry.crd === SCALED_OBJECTS_CRD || entry.crd === SCALED_JOBS_CRD
+  )
+    ? null
+    : picture.scaledObjects.length + picture.scaledJobs.length;
+}
+
 export default defineVendor({
   id: "keda",
   name: "KEDA",
@@ -28,13 +38,7 @@ export default defineVendor({
     count: pageCount({
       queryKey: PICTURE_KEY,
       queryFn: () => fetchPicture(),
-      select: (picture) =>
-        picture.unread.some(
-          (entry) =>
-            entry.crd === SCALED_OBJECTS_CRD || entry.crd === SCALED_JOBS_CRD
-        )
-          ? null
-          : picture.scaledObjects.length + picture.scaledJobs.length,
+      select: selectKedaCount,
       tone: (picture) => (picture.unread.length > 0 ? "unchecked" : null),
       staleTime: 60_000,
     }),

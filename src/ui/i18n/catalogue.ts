@@ -593,7 +593,6 @@ export const en = {
     paused: "Paused",
     targetWorkload: "Target workload",
     triggers: "Triggers",
-    failures: "failures",
     hpa: "HPA",
     name: "Name",
     namespace: "Namespace",
@@ -9500,6 +9499,10 @@ export const en = {
     traffic: "traffic, flows, requests, hubble, istio, beyla, caretta",
   },
   count: {
+    failures: {
+      one: "{n} failure",
+      other: "{n} failures",
+    },
     failingNodes: { one: "{n} failing", other: "{n} failing" },
     warningNodes: { one: "{n} needs a look", other: "{n} need a look" },
     foundOnMap: { one: "{n} found on the map", other: "{n} found on the map" },

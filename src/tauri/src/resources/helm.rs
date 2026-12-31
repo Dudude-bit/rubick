@@ -13,7 +13,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::tls::{
-    is_private_key_text, redact_private_keys, still_withheld, KEY_MAPS, WITHHELD_MARKER,
+    is_private_key_text, redact_keda_value, redact_private_keys, still_withheld, KEY_MAPS,
+    WITHHELD_MARKER,
 };
 
 /// What of a release was withheld, and where. The frontend words it.
@@ -276,6 +277,11 @@ fn withhold_in_document(document: &mut Value) -> Vec<String> {
         keys.extend(withhold_in_document(item));
     }
     keys.extend(redact_private_keys(document));
+    let before_keda = document.clone();
+    redact_keda_value(document);
+    if *document != before_keda {
+        keys.extend(still_withheld(document));
+    }
     keys
 }
 
@@ -441,6 +447,15 @@ mod tests {
             } => (text, keys),
             _ => panic!("not blanked in place: {text}"),
         }
+    }
+
+    /// Helm manifests use the same KEDA redaction door as ordinary YAML.
+    #[test]
+    fn a_keda_manifest_does_not_hand_provider_values_to_the_screen() {
+        let text = "apiVersion: keda.sh/v1alpha1\nkind: ScaledObject\nmetadata:\n  name: payments\nspec:\n  triggers:\n    - type: kafka\n      metadata:\n        password: live-secret\n";
+        let (shown, _) = crate::commands::helpers::shown_manifest(text);
+        assert!(!shown.contains("live-secret"));
+        assert!(shown.contains(WITHHELD_MARKER));
     }
 
     /// `helm install --set privateKey=…` put the key on the Values tab in

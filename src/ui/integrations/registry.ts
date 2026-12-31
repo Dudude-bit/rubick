@@ -416,6 +416,7 @@ export interface WorkloadScaleSubject {
   kind: string;
   namespace: string;
   name: string;
+  group?: string;
   ownerReferences?: {
     api_version: string;
     kind: string;

@@ -212,6 +212,59 @@ describe("KEDA metadata model", () => {
     });
   });
 
+  /** CPU and external triggers keep their own indexed health and container metrics. */
+  it("keeps mixed trigger health and container resource metrics", () => {
+    const row = resource({
+      spec: {
+        triggers: [
+          { type: "cpu", name: "cpu" },
+          { type: "kafka", name: "orders" },
+        ],
+      },
+      status: {
+        health: {
+          "s1-kafka": { numberOfFailures: 2, status: "Failing" },
+        },
+      },
+    });
+    expect(triggerSummaries(row)).toMatchObject([
+      { name: "cpu", failures: null, status: null },
+      { name: "orders", failures: 2, status: "Failing" },
+    ]);
+    expect(
+      hpaSummaryOf({
+        name: "hpa",
+        namespace: "shop",
+        spec: {
+          metrics: [
+            {
+              type: "ContainerResource",
+              containerResource: {
+                name: "cpu",
+                container: "app",
+                target: { type: "Utilization", averageUtilization: 70 },
+              },
+            },
+          ],
+        },
+        status: {
+          currentMetrics: [
+            {
+              type: "ContainerResource",
+              containerResource: {
+                name: "cpu",
+                container: "app",
+                current: { averageUtilization: 40 },
+              },
+            },
+          ],
+        },
+      })
+    ).toMatchObject({
+      metrics: [{ name: "cpu", current: "40", target: "70" }],
+    });
+  });
+
   /** ScaledJob keeps its target shape without pretending it is a Deployment. */
   it("reads a ScaledJob jobTargetRef", () => {
     expect(

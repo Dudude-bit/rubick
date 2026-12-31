@@ -19,6 +19,7 @@ export function useWorkloadScaler(
   kind: string | undefined,
   namespace: string | undefined,
   name: string | undefined,
+  group?: string,
   ownerReferences?: WorkloadScaleSubject["ownerReferences"]
 ): WorkloadScalerState {
   const context = useClusterStore((state) => state.currentContext);
@@ -28,13 +29,17 @@ export function useWorkloadScaler(
   );
   const unread =
     capability.unknown || (!!capability.scan.error && !capability.scan.data);
+  const controller = ownerReferences?.find((owner) => owner.controller);
   const query = useLiveQuery({
     queryKey: queryKeys.integrationData(
       context,
       "workload-scaler",
       kind ?? "",
       namespace ?? "",
-      name ?? ""
+      name ?? "",
+      controller?.api_version ?? "",
+      controller?.name ?? "",
+      controller?.uid ?? ""
     ),
     queryFn: async () => {
       const answers = await Promise.all(
@@ -43,6 +48,7 @@ export function useWorkloadScaler(
             kind: kind!,
             namespace: namespace!,
             name: name!,
+            group,
             ownerReferences,
           })
         )

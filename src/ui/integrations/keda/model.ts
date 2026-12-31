@@ -85,7 +85,6 @@ export function triggerSummaries(resource: Resource): ScalerTriggerSummary[] {
     health && typeof health === "object" && !Array.isArray(health)
       ? (health as Record<string, unknown>)
       : {};
-  const metricNames = at(resource, "status.externalMetricNames");
   if (!Array.isArray(raw)) return [];
   return raw.flatMap((entry, index) => {
     if (!entry || typeof entry !== "object") return [];
@@ -93,11 +92,10 @@ export function triggerSummaries(resource: Resource): ScalerTriggerSummary[] {
     const type = text(value.type);
     if (!type) return [];
     const name = text(value.name);
-    const metricName =
-      Array.isArray(metricNames) && typeof metricNames[index] === "string"
-        ? metricNames[index]
-        : name;
-    const healthEntry = metricName ? healthMap[metricName] : null;
+    const indexedMetric = Object.keys(healthMap).find((key) =>
+      key.startsWith(`s${index}-`)
+    );
+    const healthEntry = healthMap[indexedMetric ?? name ?? ""];
     const healthValue =
       healthEntry && typeof healthEntry === "object"
         ? (healthEntry as Record<string, unknown>)
@@ -226,12 +224,16 @@ export function hpaSummaryOf(
   const specMetrics = metricList(spec.metrics);
   const currentMetrics = metricList(status.currentMetrics);
   const metrics: ScalerMetricSummary[] = specMetrics.flatMap((metric) => {
-    const descriptor =
-      metric.external && typeof metric.external === "object"
-        ? (metric.external as Record<string, unknown>)
-        : metric.resource && typeof metric.resource === "object"
-          ? (metric.resource as Record<string, unknown>)
+    const source = metric.external
+      ? "external"
+      : metric.resource
+        ? "resource"
+        : metric.containerResource
+          ? "containerResource"
           : null;
+    const descriptor = source
+      ? (metric[source] as Record<string, unknown>)
+      : null;
     if (!descriptor) return [];
     const metricName =
       descriptor.metric && typeof descriptor.metric === "object"
@@ -249,26 +251,28 @@ export function hpaSummaryOf(
         ? text((descriptor.target as Record<string, unknown>).type)
         : null;
     const current = currentMetrics.find((entry) => {
+      const currentSource = entry[source!];
       const currentDescriptor =
-        entry.external && typeof entry.external === "object"
-          ? (entry.external as Record<string, unknown>)
-          : entry.resource && typeof entry.resource === "object"
-            ? (entry.resource as Record<string, unknown>)
-            : null;
+        currentSource && typeof currentSource === "object"
+          ? (currentSource as Record<string, unknown>)
+          : null;
       if (!currentDescriptor) return false;
       const currentMetric = currentDescriptor.metric;
       const currentName =
         currentMetric && typeof currentMetric === "object"
           ? (currentMetric as Record<string, unknown>).name
           : currentDescriptor.name;
-      return currentName === metricName;
+      return (
+        currentName === metricName &&
+        (source !== "containerResource" ||
+          currentDescriptor.container === descriptor.container)
+      );
     });
+    const currentSource = current?.[source!];
     const currentDescriptor =
-      current?.external && typeof current.external === "object"
-        ? (current.external as Record<string, unknown>)
-        : current?.resource && typeof current.resource === "object"
-          ? (current.resource as Record<string, unknown>)
-          : null;
+      currentSource && typeof currentSource === "object"
+        ? (currentSource as Record<string, unknown>)
+        : null;
     const currentValue =
       currentDescriptor && typeof currentDescriptor.current === "object"
         ? metricValueForTarget(

@@ -130,7 +130,7 @@ function ObjectsTab({
                   ? ` · ${row.triggers
                       .map(
                         (trigger) =>
-                          `${trigger.name ? `${trigger.type}/${trigger.name}` : trigger.type} · ${trigger.failures ?? t("share", "notWrittenYet")} ${t("columns", "failures")} · ${trigger.status ?? t("share", "notWrittenYet")}`
+                          `${trigger.name ? `${trigger.type}/${trigger.name}` : trigger.type} · ${trigger.failures === null ? t("share", "notWrittenYet") : t("count", "failures", { n: trigger.failures })} · ${trigger.status ?? t("share", "notWrittenYet")}`
                       )
                       .join(", ")}`
                   : ""}

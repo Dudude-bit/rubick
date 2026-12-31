@@ -78,6 +78,14 @@ export async function fetchPicture(): Promise<KedaPicture> {
 }
 
 function matchesTarget(row: KedaScalerRow, subject: WorkloadScaleSubject) {
+  const targetGroup = row.targetApiVersion?.includes("/")
+    ? row.targetApiVersion.split("/", 1)[0]
+    : row.targetKind === "Job" || row.targetKind === "CronJob"
+      ? "batch"
+      : "apps";
+  const subjectGroup =
+    subject.group ??
+    (subject.kind === "Job" || subject.kind === "CronJob" ? "batch" : "apps");
   if (row.kind === "ScaledJob" && subject.kind === "Job") {
     return (
       row.namespace === subject.namespace &&
@@ -94,6 +102,7 @@ function matchesTarget(row: KedaScalerRow, subject: WorkloadScaleSubject) {
   return (
     row.targetName === subject.name &&
     row.targetKind === subject.kind &&
+    targetGroup === subjectGroup &&
     row.namespace === subject.namespace
   );
 }

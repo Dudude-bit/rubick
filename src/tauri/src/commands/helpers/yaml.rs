@@ -164,6 +164,17 @@ mod tests {
         assert!(!yaml.contains("old-secret"));
         assert!(yaml.contains(WITHHELD_MARKER));
         assert!(yaml.contains("password:"));
+
+        let mut authentication = serde_json::json!({
+            "apiVersion": "keda.sh/v1alpha1",
+            "kind": "TriggerAuthentication",
+            "metadata": {"name": "payments-auth"},
+            "spec": {"secretTargetRef": [{"name": "payments-secret", "key": "token"}]}
+        });
+        crate::resources::redact_keda_value(&mut authentication);
+        crate::resources::redact_keda_value(&mut authentication);
+        assert_eq!(authentication["spec"]["names"][0], "payments-secret");
+        assert_eq!(authentication["spec"]["withheld"], WITHHELD_MARKER);
     }
 
     /// The Manifest tab of a release drew `tls.key` in full, with Copy. Fails

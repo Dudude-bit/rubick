@@ -275,7 +275,10 @@ fn redact_keda_authentication_spec(spec: &mut serde_json::Value) {
     collect_keda_names(spec, &mut names);
     names.sort();
     names.dedup();
-    *spec = serde_json::json!({ "names": names });
+    *spec = serde_json::json!({
+        "names": names,
+        "withheld": crate::resources::WITHHELD_MARKER,
+    });
 }
 
 fn collect_keda_names(value: &serde_json::Value, names: &mut Vec<String>) {
@@ -283,6 +286,14 @@ fn collect_keda_names(value: &serde_json::Value, names: &mut Vec<String>) {
         serde_json::Value::Object(fields) => {
             if let Some(name) = fields.get("name").and_then(serde_json::Value::as_str) {
                 names.push(name.to_string());
+            }
+            if let Some(values) = fields.get("names").and_then(serde_json::Value::as_array) {
+                names.extend(
+                    values
+                        .iter()
+                        .filter_map(serde_json::Value::as_str)
+                        .map(str::to_string),
+                );
             }
             for child in fields.values() {
                 collect_keda_names(child, names);

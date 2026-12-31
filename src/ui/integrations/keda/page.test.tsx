@@ -81,4 +81,38 @@ describe("KEDA page", () => {
     );
     expect(container.textContent).toContain("scaledjobs.keda.sh");
   });
+
+  /** Every KEDA tab keeps a refusal visible instead of drawing an empty list. */
+  it("keeps each KEDA tab unknown after its list is refused", async () => {
+    vi.mocked(commands.listCustomResources).mockRejectedValue(
+      Object.assign(new Error("forbidden"), { code: "PERMISSION_DENIED" })
+    );
+    await renderWithRouter(<KedaPage />, {
+      at: "/c/test/integrations/keda",
+      route: "/c/$cluster/$",
+    });
+    expect(await screen.findAllByText("Not looked at")).not.toHaveLength(0);
+    expect(screen.queryByText(/No resources/)).toBeNull();
+
+    const activate = (name: RegExp) => {
+      const tab = screen.getByRole("tab", { name });
+      tab.focus();
+      fireEvent.keyDown(tab, { key: "Enter", code: "Enter" });
+    };
+    activate(/ScaledJob/);
+    await waitFor(() =>
+      expect(screen.getByRole("tab", { name: /ScaledJob/ })).toHaveAttribute(
+        "aria-selected",
+        "true"
+      )
+    );
+    expect(screen.queryByText(/No resources/)).toBeNull();
+    activate(/TriggerAuthentication/);
+    await waitFor(() =>
+      expect(
+        screen.getByRole("tab", { name: /TriggerAuthentication/ })
+      ).toHaveAttribute("aria-selected", "true")
+    );
+    expect(screen.queryByText(/No resources/)).toBeNull();
+  });
 });

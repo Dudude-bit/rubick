@@ -566,7 +566,6 @@ export const ru: Catalogue = {
     paused: "На паузе",
     targetWorkload: "Целевая нагрузка",
     triggers: "Триггеры",
-    failures: "сбоев",
     hpa: "HPA",
     name: "Имя",
     namespace: "Пространство имён",
@@ -10427,6 +10426,12 @@ export const ru: Catalogue = {
     traffic: "трафик, потоки, запросы, hubble, istio, beyla, caretta",
   },
   count: {
+    failures: {
+      one: "{n} сбой",
+      few: "{n} сбоя",
+      many: "{n} сбоев",
+      other: "{n} сбоя",
+    },
     failingNodes: {
       one: "{n} неисправен",
       few: "{n} неисправны",

@@ -51,6 +51,7 @@ export interface WorkloadOverviewProps {
     kind: string;
     namespace: string;
     name: string;
+    group?: string;
     ownerReferences?: {
       api_version: string;
       kind: string;
@@ -78,6 +79,7 @@ function WorkloadScaling({
     subject.kind,
     subject.namespace,
     subject.name,
+    subject.group,
     subject.ownerReferences
   );
   return <WorkloadScaler subject={subject} state={state} />;
