@@ -32,7 +32,9 @@ const story: WorkloadScaleStory = {
     },
   ],
   triggers: [],
+  authenticationRefs: [],
   lastActiveTime: null,
+  hpaName: null,
   hpa: null,
 };
 

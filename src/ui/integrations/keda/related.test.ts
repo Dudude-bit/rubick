@@ -54,4 +54,40 @@ describe("KEDA relations", () => {
       })
     ).resolves.toBeNull();
   });
+
+  /** Authentication edges retain only the safe reference name and scope. */
+  it("links a scaler to its namespaced TriggerAuthentication", async () => {
+    vi.mocked(commands.getCustomResource).mockResolvedValue({
+      name: "payments-a",
+      namespace: "shop",
+      kind: "ScaledObject",
+      spec: {
+        scaleTargetRef: { name: "payments", kind: "Deployment" },
+        triggers: [
+          {
+            type: "kafka",
+            authenticationRef: {
+              name: "payments-auth",
+              kind: "TriggerAuthentication",
+            },
+          },
+        ],
+      },
+      status: {},
+      annotations: {},
+    } as never);
+    const related = await relatedTo({
+      group: "keda.sh",
+      kind: "ScaledObject",
+      namespace: "shop",
+      name: "payments-a",
+    });
+    expect(related).toContainEqual(
+      expect.objectContaining({
+        kind: "TriggerAuthentication",
+        name: "payments-auth",
+        namespace: "shop",
+      })
+    );
+  });
 });

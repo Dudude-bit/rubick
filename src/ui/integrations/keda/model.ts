@@ -7,6 +7,7 @@ import { getValueByPath } from "../kit";
 import type {
   ScalerHpaSummary,
   ScalerCondition,
+  ScalerAuthenticationRef,
   ScalerMetricSummary,
   ScalerTriggerSummary,
 } from "../registry";
@@ -27,6 +28,7 @@ export interface KedaScalerRow {
   paused: boolean | null;
   conditions: ScalerCondition[];
   triggers: ScalerTriggerSummary[];
+  authenticationRefs: ScalerAuthenticationRef[];
   lastActiveTime: string | null;
   hpaName: string | null;
 }
@@ -101,6 +103,30 @@ export function triggerSummaries(resource: Resource): ScalerTriggerSummary[] {
   });
 }
 
+export function authenticationRefs(
+  resource: Resource
+): ScalerAuthenticationRef[] {
+  const raw = at(resource, "spec.triggers");
+  if (!Array.isArray(raw)) return [];
+  return raw.flatMap((entry) => {
+    if (!entry || typeof entry !== "object") return [];
+    const ref = (entry as Record<string, unknown>).authenticationRef;
+    if (!ref || typeof ref !== "object" || Array.isArray(ref)) return [];
+    const value = ref as Record<string, unknown>;
+    const name = text(value.name);
+    if (!name) return [];
+    return [
+      {
+        name,
+        kind:
+          value.kind === "ClusterTriggerAuthentication"
+            ? "ClusterTriggerAuthentication"
+            : "TriggerAuthentication",
+      },
+    ];
+  });
+}
+
 function targetRef(resource: Resource, path: string, defaultKind: string) {
   return {
     targetName: text(at(resource, `${path}.name`)),
@@ -123,6 +149,7 @@ export function scaledObjectRow(resource: Resource): KedaScalerRow {
     paused: pausedOf(resource),
     conditions: conditionRows(resource),
     triggers: triggerSummaries(resource),
+    authenticationRefs: authenticationRefs(resource),
     lastActiveTime: text(at(resource, "status.lastActiveTime")),
     hpaName: text(at(resource, "status.hpaName")),
   };
@@ -142,6 +169,7 @@ export function scaledJobRow(resource: Resource): KedaScalerRow {
     paused: pausedOf(resource),
     conditions: conditionRows(resource),
     triggers: triggerSummaries(resource),
+    authenticationRefs: authenticationRefs(resource),
     lastActiveTime: text(at(resource, "status.lastActiveTime")),
     hpaName: null,
   };

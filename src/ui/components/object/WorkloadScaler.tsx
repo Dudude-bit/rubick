@@ -15,11 +15,12 @@ function toneOf(
   story: WorkloadScaleStory
 ): "text-ok" | "text-warn" | "text-err" | "text-fg-mut" {
   if (story.paused === true) return "text-warn";
-  const ready = story.conditions.find(
-    (condition) => condition.type === "Ready"
-  );
-  if (ready?.status === "False") return "text-err";
-  if (ready?.status === "Unknown" || !ready) return "text-fg-mut";
+  const condition =
+    story.conditions.find((entry) => entry.type === "Ready") ??
+    story.conditions.find((entry) => entry.type === "Active") ??
+    story.conditions.find((entry) => entry.type === "Fallback");
+  if (condition?.status === "False") return "text-err";
+  if (condition?.status === "Unknown" || !condition) return "text-fg-mut";
   return "text-ok";
 }
 
@@ -76,6 +77,13 @@ export function WorkloadScaler({ subject, state }: WorkloadScalerProps) {
         title={t("nav", "autoscaling")}
         count={String(state.stories.length)}
       />
+      {(state.unread || state.error) && (
+        <p className="mb-3 text-xs text-warn">
+          {state.error
+            ? t("empty", "scalerCouldNotRead")
+            : t("nav", "notLookedAt")}
+        </p>
+      )}
       <div className="flex flex-col gap-3">
         {state.stories.map((story) => (
           <div
@@ -96,7 +104,9 @@ export function WorkloadScaler({ subject, state }: WorkloadScalerProps) {
               {story.triggers.length > 0
                 ? ` · ${story.triggers.map((trigger) => (trigger.name ? `${trigger.type}/${trigger.name}` : trigger.type)).join(", ")}`
                 : ""}
-              {story.hpa ? ` · HPA ${story.hpa.name}` : ""}
+              {story.hpa || story.hpaName
+                ? ` · HPA ${story.hpa?.name ?? story.hpaName} · ${story.hpa ? "" : t("share", "notWrittenYet")}`
+                : ""}
               {story.hpa?.metrics
                 .map(
                   (metric) =>

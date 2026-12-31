@@ -28,6 +28,7 @@ import {
   type KedaPicture,
 } from "./data";
 import { hpaSummaryOf, scaledJobRow, scaledObjectRow } from "./model";
+import { hpaReading } from "./page-state";
 
 function ObjectsTab({
   rows,
@@ -110,12 +111,7 @@ function ObjectsTab({
                 {row.triggers.length > 0
                   ? ` · ${row.triggers.map((trigger) => (trigger.name ? `${trigger.type}/${trigger.name}` : trigger.type)).join(", ")}`
                   : ""}
-                {hpas[index]?.data?.metrics
-                  .map(
-                    (metric) =>
-                      ` · ${metric.name}: ${metric.current ?? t("share", "notWrittenYet")}/${metric.target ?? t("share", "notWrittenYet")}`
-                  )
-                  .join("") ?? ""}
+                {hpaReading(hpas[index] ?? {}, t)}
               </span>
             </div>
           );
@@ -161,7 +157,7 @@ function AuthTab({
   );
 }
 
-function Unread({ picture }: { picture: KedaPicture }) {
+export function Unread({ picture }: { picture: KedaPicture }) {
   const t = useT();
   if (picture.unread.length === 0) return null;
   return (
@@ -236,11 +232,14 @@ export default function KedaPage() {
         ? severityMark("err", t("empty", "kedaScalerFailed"))
         : countMark(picture.scaledJobs.length),
       content: (
-        <ObjectsTab
-          rows={picture.scaledJobs}
-          kind="ScaledJob"
-          crd={SCALED_JOBS_CRD}
-        />
+        <>
+          <ObjectsTab
+            rows={picture.scaledJobs}
+            kind="ScaledJob"
+            crd={SCALED_JOBS_CRD}
+          />
+          <Unread picture={picture} />
+        </>
       ),
     },
     {
@@ -260,6 +259,7 @@ export default function KedaPage() {
             kind="ClusterTriggerAuthentication"
             crd={CLUSTER_TRIGGER_AUTHENTICATIONS_CRD}
           />
+          <Unread picture={picture} />
         </>
       ),
     },

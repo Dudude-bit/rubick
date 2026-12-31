@@ -7,6 +7,15 @@ import { scaledJobRow, scaledObjectRow } from "./model";
 const scalerCrd = (kind: string) =>
   kind === "ScaledJob" ? SCALED_JOBS_CRD : SCALED_OBJECTS_CRD;
 
+async function listScaler(crd: string, namespace: string | null) {
+  try {
+    return await commands.listCustomResources(crd, namespace, null, null);
+  } catch (error) {
+    if (errorCode(error) === ERROR_CODES.NOT_FOUND) return [];
+    throw error;
+  }
+}
+
 function targetGroup(kind: string) {
   return kind === "CronJob" || kind === "Job" ? "batch" : "apps";
 }
@@ -49,6 +58,18 @@ async function scalerRelations(subject: {
       group: targetGroup(row.targetKind),
     });
   }
+  for (const authentication of row.authenticationRefs) {
+    related.push({
+      relation: "relReadsFrom",
+      kind: authentication.kind,
+      name: authentication.name,
+      namespace:
+        authentication.kind === "ClusterTriggerAuthentication"
+          ? null
+          : row.namespace,
+      group: GROUP,
+    });
+  }
   if (row.hpaName) {
     related.push({
       relation: "relWaitsFor",
@@ -77,18 +98,8 @@ async function workloadRelations(subject: {
   name: string;
 }) {
   const [objects, jobs] = await Promise.all([
-    commands.listCustomResources(
-      SCALED_OBJECTS_CRD,
-      subject.namespace,
-      null,
-      null
-    ),
-    commands.listCustomResources(
-      SCALED_JOBS_CRD,
-      subject.namespace,
-      null,
-      null
-    ),
+    listScaler(SCALED_OBJECTS_CRD, subject.namespace),
+    listScaler(SCALED_JOBS_CRD, subject.namespace),
   ]);
   const seen = new Set<string>();
   return [...objects, ...jobs]
@@ -114,6 +125,37 @@ async function workloadRelations(subject: {
     }));
 }
 
+async function authenticationRelations(subject: {
+  kind: string;
+  namespace: string | null;
+  name: string;
+}) {
+  const namespace =
+    subject.kind === "ClusterTriggerAuthentication" ? null : subject.namespace;
+  const [objects, jobs] = await Promise.all([
+    listScaler(SCALED_OBJECTS_CRD, namespace),
+    listScaler(SCALED_JOBS_CRD, namespace),
+  ]);
+  return [...objects, ...jobs]
+    .map(rowFor)
+    .filter((row) =>
+      row.authenticationRefs.some(
+        (authentication) =>
+          authentication.kind === subject.kind &&
+          authentication.name === subject.name &&
+          (subject.kind === "ClusterTriggerAuthentication" ||
+            row.namespace === subject.namespace)
+      )
+    )
+    .map((row): RelatedObject => ({
+      relation: "relReadsFrom",
+      kind: row.kind,
+      name: row.name,
+      namespace: row.namespace,
+      group: GROUP,
+    }));
+}
+
 export async function relatedTo(subject: {
   group: string;
   kind: string;
@@ -125,15 +167,21 @@ export async function relatedTo(subject: {
     (subject.kind === "ScaledObject" || subject.kind === "ScaledJob")
   )
     return scalerRelations(subject);
-  if (isWorkload(subject.kind)) return workloadRelations(subject);
+  if (
+    isWorkload(subject.kind) &&
+    ((subject.group === "apps" &&
+      ["Deployment", "StatefulSet", "DaemonSet", "ReplicaSet"].includes(
+        subject.kind
+      )) ||
+      (subject.group === "batch" && ["Job", "CronJob"].includes(subject.kind)))
+  )
+    return workloadRelations(subject);
   if (
     subject.group === GROUP &&
     (subject.kind === "TriggerAuthentication" ||
       subject.kind === "ClusterTriggerAuthentication")
   ) {
-    // Authentication references are deliberately withheld by Rust, so the
-    // safe answer is an owned kind with no disclosed edges.
-    return [];
+    return authenticationRelations(subject);
   }
   return null;
 }

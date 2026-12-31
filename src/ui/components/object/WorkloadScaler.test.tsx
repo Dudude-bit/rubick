@@ -30,7 +30,9 @@ const story: WorkloadScaleStory = {
     },
   ],
   triggers: [{ type: "kafka", name: "orders", failures: null, status: null }],
+  authenticationRefs: [],
   lastActiveTime: null,
+  hpaName: "keda-hpa-payments",
   hpa: {
     name: "keda-hpa-payments",
     namespace: "shop",
@@ -94,5 +96,38 @@ describe("WorkloadScaler", () => {
     );
     expect(container.querySelectorAll("a")).toHaveLength(2);
     expect(container.textContent).toContain("payments-b");
+  });
+
+  /** Active failures and stale provider reads keep their severity and reason visible. */
+  it("marks an Active failure and a stale provider answer", () => {
+    const { container } = render(
+      <WorkloadScaler
+        subject={subject}
+        state={{
+          available: true,
+          pending: false,
+          unread: true,
+          stories: [
+            {
+              ...story,
+              conditions: [
+                {
+                  type: "Active",
+                  status: "False",
+                  reason: null,
+                  message: null,
+                  lastTransitionTime: null,
+                },
+              ],
+              hpa: null,
+            },
+          ],
+          error: new Error("forbidden"),
+        }}
+      />
+    );
+    expect(container.querySelector(".text-err")).toBeTruthy();
+    expect(container.textContent).toContain("The scaler could not be read");
+    expect(container.textContent).toContain("not written yet");
   });
 });

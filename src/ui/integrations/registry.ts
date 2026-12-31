@@ -426,6 +426,11 @@ export interface ScalerTriggerSummary {
   status: string | null;
 }
 
+export interface ScalerAuthenticationRef {
+  name: string;
+  kind: "TriggerAuthentication" | "ClusterTriggerAuthentication";
+}
+
 /** A controller condition with its verbatim Kubernetes type. */
 export interface ScalerCondition {
   type: string;
@@ -462,7 +467,9 @@ export interface WorkloadScaleStory {
   paused: boolean | null;
   conditions: ScalerCondition[];
   triggers: ScalerTriggerSummary[];
+  authenticationRefs: ScalerAuthenticationRef[];
   lastActiveTime: string | null;
+  hpaName: string | null;
   hpa: ScalerHpaSummary | null;
 }
 

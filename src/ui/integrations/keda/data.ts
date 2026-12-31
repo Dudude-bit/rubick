@@ -126,7 +126,9 @@ function storyOf(
     paused: row.paused,
     conditions: row.conditions,
     triggers: row.triggers,
+    authenticationRefs: row.authenticationRefs,
     lastActiveTime: row.lastActiveTime,
+    hpaName: row.hpaName,
     hpa,
   };
 }

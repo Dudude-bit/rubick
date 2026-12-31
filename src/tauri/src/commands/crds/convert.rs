@@ -242,7 +242,34 @@ fn redact_keda_scaler_spec(spec: &mut serde_json::Value) {
             continue;
         };
         trigger.remove("metadata");
-        trigger.remove("authenticationRef");
+        if let Some(authentication) = trigger
+            .get_mut("authenticationRef")
+            .and_then(serde_json::Value::as_object_mut)
+        {
+            let mut safe = serde_json::Map::new();
+            if let Some(name) = authentication
+                .get("name")
+                .and_then(serde_json::Value::as_str)
+            {
+                safe.insert(
+                    "name".to_string(),
+                    serde_json::Value::String(name.to_string()),
+                );
+            }
+            if let Some(kind) = authentication
+                .get("kind")
+                .and_then(serde_json::Value::as_str)
+            {
+                safe.insert(
+                    "kind".to_string(),
+                    serde_json::Value::String(kind.to_string()),
+                );
+            }
+            trigger.insert(
+                "authenticationRef".to_string(),
+                serde_json::Value::Object(safe),
+            );
+        }
     }
 }
 
@@ -614,6 +641,7 @@ mod tests {
         let handed = format!("{row:?}{detail:?}");
         assert!(!handed.contains("keda-trigger-secret"));
         assert!(!handed.contains("kafka.shop:9092"));
+        assert!(handed.contains("payments-auth"));
         let mut yaml_value = serde_json::to_value(&obj).expect("object JSON");
         redact_keda_value(&mut yaml_value);
         let yaml = serde_json::to_string(&yaml_value).expect("redacted JSON");

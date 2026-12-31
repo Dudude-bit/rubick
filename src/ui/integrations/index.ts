@@ -118,6 +118,7 @@ import type {
   SecretStoreKind,
   WorkloadScaleStory,
   WorkloadScaleSubject,
+  ScalerAuthenticationRef,
 } from "./registry";
 
 export {
@@ -167,6 +168,7 @@ export type {
   SecretStoreKind,
   WorkloadScaleStory,
   WorkloadScaleSubject,
+  ScalerAuthenticationRef,
 };
 
 /**
