@@ -57,7 +57,7 @@ kube = { version = "4.2", default-features = false, features = [
   "jsonpatch",
 ] }
 # For `Patch::Json`; the same version kube itself resolves.
-json-patch = "4.2" # must match the version `kube` resolves, or `Patch::Json` sees a different type
+json-patch = "6.0" # must match the version `kube` resolves, or `Patch::Json` sees a different type
 k8s-openapi = { version = "0.28", features = ["v1_32"] }
 
 # GCP GKE authentication
