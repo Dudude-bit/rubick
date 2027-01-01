@@ -1817,7 +1817,9 @@ export const ru: Catalogue = {
     sortByColumn: "Сортировать по этой колонке",
     configValueWithheld:
       "Перед сохранением замените заглушку исходным значением.",
+    withheldCheckUnavailable: "Не удалось проверить текст на заглушки.",
     editKeyLabel: "Значение {key}",
+    finishKeyEdit: "Сначала сохраните или отмените правки в {key}.",
     keyUpdated: "{key} обновлён",
     keyUpdateFailed: "Не удалось записать {key}",
     runNow: "Запустить сейчас",

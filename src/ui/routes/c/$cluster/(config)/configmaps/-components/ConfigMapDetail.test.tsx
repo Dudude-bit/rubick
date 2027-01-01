@@ -120,6 +120,38 @@ function pageOfTheAddress() {
   }));
 }
 
+/** Access can change between opening the editor and pressing Save. */
+it("keeps the typed value when the first patch is refused", async () => {
+  pageOfTheAddress();
+  command("setConfigmapKey").mockRejectedValueOnce({
+    code: "PERMISSION_DENIED",
+    message: "patch is forbidden",
+  });
+  await renderWithRouter(<ConfigMapDetail />, {
+    at: "/c/k/configmaps/shop/restricted",
+    route: "/c/$cluster/configmaps/$namespace/$name",
+  });
+  const user = userEvent.setup();
+  const name = "Value of config.yaml";
+  await user.click(await screen.findByRole("button", { name }));
+  await user.type(screen.getByRole("textbox", { name }), " edited");
+  command("checkAccess").mockResolvedValueOnce([{ allowed: false }]);
+  await user.click(screen.getByRole("button", { name: "Save" }));
+  expect(command("setConfigmapKey")).toHaveBeenCalledWith(
+    "restricted",
+    "config.yaml",
+    "text of shop edited",
+    "shop"
+  );
+  expect(screen.getByRole("textbox", { name })).toHaveValue(
+    "text of shop edited"
+  );
+  expect(
+    await screen.findByText(/can-i patch configmaps\/restricted -n shop/)
+  ).toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "Save" })).toBeDisabled();
+});
+
 describe("a ConfigMap page moved to another ConfigMap", () => {
   /**
    * An editor left open on prod/app-config stayed open when the palette

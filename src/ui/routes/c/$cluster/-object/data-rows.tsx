@@ -1,4 +1,5 @@
-import { displayWithheld, withheldInFile } from "@/lib/withheld";
+import { displayWithheld } from "@/lib/withheld";
+import { useWithheldReader } from "./useWithheldReader";
 import { valuesCopiedWithBinary } from "@/lib/two-counts";
 import { useEffect, useMemo, useState } from "react";
 import { Copy, Eye, EyeOff, Pencil } from "lucide-react";
@@ -62,7 +63,7 @@ export interface DataSectionProps {
   kind?: string;
   emptyMessage?: string;
   /**
-   * Write one key back, where the surface allows it.
+   * Return true only when the cluster confirmed the write.
    *
    * Optional, and opt-in per page rather than per row: a `ConfigMap` passes
    * it, a `Secret` does not. Asked for in #107 — the YAML editor can already
@@ -73,7 +74,7 @@ export interface DataSectionProps {
    * Only text values are offered. A binary key is bytes and a textarea is
    * not the way to edit bytes; a withheld one is not ours to write.
    */
-  onEditKey?: (key: string, value: string) => Promise<void>;
+  onEditKey?: (key: string, value: string) => Promise<boolean>;
   /** Why the cluster will not take an edit from this user; each Edit stays, greyed, and says so. */
   editDenied?: string;
 }
@@ -128,10 +129,13 @@ export function DataSection({
       });
   }, [data, keys, withheld, binary]);
 
-  const blockedDraft = useMemo(
-    () => editing !== null && withheldInFile(draft),
-    [editing, draft]
+  const { reader, notice } = useWithheldReader(editing !== null ? draft : "");
+  const hasPlaceholder = useMemo(
+    () => reader?.withheldInFile(draft),
+    [reader, draft]
   );
+  const draftWarning =
+    notice ?? (hasPlaceholder ? t("action", "configValueWithheld") : undefined);
   const editable =
     editing !== null &&
     entries.some(
@@ -148,6 +152,13 @@ export function DataSection({
   const editingBlocked =
     editDenied ||
     (error ? t("empty", "couldNotReadKindData", { kind }) : undefined);
+  const otherEditBlocked =
+    editingBlocked ||
+    (saving
+      ? t("action", "saving")
+      : editing !== null
+        ? t("action", "finishKeyEdit", { key: editing })
+        : undefined);
 
   const toggle = (key: string) =>
     setRevealed((prev) => {
@@ -308,7 +319,7 @@ export function DataSection({
                           // says which is which.
                           aria-label={t("action", "editKeyLabel", { key })}
                           icon={Pencil}
-                          reason={editingBlocked}
+                          reason={otherEditBlocked}
                           onClick={() => {
                             setEditing(key);
                             setDraft(value);
@@ -349,14 +360,15 @@ export function DataSection({
                   {gate.notice}
                   <Textarea
                     value={draft}
+                    readOnly={saving}
                     onChange={(event) => setDraft(event.target.value)}
                     rows={Math.min(20, draft.split("\n").length + 1)}
                     className="mt-2 font-mono text-xs"
                     aria-label={t("action", "editKeyLabel", { key })}
                   />
-                  {blockedDraft && (
+                  {draftWarning && (
                     <p role="status" className="mt-1 text-xs text-warn">
-                      {t("action", "configValueWithheld")}
+                      {draftWarning}
                     </p>
                   )}
                   {editDenied && (
@@ -373,19 +385,21 @@ export function DataSection({
                         !!editingBlocked ||
                         draft === value ||
                         gate.blocked ||
-                        blockedDraft
+                        !!draftWarning
                       }
                       onClick={async () => {
                         setSaving(true);
                         try {
-                          await onEditKey(key, draft);
-                          setEditing(null);
+                          if (await onEditKey(key, draft)) {
+                            setEditing(null);
+                            setDraft("");
+                          }
                         } finally {
                           setSaving(false);
                         }
                       }}
                     >
-                      {t("action", "save")}
+                      {saving ? t("action", "saving") : t("action", "save")}
                     </Button>
                     <Button
                       size="sm"

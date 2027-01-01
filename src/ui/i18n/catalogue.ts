@@ -1453,7 +1453,7 @@ export const en = {
     versionOptional: "Version (optional)",
     valuesYamlOptional: "Values (YAML, optional)",
     helmUpgradeCarriesWithheld:
-      "An upgrade would store a placeholder instead of the hidden value. Replace it with the original value or clear the field to keep the current release values.",
+      "An upgrade would store a placeholder instead of the hidden value. Replace it with the original value. If you clear this field, helm keeps the current release values.",
     helmInstallCarriesWithheld:
       "Installing would store a placeholder instead of the hidden value. Replace it with the original value before installing.",
     createNamespace: "Create namespace",
@@ -1792,7 +1792,9 @@ export const en = {
     sortByColumn: "Sort by this column",
     configValueWithheld:
       "Replace the placeholder with the original value before saving.",
+    withheldCheckUnavailable: "Could not check for placeholders.",
     editKeyLabel: "Value of {key}",
+    finishKeyEdit: "Save or cancel your changes to {key} first.",
     keyUpdated: "{key} updated",
     keyUpdateFailed: "Could not write {key}",
     runNow: "Run now",

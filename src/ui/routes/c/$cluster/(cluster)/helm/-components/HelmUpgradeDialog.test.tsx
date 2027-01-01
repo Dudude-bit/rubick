@@ -59,7 +59,7 @@ describe("upgrading with values copied off the Values tab", () => {
 
     expect(upgradeButton()).toBeDisabled();
     expect(screen.getByRole("status")).toHaveTextContent(
-      /An upgrade would store a placeholder instead of the hidden value\. Replace it with the original value or clear the field to keep the current release values\./
+      /An upgrade would store a placeholder instead of the hidden value\. Replace it with the original value\. If you clear this field, helm keeps the current release values\./
     );
     unmount();
 

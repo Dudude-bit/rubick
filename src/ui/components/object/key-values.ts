@@ -2,7 +2,7 @@ import type { ReactNode } from "react";
 import type { T } from "@/i18n/useT";
 import { TONE_TEXT, type Tone } from "@/lib/tone";
 import type { StatusRole } from "@/lib/status-role";
-import { displayWithheld, withheldCopyIn } from "@/lib/withheld";
+import { displayWithheld } from "@/lib/withheld";
 
 /**
  * The data behind a metadata block. Kept apart from the components that
@@ -127,11 +127,15 @@ export function expandDocument(text: string): string {
  * blanked a private key in says so: opened, the placeholder would otherwise
  * read as what the tool that keeps the record wrote.
  */
-export function describeDocument(text: string, t: T): string {
+export function describeDocument(
+  text: string,
+  withheld: string[],
+  t: T
+): string {
   const shape =
     parseJsonDocument(text) === undefined ? t("files", "text") : "JSON";
   const size = `${shape} · ${t("count", "chars", { n: text.length })}`;
-  const keys = displayWithheld(withheldCopyIn(text).join(", "), t);
+  const keys = displayWithheld(withheld.join(", "), t);
   return keys
     ? `${size} · ${t("readings", "withheldInRecord", { keys })}`
     : size;
