@@ -95,7 +95,7 @@ export function WorkloadScaler({ subject, state }: WorkloadScalerProps) {
             />
             <span
               className={
-                state.error &&
+                (state.unread || state.error) &&
                 toneOf({ ...story, kind: story.sourceKind }) === "text-ok"
                   ? "text-warn"
                   : toneOf({ ...story, kind: story.sourceKind })

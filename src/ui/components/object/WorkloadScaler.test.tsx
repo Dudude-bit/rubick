@@ -236,6 +236,42 @@ describe("WorkloadScaler", () => {
     );
   });
 
+  /** A stale detection state warns through the row tone as well as its banner. */
+  it("warns when scaler detection is unread", () => {
+    const { container } = render(
+      <WorkloadScaler
+        subject={subject}
+        state={{
+          available: true,
+          pending: false,
+          unread: true,
+          stories: [
+            {
+              ...story,
+              conditions: [
+                ...story.conditions,
+                {
+                  type: "Active",
+                  status: "True",
+                  reason: null,
+                  message: null,
+                  lastTransitionTime: null,
+                },
+              ],
+              hpa: {
+                ...story.hpa!,
+                metrics: [{ name: "orders", current: "4", target: "10" }],
+              },
+            },
+          ],
+          error: null,
+        }}
+      />
+    );
+    expect(container.querySelector(".text-warn")).toBeTruthy();
+    expect(container.querySelector(".text-ok")).toBeNull();
+  });
+
   /** An unread pause value remains explicit instead of disappearing from the workload row. */
   it("shows an unknown pause value", () => {
     const { container } = render(

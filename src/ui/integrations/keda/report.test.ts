@@ -93,8 +93,9 @@ describe("KEDA object report", () => {
       t
     );
     const text = JSON.stringify(sections);
-    expect(text).toContain('"label":"Paused"');
-    expect(text).toContain("not written yet");
+    expect(text).toContain(
+      '"label":"Paused","values":[{"text":"not written yet","unread":true,"role":"warn"}]'
+    );
   });
 
   /** A paused scaler stays cautionary even when its conditions are healthy. */

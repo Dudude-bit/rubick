@@ -143,6 +143,15 @@ unlabelled or differently labelled CRD is refused and left untouched.
 
 Run this test only against a fresh, dedicated kind context. The harness refuses
 to run when any KEDA CRD already exists because it deletes the fixture on exit.
+From a clean checkout, install dependencies and build the frontend first so
+Tauri has `dist/` available. The `make test` target performs this build before
+Cargo tests, while the direct command below does not:
+
+```bash
+bun install
+bun run build
+```
+
 Create a separate context first, or choose another new cluster name if this one
 already exists:
 

@@ -117,6 +117,8 @@ function reportFor(
               ? (row.pausedDirection ?? t("share", "notWrittenYet"))
               : `${row.paused}${row.pausedDirection ? ` (${row.pausedDirection})` : ""}`,
           unread: row.paused === null && !row.pausedDirection,
+          role:
+            row.paused === null && !row.pausedDirection ? "warn" : undefined,
         },
       ],
     });
