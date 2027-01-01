@@ -538,14 +538,32 @@ pub(super) const KEY_MAPS: [(&str, bool); 3] =
 /// A `ConfigMap` file may itself be a values document. A prose mention of the marker is harmless.
 #[must_use]
 pub fn withheld_in_file(text: &str) -> bool {
+    fn hidden(value: &serde_yaml::Value, marker: &str) -> bool {
+        use serde_yaml::Value;
+        match value {
+            Value::String(s) => s.trim() == WITHHELD_MARKER || s.trim() == marker,
+            Value::Sequence(items) => items.iter().any(|item| hidden(item, marker)),
+            Value::Mapping(map) => map
+                .iter()
+                .any(|(key, item)| hidden(key, marker) || hidden(item, marker)),
+            Value::Tagged(_) => true,
+            _ => false,
+        }
+    }
     if !text.contains(WITHHELD_MARKER) {
         return false;
     }
     if text.trim() == WITHHELD_MARKER {
         return true;
     }
-    serde_yaml::Deserializer::from_str(text).any(|doc| match serde_json::Value::deserialize(doc) {
-        Ok(mut value) => !super::helm::placeholders(&mut value).is_empty(),
+    // The marker's colon-space would turn a prose mention into a second YAML mapping.
+    let marker = WITHHELD_MARKER.replace(": ", ":_");
+    let prepared = text
+        .replace(&marker, "literal")
+        .replace(WITHHELD_MARKER, &marker);
+    let mut documents = serde_yaml::Deserializer::from_str(&prepared);
+    documents.any(|doc| match serde_yaml::Value::deserialize(doc) {
+        Ok(value) => hidden(&value, &marker),
         Err(_) => true,
     })
 }
@@ -825,12 +843,9 @@ pub fn redact_keda_value(object: &mut serde_json::Value) {
     if !is_keda_object(object) {
         return;
     }
-    if object.pointer("/metadata/annotations").is_some()
-        || object.pointer("/metadata/labels").is_some()
-    {
-        if let Some(inputs) = super::KedaInputs::for_resource(object) {
-            inputs.resource_metadata(object);
-        }
+    let inputs = super::KedaInputs::for_resource(object);
+    if let Some(inputs) = &inputs {
+        inputs.resource_metadata(object);
     }
     let Some(fields) = object.as_object_mut() else {
         return;
@@ -847,6 +862,9 @@ pub fn redact_keda_value(object: &mut serde_json::Value) {
     if let Some(spec) = fields.get_mut("spec") {
         if scaler {
             redact_keda_scaler_spec(spec);
+            if let (Some(inputs), Some(triggers)) = (inputs, spec.get_mut("triggers")) {
+                inputs.trigger_copies(triggers);
+            }
         } else {
             redact_keda_authentication_spec(spec);
         }
@@ -1283,11 +1301,52 @@ mod tests {
             .contains("redis-internal"));
     }
 
+    /// A trigger can repeat the provider value in another field the detail page renders.
+    #[test]
+    fn keda_public_trigger_strings_cannot_echo_a_provider_credential() {
+        for field in ["name", "metricType", "type"] {
+            let mut probe =
+                serde_json::json!({"type":"redis","metadata":{"password":"secret-in-a-title"}});
+            probe[field] = "label-secret-in-a-title".into();
+            let shown = shown_value(serde_json::json!({
+                "apiVersion":"keda.sh/v1alpha1","kind":"ScaledObject",
+                "spec":{"triggers":[probe]}
+            }));
+            assert_eq!(
+                shown["spec"]["triggers"][0][field], WITHHELD_MARKER,
+                "{field}"
+            );
+            assert!(!shown.to_string().contains("secret-in-a-title"));
+        }
+    }
+
+    /// External scaler setting names are arbitrary and can embed a credential from another field.
+    #[test]
+    fn keda_metadata_keys_cannot_splice_in_a_provider_value() {
+        let trigger = serde_json::json!({
+            "type":"external","metadata":{
+                "password":"secret-in-a-title","x-secret-in-a-title":"other", "safe":"example"
+            }
+        });
+        for kind in ["ScaledObject", "ScaledJob"] {
+            let shown = shown_value(serde_json::json!({
+                "apiVersion":"keda.sh/v1alpha1","kind":kind,
+                "spec":{"triggers":[trigger]}
+            }));
+            let item = &shown["spec"]["triggers"][0];
+            assert_eq!(item["type"], "external");
+            assert_eq!(item["metadata"]["safe"], WITHHELD_MARKER);
+            assert!(!shown.to_string().contains("secret-in-a-title"), "{kind}");
+        }
+    }
+
     /// YAML must identify copies before obscuring the only file that identifies their source.
     #[test]
     fn keda_values_files_protect_siblings_in_plain_and_encoded_yaml() {
         let chart =
             "keda:\n  triggers:\n  - type: redis\n    metadata: {password: test-provider-value}\n";
+        let packed = encoded_bytes(b"user:test-provider-value");
+        let wrapped = format!("{}\n{}\n", &packed[..12], &packed[12..]);
         for (kind, field, encoded) in [
             ("ConfigMap", "data", false),
             ("ConfigMap", "binaryData", true),
@@ -1304,7 +1363,8 @@ mod tests {
             let mut object = serde_json::json!({
                 "apiVersion":"v1","kind":kind,
                 "metadata":{"name":"app","labels":{"source":"test-provider-value"}},
-                (field):{"values.yaml":show(chart),"backend.conf":show("password=test-provider-value"),"safe":show("visible")}
+                (field):{"values.yaml":show(chart),"backend.conf":show("password=test-provider-value"),
+                    "wrapped.txt":show(&wrapped),"headers":show(&format!("Authorization: Basic {wrapped}")),"safe":show("visible")}
             });
             let hidden = redact_private_keys(&mut object);
             assert_eq!(
@@ -1312,6 +1372,11 @@ mod tests {
                 "{kind}.{field}"
             );
             assert_eq!(object[field]["values.yaml"], WITHHELD_MARKER);
+            assert_eq!(
+                object[field]["wrapped.txt"], WITHHELD_MARKER,
+                "{kind}.{field}"
+            );
+            assert_eq!(object[field]["headers"], WITHHELD_MARKER, "{kind}.{field}");
             assert_eq!(object[field]["safe"], show("visible"));
             assert_eq!(object["metadata"]["labels"]["source"], WITHHELD_MARKER);
             assert!(hidden.iter().any(|key| key == "backend.conf"), "{hidden:?}");

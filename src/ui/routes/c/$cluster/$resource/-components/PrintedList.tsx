@@ -76,7 +76,6 @@ const STANDARD_HEADERS: Partial<Record<string, keyof Catalogue["columns"]>> = {
   Reason: "reason",
   Object: "object",
   Message: "message",
-  Count: "eventCount",
   Data: "data",
   Value: "value",
   Groups: "groups",
@@ -273,11 +272,11 @@ function PrintedTable({
   const columns = useMemo(
     () =>
       serverColumns
-        ? columnsOf(serverColumns, showNamespace, targetOf)
+        ? columnsOf(serverColumns, showNamespace, targetOf, entry)
         : showNamespace
           ? NAMESPACED_COLUMNS
           : NAME_COLUMN,
-    [serverColumns, showNamespace, targetOf]
+    [serverColumns, showNamespace, targetOf, entry]
   );
   const rows = printed.data?.rows;
   const attention = useAttention();
@@ -356,13 +355,19 @@ function PrintedTable({
 function columnsOf(
   printed: TableColumn[],
   showNamespace: boolean,
-  targetOf: (row: PrintedRow) => PeekTarget
+  targetOf: (row: PrintedRow) => PeekTarget,
+  entry: CatalogEntry
 ): ColumnDef<PrintedRow>[] {
   const columns: ColumnDef<PrintedRow>[] = [];
   const shown = printed.filter((column) => column.priority <= DEFAULT_PRIORITY);
   printed.forEach((column, index) => {
     if (column.priority > DEFAULT_PRIORITY) return;
-    const standard = entryOf(STANDARD_HEADERS, column.name);
+    const standard =
+      column.name === "Count" &&
+      entry.plural === "events" &&
+      (entry.group === "" || entry.group === "events.k8s.io")
+        ? "eventCount"
+        : entryOf(STANDARD_HEADERS, column.name);
     const byAge = standard === "age" && CREATION.test(column.description);
     const named = column.format === "name";
     const text =

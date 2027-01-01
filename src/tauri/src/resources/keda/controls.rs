@@ -1,5 +1,103 @@
 use serde_json::Value;
 
+// Only codes with a fixed vocabulary can be distinguished from a copied credential.
+// Scaler names come from KEDA's pkg/scaling/scalers_builder.go.
+pub(super) fn fixed_trigger_field(key: &str, value: &Value) -> bool {
+    match key {
+        "type" => matches!(
+            value.as_str(),
+            Some(
+                "activemq"
+                    | "apache-kafka"
+                    | "arangodb"
+                    | "artemis-queue"
+                    | "aws-cloudwatch"
+                    | "aws-dynamodb"
+                    | "aws-dynamodb-streams"
+                    | "aws-kinesis-stream"
+                    | "aws-sqs-queue"
+                    | "azure-app-insights"
+                    | "azure-blob"
+                    | "azure-cosmosdb"
+                    | "azure-data-explorer"
+                    | "azure-eventhub"
+                    | "azure-log-analytics"
+                    | "azure-monitor"
+                    | "azure-pipelines"
+                    | "azure-queue"
+                    | "azure-servicebus"
+                    | "beanstalkd"
+                    | "cassandra"
+                    | "clickhouse"
+                    | "couchdb"
+                    | "cpu"
+                    | "cron"
+                    | "datadog"
+                    | "dynatrace"
+                    | "elastic-forecast"
+                    | "elasticsearch"
+                    | "etcd"
+                    | "external"
+                    | "external-mock"
+                    | "external-push"
+                    | "forgejo-runner"
+                    | "gcp-cloudtasks"
+                    | "gcp-pubsub"
+                    | "gcp-spanner"
+                    | "gcp-stackdriver"
+                    | "gcp-storage"
+                    | "github-runner"
+                    | "graphite"
+                    | "huawei-cloudeye"
+                    | "ibmmq"
+                    | "influxdb"
+                    | "kafka"
+                    | "kubernetes-resource"
+                    | "kubernetes-workload"
+                    | "liiklus"
+                    | "loki"
+                    | "memory"
+                    | "metrics-api"
+                    | "mongodb"
+                    | "mssql"
+                    | "mysql"
+                    | "nats-jetstream"
+                    | "new-relic"
+                    | "nsq"
+                    | "opensearch"
+                    | "openstack-metric"
+                    | "openstack-swift"
+                    | "postgresql"
+                    | "predictkube"
+                    | "prometheus"
+                    | "pulsar"
+                    | "rabbitmq"
+                    | "redis"
+                    | "redis-cluster"
+                    | "redis-cluster-streams"
+                    | "redis-sentinel"
+                    | "redis-sentinel-streams"
+                    | "redis-streams"
+                    | "selenium-grid"
+                    | "solace-direct-messaging"
+                    | "solace-event-queue"
+                    | "solarwinds"
+                    | "solr"
+                    | "splunk"
+                    | "splunk-observability"
+                    | "sumologic"
+                    | "temporal"
+            )
+        ),
+        "metricType" => matches!(
+            value.as_str(),
+            Some("Value" | "AverageValue" | "Utilization")
+        ),
+        "useCachedMetrics" => value.is_boolean(),
+        _ => false,
+    }
+}
+
 // A password may be numeric. Exempt only typed scaler controls from the search for copies.
 pub(super) fn is_tuning_value(kind: Option<&str>, field: &str, value: &Value) -> bool {
     let Some(kind) = kind else {

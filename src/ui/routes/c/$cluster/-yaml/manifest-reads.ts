@@ -77,17 +77,22 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 export function withheldInFile(text: string): boolean {
   if (!text.includes(WITHHELD_MARKER)) return false;
   if (text.trim() === WITHHELD_MARKER) return true;
+  // The marker's colon-space would turn a prose mention into a second YAML mapping.
+  const marker = WITHHELD_MARKER.replace(": ", ":_");
+  const matches = (s: string) => s === marker || s === WITHHELD_MARKER;
   try {
     const seen = new Set<object>();
     const hidden = (value: unknown): boolean => {
-      if (typeof value === "string") return value.trim() === WITHHELD_MARKER;
+      if (typeof value === "string") return matches(value.trim());
       if (!value || typeof value !== "object" || seen.has(value)) return false;
       seen.add(value);
       return Object.entries(value).some(
-        ([key, item]) => key === WITHHELD_MARKER || hidden(item)
+        ([key, item]) => matches(key.trim()) || hidden(item)
       );
     };
-    return loadAll(text).some(hidden);
+    return loadAll(
+      text.replaceAll(marker, "literal").replaceAll(WITHHELD_MARKER, marker)
+    ).some(hidden);
   } catch {
     return true;
   }

@@ -722,6 +722,31 @@ mod tests {
         }
     }
 
+    /// A service called redis must not erase the type of the trigger that uses it.
+    #[test]
+    fn keda_trigger_identity_survives_a_provider_copy_only_in_public_fields() {
+        let trigger = json!({"type":"redis","name":"provider-connection-from-a-file",
+            "metadata":{"address":"redis","password":"provider-connection-from-a-file"}});
+        let mut values = json!({
+            "keda":{"triggers":[trigger]},
+            "other":{"type":"redis","name":"redis"},
+            "copy":"redis"
+        });
+        let mut inputs = KedaInputs::default();
+        inputs.include(&values);
+        inputs.values(&mut values);
+        let shown = &values["keda"]["triggers"][0];
+        assert_eq!(shown["type"], "redis");
+        assert_eq!(shown["name"], WITHHELD_MARKER);
+        assert!(!values
+            .to_string()
+            .contains("provider-connection-from-a-file"));
+        assert_eq!(shown["metadata"]["address"], WITHHELD_MARKER);
+        assert_eq!(values["other"]["type"], WITHHELD_MARKER);
+        assert_eq!(values["other"]["name"], WITHHELD_MARKER);
+        assert_eq!(values["copy"], WITHHELD_MARKER);
+    }
+
     /// Redis settings share their printable form with ordinary one-digit revisions.
     #[test]
     fn keda_redis_settings_do_not_mask_unrelated_release_fields() {

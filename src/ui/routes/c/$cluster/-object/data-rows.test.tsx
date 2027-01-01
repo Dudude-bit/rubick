@@ -456,7 +456,7 @@ describe("editing one key", () => {
     await user.click(save);
     expect(onEditKey).not.toHaveBeenCalled();
     await user.clear(box);
-    const note = "the app prints " + WITHHELD_MARKER + " for a key";
+    const note = "note: the app prints " + WITHHELD_MARKER + " for a key";
     await user.paste(note);
     await waitFor(() => expect(save).toBeEnabled());
     await user.click(save);

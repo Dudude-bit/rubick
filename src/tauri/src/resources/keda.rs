@@ -17,6 +17,8 @@ pub(super) enum InputScope<'a> {
     Annotations(&'a str),
     Keys,
     Encoded,
+    Scaler { chart: bool },
+    Trigger,
 }
 
 /// An installer may pass the same value to a chart under an unrelated key.
@@ -226,6 +228,10 @@ impl KedaInputs {
         }
     }
 
+    pub(super) fn trigger_copies(&self, triggers: &mut Value) {
+        self.mask_tree(triggers, InputScope::Trigger);
+    }
+
     pub(super) fn resource_metadata(&self, object: &mut Value) {
         let kind = object["kind"].as_str().unwrap_or_default().to_owned();
         if let Some(labels) = object.pointer_mut("/metadata/labels") {
@@ -266,11 +272,13 @@ impl KedaInputs {
     }
 
     fn mask_tree(&self, value: &mut Value, scope: InputScope<'_>) -> bool {
-        use InputScope::{Annotations, Chart, Encoded, Keys, Metadata, Plain};
+        use InputScope::{Annotations, Chart, Encoded, Keys, Metadata, Plain, Scaler, Trigger};
         match value {
             Value::Object(_) => {
                 let kind = is_keda_object(value)
                     .then(|| value["kind"].as_str().unwrap_or_default().to_owned());
+                let has_triggers = super::tls::chart_triggers(value).is_some();
+                let chart = matches!(scope, Chart | Scaler { chart: true } | Trigger);
                 let Some(map) = value.as_object_mut() else {
                     return false;
                 };
@@ -282,19 +290,33 @@ impl KedaInputs {
                             return true;
                         }
                     }
-                    let opaque = matches!(scope, Annotations(_) | Chart | Keys | Encoded);
+                    if matches!(scope, Trigger)
+                        && !self.unread
+                        && controls::fixed_trigger_field(key, item)
+                    {
+                        return true;
+                    }
+                    let opaque = chart || matches!(scope, Annotations(_) | Keys | Encoded);
                     if key != WITHHELD_MARKER
                         && (self.hidden.contains(key) || opaque && self.contains_input(key))
                     {
                         return false;
                     }
                     let child = match (scope, key.as_str()) {
+                        (_, "keda") if has_triggers => Scaler { chart },
+                        (_, "spec")
+                            if matches!(kind.as_deref(), Some("ScaledObject" | "ScaledJob")) =>
+                        {
+                            Scaler { chart }
+                        }
+                        (Scaler { .. }, "triggers") if item.is_array() => Trigger,
                         (Encoded, _) | (_, "data" | "binaryData") => Encoded,
                         (Metadata(kind), "annotations") => Annotations(kind),
                         (_, "metadata") if kind.is_some() => {
                             Metadata(kind.as_deref().unwrap_or_default())
                         }
-                        (Chart, _) | (_, "values" | "valuesObject") => Chart,
+                        (_, "values" | "valuesObject") => Chart,
+                        _ if chart => Chart,
                         (_, "annotations" | "labels" | "stringData") => Keys,
                         _ => Plain,
                     };
@@ -321,9 +343,7 @@ impl KedaInputs {
             }
             Value::String(s) => {
                 if s == WITHHELD_MARKER
-                    || !(self.contains_input(s)
-                        || matches!(scope, Encoded)
-                            && self.encoded_copy(&s.split_whitespace().collect::<String>()))
+                    || !(self.contains_input(s) || matches!(scope, Encoded) && self.encoded_file(s))
                 {
                     return false;
                 }
@@ -332,6 +352,14 @@ impl KedaInputs {
         }
         *value = WITHHELD_MARKER.into();
         true
+    }
+
+    // Secret.data and ConfigMap.binaryData wrap the original file one more time.
+    fn encoded_file(&self, text: &str) -> bool {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        STANDARD
+            .decode(text.split_whitespace().collect::<String>())
+            .is_ok_and(|bytes| self.contains_file_input(&bytes))
     }
 
     fn encoded_copy(&self, text: &str) -> bool {
@@ -343,6 +371,28 @@ impl KedaInputs {
         STANDARD_NO_PAD.decode(token).is_ok_and(|bytes| {
             let decoded = String::from_utf8_lossy(&bytes);
             self.hidden.iter().any(|input| decoded.contains(input))
+        })
+    }
+
+    fn wrapped_copy(&self, field: &str) -> bool {
+        let field = field.trim();
+        if !field.contains(char::is_whitespace) {
+            return false;
+        }
+        // A folded field can start after a word such as Basic. Four Base64 characters
+        // fill a whole group, so later starts with the same alignment add no new bytes.
+        let mut joined = String::with_capacity(field.len());
+        let mut starts = [None; 4];
+        for word in field.split_whitespace() {
+            let at = joined.len();
+            starts[at % 4].get_or_insert(at);
+            joined.push_str(word);
+        }
+        starts.into_iter().flatten().any(|at| {
+            let token = &joined[at..];
+            self.encoded_copy(token)
+                || !token.len().is_multiple_of(4)
+                    && self.encoded_copy(&token[..token.len() / 4 * 4])
         })
     }
 
@@ -359,10 +409,12 @@ impl KedaInputs {
             return false;
         }
         // A Basic credential or a connection string can be encoded as one field, including its user.
+        let separator = |c: char| !c.is_ascii_alphanumeric() && !matches!(c, '+' | '/');
         self.hidden.iter().any(|s| text.contains(s))
+            || text.split(separator).any(|token| self.encoded_copy(token))
             || text
-                .split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '+' | '/'))
-                .any(|token| self.encoded_copy(token))
+                .split(|c| separator(c) && !c.is_whitespace())
+                .any(|field| self.wrapped_copy(field))
     }
 
     pub(crate) fn text(&self, text: &mut String) -> bool {

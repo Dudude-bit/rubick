@@ -126,6 +126,38 @@ mod tests {
         }
     }
 
+    /// A wrapped copy in another file must not survive on Data when YAML hides it.
+    #[test]
+    fn keda_wrapped_provider_files_are_withheld_beside_readable_text() {
+        let password = "provider-connection-from-a-file";
+        let file = format!(
+            "keda:\n  triggers:\n  - type: redis\n    metadata: {{password: {password}}}\n"
+        );
+        let encoded = base64::engine::general_purpose::STANDARD.encode(format!("user:{password}"));
+        let wrapped = format!(" {}\r\n\t{}\n", &encoded[..20], &encoded[20..]);
+        let header = format!("Authorization: Basic {wrapped}");
+        for secret_type in ["", "Opaque"] {
+            let entries = [
+                ("values.yaml", file.as_bytes()),
+                ("other.txt", wrapped.as_bytes()),
+                ("headers", header.as_bytes()),
+                ("keep", "plain text".as_bytes()),
+            ];
+            let data = ConfigData::from(crate::resources::ConfigValues::new(secret_type, entries));
+            assert_eq!(data.values["keep"], "plain text");
+            assert_eq!(
+                data.withheld.get("other.txt"),
+                Some(&crate::resources::Withheld::ProviderInput)
+            );
+            assert_eq!(
+                data.withheld.get("headers"),
+                Some(&crate::resources::Withheld::ProviderInput)
+            );
+            assert_eq!(data.values.len(), 1);
+            assert!(data.binary.is_empty());
+        }
+    }
+
     #[test]
     fn text_stays_text() {
         let data = read("Opaque", "password", b"hunter2");

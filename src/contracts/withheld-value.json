@@ -1,5 +1,5 @@
 {
-  "about": "The placeholder a rendered manifest carries in place of a private key, where a manifest still holds it (`keys`: a key of `data`, `binaryData` or `stringData` by its name, any other string by its path, as `spec.containers[0].env[1].value`), and which annotations hold a record blanked the same way, with what is blanked in each (`copies`). A manifest with `keys` is never sent: a ConfigMap would store the placeholder as the key, and a Deployment as its container's env. An annotation in `copies` is left out of what is sent: stored, the placeholder would replace the record kubectl keeps. Rust: `WITHHELD_MARKER`, `still_withheld` and `withheld_copy` in src/tauri/src/resources/tls.rs and the guard in `parse_all_documents` (src/tauri/src/commands/manifest/parse.rs). TypeScript: `WITHHELD_MARKER` and `withheldKeysOf` in src/ui/lib/withheld.ts, `withheldKeysIn` and `withheldCopiesIn` in src/ui/routes/c/$cluster/-yaml/manifest-reads.ts, which name both before Apply is offered. Values for helm are refused whole where their text holds the marker at all, since a chart would store it as the key: `values_to_send` in src/tauri/src/commands/helm/cli.rs, and the Upgrade and Install dialogs before the reader confirms.",
+  "about": "The placeholder a rendered manifest carries in place of a private key, where a manifest still holds it (`keys`: a key of `data`, `binaryData` or `stringData` by its name, any other string by its path, as `spec.containers[0].env[1].value`), and which annotations hold a record blanked the same way, with what is blanked in each (`copies`). A manifest with `keys` is never sent: a ConfigMap would store the placeholder as the key, and a Deployment as its container's env. An annotation in `copies` is left out of what is sent: stored, the placeholder would replace the record kubectl keeps. Rust: `WITHHELD_MARKER`, `still_withheld` and `withheld_copy` in src/tauri/src/resources/tls.rs and the guard in `parse_all_documents` (src/tauri/src/commands/manifest/parse.rs). TypeScript: `WITHHELD_MARKER` in src/ui/lib/withheld.ts, `withheldKeysOf`, `withheldKeysIn` and `withheldCopiesIn` in src/ui/routes/c/$cluster/-yaml/manifest-reads.ts, which name both before Apply is offered. Values for helm are refused whole where their text holds the marker at all, since a chart would store it as the key: `values_to_send` in src/tauri/src/commands/helm/cli.rs, and the Upgrade and Install dialogs before the reader confirms.",
   "marker": "<withheld: the app never shows a private key>",
   "cases": [
     {
@@ -187,6 +187,60 @@
       "copies": {
         "kubectl.kubernetes.io/last-applied-configuration": ["values.yaml"]
       }
+    },
+    {
+      "name": "a literal mention in a README that would be invalid YAML because of the colon in the marker",
+      "manifest": "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: doc, namespace: shop}\ndata:\n  note: |\n    note: the app prints <withheld: the app never shows a private key> for a key\n",
+      "keys": [],
+      "copies": {}
+    },
+    {
+      "name": "a copied unquoted placeholder in a values file",
+      "manifest": "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: doc, namespace: shop}\ndata:\n  note: |\n    password: <withheld: the app never shows a private key>\n",
+      "keys": ["note"],
+      "copies": {}
+    },
+    {
+      "name": "an invalid structure around a real placeholder",
+      "manifest": "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: doc, namespace: shop}\ndata:\n  note: |\n    password: '<withheld: the app never shows a private key>'\n    invalid: [\n",
+      "keys": ["note"],
+      "copies": {}
+    },
+    {
+      "name": "a mention in a file beside an actual placeholder on another line",
+      "manifest": "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: doc, namespace: shop}\ndata:\n  note: |\n    note: the app prints <withheld: the app never shows a private key> for a key\n    password: '<withheld: the app never shows a private key>'\n",
+      "keys": ["note"],
+      "copies": {}
+    },
+    {
+      "name": "a duplicate YAML key cannot shadow a real placeholder",
+      "manifest": "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: doc, namespace: shop}\ndata:\n  note: |\n    password: <withheld: the app never shows a private key>\n    password: keep\n",
+      "keys": ["note"],
+      "copies": {}
+    },
+    {
+      "name": "an embedded file key ending in a dot and a mention is not the marker itself",
+      "manifest": "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: doc, namespace: shop}\ndata:\n  note: |\n    example.<withheld: the app never shows a private key>: literal\n",
+      "keys": [],
+      "copies": {}
+    },
+    {
+      "name": "an embedded key with the exact placeholder is refused even when the value is another mapping",
+      "manifest": "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: doc, namespace: shop}\ndata:\n  note: |\n    '<withheld: the app never shows a private key>':\n      nested: keep\n",
+      "keys": ["note"],
+      "copies": {}
+    },
+    {
+      "name": "an embedded file may quote the marker next to the escaped spelling",
+      "manifest": "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: doc, namespace: shop}\ndata:\n  note: |\n    example: the app quotes <withheld: the app never shows a private key>\n    other: '<withheld:_the app never shows a private key>'\n",
+      "keys": [],
+      "copies": {}
+    },
+    {
+      "name": "a placeholder key padded with spaces inside a file",
+      "manifest": "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: doc, namespace: shop}\ndata:\n  note: |\n    '<withheld: the app never shows a private key> ': literal\n",
+      "keys": ["note"],
+      "copies": {}
     }
   ]
 }

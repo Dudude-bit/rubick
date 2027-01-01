@@ -123,5 +123,25 @@ mod tests {
             key_patch("readme".into(), readme.clone()).unwrap()["data"]["readme"],
             readme
         );
+        let text = format!("note: the app prints {WITHHELD_MARKER} for a key");
+        assert_eq!(
+            key_patch("readme".into(), text.clone()).unwrap()["data"]["readme"],
+            text
+        );
+        let example = format!("example.{WITHHELD_MARKER}: literal");
+        assert_eq!(
+            key_patch("readme".into(), example.clone()).unwrap()["data"]["readme"],
+            example
+        );
+        for file in [
+            format!("password: {WITHHELD_MARKER}\npassword: keep"),
+            format!("password: {WITHHELD_MARKER}"),
+            format!("password: '{WITHHELD_MARKER}'\nbroken: ["),
+        ] {
+            assert!(matches!(
+                key_patch("values".into(), file),
+                Err(Error::WithheldValue { .. })
+            ));
+        }
     }
 }

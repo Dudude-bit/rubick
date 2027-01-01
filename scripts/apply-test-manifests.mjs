@@ -75,8 +75,11 @@ function legacyDefinition(current, definition) {
     ...definition,
     metadata: { name: definition.metadata.name },
   };
-  if (!isDeepStrictEqual(JSON.parse(metadata.annotations[lastApplied]), legacy))
-    return false;
+  const saved = JSON.parse(metadata.annotations[lastApplied]);
+  // kubectl can record the annotation map it just emptied for the saved copy.
+  if (isDeepStrictEqual(saved?.metadata?.annotations, {}))
+    delete saved.metadata.annotations;
+  if (!isDeepStrictEqual(saved, legacy)) return false;
   // Defaults added by the API server to the old kubectl-applied fixture.
   const actual = { ...spec, names: { ...spec.names } };
   if (isDeepStrictEqual(actual.conversion, { strategy: "None" }))

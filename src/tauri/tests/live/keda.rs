@@ -8,6 +8,9 @@ use super::crd_fixture::{Created, Fixture};
 pub(super) const SOURCE: &str = "keda-provider-settings";
 
 pub(super) fn provider_files() -> [DynamicObject; 2] {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    let encoded = STANDARD.encode("user:rubick-provider-copy");
+    let wrapped = format!("{}\n{}\n", &encoded[..16], &encoded[16..]);
     [("ConfigMap", "data"), ("Secret", "stringData")].map(|(kind, field)| {
         serde_json::from_value(serde_json::json!({
             "apiVersion":"v1", "kind":kind,
@@ -15,6 +18,7 @@ pub(super) fn provider_files() -> [DynamicObject; 2] {
             (field):{
                 "values.yaml":"keda:\n  triggers:\n  - type: redis\n    metadata: {password: rubick-provider-copy}\n",
                 "backend.conf":"password=rubick-provider-copy",
+                "wrapped.txt":wrapped,
                 "keep":"public"
             }
         })).expect("configuration source")
@@ -49,8 +53,8 @@ async fn verify_files(client: &Client, ns: &str, created: &[Created]) {
         assert_eq!(data.values.len(), 1);
         assert_eq!(data.values["keep"], "public");
         assert!(data.binary.is_empty());
-        assert_eq!(data.withheld.len(), 2);
-        for key in ["backend.conf", "values.yaml"] {
+        assert_eq!(data.withheld.len(), 3);
+        for key in ["backend.conf", "values.yaml", "wrapped.txt"] {
             assert_eq!(
                 serde_json::to_value(&data.withheld[key]).unwrap()["says"],
                 "providerInput"
@@ -60,7 +64,7 @@ async fn verify_files(client: &Client, ns: &str, created: &[Created]) {
     for yaml in [editor_yaml(&cm).unwrap(), editor_yaml(&secret).unwrap()] {
         assert!(!yaml.contains("rubick-provider-copy"));
         let shown: serde_json::Value = serde_yaml::from_str(&yaml).unwrap();
-        for key in ["backend.conf", "values.yaml"] {
+        for key in ["backend.conf", "values.yaml", "wrapped.txt"] {
             assert_eq!(shown["data"][key], WITHHELD_MARKER);
         }
     }
