@@ -447,7 +447,7 @@ describe("editing one key", () => {
     const box = screen.getByRole("textbox");
     const save = screen.getByRole("button", { name: "Save" });
     await user.clear(box);
-    const encoded = WITHHELD_MARKER.replace("<", "\\u003c").replace(
+    const encoded = WITHHELD_MARKER.replaceAll("<", "\\u003c").replaceAll(
       ">",
       "\\u003e"
     );
