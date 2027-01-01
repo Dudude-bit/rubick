@@ -129,6 +129,64 @@
       "manifest": "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: notes\n  namespace: shop\n  annotations:\n    list: '[{\"data\":{\"server.key\":\"<withheld: the app never shows a private key>\"}}]'\n    broken: '{\"data\":{\"server.key\":\"<withheld: the app never shows a private key>\"'\ndata:\n  a: b\n",
       "keys": [],
       "copies": {}
+    },
+    {
+      "name": "a KEDA trigger metadata value",
+      "manifest": "apiVersion: keda.sh/v1alpha1\nkind: ScaledObject\nmetadata:\n  name: payments\n  namespace: shop\nspec:\n  scaleTargetRef:\n    name: api\n  triggers:\n    - type: kafka\n      metadata:\n        bootstrapServers: '<withheld: the app never shows a private key>'\n        topic: orders\n",
+      "keys": ["spec.triggers[0].metadata.bootstrapServers"],
+      "copies": {}
+    },
+    {
+      "name": "a provider marker in the name of a chart setting",
+      "manifest": "apiVersion: helm.toolkit.fluxcd.io/v2\nkind: HelmRelease\nmetadata: {name: payments, namespace: shop}\nspec:\n  values:\n    backends:\n      '<withheld: the app never shows a private key>': cache\n",
+      "keys": [
+        "spec.values.backends.<withheld: the app never shows a private key>"
+      ],
+      "copies": {}
+    },
+    {
+      "name": "Helm values pasted into a ConfigMap file",
+      "manifest": "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: payments, namespace: shop}\ndata:\n  values.yaml: |\n    keda:\n      triggers:\n      - type: redis\n        metadata:\n          password: '<withheld: the app never shows a private key>'\n",
+      "keys": ["values.yaml"],
+      "copies": {}
+    },
+    {
+      "name": "a masked key in a JSON file in Secret stringData",
+      "manifest": "apiVersion: v1\nkind: Secret\nmetadata: {name: payments, namespace: shop}\nstringData:\n  values.json: |\n    {\"<withheld: the app never shows a private key>\": \"cache\"}\n",
+      "keys": ["values.json"],
+      "copies": {}
+    },
+    {
+      "name": "a masked map name after its value was filled in",
+      "manifest": "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: payments, namespace: shop}\ndata:\n  '<withheld: the app never shows a private key>': cache\n",
+      "keys": ["<withheld: the app never shows a private key>"],
+      "copies": {}
+    },
+    {
+      "name": "a quoted scalar copied into a single-value JSON file",
+      "manifest": "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: payments, namespace: shop}\ndata:\n  password.json: |\n    \"<withheld: the app never shows a private key>\"\n",
+      "keys": ["password.json"],
+      "copies": {}
+    },
+    {
+      "name": "a YAML file with a scalar placeholder in a second document",
+      "manifest": "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: payments, namespace: shop}\ndata:\n  values.yaml: |\n    setting: public\n    ---\n    '<withheld: the app never shows a private key>'\n",
+      "keys": ["values.yaml"],
+      "copies": {}
+    },
+    {
+      "name": "a prose file with a quoted mention and a real second field",
+      "manifest": "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: payments, namespace: shop}\ndata:\n  manual.yaml: |\n    description: 'protect <withheld: the app never shows a private key> in rendered settings'\n    notes: safe\n",
+      "keys": [],
+      "copies": {}
+    },
+    {
+      "name": "a nested values file inside the last applied record",
+      "manifest": "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: settings\n  namespace: shop\n  annotations:\n    kubectl.kubernetes.io/last-applied-configuration: |\n      {\"apiVersion\": \"v1\", \"kind\": \"ConfigMap\", \"metadata\": {\"name\": \"settings\"}, \"data\": {\"values.yaml\": \"password: '<withheld: the app never shows a private key>'\\n\"}}\ndata: {keep: public}\n",
+      "keys": [],
+      "copies": {
+        "kubectl.kubernetes.io/last-applied-configuration": ["values.yaml"]
+      }
     }
   ]
 }

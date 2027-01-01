@@ -22,6 +22,7 @@ use crate::client::served::Served;
 use crate::client::ASKS_AT_ONCE;
 use crate::commands::helpers::{editor_yaml, scope_of, ResourceContext};
 use crate::error::{Error, Result};
+use crate::state::parts::{cluster_reply, Reply, ReplyValue};
 use crate::state::{AppState, Here};
 
 pub use table::{ResourceTable, TableColumn, TableRow};
@@ -230,17 +231,20 @@ pub async fn list_resource_table(
     scope: Option<Vec<String>>,
     cursor: Option<String>,
     state: State<'_, AppState>,
-) -> Result<ResourceTable> {
-    crate::client::clock::timed(&state.perf, "listResourceTable", async {
-        let served = served(&state, &group, &plural).await?;
-        let scope = if served.namespaced {
-            scope_of(scope)?
-        } else {
-            None
-        };
-        let client = ResourceContext::for_list(&state, None)?.client;
-        table::page(&client, &served, scope, cursor.as_deref()).await
-    })
+) -> Result<Reply<ResourceTable>> {
+    crate::client::clock::timed(
+        &state.perf,
+        "listResourceTable",
+        cluster_reply(&state, async |here| {
+            let served = served(here, &group, &plural).await?;
+            let scope = if served.namespaced {
+                scope_of(scope)?
+            } else {
+                None
+            };
+            table::page(&here.client, &served, scope, cursor.as_deref()).await
+        }),
+    )
     .await
 }
 
@@ -253,23 +257,27 @@ pub async fn get_served_object(
     name: String,
     namespace: Option<String>,
     state: State<'_, AppState>,
-) -> Result<serde_json::Value> {
+) -> Result<Reply<ReplyValue<serde_json::Value>>> {
     crate::client::clock::timed(
         &state.perf,
         "getServedObject",
-        whole(&state, &group, &plural, &name, namespace),
+        cluster_reply(&state, async |here| {
+            Ok(ReplyValue {
+                value: whole(here, &group, &plural, &name, namespace).await?,
+            })
+        }),
     )
     .await
 }
 
 async fn whole(
-    state: &AppState,
+    here: &Here<'_>,
     group: &str,
     plural: &str,
     name: &str,
     namespace: Option<String>,
 ) -> Result<serde_json::Value> {
-    let object = object(state, group, plural, name, namespace).await?;
+    let object = object(here, group, plural, name, namespace).await?;
     crate::resources::shown(&object).map_err(|e| Error::Serialization(e.to_string()))
 }
 
@@ -281,14 +289,18 @@ pub async fn get_served_object_yaml(
     name: String,
     namespace: Option<String>,
     state: State<'_, AppState>,
-) -> Result<String> {
-    let object = crate::client::clock::timed(
+) -> Result<Reply<ReplyValue<String>>> {
+    crate::client::clock::timed(
         &state.perf,
         "getServedObjectYaml",
-        object(&state, &group, &plural, &name, namespace),
+        cluster_reply(&state, async |here| {
+            let object = object(here, &group, &plural, &name, namespace).await?;
+            Ok(ReplyValue {
+                value: editor_yaml(&object)?,
+            })
+        }),
     )
-    .await?;
-    editor_yaml(&object)
+    .await
 }
 
 /// How many siblings a page compares one object against. Enough for the
@@ -312,30 +324,33 @@ pub async fn list_served_objects(
     plural: String,
     namespace: Option<String>,
     state: State<'_, AppState>,
-) -> Result<ServedObjects> {
+) -> Result<Reply<ServedObjects>> {
     crate::client::clock::timed(
         &state.perf,
         "listServedObjects",
-        siblings_of(&state, group, plural, namespace),
+        cluster_reply(&state, async |here| {
+            siblings_of(here, group, plural, namespace).await
+        }),
     )
     .await
 }
 
 async fn siblings_of(
-    state: &AppState,
+    here: &Here<'_>,
     group: String,
     plural: String,
     namespace: Option<String>,
 ) -> Result<ServedObjects> {
-    let served = served(state, &group, &plural).await?;
+    let served = served(here, &group, &plural).await?;
     let api = if served.namespaced {
-        ResourceContext::for_command(state, namespace)?
+        ResourceContext::held(&here.client, namespace, true)?
             .dynamic_api_for_resource(&served.resource, false)
     } else {
-        ResourceContext::for_list(state, None)?.dynamic_api_for_resource(&served.resource, true)
+        ResourceContext::held(&here.client, None, false)?
+            .dynamic_api_for_resource(&served.resource, true)
     };
     let answer = api.list(&page_params(SIBLINGS, None)).await;
-    let list = state.served_answer(&group, answer)?;
+    let list = here.served_answer(&group, answer)?;
     let truncated = list
         .metadata
         .continue_
@@ -353,13 +368,12 @@ async fn siblings_of(
     Ok(ServedObjects { items, truncated })
 }
 
-async fn served(state: &AppState, group: &str, plural: &str) -> Result<Served> {
+async fn served(here: &Here<'_>, group: &str, plural: &str) -> Result<Served> {
     if !group.is_empty() {
         crate::validation::validate_dns_subdomain(group)?;
     }
     crate::validation::validate_dns_label(plural)?;
-    state
-        .served(group, plural)
+    here.served(group, plural)
         .await?
         .ok_or_else(|| Error::not_found("APIResource", served_name(group, plural), ""))
 }
@@ -373,22 +387,23 @@ fn served_name(group: &str, plural: &str) -> String {
 }
 
 async fn object(
-    state: &AppState,
+    here: &Here<'_>,
     group: &str,
     plural: &str,
     name: &str,
     namespace: Option<String>,
 ) -> Result<DynamicObject> {
     crate::validation::validate_path_segment(name)?;
-    let served = served(state, group, plural).await?;
+    let served = served(here, group, plural).await?;
     let api: Api<DynamicObject> = if served.namespaced {
-        ResourceContext::for_command(state, namespace)?
+        ResourceContext::held(&here.client, namespace, true)?
             .dynamic_api_for_resource(&served.resource, false)
     } else {
-        ResourceContext::for_list(state, None)?.dynamic_api_for_resource(&served.resource, true)
+        ResourceContext::held(&here.client, None, false)?
+            .dynamic_api_for_resource(&served.resource, true)
     };
     let answer = api.get(name).await;
-    Ok(state.served_answer(group, answer)?)
+    Ok(here.served_answer(group, answer)?)
 }
 
 /// The list parameters for one page, `limit` rows from `token`.
@@ -674,11 +689,12 @@ mod tests {
         })
         .await;
 
-        let one = whole(&state, "", "configmaps", "nginx", Some("team-a".into()))
+        let here = state.here().unwrap();
+        let one = whole(&here, "", "configmaps", "nginx", Some("team-a".into()))
             .await
             .expect("read");
         let siblings = siblings_of(
-            &state,
+            &here,
             String::new(),
             "configmaps".into(),
             Some("team-a".into()),

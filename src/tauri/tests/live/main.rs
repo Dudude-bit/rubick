@@ -4,8 +4,10 @@
 //! `--test-threads=1`, since some change the cluster. A harness whose tests
 //! need different scenes says so in its header — `live_drain` does.
 
+mod crd_fixture;
 mod cross_cluster_search;
 mod external_secrets;
+mod keda;
 mod live_checks;
 mod live_compat;
 mod live_connections;

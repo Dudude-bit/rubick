@@ -1,3 +1,4 @@
+import { displayWithheld, withheldInFile } from "@/lib/withheld";
 import { valuesCopiedWithBinary } from "@/lib/two-counts";
 import { useEffect, useMemo, useState } from "react";
 import { Copy, Eye, EyeOff, Pencil } from "lucide-react";
@@ -43,9 +44,7 @@ export interface DataSectionProps {
   /** Mask every value until the reader asks for it. */
   sensitive?: boolean;
   /**
-   * Keys the backend refuses to hand over, and why — a private key, and
-   * nothing else so far. Said in the row rather than left to read as "not
-   * readable with this access", which would be a different and untrue claim.
+   * A withheld value is different from a read the cluster refused.
    */
   withheld?: Record<string, Withheld>;
   /**
@@ -128,6 +127,27 @@ export function DataSection({
         };
       });
   }, [data, keys, withheld, binary]);
+
+  const blockedDraft = useMemo(
+    () => editing !== null && withheldInFile(draft),
+    [editing, draft]
+  );
+  const editable =
+    editing !== null &&
+    entries.some(
+      (entry) =>
+        entry.key === editing &&
+        entry.value !== undefined &&
+        !entry.refusal &&
+        !entry.blob
+    );
+  if (editing !== null && !editable && !error && !isLoading) {
+    setEditing(null);
+    setDraft("");
+  }
+  const editingBlocked =
+    editDenied ||
+    (error ? t("empty", "couldNotReadKindData", { kind }) : undefined);
 
   const toggle = (key: string) =>
     setRevealed((prev) => {
@@ -236,9 +256,9 @@ export function DataSection({
               key={key}
               className="border-b border-hair py-2 last:border-b-0"
             >
-              <div className="flex items-baseline gap-2">
+              <div className="flex flex-wrap items-baseline gap-x-2 gap-y-1">
                 <span className="min-w-0 break-all font-mono text-xs font-medium text-fg">
-                  {key}
+                  {displayWithheld(key, t)}
                 </span>
                 <span
                   className={cn(
@@ -276,21 +296,25 @@ export function DataSection({
                         onClick={() => toggle(key)}
                       />
                     )}
-                    {onEditKey && value !== undefined && !blob && !refusal && (
-                      <ReasonedAction
-                        label={t("action", "edit")}
-                        // Named by its key, or a list of ten offers ten
-                        // identical "Edit" buttons and nothing but position
-                        // says which is which.
-                        aria-label={t("action", "editKeyLabel", { key })}
-                        icon={Pencil}
-                        reason={editDenied}
-                        onClick={() => {
-                          setEditing(key);
-                          setDraft(value);
-                        }}
-                      />
-                    )}
+                    {onEditKey &&
+                      editing !== key &&
+                      value !== undefined &&
+                      !blob &&
+                      !refusal && (
+                        <ReasonedAction
+                          label={t("action", "edit")}
+                          // Named by its key, or a list of ten offers ten
+                          // identical "Edit" buttons and nothing but position
+                          // says which is which.
+                          aria-label={t("action", "editKeyLabel", { key })}
+                          icon={Pencil}
+                          reason={editingBlocked}
+                          onClick={() => {
+                            setEditing(key);
+                            setDraft(value);
+                          }}
+                        />
+                      )}
                     {/* Named, because a Copy that silently hands over base64
                         where every other row hands over the value is a
                         surprise the reader finds out about in a shell. */}
@@ -317,7 +341,7 @@ export function DataSection({
                   </div>
                 )}
               </div>
-              {editing === key && onEditKey ? (
+              {editing === key && editable && onEditKey ? (
                 // The value on its own, without the YAML around it — which is
                 // the whole request: a JSON blob inside a YAML string is an
                 // indentation puzzle, and the puzzle is not the point.
@@ -330,11 +354,27 @@ export function DataSection({
                     className="mt-2 font-mono text-xs"
                     aria-label={t("action", "editKeyLabel", { key })}
                   />
+                  {blockedDraft && (
+                    <p role="status" className="mt-1 text-xs text-warn">
+                      {t("action", "configValueWithheld")}
+                    </p>
+                  )}
+                  {editDenied && (
+                    <p role="status" className="mt-1 text-xs text-warn">
+                      {editDenied}
+                    </p>
+                  )}
                   {gate.input}
                   <div className="mt-2 flex items-center gap-2">
                     <Button
                       size="sm"
-                      disabled={saving || draft === value || gate.blocked}
+                      disabled={
+                        saving ||
+                        !!editingBlocked ||
+                        draft === value ||
+                        gate.blocked ||
+                        blockedDraft
+                      }
                       onClick={async () => {
                         setSaving(true);
                         try {

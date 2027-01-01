@@ -7,6 +7,7 @@ import type {
   CustomResourceDetailInfo,
 } from "@/generated/types";
 import { useWindowActivity } from "@/lib/window-activity";
+import { WITHHELD_MARKER } from "@/lib/withheld";
 import { useClusterStore } from "@/stores/clusterStore";
 import { useScopeTabStore } from "@/stores/scopeTabStore";
 import { renderWithRouter } from "@/test/render";
@@ -96,6 +97,19 @@ beforeEach(() => {
   answers.events.mockClear();
   answers.replicaSets.mockClear();
   answers.connections.mockClear();
+});
+
+/** The JSON reader must not describe a hidden threshold as a private key. */
+it("translates the marker in the Spec view without editing the resource", async () => {
+  answers.crd = crd("keda.sh", "ScaledObject", "scaledobjects");
+  answers.resource = {
+    ...object("keda.sh/v1alpha1", "ScaledObject"),
+    spec: { opaque: WITHHELD_MARKER, [WITHHELD_MARKER]: "visible" },
+  };
+  const { container } = await open("scaledobjects.keda.sh", "spec");
+  expect(await screen.findByText("visible")).toBeTruthy();
+  expect(screen.getAllByText("text hidden")).toHaveLength(2);
+  expect(container.textContent).not.toContain(WITHHELD_MARKER);
 });
 
 describe("a custom resource its page found gone", () => {

@@ -19,11 +19,14 @@ vi.mock("@/stores/clusterStore", () => {
   };
 });
 
-// The YAML tab's own read is not what this is about, and it would otherwise
-// fire a second unmocked command per render.
+const yamlRead = vi.hoisted(() => ({
+  data: undefined as string | undefined,
+  error: null as Error | null,
+}));
 vi.mock("./useResourceYaml", () => ({
   useResourceYaml: () => ({
-    data: undefined,
+    data: yamlRead.data,
+    error: yamlRead.error,
     isLoading: false,
     refetch: vi.fn(),
   }),
@@ -106,6 +109,20 @@ async function detail(
 }
 
 describe("what a detail page calls an error", () => {
+  /** A successful object refresh cannot certify the manifest cached before a refused refresh. */
+  it("withdraws the cached manifest from typed pages when its refresh fails", async () => {
+    yamlRead.data = "kind: Pod\nmetadata: {name: api-7bcd}";
+    yamlRead.error = new Error("manifest unavailable");
+    try {
+      const { result } = await detail(async () => ({ name: "api-7bcd" }));
+      expect(result.current.yamlError).toBe(yamlRead.error);
+      expect(result.current.yaml).toBeUndefined();
+    } finally {
+      yamlRead.data = undefined;
+      yamlRead.error = null;
+    }
+  });
+
   /**
    * The regression. A poll that failed over an object already on screen — an
    * expiring token, a blip between the app and the API server — replaced the

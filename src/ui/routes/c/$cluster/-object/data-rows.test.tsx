@@ -10,6 +10,7 @@ import { render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 
 import { DataSection } from "./data-rows";
+import { WITHHELD_MARKER } from "@/lib/withheld";
 import { translate } from "@/i18n";
 import { useClusterIdentityStore } from "@/stores/clusterIdentityStore";
 import { useClusterStore } from "@/stores/clusterStore";
@@ -283,6 +284,26 @@ describe("the per-key controls, in the reader's language", () => {
     );
   });
 
+  /** A protected provider setting is neither a private key nor a value to reveal. */
+  it("explains withheld provider inputs without offering reveal or copy", () => {
+    render(
+      <DataSection
+        data={{}}
+        withheld={{ "values.yaml": { says: "providerInput" } }}
+        keys={["values.yaml"]}
+        sensitive
+      />
+    );
+    expect(
+      screen.getByText("provider settings are hidden")
+    ).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Reveal|Copy/ })).toBeNull();
+    expect(screen.queryByText(/private key/)).toBeNull();
+    expect(translate("ru", "readings", "withheldProviderInput")).toBe(
+      "параметры подключения к провайдеру скрыты"
+    );
+  });
+
   /** Lena read "такие приложение никогда не показывает"; fails if the reason loses the noun the "такие" points at. */
   it("names what the app never shows, in agreement, for a private key", () => {
     expect(translate("ru", "readings", "withheldPrivateKey")).toBe(
@@ -316,6 +337,99 @@ describe("the per-key controls, in the reader's language", () => {
 });
 
 describe("editing one key", () => {
+  /** A failed refresh or a change of access must not erase a local draft or authorize its write. */
+  it("keeps a draft while a read or a write is unavailable", async () => {
+    const user = userEvent.setup();
+    const onEditKey = vi.fn().mockResolvedValue(undefined);
+    const props = { data: { settings: "old" }, kind: "ConfigMap", onEditKey };
+    const view = render(<DataSection {...props} />);
+    await user.click(screen.getByRole("button", { name: "Value of settings" }));
+    await user.type(screen.getByRole("textbox"), " draft");
+    for (const extra of [
+      { error: new Error("unavailable") },
+      { editDenied: "denied" },
+    ]) {
+      view.rerender(<DataSection {...props} {...extra} />);
+      expect(screen.getByRole("textbox")).toHaveValue("old draft");
+      const save = screen.getByRole("button", { name: "Save" });
+      expect(save).toBeDisabled();
+      await user.click(save);
+      expect(onEditKey).not.toHaveBeenCalled();
+    }
+    view.rerender(<DataSection {...props} />);
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    expect(onEditKey).toHaveBeenCalledWith("settings", "old draft");
+  });
+
+  /** A pasted values file must not turn a protected input into the app's display text. */
+  it("blocks a copied provider placeholder but still lets the user mention it in a readme", async () => {
+    const user = userEvent.setup();
+    const onEditKey = vi.fn().mockResolvedValue(undefined);
+    render(
+      <DataSection data={{ "values.yaml": "example" }} onEditKey={onEditKey} />
+    );
+    await user.click(
+      screen.getByRole("button", { name: "Value of values.yaml" })
+    );
+    const box = screen.getByRole("textbox");
+    const save = screen.getByRole("button", { name: "Save" });
+    await user.clear(box);
+    await user.paste("password: '" + WITHHELD_MARKER + "'");
+    expect(save).toBeDisabled();
+    expect(screen.getByRole("status")).toHaveTextContent(
+      "Replace the placeholder"
+    );
+    await user.click(save);
+    expect(onEditKey).not.toHaveBeenCalled();
+    await user.clear(box);
+    const note = "the app prints " + WITHHELD_MARKER + " for a key";
+    await user.paste(note);
+    await user.click(save);
+    expect(onEditKey).toHaveBeenCalledWith("values.yaml", note);
+  });
+
+  /** A later read can make an open draft unsafe to save. */
+  it("retires an open editor when the original key becomes protected", async () => {
+    const user = userEvent.setup();
+    const onEditKey = vi.fn();
+    const view = render(
+      <DataSection data={{ "values.yaml": "example" }} onEditKey={onEditKey} />
+    );
+    await user.click(
+      screen.getByRole("button", { name: "Value of values.yaml" })
+    );
+    await user.type(screen.getByRole("textbox"), " draft");
+    view.rerender(
+      <DataSection
+        data={{}}
+        withheld={{ "values.yaml": { says: "providerInput" } }}
+        onEditKey={onEditKey}
+      />
+    );
+    expect(screen.queryByRole("button", { name: "Save" })).toBeNull();
+    expect(screen.queryByRole("textbox")).toBeNull();
+    view.rerender(
+      <DataSection data={{ "values.yaml": "fresh" }} onEditKey={onEditKey} />
+    );
+    expect(screen.queryByRole("textbox")).toBeNull();
+    expect(screen.getByText("fresh")).toBeInTheDocument();
+    expect(onEditKey).not.toHaveBeenCalled();
+  });
+
+  /** A masked filename still identifies its row by position without naming the protection mechanism. */
+  it("translates a protected key name and keeps its index", () => {
+    const key = WITHHELD_MARKER + " 2";
+    const { container } = render(
+      <DataSection
+        data={{}}
+        withheld={{ [key]: { says: "providerInput" } }}
+        keys={[key]}
+      />
+    );
+    expect(container.textContent).toContain("text hidden 2");
+    expect(container.textContent).not.toContain(WITHHELD_MARKER);
+  });
+
   /** Asked for in #107. The YAML editor could already change these, and that
    *  is exactly what the reader was doing when a JSON value inside a YAML
    *  string turned into an indentation puzzle. The value on its own has no

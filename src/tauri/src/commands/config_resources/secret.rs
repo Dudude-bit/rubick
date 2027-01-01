@@ -31,7 +31,7 @@ pub async fn get_secret(
 ///
 /// A PEM private key is perfectly valid UTF-8, so decoding every value and
 /// offering it for reveal and copy put `tls.key` one click from the
-/// clipboard. Withholding happens in `ConfigData::take`, at the one door the
+/// clipboard. Withholding happens in `ConfigData::from`, at the one door the
 /// values come through, rather than in the component that draws them.
 #[tauri::command]
 pub async fn get_secret_data(
@@ -45,24 +45,7 @@ pub async fn get_secret_data(
         crate::commands::helpers::get_resource(name, namespace, state.clone()),
     )
     .await?;
-    let secret_type = secret.type_.clone().unwrap_or_default();
-
-    let mut out = ConfigData::default();
-
-    if let Some(data) = secret.data {
-        for (key, value) in data {
-            out.take(&secret_type, key, &value.0);
-        }
-    }
-
-    // Also include stringData if present (already strings)
-    if let Some(string_data) = secret.string_data {
-        for (key, value) in string_data {
-            out.take(&secret_type, key, value.as_bytes());
-        }
-    }
-
-    Ok(out)
+    Ok(ConfigData::from(&secret))
 }
 
 /// Delete Secret

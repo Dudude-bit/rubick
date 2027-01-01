@@ -6,14 +6,17 @@
 //! hands over, so none passes `redact_private_keys` on its way out: this is
 //! that rule for each of them, with the same nets.
 
+use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::io::Read as _;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use super::keda::{InputScope, KedaInputs};
 use super::tls::{
-    is_private_key_text, redact_private_keys, still_withheld, KEY_MAPS, WITHHELD_MARKER,
+    has_keda_fields, is_keda_object, is_private_key_text, redact_keda_value, redact_private_keys,
+    still_withheld, Withheld, KEY_MAPS, WITHHELD_MARKER,
 };
 
 /// What of a release was withheld, and where. The frontend words it.
@@ -53,15 +56,14 @@ pub enum WithheldPart {
     Unread,
 }
 
-/// Every string in `value`, with where it stands.
-fn strings(value: &mut Value, path: &mut String, visit: &mut impl FnMut(&str, &mut String)) {
+fn walk(value: &mut Value, path: &mut String, visit: &mut impl FnMut(&str, &mut Value)) {
+    visit(path, value);
     let here = path.len();
     match value {
-        Value::String(text) => visit(path, text),
         Value::Array(items) => {
             for (at, item) in items.iter_mut().enumerate() {
                 let _ = write!(path, "[{at}]");
-                strings(item, path, visit);
+                walk(item, path, visit);
                 path.truncate(here);
             }
         }
@@ -71,7 +73,7 @@ fn strings(value: &mut Value, path: &mut String, visit: &mut impl FnMut(&str, &m
                     path.push('.');
                 }
                 path.push_str(key);
-                strings(item, path, visit);
+                walk(item, path, visit);
                 path.truncate(here);
             }
         }
@@ -79,17 +81,47 @@ fn strings(value: &mut Value, path: &mut String, visit: &mut impl FnMut(&str, &m
     }
 }
 
-/// Blank every string of a tree that is a private key, and say where each
-/// stood. For values, and for a document that is no Kubernetes object: no
-/// key name means anything there, so what the string is is the only net.
+/// A chart may carry complete resources under e.g. `extraObjects` in its values.
 pub fn withhold_strings(value: &mut Value) -> Vec<String> {
+    withhold_strings_and_inputs(value, &mut KedaInputs::default())
+}
+
+pub(super) fn withhold_strings_and_inputs(
+    value: &mut Value,
+    inputs: &mut KedaInputs,
+) -> Vec<String> {
+    let resource = is_keda_object(value);
     let mut blanked = Vec::new();
-    strings(value, &mut String::new(), &mut |path, text| {
-        if is_private_key_text(text) {
-            *text = WITHHELD_MARKER.to_string();
-            blanked.push(path.to_string());
+    walk(value, &mut String::new(), &mut |path, item| {
+        if let Value::String(text) = item {
+            if is_private_key_text(text) {
+                inputs.documents(text);
+                *text = WITHHELD_MARKER.to_string();
+                blanked.push(path.to_string());
+            }
+        } else if has_keda_fields(item) {
+            if let Some(triggers) = super::tls::chart_triggers(item) {
+                inputs.triggers(triggers);
+            }
+            if !path.is_empty() && is_keda_object(item) {
+                inputs.include_resource(item);
+            }
+            let before = item.clone();
+            redact_keda_value(item);
+            if *item != before {
+                for key in still_withheld(item) {
+                    blanked.push(if path.is_empty() {
+                        key
+                    } else {
+                        format!("{path}.{key}")
+                    });
+                }
+            }
         }
     });
+    if !resource {
+        inputs.mask_copies(value, &mut blanked, InputScope::Plain);
+    }
     blanked
 }
 
@@ -104,8 +136,13 @@ pub fn placeholders_in(values: &str) -> Vec<String> {
 /// Where a tree still holds [`WITHHELD_MARKER`].
 pub(super) fn placeholders(tree: &mut Value) -> Vec<String> {
     let mut held = Vec::new();
-    strings(tree, &mut String::new(), &mut |path, text| {
-        if text.trim() == WITHHELD_MARKER {
+    walk(tree, &mut String::new(), &mut |path, item| {
+        let key = path.rsplit('.').next() == Some(WITHHELD_MARKER);
+        if key
+            || item
+                .as_str()
+                .is_some_and(|text| text.trim() == WITHHELD_MARKER)
+        {
             held.push(path.to_string());
         }
     });
@@ -196,6 +233,10 @@ fn head_of(text: &str, directives: bool) -> usize {
 /// are the manifest.
 #[must_use]
 pub fn manifest_documents(manifest: &str) -> Vec<ManifestDocument<'_>> {
+    KedaInputs::from_manifest(manifest).judge_documents(manifest)
+}
+
+pub(super) fn document_texts(manifest: &str) -> Vec<&str> {
     let mut starts = vec![0];
     let source = yaml_source(manifest);
     let offset = manifest.len() - source.len();
@@ -220,39 +261,50 @@ pub fn manifest_documents(manifest: &str) -> Vec<ManifestDocument<'_>> {
     let ends = starts.iter().skip(1).copied().chain([manifest.len()]);
     starts
         .iter()
+        .copied()
         .zip(ends)
-        .map(|(start, end)| {
-            let text = &manifest[*start..end];
-            let mut opening = head_of(text, false);
-            let judged = if opening == text.len() {
-                Judged::Empty
-            } else {
-                judge(text)
-            };
-            if text[opening..].starts_with('%') && !matches!(judged, Judged::Unread) {
-                opening = head_of(text, true);
-            }
-            let (head, body) = text.split_at(opening);
-            ManifestDocument { head, body, judged }
-        })
+        .map(|(start, end)| &manifest[start..end])
         .collect()
 }
+impl KedaInputs {
+    pub(crate) fn judge_documents<'a>(&self, manifest: &'a str) -> Vec<ManifestDocument<'a>> {
+        document_texts(manifest)
+            .into_iter()
+            .map(|text| {
+                let mut opening = head_of(text, false);
+                let judged = if opening == text.len() {
+                    Judged::Empty
+                } else {
+                    judge(text, self)
+                };
+                if text[opening..].starts_with('%') && !matches!(judged, Judged::Unread) {
+                    opening = head_of(text, true);
+                }
+                let (head, body) = text.split_at(opening);
+                ManifestDocument { head, body, judged }
+            })
+            .collect()
+    }
+}
 
-fn judge(text: &str) -> Judged {
+fn judge(text: &str, inputs: &KedaInputs) -> Judged {
     // Into JSON and not `serde_yaml::Value`, which refuses a mapping that
     // names a key twice. Charts render those, and the API server takes them.
     let Ok(mut shown) = serde_yaml::from_str::<Value>(yaml_source(text)) else {
         return Judged::Unread;
     };
-    let keys = withhold_in_document(&mut shown);
-    if keys.is_empty() {
+    let mut keys = withhold_in_document(&mut shown);
+    inputs.mask_copies(&mut shown, &mut keys, InputScope::Plain);
+    // A copy in a YAML comment or a shadowed duplicate key is absent from the parsed tree.
+    if keys.is_empty() && !inputs.contains_input(text) {
         return Judged::Clean;
     }
     let edited = blanked_in_place(text, &still_withheld(&shown));
-    let in_place = (serde_yaml::from_str::<Value>(yaml_source(&edited))
-        .ok()
-        .as_ref()
-        == Some(&shown))
+    let in_place = (!inputs.contains_input(&edited)
+        && serde_yaml::from_str::<Value>(yaml_source(&edited))
+            .ok()
+            .as_ref()
+            == Some(&shown))
     .then_some(edited);
     Judged::Keys {
         shown,
@@ -275,8 +327,27 @@ fn withhold_in_document(document: &mut Value) -> Vec<String> {
     for item in items.into_iter().flatten() {
         keys.extend(withhold_in_document(item));
     }
+    let before = document.pointer("/metadata/annotations").cloned();
     keys.extend(redact_private_keys(document));
+    keys.extend(changed_annotation_keys(before.as_ref(), document));
+    let mut seen = HashSet::new();
+    keys.retain(|key| seen.insert(key.clone()));
     keys
+}
+
+fn changed_annotation_keys(before: Option<&Value>, after: &Value) -> Vec<String> {
+    let before = before.and_then(Value::as_object);
+    let Some(after) = after
+        .pointer("/metadata/annotations")
+        .and_then(Value::as_object)
+    else {
+        return Vec::new();
+    };
+    after
+        .iter()
+        .filter(|(key, value)| before.and_then(|map| map.get(*key)) != Some(*value))
+        .map(|(key, _)| format!("metadata.annotations.{key}"))
+        .collect()
 }
 
 /// The key a line of a block mapping opens with: as written, and as named.
@@ -362,46 +433,115 @@ fn unzipped(packed: Vec<u8>) -> Result<Vec<u8>, String> {
     Ok(json)
 }
 
-/// Whether the release a value stores has anything in it the release's own
-/// page withholds: in its values, a manifest, its notes or the chart's files.
-/// A value that is no release is not this rule's to judge.
-///
-/// `typed` is a Secret of Helm's own type saying so. Helm's `ConfigMap`
-/// driver keeps the same value in a `ConfigMap`, where only the value says
-/// what it is: gzip, as stored or under base64, around a release.
-pub(super) fn stored_release_withholds(stored: &[u8], typed: bool) -> bool {
+/// A stored release may hide only provider settings. That alone is not evidence of a private key.
+pub(super) fn stored_release_reason(stored: &[u8], typed: bool) -> Option<Withheld> {
     let json = if stored.starts_with(&GZIP) {
         unzipped(stored.to_vec())
     } else if typed || stored.starts_with(b"H4sI") {
         stored_release_json(stored)
     } else {
-        return false;
+        return None;
     };
-    let release = json
-        .ok()
-        .and_then(|json| serde_json::from_slice::<Value>(&json).ok());
-    let is_release = |value: &Value| value.get("chart").is_some() && value.get("info").is_some();
-    release
-        .as_ref()
-        .is_some_and(|release| (typed || is_release(release)) && withholds(release))
-}
-
-fn withholds(value: &Value) -> bool {
-    match value {
-        Value::String(text) => is_private_key_text(text),
-        Value::Array(items) => items.iter().any(withholds),
-        Value::Object(map) => map.iter().any(|(key, item)| {
-            let manifest = item.as_str().filter(|_| key == "manifest");
-            manifest.is_some_and(manifest_withholds) || withholds(item)
-        }),
-        _ => false,
+    let release = serde_json::from_slice::<Value>(&json.ok()?).ok()?;
+    if !typed && (release.get("chart").is_none() || release.get("info").is_none()) {
+        return None;
+    }
+    match protection(&release) {
+        Protection::Clear => None,
+        Protection::Provider => Some(Withheld::ProviderInput),
+        Protection::Release => Some(Withheld::HelmRelease),
     }
 }
 
-fn manifest_withholds(manifest: &str) -> bool {
-    let withheld =
-        |doc: &ManifestDocument| matches!(doc.judged, Judged::Unread | Judged::Keys { .. });
-    manifest_documents(manifest).iter().any(withheld)
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Protection {
+    Clear,
+    Provider,
+    Release,
+}
+
+pub(super) fn withholds(value: &Value) -> bool {
+    protection(value) != Protection::Clear
+}
+
+fn protection(value: &Value) -> Protection {
+    use Protection::{Clear, Provider, Release};
+    match value {
+        Value::String(text) if super::tls::is_key_material(text) => Release,
+        Value::String(text) if super::tls::contains_keda_record(text) => Provider,
+        Value::Array(items) => items.iter().map(protection).max().unwrap_or(Clear),
+        Value::Object(map) => {
+            let mut found = Clear;
+            if has_keda_fields(value) {
+                let mut shown = value.clone();
+                redact_keda_value(&mut shown);
+                if shown != *value {
+                    found = Provider;
+                }
+            }
+            for (key, item) in map {
+                if let Some(text) = item.as_str().filter(|_| key == "manifest") {
+                    found = found.max(manifest_protection(text));
+                }
+                found = found.max(protection(item));
+                if found == Release {
+                    break;
+                }
+            }
+            found
+        }
+        _ => Clear,
+    }
+}
+
+fn map_protection(value: &mut Value) -> Protection {
+    use Protection::{Clear, Provider, Release};
+    let mut found = Clear;
+    for (_, reason) in super::tls::redact_key_maps(value, &mut KedaInputs::default()) {
+        if reason != Withheld::ProviderInput {
+            return Release;
+        }
+        found = Provider;
+    }
+    if let Some(items) = value.get_mut("items").and_then(Value::as_array_mut) {
+        for item in items {
+            found = found.max(map_protection(item));
+        }
+    }
+    if let Some(annotations) = value
+        .pointer("/metadata/annotations")
+        .and_then(Value::as_object)
+    {
+        for mut record in annotations
+            .values()
+            .filter_map(|s| s.as_str().and_then(super::tls::embedded_object))
+        {
+            found = found.max(map_protection(&mut record));
+        }
+    }
+    found
+}
+
+fn manifest_protection(manifest: &str) -> Protection {
+    use Protection::{Clear, Provider, Release};
+    let mut found = Clear;
+    for doc in manifest_documents(manifest) {
+        match doc.judged {
+            Judged::Empty | Judged::Clean => (),
+            Judged::Unread => return Release,
+            Judged::Keys { .. } => {
+                let original = [doc.head, doc.body].concat();
+                let Ok(mut value) = serde_yaml::from_str::<Value>(yaml_source(&original)) else {
+                    return Release;
+                };
+                found = found
+                    .max(protection(&value))
+                    .max(map_protection(&mut value))
+                    .max(Provider);
+            }
+        }
+    }
+    found
 }
 
 #[cfg(test)]
@@ -441,6 +581,267 @@ mod tests {
             } => (text, keys),
             _ => panic!("not blanked in place: {text}"),
         }
+    }
+
+    /// Helm manifests use the same KEDA redaction door as ordinary YAML.
+    #[test]
+    fn a_keda_manifest_does_not_hand_provider_values_to_the_screen() {
+        let text = "apiVersion: keda.sh/v1alpha1\nkind: ScaledObject\nmetadata:\n  name: payments\nspec:\n  triggers:\n    - type: kafka\n      metadata:\n        password: live-secret\n";
+        let (shown, _) = crate::commands::helpers::shown_manifest(text);
+        assert!(!shown.contains("live-secret"));
+        assert!(shown.contains(WITHHELD_MARKER));
+    }
+
+    /// KEDA values stored only in kubectl's annotation are also redacted.
+    #[test]
+    fn a_keda_annotation_does_not_hand_provider_values_to_the_screen() {
+        let text = "apiVersion: keda.sh/v1alpha1\nkind: ScaledObject\nmetadata:\n  name: payments\n  annotations:\n    kubectl.kubernetes.io/last-applied-configuration: '{\"apiVersion\":\"keda.sh/v1alpha1\",\"kind\":\"ScaledObject\",\"spec\":{\"triggers\":[{\"metadata\":{\"password\":\"annotation-secret\"}}]}}'\nspec:\n  triggers: []\n";
+        let (shown, _) = crate::commands::helpers::shown_manifest(text);
+        assert!(!shown.contains("annotation-secret"));
+        assert!(shown.contains(WITHHELD_MARKER));
+    }
+
+    /// Dropping an unknown field without recording a replacement reuses the original document.
+    #[test]
+    fn keda_authentication_ref_extensions_do_not_escape_on_the_manifest_tab() {
+        let text = "apiVersion: keda.sh/v1alpha1\nkind: ScaledJob\nspec:\n  triggers:\n    - type: kafka\n      authenticationRef:\n        name: payments\n        extra: provider-value\n";
+        let (shown, withheld) = crate::commands::helpers::shown_manifest(text);
+        assert!(!shown.contains("provider-value"));
+        assert!(shown.contains("payments"));
+        assert!(shown.contains(WITHHELD_MARKER));
+        assert_eq!(withheld.len(), 1);
+    }
+
+    /// A saved configuration can be the only copy of a KEDA object in a chart.
+    #[test]
+    fn keda_records_in_nested_annotations_are_withheld_from_helm_values() {
+        let record = json!({
+            "apiVersion":"keda.sh/v1alpha1","kind":"ScaledObject",
+            "spec":{"triggers":[{"metadata":{"password":"provider-value"}}]}
+        });
+        let mut values = json!({"extraObjects":[{
+            "apiVersion":"v1","kind":"ConfigMap",
+            "metadata":{"annotations":{"previous": record.to_string()}}
+        }]});
+        let release = json!({"config":values,"chart":{},"info":{}});
+        let paths = withhold_strings(&mut values);
+        assert!(!values.to_string().contains("provider-value"));
+        assert_eq!(paths, ["extraObjects[0].metadata.annotations.previous"]);
+        assert_eq!(placeholders_in(&values.to_string()), paths);
+        assert!(withholds(&release));
+    }
+
+    /// extraDeploy also accepts literal YAML, including multiple manifests in one string.
+    #[test]
+    fn keda_resources_in_a_yaml_value_are_hidden_in_both_release_readers() {
+        let bundle = "apiVersion: v1\nkind: ConfigMap\n---\napiVersion: keda.sh/v1alpha1\nkind: ScaledObject\nspec:\n  triggers:\n    - type: kafka\n      metadata:\n        password: provider-value\n";
+        let mut values = json!({"extraDeploy":[bundle,"apiVersion: v1\nkind: ConfigMap"]});
+        let release = json!({"config":values,"chart":{},"info":{}});
+        assert_eq!(withhold_strings(&mut values), ["extraDeploy[0]"]);
+        assert_eq!(values["extraDeploy"][0], WITHHELD_MARKER);
+        assert_eq!(values["extraDeploy"][1], "apiVersion: v1\nkind: ConfigMap");
+        assert!(withholds(&release));
+    }
+
+    /// A chart can take whole resources in its values without rendering them in this release.
+    #[test]
+    fn keda_objects_in_helm_values_are_hidden_in_both_readers() {
+        let mut values = json!({"extraObjects": [{
+            "apiVersion": "keda.sh/v1alpha1", "kind": "ScaledObject",
+            "spec": {"triggers": [{"type":"kafka", "metadata": {"password": "provider-value"}}]}
+        }]});
+        let release = json!({"config": values, "chart": {}, "info": {}, "manifest": ""});
+        let paths = withhold_strings(&mut values);
+        assert_eq!(
+            values["extraObjects"][0]["spec"]["triggers"][0]["metadata"]["password"],
+            WITHHELD_MARKER
+        );
+        assert_eq!(
+            paths,
+            ["extraObjects[0].spec.triggers[0].metadata.password"]
+        );
+        assert!(withholds(&release));
+        assert!(!withholds(
+            &json!({"config": {"password": "ordinary-value"}})
+        ));
+    }
+
+    /// A disabled chart can keep the trigger file in values without rendering a manifest.
+    #[test]
+    fn keda_untyped_trigger_files_never_leave_the_chart_or_its_storage_secret() {
+        let fragment = "- type: rabbitmq\n  metadata:\n    host: internal-broker-value\n";
+        for triggers in [
+            json!(fragment),
+            json!([fragment]),
+            json!({"main":{"metadata":{"host":"internal-broker-value"}}}),
+        ] {
+            let mut values = json!({"worker":{"keda":{"enabled":false,"triggers":triggers}}});
+            let release = json!({"config":values,"chart":{},"info":{},"manifest":""});
+            let paths = withhold_strings(&mut values);
+            assert!(!values.to_string().contains("internal-broker-value"));
+            assert_eq!(values["worker"]["keda"]["enabled"], false);
+            assert!(!paths.is_empty());
+            assert!(withholds(&release));
+        }
+    }
+
+    /// Scalar settings appear in unrelated versions and revision numbers.
+    #[test]
+    fn keda_lag_limits_are_not_a_release_revision_or_an_image_tag() {
+        let inputs=KedaInputs::from_manifest("apiVersion: keda.sh/v1alpha1\nkind: ScaledObject\nspec:\n  triggers:\n  - type: kafka\n    metadata:\n      lagThreshold: '1'\n      allowIdleConsumers: 'true'\n");
+        let mut description = "Rollback to 1".to_string();
+        let mut values = json!({"image":{"tag":"1.23"},"flag":"true"});
+        assert!(!inputs.text(&mut description));
+        assert_eq!(description, "Rollback to 1");
+        assert!(inputs.values(&mut values).is_empty());
+        assert_eq!(values["image"]["tag"], "1.23");
+    }
+
+    /// Helm can infer a number or a boolean before the template quotes a provider credential.
+    #[test]
+    fn keda_credentials_keep_their_privacy_across_helm_scalar_types() {
+        for (field, typed) in [
+            ("password", json!(83_927_164)),
+            ("sentinelPassword", json!(true)),
+            ("apiKey", json!(391)),
+            ("token", json!(false)),
+            ("customProviderField", json!(27183)),
+        ] {
+            let text = typed.to_string();
+            let manifest=format!("apiVersion: keda.sh/v1alpha1\nkind: ScaledObject\nspec:\n  triggers:\n  - type: redis\n    metadata:\n      {field}: '{text}'\n");
+            let inputs = KedaInputs::from_manifest(&manifest);
+            let mut values = json!({"backend":{"raw":typed,"quoted":text},"worker":"shop"});
+            let mut description = format!("Rejected input {text}");
+            let paths = inputs.values(&mut values);
+            assert_eq!(values["backend"]["raw"], WITHHELD_MARKER);
+            assert_eq!(values["backend"]["quoted"], WITHHELD_MARKER);
+            assert_eq!(values["worker"], "shop");
+            assert_eq!(paths.len(), 2);
+            assert!(inputs.text(&mut description));
+            assert_eq!(description, WITHHELD_MARKER);
+        }
+    }
+
+    /// Redis settings share their printable form with ordinary one-digit revisions.
+    #[test]
+    fn keda_redis_settings_do_not_mask_unrelated_release_fields() {
+        for (field, setting) in [
+            ("databaseIndex", "1"),
+            ("enableTLS", "1"),
+            ("databaseIndex", "12"),
+            ("enableTLS", "0"),
+        ] {
+            let manifest=format!("apiVersion: keda.sh/v1alpha1\nkind: ScaledObject\nspec:\n  triggers:\n  - type: redis\n    metadata:\n      {field}: '{setting}'\n");
+            let inputs = KedaInputs::from_manifest(&manifest);
+            let mut description = format!("Rollback to {setting}");
+            let before = json!({"image":{"tag":format!("{setting}.23")},"replicaCount":setting.parse::<u64>().unwrap()});
+            let mut values = before.clone();
+            assert!(!inputs.text(&mut description), "{field}");
+            assert_eq!(description, format!("Rollback to {setting}"));
+            assert!(inputs.values(&mut values).is_empty());
+            assert_eq!(values, before);
+        }
+    }
+
+    /// Only actual built-in trigger settings can be understood as tuning inputs.
+    #[test]
+    fn keda_external_triggers_and_authentication_metadata_are_opaque() {
+        for (kind, spec) in [
+            (
+                "ScaledObject",
+                "  triggers:\n  - type: external\n    metadata:\n      value: '38124'",
+            ),
+            (
+                "ScaledJob",
+                "  triggers:\n  - type: external-push\n    metadata:\n      lagThreshold: '38124'",
+            ),
+            (
+                "TriggerAuthentication",
+                "  provider:\n    metadata:\n      threshold: '38124'",
+            ),
+        ] {
+            let manifest = format!("apiVersion: keda.sh/v1alpha1\nkind: {kind}\nspec:\n{spec}\n");
+            let inputs = KedaInputs::from_manifest(&manifest);
+            let mut values = json!({"copy":38124});
+            assert_eq!(inputs.values(&mut values), ["copy"]);
+            assert_eq!(values["copy"], WITHHELD_MARKER);
+        }
+    }
+
+    /// A suffix alone says nothing about a field on an unknown scaler.
+    #[test]
+    fn keda_only_exempts_controls_on_the_declaring_scaler() {
+        for (kind, field) in [
+            ("third-party", "databaseIndex"),
+            ("redis", "providerAccountNumberLimit"),
+            ("redis", "enableProviderToken"),
+        ] {
+            let mut inputs = KedaInputs::default();
+            inputs.include(&json!({"keda":{"triggers":[{"type":kind,"metadata":{(field):"1"}}]}}));
+            let mut values = json!({"copy":1,"keep":2});
+            assert_eq!(inputs.values(&mut values), ["copy"]);
+            assert_eq!(values["copy"], WITHHELD_MARKER);
+            assert_eq!(values["keep"], 2);
+        }
+    }
+
+    /// A declared setting cannot make a password with the same spelling safe.
+    #[test]
+    fn keda_credentials_take_priority_over_an_equal_tuning_value() {
+        let inputs=KedaInputs::from_manifest("apiVersion: keda.sh/v1alpha1\nkind: ScaledObject\nspec:\n  triggers:\n  - type: redis\n    metadata:\n      databaseIndex: '1'\n      password: '1'\n");
+        let mut values = json!({"copy":1,"unrelated":2});
+        assert_eq!(inputs.values(&mut values), ["copy"]);
+        assert_eq!(values["copy"], WITHHELD_MARKER);
+        assert_eq!(values["unrelated"], 2);
+    }
+
+    /// A chart can index triggers by a friendly name before rendering the list.
+    #[test]
+    fn keda_named_trigger_maps_and_files_share_the_typed_setting_rules() {
+        let trigger = json!({"type":"redis","metadata":{"databaseIndex":"1","password":"private-test-string"}});
+        for raw in [
+            trigger.clone(),
+            json!({"main":trigger}),
+            json!([trigger]),
+            json!(trigger.to_string()),
+            json!({"main":trigger.to_string()}),
+        ] {
+            let mut values = json!({"keda":{"triggers":raw},"backend":"private-test-string","service":"redis","image":{"tag":"1.23"},"replicaCount":1});
+            let mut inputs = KedaInputs::default();
+            inputs.include(&values);
+            inputs.values(&mut values);
+            assert_eq!(values["backend"], WITHHELD_MARKER);
+            assert_eq!(values["service"], "redis");
+            assert_eq!(values["image"]["tag"], "1.23");
+            assert_eq!(values["replicaCount"], 1);
+            let mut description = "Rollback to 1".to_string();
+            assert!(!inputs.text(&mut description));
+        }
+    }
+
+    /// A Secret reference names a field to read. It does not contain the provider's value.
+    #[test]
+    fn keda_reference_names_do_not_hide_unrelated_chart_values() {
+        let inputs=KedaInputs::from_manifest("apiVersion: keda.sh/v1alpha1\nkind: TriggerAuthentication\nspec:\n  secretTargetRef:\n  - {name: db, key: host, parameter: host}\n  configMapTargetRef:\n  - {name: config, key: server, parameter: server}\n  env:\n  - {name: REDIS_HOST, parameter: redis}\n");
+        let before = json!({"image":"postgres-db","service":"localhost","sidecar":"redis-server","configName":"config"});
+        let mut values = before.clone();
+        assert!(inputs.values(&mut values).is_empty());
+        assert_eq!(values, before);
+    }
+
+    /// An inactive chart can still store trigger metadata in the installer's values.
+    #[test]
+    fn keda_trigger_values_are_hidden_even_without_a_rendered_scaler() {
+        let mut values = json!({"worker":{"keda":{"enabled":false,"triggers":[{"type":"external","metadata":{"host":"internal-broker-value"}}]}}});
+        let release = json!({"config":values,"chart":{},"info":{},"manifest":""});
+        let paths = withhold_strings(&mut values);
+        assert_eq!(
+            values["worker"]["keda"]["triggers"][0]["metadata"]["host"],
+            WITHHELD_MARKER
+        );
+        assert_eq!(values["worker"]["keda"]["enabled"], false);
+        assert_eq!(paths, ["worker.keda.triggers[0].metadata.host"]);
+        assert!(withholds(&release));
     }
 
     /// `helm install --set privateKey=…` put the key on the Values tab in

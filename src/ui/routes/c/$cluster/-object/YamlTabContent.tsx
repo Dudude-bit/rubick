@@ -63,9 +63,9 @@ export function YamlTabContent({
     namespace,
     "yaml"
   );
-  const text = yaml ?? own.data;
+  const failure = error ?? (yaml === undefined ? own.error : null);
+  const text = failure ? undefined : (yaml ?? own.data);
   const isYamlLoading = text == null;
-  const failure = isYamlLoading ? (error ?? own.error) : null;
   const retry = onRetry ?? (() => own.refetch());
 
   const handleFetchYaml = useCallback(
@@ -90,7 +90,7 @@ export function YamlTabContent({
           {note ?? t("empty", "yamlNoteDefault")}
         </p>
         <div className="ml-auto flex flex-none items-center gap-1">
-          {resourceKind && resourceName && (
+          {!failure && resourceKind && resourceName && (
             <YamlEditorAction
               title={t("action", "editResourceTitle", {
                 kind: resourceKind,

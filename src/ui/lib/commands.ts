@@ -1,5 +1,5 @@
 import * as generatedCommands from "@/generated/commands";
-import { readInParts } from "@/lib/transport/parts";
+import { incomplete, readInParts } from "@/lib/transport/parts";
 import { isRefusal, normalizeTauriError } from "@/lib/error-utils";
 import {
   sendingFrom,
@@ -195,7 +195,7 @@ const inParts = readInParts(
   }
 );
 
-export const commands = wrapAllCommands({
+const wrapped = wrapAllCommands({
   ...generatedCommands,
   timelineRead: inParts(() => generatedCommands.timelineRead, true),
   timelineClear: async () => {
@@ -206,9 +206,34 @@ export const commands = wrapAllCommands({
       journalRevision++;
     }
   },
+  listCustomResources: inParts(() => generatedCommands.listCustomResources),
+  listCustomResourcesIn: inParts(() => generatedCommands.listCustomResourcesIn),
+  getCustomResource: inParts(() => generatedCommands.getCustomResource),
+  getCustomResourceYaml: inParts(() => generatedCommands.getCustomResourceYaml),
+  listResourceTable: inParts(() => generatedCommands.listResourceTable),
+  getServedObject: inParts(() => generatedCommands.getServedObject),
+  getServedObjectYaml: inParts(() => generatedCommands.getServedObjectYaml),
+  listServedObjects: inParts(() => generatedCommands.listServedObjects),
   listServiceBacking: inParts(() => generatedCommands.listServiceBacking),
   listServiceEndpoints: inParts(() => generatedCommands.listServiceEndpoints),
   listServiceHealthInputs: inParts(
     () => generatedCommands.listServiceHealthInputs
   ),
 });
+
+function unwrapValue<A extends unknown[], T>(
+  read: (...args: A) => Promise<{ value: T }>
+) {
+  return async (...args: A): Promise<T> => {
+    const result = await read(...args);
+    if (!Object.hasOwn(result, "value")) throw incomplete();
+    return result.value;
+  };
+}
+
+export const commands = {
+  ...wrapped,
+  getCustomResourceYaml: unwrapValue(wrapped.getCustomResourceYaml),
+  getServedObject: unwrapValue(wrapped.getServedObject),
+  getServedObjectYaml: unwrapValue(wrapped.getServedObjectYaml),
+};

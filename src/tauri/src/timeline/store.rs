@@ -259,7 +259,10 @@ impl Store {
                 self.let_go.insert(class, said);
             }
         }
-        for row in rows {
+        for mut row in rows {
+            if let RowSays::Event { event } = &mut row.what {
+                event.redact_restored_message();
+            }
             self.seq = self.seq.max(row.seq);
             let first = row.seq;
             self.put(row, now, first, true);

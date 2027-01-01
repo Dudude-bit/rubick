@@ -89,7 +89,7 @@ describe("installing with values copied off another release", () => {
 
     expect(installButton()).toBeDisabled();
     expect(screen.getByRole("status")).toHaveTextContent(
-      /an install would store the placeholder as the key\. Write the key itself there\./
+      /Installing would store a placeholder instead of the hidden value\. Replace it with the original value before installing\./
     );
     unmount();
 

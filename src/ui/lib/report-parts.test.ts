@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vite-plus/test";
+import { WITHHELD_MARKER } from "./withheld";
 
 import type { ResourceConnections, TimelineRow } from "@/generated/types";
 import type { T } from "@/i18n/useT";
@@ -1088,6 +1089,30 @@ describe("changesSection", () => {
 });
 
 describe("the rest of the parts", () => {
+  /** The controller's message can be withheld without losing its reason or repetition count. */
+  it("keeps a withheld event useful without calling the message a private key", () => {
+    const section = eventsSection(
+      [
+        {
+          type: "Warning",
+          reason: "KEDAScalerFailed",
+          message: WITHHELD_MARKER,
+          count: 3,
+          involvedObject: { kind: "ScaledObject", name: "orders" },
+          namespace: "shop",
+        },
+      ] as never,
+      null
+    );
+    expect(
+      section.body.type === "events" && section.body.rows[0]
+    ).toMatchObject({
+      reason: "KEDAScalerFailed",
+      message: "…",
+      count: 3,
+    });
+  });
+
   /** Warnings are what the colleague came for; they go first. */
   it("puts warnings before normal events", () => {
     const section = eventsSection(
@@ -1173,6 +1198,26 @@ describe("the rest of the parts", () => {
       ["2026-10-12T01:16:20Z", "2026-10-12T03:46:24Z", 696],
       [null, "2026-10-12T03:00:00Z", 1],
     ]);
+  });
+
+  /** The shared conditions table must not call a withheld controller reason a private key. */
+  it("translates a hidden condition message in the common report", () => {
+    const section = conditionsSection(
+      [
+        {
+          type: "Ready",
+          status: "False",
+          reason: "AuthenticationFailed",
+          message: WITHHELD_MARKER,
+          lastTransitionTime: null,
+        },
+      ],
+      t
+    );
+    expect(section.body).toMatchObject({
+      type: "conditions",
+      rows: [{ message: t("share", "textHidden") }],
+    });
   });
 
   /** A pressure condition that is False is healthy; reading True as good would paint it red. */

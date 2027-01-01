@@ -494,6 +494,27 @@ fn series_row(event: EventInfo) -> TimelineRow {
     }
 }
 
+/// An event written by an older release must not reappear with unfiltered provider text.
+#[test]
+fn keda_history_is_masked_again_on_restore() {
+    let mut store = Store::default();
+    let mut old = event("keda", "Warning", 1, T0);
+    old.involved_object.kind = "ScaledObject".into();
+    old.involved_object.api_version = Some("keda.sh/v1alpha1".into());
+    old.message = Some("Url[0]: 'provider-value'".into());
+    let mut row = series_row(old);
+    row.seq = 1;
+    store.restore(vec![row], LetGoes::default(), T0);
+    let (rows, _) = store.page(&query(Show::All));
+    let RowSays::Event { event } = &rows[0].what else {
+        panic!("expected event")
+    };
+    assert_eq!(
+        event.message.as_deref(),
+        Some(crate::resources::WITHHELD_MARKER)
+    );
+}
+
 /// Every renewal hands each event over again. Fails if one held as it is
 /// takes a new number, which writes it to disk again and sends it to the
 /// window again, or a real repeat is not recorded.

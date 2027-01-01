@@ -315,10 +315,13 @@ const SAYS: {
     key: "wEnvLiteral",
     values: { at: atWords(w.at, t), variable: w.variable },
   }),
-  key: (w, t) => ({
-    key: "wKey",
-    values: { key: w.key, net: t("audit", NET_WORDS[w.net.says]) },
-  }),
+  key: (w, t): Said =>
+    w.net.says === "providerInput"
+      ? { key: "wProviderInput", values: { key: w.key } }
+      : {
+          key: "wKey",
+          values: { key: w.key, net: t("audit", NET_WORDS[w.net.says]) },
+        },
   image: (w, t) => ({
     key: "wImage",
     values: { at: atWords(w.at, t), image: w.image },

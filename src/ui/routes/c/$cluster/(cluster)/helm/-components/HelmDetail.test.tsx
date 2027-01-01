@@ -67,6 +67,21 @@ const open = (tab = "history") =>
   });
 
 describe("changes to a Helm release", () => {
+  /** A protected description may contain a failed provider connection rather than a key. */
+  it.each(["overview", "history"])(
+    "translates a hidden release description on %s",
+    async (tab) => {
+      detail.answer = { ...web, description: WITHHELD_MARKER };
+      history.answer = () =>
+        Promise.resolve([
+          { ...web, updated: web.lastDeployed, description: WITHHELD_MARKER },
+        ]);
+      const { container } = await open(tab);
+      expect(await screen.findByText("text hidden")).toBeInTheDocument();
+      expect(container.textContent).not.toContain(WITHHELD_MARKER);
+    }
+  );
+
   beforeEach(() => {
     useDependenciesStore.setState({
       helm: {
@@ -281,7 +296,7 @@ describe("a Helm release with a private key in it", () => {
     await open("notes");
 
     expect(await screen.findByRole("note")).toHaveTextContent(
-      /^Withheld: these notes hold a private key/
+      /^Rubick hid these notes to protect private keys or provider settings\./
     );
     expect(screen.queryByText(WITHHELD_MARKER)).toBeNull();
   });

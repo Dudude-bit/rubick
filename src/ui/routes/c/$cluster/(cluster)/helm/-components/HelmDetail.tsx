@@ -1,3 +1,4 @@
+import { displayWithheld } from "@/lib/withheld";
 import { useCallback, useMemo, useState } from "react";
 import { useNavigate, useParams } from "@tanstack/react-router";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
@@ -323,7 +324,7 @@ export function HelmDetail() {
       ? [
           {
             label: t("columns", "description"),
-            value: release.description,
+            value: displayWithheld(release.description, t),
             tone: failed ? ("err" as const) : undefined,
           },
         ]
@@ -429,7 +430,11 @@ export function HelmDetail() {
                         {formatDate(rev.updated) ?? <None />}
                       </TableCell>
                       <TableCell className="max-w-[240px] truncate text-fg-fnt">
-                        {rev.description || <None />}
+                        {rev.description ? (
+                          displayWithheld(rev.description, t)
+                        ) : (
+                          <None />
+                        )}
                       </TableCell>
                       <TableActionCell>
                         {!current && helmCliAvailable && !readOnly && (

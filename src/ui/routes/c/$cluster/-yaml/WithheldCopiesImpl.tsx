@@ -1,3 +1,4 @@
+import { displayWithheld } from "@/lib/withheld";
 import { useMemo } from "react";
 
 import { useT } from "@/i18n/useT";
@@ -21,7 +22,10 @@ export default function WithheldCopiesImpl({
       role="note"
       className={cn("flex-none pb-2 text-caption text-fg-mut", className)}
     >
-      {t("action", "yamlCopyWithheld", { annotation, keys: keys.join(", ") })}
+      {t("action", "yamlCopyWithheld", {
+        annotation: displayWithheld(annotation, t),
+        keys: displayWithheld(keys.join(", "), t),
+      })}
     </p>
   ));
 }

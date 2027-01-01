@@ -7,7 +7,7 @@ use k8s_openapi::api::policy::v1::PodDisruptionBudget;
 use k8s_openapi::api::rbac::v1::{ClusterRoleBinding, PolicyRule, RoleRef, Subject as RbacSubject};
 
 use super::{AuditFinding, AuditSeverity, RuleId, What};
-use crate::resources::{shown_text, withhold_reason};
+use crate::resources::{shown_text, ConfigValues, Withheld};
 
 /// Every key of a `ConfigMap` that holds a private key, by name and by the
 /// net that caught it; never the value. The same nets withhold it from the
@@ -15,18 +15,14 @@ use crate::resources::{shown_text, withhold_reason};
 #[must_use]
 pub fn config_map(config: &ConfigMap) -> Vec<AuditFinding> {
     let mut keys: Vec<What> = Vec::new();
-    let text = config.data.iter().flatten().map(|(k, v)| (k, v.as_bytes()));
-    let binary = config
-        .binary_data
-        .iter()
-        .flatten()
-        .map(|(k, v)| (k, v.0.as_slice()));
-    for (key, bytes) in text.chain(binary) {
-        if let Some(net) = withhold_reason("", key, bytes) {
-            keys.push(What::Key {
-                key: shown_text(key),
-                net,
-            });
+    for (key, entry) in ConfigValues::config_map(config).read() {
+        if let Err(net) = entry {
+            if net != Withheld::ProviderInput {
+                keys.push(What::Key {
+                    key: shown_text(&key),
+                    net,
+                });
+            }
         }
     }
     finding_if(RuleId::ConfigMapPrivateKey, keys)
@@ -197,6 +193,83 @@ mod tests {
         assert!(!serde_json::to_string(&findings)
             .unwrap()
             .contains("MIIBVgIBADAN"));
+    }
+
+    fn check_helm_storage(release: &serde_json::Value, contains_key: bool) {
+        use base64::Engine;
+        use std::io::Write as _;
+        let mut compressed =
+            flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        compressed
+            .write_all(release.to_string().as_bytes())
+            .unwrap();
+        let encoded =
+            base64::engine::general_purpose::STANDARD.encode(compressed.finish().unwrap());
+        let config: ConfigMap =
+            serde_json::from_value(json!({"metadata":{"name":"chart"},"data":{"release":encoded}}))
+                .unwrap();
+        let values = ConfigValues::config_map(&config);
+        assert!(values.read().next().unwrap().1.is_err());
+        assert_eq!(config_map(&config).len(), usize::from(contains_key));
+    }
+
+    /// A chart stored by Helm can contain a real key alongside ordinary scaler settings.
+    #[test]
+    fn keda_config_in_helm_storage_only_reports_a_key_if_there_is_one() {
+        for key in [false, true] {
+            let mut release = json!({
+                "chart":{},"info":{"status":"deployed"},"config":{
+                    "keda":{"triggers":[{"type":"cron","metadata":{"desiredReplicas":"1"}}]}
+                }
+            });
+            if key {
+                release["config"]["tls"] = json!(private_key_pem());
+            }
+            check_helm_storage(&release, key);
+        }
+    }
+
+    /// A stored Secret's protected settings and private key may be in different encoded entries.
+    #[test]
+    fn keda_release_checks_each_encoded_file_before_claiming_a_private_key() {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        let file = "keda:\n  triggers:\n  - type: cron\n    metadata: {desiredReplicas: '1'}\n";
+        for (encoded, key) in [(true, false), (false, true), (false, false), (true, true)] {
+            let mut secret =
+                json!({"apiVersion":"v1","kind":"Secret","metadata":{"name":"settings"}});
+            if encoded {
+                secret["data"] = json!({"values.yaml":STANDARD.encode(file)});
+            } else {
+                secret["stringData"] = json!({"values.yaml":file});
+            }
+            if key {
+                secret["data"]["server.key"] =
+                    json!(STANDARD.encode([0x30, 0x82, 0x04, 0xa4, 0xff]));
+            }
+            let release =
+                json!({"chart":{},"info":{"status":"deployed"},"manifest":secret.to_string()});
+            check_helm_storage(&release, key);
+        }
+    }
+
+    /// A KEDA threshold in a Flux values file is not evidence of an exposed private key.
+    #[test]
+    fn keda_settings_alone_are_not_a_private_key_audit_finding() {
+        let mut config: ConfigMap = serde_json::from_value(json!({
+            "metadata":{"name":"worker"},
+            "data":{"values.yaml":"keda:\n  triggers:\n  - type: kafka\n    metadata: {lagThreshold: '1'}\n"}
+        })).unwrap();
+        assert!(config_map(&config).is_empty());
+        config
+            .data
+            .as_mut()
+            .unwrap()
+            .insert("server.pem".into(), private_key_pem());
+        let findings = config_map(&config);
+        assert_eq!(findings.len(), 1);
+        assert!(
+            matches!(findings[0].what.as_slice(), [What::Key { key, .. }] if key=="server.pem")
+        );
     }
 
     /// Fails if a role is flagged for a wildcard on one side only.

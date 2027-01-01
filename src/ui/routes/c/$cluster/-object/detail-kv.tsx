@@ -1,3 +1,4 @@
+import { displayWithheld } from "@/lib/withheld";
 import * as React from "react";
 import { ChevronDown, ChevronRight, Copy } from "lucide-react";
 
@@ -48,12 +49,17 @@ export function BreakableKey({ text }: { text: string }) {
 }
 
 export function KeyValueRow({
-  label,
+  label: rawLabel,
   mono,
   tone,
-  children,
+  children: rawValue,
   className,
 }: KeyValueRowProps) {
+  const t = useT();
+  const label =
+    typeof rawLabel === "string" ? displayWithheld(rawLabel, t) : rawLabel;
+  const children =
+    typeof rawValue === "string" ? displayWithheld(rawValue, t) : rawValue;
   return (
     <div
       className={cn(

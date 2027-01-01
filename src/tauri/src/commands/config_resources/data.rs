@@ -36,32 +36,42 @@ pub struct ConfigData {
     pub binary: BTreeMap<String, BinaryValue>,
 }
 
-impl ConfigData {
-    /// Sort one value into the map that tells the truth about it.
-    ///
-    /// Withholding first: a DER private key is also non-UTF-8, and "binary,
-    /// 1.2 kB" would be a description of a key the app has promised not to
-    /// describe.
-    pub fn take(&mut self, secret_type: &str, key: String, value: &[u8]) {
-        if let Some(reason) = crate::resources::withhold_reason(secret_type, &key, value) {
-            self.withheld.insert(key, reason);
-            return;
-        }
+impl From<&k8s_openapi::api::core::v1::ConfigMap> for ConfigData {
+    fn from(map: &k8s_openapi::api::core::v1::ConfigMap) -> Self {
+        Self::from(crate::resources::ConfigValues::config_map(map))
+    }
+}
 
-        match text_of(value) {
-            Some(text) => {
-                self.values.insert(key, text);
-            }
-            None => {
-                self.binary.insert(
-                    key,
-                    BinaryValue {
-                        bytes: value.len(),
-                        base64: base64::engine::general_purpose::STANDARD.encode(value),
-                    },
-                );
+impl From<&k8s_openapi::api::core::v1::Secret> for ConfigData {
+    fn from(secret: &k8s_openapi::api::core::v1::Secret) -> Self {
+        Self::from(crate::resources::ConfigValues::secret(secret))
+    }
+}
+
+impl From<crate::resources::ConfigValues<'_>> for ConfigData {
+    fn from(source: crate::resources::ConfigValues<'_>) -> Self {
+        let mut data = Self::default();
+        for (key, value) in source.read() {
+            match value {
+                Err(reason) => {
+                    data.withheld.insert(key, reason);
+                }
+                Ok(bytes) => {
+                    if let Some(text) = text_of(bytes) {
+                        data.values.insert(key, text);
+                    } else {
+                        data.binary.insert(
+                            key,
+                            BinaryValue {
+                                bytes: bytes.len(),
+                                base64: base64::engine::general_purpose::STANDARD.encode(bytes),
+                            },
+                        );
+                    }
+                }
             }
         }
+        data
     }
 }
 
@@ -83,10 +93,42 @@ fn text_of(value: &[u8]) -> Option<String> {
 mod tests {
     use super::*;
 
+    fn read(secret_type: &str, key: &str, value: &[u8]) -> ConfigData {
+        ConfigData::from(crate::resources::ConfigValues::new(
+            secret_type,
+            [(key, value)],
+        ))
+    }
+
+    /// Flux can read a values file and a second copy from different entries in the same source.
+    #[test]
+    fn keda_values_files_protect_text_binary_and_key_copies_in_either_order() {
+        let file = b"keda:\n  triggers:\n    - type: redis\n      metadata: {password: test-provider-value}\n";
+        for secret_type in ["", "Opaque"] {
+            for name in ["a.yaml", "z.yaml"] {
+                let entries: BTreeMap<_, &[u8]> = BTreeMap::from([
+                    (name, &file[..]),
+                    ("backend.conf", b"password=test-provider-value" as &[u8]),
+                    ("binary", b"\0\xfftest-provider-value" as &[u8]),
+                    ("test-provider-value", b"key-alias" as &[u8]),
+                    ("other", b"untouched" as &[u8]),
+                ]);
+                let data =
+                    ConfigData::from(crate::resources::ConfigValues::new(secret_type, entries));
+                assert_eq!(data.values["other"], "untouched");
+                assert_eq!(data.values.len(), 1);
+                assert!(data.binary.is_empty());
+                assert_eq!(data.withheld.len(), 4);
+                let shown = serde_json::to_value(&data).unwrap();
+                assert_eq!(shown["withheld"][name]["says"], "providerInput");
+                assert!(!shown.to_string().contains("test-provider-value"));
+            }
+        }
+    }
+
     #[test]
     fn text_stays_text() {
-        let mut data = ConfigData::default();
-        data.take("Opaque", "password".into(), b"hunter2");
+        let data = read("Opaque", "password", b"hunter2");
         assert_eq!(data.values.get("password").unwrap(), "hunter2");
         assert!(data.binary.is_empty());
         assert!(data.withheld.is_empty());
@@ -94,20 +136,18 @@ mod tests {
 
     #[test]
     fn utf8_beyond_ascii_is_still_text() {
-        let mut data = ConfigData::default();
         // Two-, three- and four-byte sequences in one value: a decoder that
         // gives up on any of them would fail this rather than only the
         // easiest case.
-        data.take("Opaque", "greeting".into(), "café · 日本語 · 🎉".as_bytes());
+        let data = read("Opaque", "greeting", "café · 日本語 · 🎉".as_bytes());
         assert_eq!(data.values.get("greeting").unwrap(), "café · 日本語 · 🎉");
         assert!(data.binary.is_empty());
     }
 
     #[test]
     fn invalid_utf8_is_described_not_mangled() {
-        let mut data = ConfigData::default();
         let blob = [0x00, 0x01, 0x02, 0xff, 0xfe];
-        data.take("Opaque", "blob".into(), &blob);
+        let data = read("Opaque", "blob", &blob);
 
         assert!(
             !data.values.contains_key("blob"),
@@ -121,8 +161,7 @@ mod tests {
 
     #[test]
     fn embedded_nul_is_binary_even_though_it_is_valid_utf8() {
-        let mut data = ConfigData::default();
-        data.take("Opaque", "keystore".into(), b"PK\x03\x04\x00\x00");
+        let data = read("Opaque", "keystore", b"PK\x03\x04\x00\x00");
         assert!(data.binary.contains_key("keystore"));
         assert!(!data.values.contains_key("keystore"));
     }
@@ -131,10 +170,9 @@ mod tests {
     /// the page says "a private key" or leaks its size.
     #[test]
     fn withholding_wins_over_binary() {
-        let mut data = ConfigData::default();
-        data.take(
+        let data = read(
             "kubernetes.io/tls",
-            "tls.key".into(),
+            "tls.key",
             &[0x30, 0x82, 0x04, 0xa4, 0xff],
         );
         assert!(data.withheld.contains_key("tls.key"));
@@ -146,10 +184,9 @@ mod tests {
     /// and the key-name nets can catch a key pasted into one.
     #[test]
     fn configmap_has_no_type_and_still_withholds_a_pem_key() {
-        let mut data = ConfigData::default();
-        data.take(
+        let data = read(
             "",
-            "app.conf".into(),
+            "app.conf",
             b"-----BEGIN PRIVATE KEY-----\nMIIE\n-----END PRIVATE KEY-----\n",
         );
         assert!(data.withheld.contains_key("app.conf"));

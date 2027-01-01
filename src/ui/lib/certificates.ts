@@ -302,6 +302,8 @@ export function problemWords(problem: CertificateProblem, t: T): string {
 /** Why a Secret's value stays in the backend, in the reader's language. */
 export function withheldWords(reason: Withheld, t: T): string {
   switch (reason.says) {
+    case "providerInput":
+      return t("readings", "withheldProviderInput");
     case "privateKey":
       return t("readings", "withheldPrivateKey");
     case "declared":

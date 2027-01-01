@@ -59,7 +59,7 @@ describe("upgrading with values copied off the Values tab", () => {
 
     expect(upgradeButton()).toBeDisabled();
     expect(screen.getByRole("status")).toHaveTextContent(
-      /an upgrade would store the placeholder as the key\. Write the key itself there, or clear the values: with none given, helm keeps the ones the release has\./
+      /An upgrade would store a placeholder instead of the hidden value\. Replace it with the original value or clear the field to keep the current release values\./
     );
     unmount();
 
@@ -77,10 +77,10 @@ describe("upgrading with values copied off the Values tab", () => {
   /** Fails if the reason is English in the Russian UI. */
   it("has the reason in Russian", () => {
     expect(translate("ru", "action", "helmUpgradeCarriesWithheld")).toMatch(
-      /^В этих значениях стоит заглушка/
+      /^При обновлении заглушка запишется вместо скрытого значения\./
     );
     expect(translate("ru", "action", "helmInstallCarriesWithheld")).toMatch(
-      /^В этих значениях стоит заглушка/
+      /^При установке заглушка запишется вместо скрытого значения\./
     );
   });
 });

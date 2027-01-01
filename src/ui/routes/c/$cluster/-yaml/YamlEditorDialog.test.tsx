@@ -3716,6 +3716,27 @@ describe("what the cluster says it would do", () => {
 });
 
 describe("a confirmation opened again over the same buffer", () => {
+  /** Equal redacted documents cannot override the API server's configured verdict. */
+  it("warns when the server would change a field hidden in both versions", async () => {
+    const yaml = "data:\n  server.key: '" + WITHHELD_MARKER + "'\n";
+    dryRunManifest.mockResolvedValue({
+      documents: [
+        {
+          id: "configmap/shop key",
+          outcome: { says: "configured" },
+          live: yaml,
+          would: yaml,
+        },
+      ],
+    });
+    const user = await openWith(PLAIN);
+    await user.click(screen.getByRole("button", { name: /^Apply$/ }));
+    const doc = await screen.findByTestId("dry-run-document");
+    expect(doc).toHaveTextContent("would change");
+    expect(doc).toHaveTextContent("The change is not visible in the preview.");
+    expect(screen.queryByTestId("diff")).toBeNull();
+  });
+
   /**
    * The answer was kept under the buffer's text for as long as the editor
    * stayed open, so Apply, Cancel, an image rolled by CI, Apply again drew

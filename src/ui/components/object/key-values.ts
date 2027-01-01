@@ -2,7 +2,7 @@ import type { ReactNode } from "react";
 import type { T } from "@/i18n/useT";
 import { TONE_TEXT, type Tone } from "@/lib/tone";
 import type { StatusRole } from "@/lib/status-role";
-import { withheldCopyIn } from "@/lib/withheld";
+import { displayWithheld, withheldCopyIn } from "@/lib/withheld";
 
 /**
  * The data behind a metadata block. Kept apart from the components that
@@ -131,7 +131,7 @@ export function describeDocument(text: string, t: T): string {
   const shape =
     parseJsonDocument(text) === undefined ? t("files", "text") : "JSON";
   const size = `${shape} · ${t("count", "chars", { n: text.length })}`;
-  const keys = withheldCopyIn(text).join(", ");
+  const keys = displayWithheld(withheldCopyIn(text).join(", "), t);
   return keys
     ? `${size} · ${t("readings", "withheldInRecord", { keys })}`
     : size;

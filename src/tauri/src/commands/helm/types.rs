@@ -1,8 +1,7 @@
 //! Helm DTOs — both the frontend-facing shapes and the internal
 //! Helm-secret structures used by `secret::decode_helm_release`.
 
-use crate::commands::helpers::shown_manifest;
-use crate::resources::{withhold_strings, withhold_text, ReleaseWithheld};
+use crate::resources::{KedaInputs, ReleaseWithheld};
 use serde::{Deserialize, Serialize};
 
 /// Helm release info (unified format for frontend)
@@ -119,6 +118,7 @@ pub(super) struct HelmSecretRelease {
 
 /// A release's values, manifest and notes as they may leave this process.
 pub(super) struct ShownRelease {
+    pub description: Option<String>,
     pub values: serde_json::Value,
     pub manifest: String,
     pub notes: Option<String>,
@@ -126,18 +126,33 @@ pub(super) struct ShownRelease {
 }
 
 impl HelmSecretRelease {
+    fn source(&self) -> (&str, &serde_json::Value, KedaInputs) {
+        let manifest = self.stored_manifest.as_str();
+        let values = &self.stored_values;
+        let mut inputs = KedaInputs::from_manifest(manifest);
+        inputs.include(values);
+        (manifest, values, inputs)
+    }
+
+    pub fn description(&self) -> Option<String> {
+        let (_, _, inputs) = self.source();
+        self.info.description(&inputs)
+    }
+
     /// The one reading of what a release stores that can hold a private
     /// key. A guard in `main.rs` holds every other reader out.
     pub fn shown(&self) -> ShownRelease {
-        let mut values = self.stored_values.clone();
+        let (raw, source, inputs) = self.source();
+        let mut values = source.clone();
         let mut notes = self.info.stored_notes.clone();
-        let (manifest, documents) = shown_manifest(&self.stored_manifest);
+        let (manifest, documents) = inputs.shown_manifest(raw);
         let withheld = ReleaseWithheld {
-            values: withhold_strings(&mut values),
+            values: inputs.values(&mut values),
             manifest: documents,
-            notes: notes.as_mut().is_some_and(withhold_text),
+            notes: notes.as_mut().is_some_and(|s| inputs.text(s)),
         };
         ShownRelease {
+            description: self.info.description(&inputs),
             values,
             manifest,
             notes,
@@ -164,9 +179,10 @@ impl HelmSecretInfo {
     /// The release's one line about itself, as it may leave this process:
     /// Helm writes a failed upgrade's error there, and an error quotes what
     /// it failed on.
-    pub fn description(&self) -> Option<String> {
-        let stored = self.stored_description.as_deref();
-        stored.map(crate::resources::shown_text)
+    fn description(&self, inputs: &KedaInputs) -> Option<String> {
+        let mut text = self.stored_description.clone()?;
+        inputs.text(&mut text);
+        Some(text)
     }
 }
 

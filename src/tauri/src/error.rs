@@ -154,11 +154,11 @@ pub enum Error {
     NoReadyPod { service: String },
 
     /// A manifest, or values for helm, that still carry the placeholder
-    /// shown in place of a private key. Raised before anything is sent: a
+    /// shown in place of a hidden value. Raised before anything is sent: a
     /// `ConfigMap` takes the placeholder as the key's new value, and so does
     /// a chart.
     #[error(
-        "Not sent: it still carries the placeholder shown in place of a private key ({}), and sending it would write the placeholder as the value",
+        "Not sent: a hidden value still has a placeholder ({}). Replace it with the original value first.",
         keys.join(", ")
     )]
     WithheldValue { keys: Vec<String> },

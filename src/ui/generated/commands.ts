@@ -134,6 +134,7 @@ import type {
   ReplicaSetInfo,
   Reply,
   ReplyPart,
+  ReplyValue,
   ResolveProbe,
   ResourceConnections,
   ResourceFilters,
@@ -545,8 +546,8 @@ export async function listCustomResources(
   namespace: string | null,
   labelSelector: string | null,
   limit: number | null
-): Promise<CustomResourceInfo[]> {
-  return invoke<CustomResourceInfo[]>("list_custom_resources", {
+): Promise<Reply<CustomResourceInfo[]>> {
+  return invoke<Reply<CustomResourceInfo[]>>("list_custom_resources", {
     crdName,
     namespace,
     labelSelector,
@@ -557,8 +558,8 @@ export async function listCustomResources(
 export async function listCustomResourcesIn(
   crdName: string,
   scope: string[] | null
-): Promise<Scoped<CustomResourceInfo>> {
-  return invoke<Scoped<CustomResourceInfo>>("list_custom_resources_in", {
+): Promise<Reply<Scoped<CustomResourceInfo>>> {
+  return invoke<Reply<Scoped<CustomResourceInfo>>>("list_custom_resources_in", {
     crdName,
     scope,
   });
@@ -568,8 +569,8 @@ export async function getCustomResource(
   crdName: string,
   name: string,
   namespace: string | null
-): Promise<CustomResourceDetailInfo> {
-  return invoke<CustomResourceDetailInfo>("get_custom_resource", {
+): Promise<Reply<CustomResourceDetailInfo>> {
+  return invoke<Reply<CustomResourceDetailInfo>>("get_custom_resource", {
     crdName,
     name,
     namespace,
@@ -580,8 +581,8 @@ export async function getCustomResourceYaml(
   crdName: string,
   name: string,
   namespace: string | null
-): Promise<string> {
-  return invoke<string>("get_custom_resource_yaml", {
+): Promise<Reply<ReplyValue<string>>> {
+  return invoke<Reply<ReplyValue<string>>>("get_custom_resource_yaml", {
     crdName,
     name,
     namespace,
@@ -1016,8 +1017,8 @@ export async function listResourceTable(
   plural: string,
   scope: string[] | null,
   cursor: string | null
-): Promise<ResourceTable> {
-  return invoke<ResourceTable>("list_resource_table", {
+): Promise<Reply<ResourceTable>> {
+  return invoke<Reply<ResourceTable>>("list_resource_table", {
     group,
     plural,
     scope,
@@ -1030,8 +1031,8 @@ export async function getServedObject(
   plural: string,
   name: string,
   namespace: string | null
-): Promise<unknown> {
-  return invoke<unknown>("get_served_object", {
+): Promise<Reply<ReplyValue<unknown>>> {
+  return invoke<Reply<ReplyValue<unknown>>>("get_served_object", {
     group,
     plural,
     name,
@@ -1044,8 +1045,8 @@ export async function getServedObjectYaml(
   plural: string,
   name: string,
   namespace: string | null
-): Promise<string> {
-  return invoke<string>("get_served_object_yaml", {
+): Promise<Reply<ReplyValue<string>>> {
+  return invoke<Reply<ReplyValue<string>>>("get_served_object_yaml", {
     group,
     plural,
     name,
@@ -1057,8 +1058,8 @@ export async function listServedObjects(
   group: string,
   plural: string,
   namespace: string | null
-): Promise<ServedObjects> {
-  return invoke<ServedObjects>("list_served_objects", {
+): Promise<Reply<ServedObjects>> {
+  return invoke<Reply<ServedObjects>>("list_served_objects", {
     group,
     plural,
     namespace,

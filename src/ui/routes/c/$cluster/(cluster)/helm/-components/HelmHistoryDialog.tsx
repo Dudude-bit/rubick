@@ -1,3 +1,4 @@
+import { displayWithheld } from "@/lib/withheld";
 import { RotateCcw } from "lucide-react";
 
 import {
@@ -123,7 +124,11 @@ export function HelmHistoryDialog({
                         {formatDate(rev.updated) ?? <None />}
                       </TableCell>
                       <TableCell className="max-w-[200px] truncate text-fg-fnt">
-                        {rev.description || <None />}
+                        {rev.description ? (
+                          displayWithheld(rev.description, t)
+                        ) : (
+                          <None />
+                        )}
                       </TableCell>
                       <TableActionCell>
                         {!current && helmCliAvailable && (
