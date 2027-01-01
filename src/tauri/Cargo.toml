@@ -103,7 +103,7 @@ rustls = { version = "0.23", default-features = false, features = [
 ] }
 rustls-pemfile = "2.2"
 # P-521 signatures, which ring does not verify; pure Rust, no C build.
-p521 = { version = "0.13", default-features = false, features = [
+p521 = { version = "0.14", default-features = false, features = [
   "ecdsa",
   "std",
 ] }
@@ -181,7 +181,7 @@ custom-protocol = ["tauri/custom-protocol"]
 
 [dev-dependencies]
 # Signs a test message; the app only verifies.
-p521 = { version = "0.13", default-features = false, features = [
+p521 = { version = "0.14", default-features = false, features = [
   "ecdsa",
   "getrandom",
 ] }
