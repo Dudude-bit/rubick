@@ -271,6 +271,40 @@ describe("KEDA metadata model", () => {
     });
   });
 
+  /** A Value target has no valid average current reading. */
+  it("keeps a Value metric unknown when only average current is present", () => {
+    expect(
+      hpaSummaryOf({
+        name: "hpa",
+        namespace: "shop",
+        spec: {
+          metrics: [
+            {
+              type: "External",
+              external: {
+                metric: { name: "orders" },
+                target: { type: "Value", value: "10" },
+              },
+            },
+          ],
+        },
+        status: {
+          currentMetrics: [
+            {
+              type: "External",
+              external: {
+                metric: { name: "orders" },
+                current: { averageValue: "7" },
+              },
+            },
+          ],
+        },
+      })
+    ).toMatchObject({
+      metrics: [{ name: "orders", current: null, target: "10" }],
+    });
+  });
+
   /** CPU and external triggers keep their own indexed health and container metrics. */
   it("keeps mixed trigger health and container resource metrics", () => {
     const row = resource({

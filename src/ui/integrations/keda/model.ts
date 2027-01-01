@@ -402,6 +402,7 @@ function metricValueForTarget(
   value: Record<string, unknown>,
   type: string | null = text(value.type)
 ): string | null {
+  if (type === "Value") return metricValue(value.value);
   if (type === "AverageValue") return metricValue(value.averageValue);
   if (type === "Utilization") return metricValue(value.averageUtilization);
   return (

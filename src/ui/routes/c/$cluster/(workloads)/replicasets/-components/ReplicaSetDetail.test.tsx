@@ -39,6 +39,7 @@ import { useResourceDetail } from "@/hooks";
 import { commands } from "@/lib/commands";
 import { renderWithRouter } from "@/test/render";
 import { ReplicaSetDetail } from "./ReplicaSetDetail";
+import { verifiedOwnerReferences } from "./replica-set-scaling";
 
 const SAID =
   'pods "web-6d67bcbdbc-bl2gn" is forbidden: exceeded quota: two-pods, requested: pods=1, used: pods=2, limited: pods=2';
@@ -230,6 +231,17 @@ const owner = {
   controller: true,
   api_version: "apps/v1",
 };
+
+/** A pending or failed owner verification must not make a ReplicaSet inherit a scaler. */
+it("keeps owner-based scaling unknown until the owner UID is verified", () => {
+  expect(
+    verifiedOwnerReferences([owner], owner, null, undefined)
+  ).toBeUndefined();
+  expect(
+    verifiedOwnerReferences([owner], owner, { label: "unread" }, [])
+  ).toBeUndefined();
+  expect(verifiedOwnerReferences([owner], owner, null, [])).toEqual([owner]);
+});
 
 /** A same-name Deployment's retired ReplicaSets are not siblings of this revision. */
 it("rejects a foreign sibling list and only credits a matching owner on retry", async () => {

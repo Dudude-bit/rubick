@@ -52,6 +52,7 @@ import { STALE_TIMES } from "@/lib/refresh";
 import { ResourceType, toPlural } from "@/lib/resource-registry";
 import type { ReplicaSetInfo } from "@/generated/types";
 import { useT } from "@/i18n/useT";
+import { verifiedOwnerReferences } from "./replica-set-scaling";
 
 /**
  * One revision of a Deployment.
@@ -175,6 +176,12 @@ export function ReplicaSetDetail() {
     : (siblings.data?.filter(
         (rs) => rs.replicas.desired === 0 && rs.uid !== replicaSet?.uid
       ).length ?? null);
+  const scalingOwnerReferences = verifiedOwnerReferences(
+    replicaSet?.ownerReferences,
+    owner,
+    ownerIssue,
+    siblings.data
+  );
 
   const events = useObjectEvents(ResourceType.ReplicaSet, name, namespace, {
     refresh: "slow",
@@ -257,7 +264,7 @@ export function ReplicaSetDetail() {
               kind: "ReplicaSet",
               namespace: namespace ?? "",
               name: name ?? "",
-              ownerReferences: replicaSet?.ownerReferences,
+              ownerReferences: scalingOwnerReferences,
             }}
             alerts={
               <AlertsAbout
