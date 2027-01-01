@@ -259,6 +259,11 @@ export function DaemonSetDetail() {
         content: (
           <>
             <WorkloadOverview
+              scalingSubject={{
+                kind: "DaemonSet",
+                namespace: namespace ?? "",
+                name: name ?? "",
+              }}
               alerts={
                 <AlertsAbout
                   kind={ResourceType.DaemonSet}

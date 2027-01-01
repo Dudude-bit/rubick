@@ -6,6 +6,7 @@ import {
   LastRunValue,
   PodsCause,
   WorkloadDiagnosis,
+  PeekWorkloadScaler,
 } from "./peek-workload-diagnosis";
 import { rolloutBadge } from "../-object/rollout-badge";
 
@@ -382,12 +383,20 @@ export const WORKLOAD_SOURCES: PeekSources = {
     badge: <JobBadge job={job} />,
     createdAt: job.createdAt,
     lead: (
-      <PodsCause
-        target={{ kind: "Job", name: job.name, namespace: job.namespace }}
-        detail={job}
-        settled={job.status === "Complete"}
-        className="mt-3"
-      />
+      <>
+        <PodsCause
+          target={{ kind: "Job", name: job.name, namespace: job.namespace }}
+          detail={job}
+          settled={job.status === "Complete"}
+          className="mt-3"
+        />
+        <PeekWorkloadScaler
+          kind="Job"
+          name={job.name}
+          namespace={job.namespace}
+          ownerReferences={job.ownerReferences}
+        />
+      </>
     ),
     groups: [
       {
@@ -449,11 +458,19 @@ export const WORKLOAD_SOURCES: PeekSources = {
     badge: <CronBadge cron={cron} />,
     createdAt: cron.createdAt,
     lead: (
-      <LastRunCause
-        namespace={cron.namespace}
-        name={cron.name}
-        className="mt-3"
-      />
+      <>
+        <LastRunCause
+          namespace={cron.namespace}
+          name={cron.name}
+          className="mt-3"
+        />
+        <PeekWorkloadScaler
+          kind="CronJob"
+          name={cron.name}
+          namespace={cron.namespace}
+          ownerReferences={cron.ownerReferences}
+        />
+      </>
     ),
     groups: [
       {

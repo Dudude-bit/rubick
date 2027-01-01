@@ -22,6 +22,9 @@ import { StatusBadge } from "@/components/ui/status-badge";
 import { useRefusal } from "@/hooks/useRefusals";
 import { jobWord } from "@/lib/create-refusal";
 import { ownStatusWord } from "@/lib/status-words";
+import type { WorkloadScaleSubject } from "@/integrations";
+import { useWorkloadScaler } from "@/hooks/useWorkloadScaler";
+import { WorkloadScaler } from "@/components/object/WorkloadScaler";
 
 /**
  * What the workload's page says first, said first here too: the cause its
@@ -49,6 +52,18 @@ export function WorkloadDiagnosis({
   const findings = governanceFindings(connections.data, t);
   const pods = usePodsTrouble(kind, namespace, name);
   const settled = rolloutSettled(rollout);
+  const ownerReferences = (
+    detail as
+      | { ownerReferences?: WorkloadScaleSubject["ownerReferences"] }
+      | undefined
+  )?.ownerReferences;
+  const scalerState = useWorkloadScaler(
+    kind,
+    namespace,
+    name,
+    undefined,
+    ownerReferences
+  );
   return (
     <div className="flex flex-col pt-2" data-testid="workload-diagnosis">
       <PodsCause
@@ -58,6 +73,7 @@ export function WorkloadDiagnosis({
       />
       <RolloutSummary rollout={rollout} subject={{ kind, name, namespace }} />
       <PodsTroubleLines pods={pods} />
+      <WorkloadScaler subject={{ kind, namespace, name }} state={scalerState} />
       {/* The row's finding until the peek's own read of what governs it
           answers, failed or still on its way: "1 problem" above no cause. */}
       {connections.data ? (
@@ -69,6 +85,27 @@ export function WorkloadDiagnosis({
       )}
     </div>
   );
+}
+
+export function PeekWorkloadScaler({
+  kind,
+  name,
+  namespace,
+  ownerReferences,
+}: {
+  kind: string;
+  name: string;
+  namespace: string;
+  ownerReferences?: WorkloadScaleSubject["ownerReferences"];
+}) {
+  const state = useWorkloadScaler(
+    kind,
+    namespace,
+    name,
+    undefined,
+    ownerReferences
+  );
+  return <WorkloadScaler subject={{ kind, namespace, name }} state={state} />;
 }
 
 /** The cause a workload's pods share, read only while it is not settled. */

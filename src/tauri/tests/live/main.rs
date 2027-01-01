@@ -6,6 +6,7 @@
 
 mod cross_cluster_search;
 mod external_secrets;
+mod keda;
 mod live_checks;
 mod live_compat;
 mod live_connections;

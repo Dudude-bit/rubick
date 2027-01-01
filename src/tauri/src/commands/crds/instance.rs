@@ -14,7 +14,7 @@ use crate::state::AppState;
 
 use super::convert::{
     dynamic_object_to_custom_resource_info, dynamic_object_to_detail_info,
-    redact_external_secrets_value,
+    redact_external_secrets_value, redact_keda_value,
 };
 use super::types::{CustomResourceDetailInfo, CustomResourceInfo};
 
@@ -178,6 +178,7 @@ pub async fn get_custom_resource_yaml(
     let mut value =
         serde_json::to_value(&obj).map_err(|error| Error::Serialization(error.to_string()))?;
     redact_external_secrets_value(&mut value);
+    redact_keda_value(&mut value);
     crate::commands::helpers::editor_yaml(&value)
 }
 

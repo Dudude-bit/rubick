@@ -129,6 +129,12 @@
       "manifest": "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: notes\n  namespace: shop\n  annotations:\n    list: '[{\"data\":{\"server.key\":\"<withheld: the app never shows a private key>\"}}]'\n    broken: '{\"data\":{\"server.key\":\"<withheld: the app never shows a private key>\"'\ndata:\n  a: b\n",
       "keys": [],
       "copies": {}
+    },
+    {
+      "name": "a KEDA trigger metadata value",
+      "manifest": "apiVersion: keda.sh/v1alpha1\nkind: ScaledObject\nmetadata:\n  name: payments\n  namespace: shop\nspec:\n  scaleTargetRef:\n    name: api\n  triggers:\n    - type: kafka\n      metadata:\n        bootstrapServers: '<withheld: the app never shows a private key>'\n        topic: orders\n",
+      "keys": ["spec.triggers[0].metadata.bootstrapServers"],
+      "copies": {}
     }
   ]
 }

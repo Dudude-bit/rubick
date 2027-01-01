@@ -186,6 +186,13 @@ pub(super) fn redact_external_secrets_value(object: &mut serde_json::Value) {
     redact_external_secrets_spec(spec, kind.as_str());
 }
 
+/// KEDA trigger metadata and authentication specs contain provider values and
+/// references to Secrets. Keep only the fields needed to identify a scaler,
+/// and never let generic CRD pages or YAML expose provider configuration.
+pub(super) fn redact_keda_value(object: &mut serde_json::Value) {
+    crate::resources::redact_keda_value(object);
+}
+
 fn redact_external_secrets_spec(spec: &mut serde_json::Value, kind: &str) {
     let Some(spec) = spec.as_object_mut() else {
         return;
@@ -250,7 +257,24 @@ fn extract_common_fields(obj: &DynamicObject) -> CommonResourceFields {
     // What the object says, judged once by the rule that withholds a private
     // key: a key map at the top level, and every string of `spec` and `status`.
     let mut rest = obj.data.clone();
+    if let Some(fields) = rest.as_object_mut() {
+        if let Some(types) = &obj.types {
+            fields.insert(
+                "apiVersion".to_string(),
+                serde_json::Value::String(types.api_version.clone()),
+            );
+            fields.insert(
+                "kind".to_string(),
+                serde_json::Value::String(types.kind.clone()),
+            );
+        }
+    }
     crate::resources::redact_private_keys(&mut rest);
+    crate::resources::redact_keda_value(&mut rest);
+    if let Some(fields) = rest.as_object_mut() {
+        fields.remove("apiVersion");
+        fields.remove("kind");
+    }
     if obj
         .types
         .as_ref()
@@ -313,7 +337,8 @@ pub fn dynamic_object_to_custom_resource_info(obj: &DynamicObject) -> CustomReso
     }
 }
 
-pub(super) fn dynamic_object_to_detail_info(obj: &DynamicObject) -> CustomResourceDetailInfo {
+#[must_use]
+pub fn dynamic_object_to_detail_info(obj: &DynamicObject) -> CustomResourceDetailInfo {
     let f = extract_common_fields(obj);
     CustomResourceDetailInfo {
         name: f.name,
@@ -485,5 +510,52 @@ mod tests {
         assert!(!handed.contains("supersecret-fixture-value"));
         assert!(!handed.contains("provider-secret-value"));
         assert!(!handed.contains("remote-secret"));
+    }
+
+    /// KEDA trigger metadata and authentication specs can contain credentials,
+    /// even when their values do not look like PEM keys. Generic CRD responses
+    /// must remove them before list, detail or YAML reaches the webview.
+    #[test]
+    fn a_keda_object_never_hands_trigger_or_authentication_values_to_the_screen() {
+        let obj: DynamicObject = serde_json::from_value(json!({
+            "apiVersion": "keda.sh/v1alpha1",
+            "kind": "ScaledObject",
+            "metadata": {"name": "payments-scaler", "namespace": "shop"},
+            "spec": {
+                "scaleTargetRef": {"name": "payments"},
+                "jobTargetRef": {"template": {"spec": {"containers": [{"image": "private-image"}]}}},
+                "triggers": [{
+                    "type": "kafka",
+                    "metadata": {"bootstrapServers": "kafka.shop:9092", "password": "keda-trigger-secret"},
+                    "authenticationRef": {"name": "payments-auth"}
+                }]
+            }
+        }))
+        .expect("a KEDA fixture");
+
+        let row = dynamic_object_to_custom_resource_info(&obj);
+        let detail = dynamic_object_to_detail_info(&obj);
+        let handed = format!("{row:?}{detail:?}");
+        assert!(!handed.contains("keda-trigger-secret"));
+        assert!(!handed.contains("kafka.shop:9092"));
+        assert!(!handed.contains("private-image"));
+        assert!(handed.contains("payments-auth"));
+        let mut yaml_value = serde_json::to_value(&obj).expect("object JSON");
+        redact_keda_value(&mut yaml_value);
+        let yaml = serde_json::to_string(&yaml_value).expect("redacted JSON");
+        assert!(!yaml.contains("keda-trigger-secret"));
+        assert!(!yaml.contains("kafka.shop:9092"));
+        assert!(!yaml.contains("private-image"));
+
+        let auth: DynamicObject = serde_json::from_value(json!({
+            "apiVersion": "keda.sh/v1alpha1",
+            "kind": "TriggerAuthentication",
+            "metadata": {"name": "payments-auth", "namespace": "shop"},
+            "spec": {"secretTargetRef": [{"parameter": "password", "name": "payments", "key": "token"}]}
+        }))
+        .expect("a TriggerAuthentication fixture");
+        let auth_detail = dynamic_object_to_detail_info(&auth);
+        assert!(!format!("{auth_detail:?}").contains("secretTargetRef"));
+        assert!(format!("{auth_detail:?}").contains("payments"));
     }
 }

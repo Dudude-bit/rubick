@@ -164,6 +164,12 @@ export function JobDetail() {
         content: (
           <>
             <WorkloadOverview
+              scalingSubject={{
+                kind: "Job",
+                namespace: namespace ?? "",
+                name: name ?? "",
+                ownerReferences: held?.ownerReferences,
+              }}
               alerts={
                 <AlertsAbout
                   kind={ResourceType.Job}
@@ -375,6 +381,7 @@ export function JobDetail() {
       events,
       t,
       job,
+      held?.ownerReferences,
       pods,
       podsError,
       refetchPods,

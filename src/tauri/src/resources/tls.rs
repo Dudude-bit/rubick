@@ -467,7 +467,7 @@ pub fn redact_private_keys(object: &mut serde_json::Value) -> Vec<String> {
 /// own letters, or the one escape JSON can spell a letter with. A record
 /// inside a record keeps them under its added backslashes. The few kilobytes
 /// every applied Deployment carries have none, and are never parsed.
-const SPELLS_A_KEY_MAP: [&str; 3] = ["\"data", "Data", "\\u"];
+const SPELLS_A_KEY_MAP: [&str; 4] = ["\"data", "Data", "\\u", "keda.sh"];
 
 /// The object an annotation's value is, where it is one written as JSON
 /// that could hold a key map, a key in any other string, or the placeholder
@@ -489,8 +489,10 @@ fn embedded_object(text: &str) -> Option<serde_json::Value> {
 /// blanked: that value is left byte for byte.
 fn redact_embedded(text: &str) -> Option<(String, Vec<String>)> {
     let mut object = embedded_object(text)?;
+    let before = object.clone();
     let keys = redact_private_keys(&mut object);
-    if keys.is_empty() {
+    redact_keda_value(&mut object);
+    if keys.is_empty() && object == before {
         return None;
     }
     // kubectl ends its record with a newline, and the YAML keeps its shape.
@@ -527,7 +529,237 @@ pub fn shown<T: Serialize>(object: &T) -> serde_json::Result<serde_json::Value> 
 #[must_use]
 pub fn shown_value(mut value: serde_json::Value) -> serde_json::Value {
     redact_private_keys(&mut value);
+    redact_keda_value(&mut value);
     value
+}
+
+/// KEDA stores provider credentials in trigger metadata and authentication
+/// specs. Keep the shape needed by the editor, but replace every value with
+/// the same marker so the edited manifest can never be applied unchanged.
+pub fn redact_keda_value(object: &mut serde_json::Value) {
+    redact_keda_object(object, true);
+}
+
+const KEDA_SAFE_CONDITION_MESSAGES: [&str; 15] = [
+    "ScaledObject is defined correctly and is ready for scaling",
+    "ScaledJob is defined correctly and is ready to scaling",
+    "ScaledObject is paused",
+    "ScaledJob is paused",
+    "ScaledJob is unpaused",
+    "No fallbacks are active on this scaled object",
+    "Some triggers defined in ScaledObject are not working correctly",
+    "Triggers defined in ScaledObject are not working correctly",
+    "Some triggers defined in ScaledJob are not working correctly",
+    "Triggers defined in ScaledJob are not working correctly",
+    "HPA is actively scaling",
+    "HPA is not actively scaling: metrics not available",
+    "HPA is not actively scaling: unable to get metrics",
+    "HPA is not actively scaling: unable to compute replica count",
+    "no triggers defined in the ScaledObject/ScaledJob",
+];
+
+fn redact_keda_object(object: &mut serde_json::Value, annotations: bool) {
+    let Some(fields) = object.as_object_mut() else {
+        return;
+    };
+    let group = fields
+        .get("apiVersion")
+        .and_then(serde_json::Value::as_str)
+        .and_then(|version| version.split_once('/').map(|(group, _)| group));
+    if group != Some("keda.sh") {
+        return;
+    }
+    let kind = fields
+        .get("kind")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let mut keda_metadata_values = Vec::new();
+    let mut has_keda_trigger_metadata = false;
+    if let Some(spec) = fields.get_mut("spec") {
+        match kind.as_str() {
+            "ScaledObject" | "ScaledJob" => {
+                let (values, has_metadata) = redact_keda_scaler_spec(spec);
+                keda_metadata_values = values;
+                has_keda_trigger_metadata = has_metadata;
+            }
+            "TriggerAuthentication" | "ClusterTriggerAuthentication" => {
+                redact_keda_authentication_spec(spec);
+            }
+            _ => {}
+        }
+    }
+    if has_keda_trigger_metadata || !keda_metadata_values.is_empty() {
+        if let Some(conditions) = fields
+            .get_mut("status")
+            .and_then(serde_json::Value::as_object_mut)
+            .and_then(|status| status.get_mut("conditions"))
+            .and_then(serde_json::Value::as_array_mut)
+        {
+            for condition in conditions {
+                if let Some(entry) = condition.as_object_mut() {
+                    let Some(message) = entry.get("message").and_then(serde_json::Value::as_str)
+                    else {
+                        continue;
+                    };
+                    if !KEDA_SAFE_CONDITION_MESSAGES.contains(&message) {
+                        entry.insert(
+                            "message".into(),
+                            serde_json::Value::String(WITHHELD_MARKER.to_string()),
+                        );
+                    }
+                }
+            }
+        }
+    }
+    if annotations {
+        if let Some(map) = fields
+            .get_mut("metadata")
+            .and_then(serde_json::Value::as_object_mut)
+            .and_then(|metadata| metadata.get_mut("annotations"))
+            .and_then(serde_json::Value::as_object_mut)
+        {
+            for value in map.values_mut() {
+                let Some(text) = value.as_str() else { continue };
+                let Ok(mut embedded) = serde_json::from_str::<serde_json::Value>(text) else {
+                    continue;
+                };
+                let before = embedded.clone();
+                redact_keda_object(&mut embedded, false);
+                if embedded != before {
+                    let tail = &text[text.trim_end().len()..];
+                    if let Ok(serialized) = serde_json::to_string(&embedded) {
+                        *value = serde_json::Value::String(format!("{serialized}{tail}"));
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn redact_keda_scaler_spec(spec: &mut serde_json::Value) -> (Vec<String>, bool) {
+    let mut values = Vec::new();
+    let Some(fields) = spec.as_object_mut() else {
+        return (values, false);
+    };
+    if let Some(job_target_ref) = fields.get_mut("jobTargetRef") {
+        collect_keda_strings(job_target_ref, &mut values);
+        redact_keda_job_target_ref(job_target_ref);
+    }
+    let Some(triggers) = fields
+        .get_mut("triggers")
+        .and_then(serde_json::Value::as_array_mut)
+    else {
+        return (values, false);
+    };
+    let mut has_metadata = false;
+    for trigger in triggers {
+        let Some(trigger) = trigger.as_object_mut() else {
+            continue;
+        };
+        if let Some(metadata) = trigger.get_mut("metadata") {
+            has_metadata = true;
+            collect_keda_strings(metadata, &mut values);
+            redact_keda_metadata(metadata);
+        }
+        if let Some(authentication) = trigger
+            .get_mut("authenticationRef")
+            .and_then(serde_json::Value::as_object_mut)
+        {
+            authentication.retain(|key, _| key == "name" || key == "kind");
+        }
+    }
+    (values, has_metadata)
+}
+
+fn redact_keda_job_target_ref(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::Object(fields) => {
+            for (key, child) in fields.iter_mut() {
+                if matches!(key.as_str(), "parallelism" | "backoffLimit") && child.is_number() {
+                    continue;
+                }
+                redact_keda_job_target_ref(child);
+            }
+        }
+        serde_json::Value::Array(values) => {
+            for child in values {
+                redact_keda_job_target_ref(child);
+            }
+        }
+        _ => *value = serde_json::Value::String(WITHHELD_MARKER.to_string()),
+    }
+}
+
+fn collect_keda_strings(value: &serde_json::Value, values: &mut Vec<String>) {
+    match value {
+        serde_json::Value::String(value) => values.push(value.clone()),
+        serde_json::Value::Array(values_list) => {
+            for child in values_list {
+                collect_keda_strings(child, values);
+            }
+        }
+        serde_json::Value::Object(fields) => {
+            for child in fields.values() {
+                collect_keda_strings(child, values);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn redact_keda_metadata(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::Object(fields) => {
+            for child in fields.values_mut() {
+                redact_keda_metadata(child);
+            }
+        }
+        serde_json::Value::Array(values) => {
+            for child in values {
+                redact_keda_metadata(child);
+            }
+        }
+        _ => *value = serde_json::Value::String(WITHHELD_MARKER.to_string()),
+    }
+}
+
+fn redact_keda_authentication_spec(spec: &mut serde_json::Value) {
+    let mut names = Vec::new();
+    collect_keda_names(spec, &mut names);
+    names.sort();
+    names.dedup();
+    *spec = serde_json::json!({
+        "names": names,
+        "withheld": WITHHELD_MARKER,
+    });
+}
+
+fn collect_keda_names(value: &serde_json::Value, names: &mut Vec<String>) {
+    match value {
+        serde_json::Value::Object(fields) => {
+            if let Some(name) = fields.get("name").and_then(serde_json::Value::as_str) {
+                names.push(name.to_string());
+            }
+            if let Some(values) = fields.get("names").and_then(serde_json::Value::as_array) {
+                names.extend(
+                    values
+                        .iter()
+                        .filter_map(serde_json::Value::as_str)
+                        .map(str::to_string),
+                );
+            }
+            for child in fields.values() {
+                collect_keda_names(child, names);
+            }
+        }
+        serde_json::Value::Array(values) => {
+            for child in values {
+                collect_keda_names(child, names);
+            }
+        }
+        _ => {}
+    }
 }
 
 fn redact_key_maps(object: &mut serde_json::Value) -> Vec<String> {
@@ -592,6 +824,74 @@ mod tests {
         assert!(facts.not_after.starts_with("2036-"));
         assert!(facts.self_signed);
         assert_eq!(facts.chain_length, 1);
+    }
+
+    /// Would break if an old controller message could retain a trigger value
+    /// after the current spec no longer contains that value.
+    #[test]
+    fn keda_status_messages_are_withheld_with_trigger_metadata() {
+        for kind in ["ScaledObject", "ScaledJob"] {
+            let old_value = "old-provider-secret";
+            let mut object = serde_json::json!({
+                "apiVersion": "keda.sh/v1alpha1",
+                "kind": kind,
+                "spec": {
+                    "triggers": [{
+                        "type": "kafka",
+                        "metadata": { "threshold": 10 }
+                    }]
+                },
+                "status": {
+                    "conditions": [
+                        {
+                            "type": "Ready",
+                            "status": "False",
+                            "message": format!("provider rejected {old_value}")
+                        },
+                        {
+                            "type": "Active",
+                            "status": "False",
+                            "message": "no trigger value here"
+                        }
+                    ]
+                }
+            });
+
+            redact_keda_value(&mut object);
+
+            assert_eq!(
+                object["status"]["conditions"][0]["message"],
+                WITHHELD_MARKER
+            );
+            assert_eq!(
+                object["status"]["conditions"][1]["message"],
+                WITHHELD_MARKER
+            );
+            assert!(!object.to_string().contains(old_value));
+
+            object["status"]["conditions"][1]["message"] = "ScaledObject is paused".into();
+            redact_keda_value(&mut object);
+            assert_eq!(
+                object["status"]["conditions"][1]["message"],
+                "ScaledObject is paused"
+            );
+
+            object["status"]["conditions"][1]["message"] =
+                "Triggers defined in ScaledObject are not working correctly".into();
+            redact_keda_value(&mut object);
+            assert_eq!(
+                object["status"]["conditions"][1]["message"],
+                "Triggers defined in ScaledObject are not working correctly"
+            );
+
+            object["status"]["conditions"][1]["message"] =
+                "dynamic provider error with secret".into();
+            redact_keda_value(&mut object);
+            assert_eq!(
+                object["status"]["conditions"][1]["message"],
+                WITHHELD_MARKER
+            );
+        }
     }
 
     /// The issuer a public CA actually writes: a cryptic intermediate CN —

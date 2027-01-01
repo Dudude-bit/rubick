@@ -1,0 +1,89 @@
+# KEDA scaling diagnosis fixtures. This block is self-contained so the live
+# harness can apply and delete only these CRDs and objects.
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: scaledobjects.keda.sh
+  labels:
+    rubick.dudude-bit.dev/fixture: keda
+spec:
+  group: keda.sh
+  scope: Namespaced
+  names:
+    plural: scaledobjects
+    singular: scaledobject
+    kind: ScaledObject
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+      schema:
+        openAPIV3Schema:
+          type: object
+          x-kubernetes-preserve-unknown-fields: true
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: scaledjobs.keda.sh
+  labels:
+    rubick.dudude-bit.dev/fixture: keda
+spec:
+  group: keda.sh
+  scope: Namespaced
+  names:
+    plural: scaledjobs
+    singular: scaledjob
+    kind: ScaledJob
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+      schema:
+        openAPIV3Schema:
+          type: object
+          x-kubernetes-preserve-unknown-fields: true
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: triggerauthentications.keda.sh
+  labels:
+    rubick.dudude-bit.dev/fixture: keda
+spec:
+  group: keda.sh
+  scope: Namespaced
+  names:
+    plural: triggerauthentications
+    singular: triggerauthentication
+    kind: TriggerAuthentication
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+      schema:
+        openAPIV3Schema:
+          type: object
+          x-kubernetes-preserve-unknown-fields: true
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: clustertriggerauthentications.keda.sh
+  labels:
+    rubick.dudude-bit.dev/fixture: keda
+spec:
+  group: keda.sh
+  scope: Cluster
+  names:
+    plural: clustertriggerauthentications
+    singular: clustertriggerauthentication
+    kind: ClusterTriggerAuthentication
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+      schema:
+        openAPIV3Schema:
+          type: object
+          x-kubernetes-preserve-unknown-fields: true

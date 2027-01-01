@@ -114,6 +114,20 @@ const groupIn = (resource: unknown): string => {
   return typeof apiVersion === "string" ? groupOf(apiVersion) : "";
 };
 
+const annotationsIn = (resource: unknown): Record<string, string> => {
+  const object = resource as {
+    annotations?: unknown;
+    metadata?: { annotations?: unknown };
+  } | null;
+  const value = object?.annotations ?? object?.metadata?.annotations;
+  if (!value || typeof value !== "object" || Array.isArray(value)) return {};
+  return Object.fromEntries(
+    Object.entries(value).filter(
+      (entry): entry is [string, string] => typeof entry[1] === "string"
+    )
+  );
+};
+
 /**
  * The report of one object, from what every object has plus what its page
  * contributes. Nothing is read until `capturing`: the frame is on every
@@ -310,6 +324,7 @@ export function useObjectReport(
           name: subject.name,
           spec,
           status,
+          annotations: annotationsIn(resource),
         },
         t
       );

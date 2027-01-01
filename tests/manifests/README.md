@@ -121,6 +121,51 @@ kubectl delete pdb held-pdb -n draintest
 
 ## What there is to check
 
+## KEDA scaling diagnosis
+
+The end of `k8s-gui-all.yaml` contains a self-contained KEDA-shaped block. It
+serves the four CRDs without an operator and includes healthy, paused and
+failing scalers, a named HPA and both namespaced and cluster authentication
+objects. The live harness applies only this block and removes it on exit.
+
+`make apply-test-manifests` applies the External Secrets and KEDA CRDs first,
+waits for each to become `Established`, and then applies the objects. It
+refuses an existing CRD unless it carries the matching fixture label
+`rubick.dudude-bit.dev/fixture=keda` or
+`rubick.dudude-bit.dev/fixture=external-secrets`. The live KEDA harness is
+stricter and refuses any pre-existing KEDA CRD because it removes the fixture
+on exit.
+
+For an older Rubick checkout that created the three External Secrets fixture
+CRDs before labels were added, the Make target verifies their exact fixture
+shape and adds the `external-secrets` label before continuing. Any other
+unlabelled or differently labelled CRD is refused and left untouched.
+
+Run this test only against a fresh, dedicated kind context. The harness refuses
+to run when any KEDA CRD already exists because it deletes the fixture on exit.
+From a clean checkout, install dependencies and build the frontend first so
+Tauri has `dist/` available. The `make test` target performs this build before
+Cargo tests, while the direct command below does not:
+
+```bash
+bun install
+bun run build
+```
+
+Create a separate context first, or choose another new cluster name if this one
+already exists:
+
+```bash
+kind create cluster --name rubick-keda
+kubectl --context kind-rubick-keda create namespace k8s-gui-test \
+  --dry-run=client -o yaml | kubectl --context kind-rubick-keda apply -f -
+K8S_GUI_INIT_CONTEXT=kind-rubick-keda K8S_GUI_INIT_NAMESPACE=k8s-gui-test \
+  cargo test -p k8s-gui --test live keda:: -- --ignored --nocapture --test-threads=1
+```
+
+Trigger metadata and authentication fields contain credential-shaped sentinels
+on purpose. They must be absent from every converted object handed to the UI.
+
 ### Lists
 
 - [ ] Pods — several states at once (Running, CrashLoopBackOff, Init)
@@ -219,6 +264,9 @@ kubectl delete namespace helm-test
 ```bash
 # The CRDs alone — no controllers, so nothing acts on these objects
 kubectl apply -f crds-traefik-istio.yaml
+kubectl apply -f external-secrets-crds.yaml
+# KEDA's four CRDs are kept separate because the live harness owns their cleanup.
+kubectl apply -f keda-crds.yaml
 ```
 
 ### Create some objects
@@ -226,6 +274,11 @@ kubectl apply -f crds-traefik-istio.yaml
 ```bash
 kubectl apply -f crd-resources-test.yaml
 ```
+
+When installed manually, remove the disposable definitions with
+`kubectl delete --ignore-not-found -f external-secrets-crds.yaml` and
+`kubectl delete --ignore-not-found -f keda-crds.yaml`. The live harness deletes
+only CRDs it installed itself.
 
 ### What that creates
 

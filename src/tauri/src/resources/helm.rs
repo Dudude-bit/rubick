@@ -13,7 +13,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::tls::{
-    is_private_key_text, redact_private_keys, still_withheld, KEY_MAPS, WITHHELD_MARKER,
+    is_private_key_text, redact_keda_value, redact_private_keys, still_withheld, KEY_MAPS,
+    WITHHELD_MARKER,
 };
 
 /// What of a release was withheld, and where. The frontend words it.
@@ -275,8 +276,35 @@ fn withhold_in_document(document: &mut Value) -> Vec<String> {
     for item in items.into_iter().flatten() {
         keys.extend(withhold_in_document(item));
     }
+    let before_redactions = document.clone();
     keys.extend(redact_private_keys(document));
+    let before_keda = document.clone();
+    redact_keda_value(document);
+    if *document != before_redactions || *document != before_keda {
+        keys.extend(still_withheld(document));
+        keys.extend(changed_annotation_keys(&before_redactions, document));
+        keys.extend(changed_annotation_keys(&before_keda, document));
+    }
+    let mut seen = std::collections::HashSet::new();
+    keys.retain(|key| seen.insert(key.clone()));
     keys
+}
+
+fn changed_annotation_keys(before: &Value, after: &Value) -> Vec<String> {
+    let before = before
+        .pointer("/metadata/annotations")
+        .and_then(Value::as_object);
+    let Some(after) = after
+        .pointer("/metadata/annotations")
+        .and_then(Value::as_object)
+    else {
+        return Vec::new();
+    };
+    after
+        .iter()
+        .filter(|(key, value)| before.and_then(|map| map.get(*key)) != Some(*value))
+        .map(|(key, _)| format!("metadata.annotations.{key}"))
+        .collect()
 }
 
 /// The key a line of a block mapping opens with: as written, and as named.
@@ -441,6 +469,24 @@ mod tests {
             } => (text, keys),
             _ => panic!("not blanked in place: {text}"),
         }
+    }
+
+    /// Helm manifests use the same KEDA redaction door as ordinary YAML.
+    #[test]
+    fn a_keda_manifest_does_not_hand_provider_values_to_the_screen() {
+        let text = "apiVersion: keda.sh/v1alpha1\nkind: ScaledObject\nmetadata:\n  name: payments\nspec:\n  triggers:\n    - type: kafka\n      metadata:\n        password: live-secret\n";
+        let (shown, _) = crate::commands::helpers::shown_manifest(text);
+        assert!(!shown.contains("live-secret"));
+        assert!(shown.contains(WITHHELD_MARKER));
+    }
+
+    /// KEDA values stored only in kubectl's annotation are also redacted.
+    #[test]
+    fn a_keda_annotation_does_not_hand_provider_values_to_the_screen() {
+        let text = "apiVersion: keda.sh/v1alpha1\nkind: ScaledObject\nmetadata:\n  name: payments\n  annotations:\n    kubectl.kubernetes.io/last-applied-configuration: '{\"apiVersion\":\"keda.sh/v1alpha1\",\"kind\":\"ScaledObject\",\"spec\":{\"triggers\":[{\"metadata\":{\"password\":\"annotation-secret\"}}]}}'\nspec:\n  triggers: []\n";
+        let (shown, _) = crate::commands::helpers::shown_manifest(text);
+        assert!(!shown.contains("annotation-secret"));
+        assert!(shown.contains(WITHHELD_MARKER));
     }
 
     /// `helm install --set privateKey=…` put the key on the Values tab in

@@ -411,6 +411,128 @@ export interface SecretProducer {
   store: SecretProducerStore | null;
 }
 
+/** A workload the scaler capability was asked about. */
+export interface WorkloadScaleSubject {
+  kind: string;
+  namespace: string;
+  name: string;
+  group?: string;
+  ownerReferences?: {
+    api_version: string;
+    kind: string;
+    name: string;
+    uid: string;
+    controller?: boolean;
+  }[];
+}
+
+/** A safe trigger summary with no provider metadata values. */
+export interface ScalerTriggerSummary {
+  type: string;
+  name: string | null;
+  failures: number | null;
+  status: string | null;
+}
+
+export interface ScalerAuthenticationRef {
+  name: string;
+  kind: "TriggerAuthentication" | "ClusterTriggerAuthentication";
+}
+
+/** A controller condition with its verbatim Kubernetes type. */
+export interface ScalerCondition {
+  type: string;
+  status: string;
+  reason: string | null;
+  message: string | null;
+  lastTransitionTime: string | null;
+}
+
+/** A current/target metric only where the HPA wrote both values. */
+export interface ScalerMetricSummary {
+  name: string;
+  container?: string | null;
+  current: string | null;
+  target: string | null;
+}
+
+export interface ScalerHpaSummary {
+  name: string;
+  namespace: string;
+  currentReplicas: number | null;
+  desiredReplicas: number | null;
+  metrics: ScalerMetricSummary[];
+}
+
+/** Vendor-neutral safe story about a scaler that governs one workload. */
+export interface WorkloadScaleStory {
+  sourceKind: string;
+  sourceName: string;
+  sourceNamespace: string;
+  sourceCrd: string;
+  hpaApplicable: boolean;
+  targetKind: string;
+  targetName: string;
+  targetApiVersion: string | null;
+  paused: boolean | null;
+  pausedDirection?: "in" | "out" | null;
+  conditions: ScalerCondition[];
+  triggers: ScalerTriggerSummary[];
+  authenticationRefs: ScalerAuthenticationRef[];
+  lastActiveTime: string | null;
+  hpaName: string | null;
+  hpaUnread: boolean;
+  hpa: ScalerHpaSummary | null;
+}
+
+export type ScalerTone = "text-ok" | "text-warn" | "text-err" | "text-fg-mut";
+
+export function toneOf(story: {
+  kind?: string;
+  paused: boolean | null;
+  pausedDirection?: "in" | "out" | null;
+  conditions: ScalerCondition[];
+  triggers?: ScalerTriggerSummary[];
+  hpaUnread?: boolean;
+  hpa?: ScalerHpaSummary | null;
+}): ScalerTone {
+  if (
+    story.conditions.some(
+      (condition) =>
+        (condition.type === "Ready" && condition.status === "False") ||
+        (condition.type === "Fallback" && condition.status === "True")
+    )
+  )
+    return "text-err";
+  if (story.paused === true || story.pausedDirection) return "text-warn";
+  if (story.triggers?.some((trigger) => trigger.status === "Failing"))
+    return "text-warn";
+  if (story.hpaUnread === true) return "text-warn";
+  if (
+    story.kind === "ScaledObject" &&
+    (!story.hpa || story.hpa.metrics.length === 0)
+  )
+    return "text-fg-mut";
+  if (
+    story.conditions.length === 0 ||
+    story.conditions.some(
+      (condition) =>
+        condition.status === "Unknown" &&
+        condition.type !== "Active" &&
+        condition.type !== "Paused"
+    ) ||
+    story.conditions.some(
+      (condition) => condition.type === "Active" && condition.status !== "True"
+    ) ||
+    !story.conditions.some(
+      (condition) => condition.type === "Active" && condition.status === "True"
+    ) ||
+    story.hpa?.metrics.some((metric) => metric.current === null) === true
+  )
+    return "text-fg-mut";
+  return "text-ok";
+}
+
 /**
  * One object a custom resource points at, and what the pointing means.
  *
@@ -568,6 +690,11 @@ export interface Capabilities {
     namespace: string;
     secretName: string;
   }) => Promise<SecretProducer[]>;
+  /** Safe scaler stories for one workload, or an empty confirmed answer. */
+  "workload.scaler": (
+    input: WorkloadScaleSubject,
+    options?: { signal?: AbortSignal }
+  ) => Promise<WorkloadScaleStory[]>;
   /**
    * Whether this Service is a proxy the vendor owns — and what stands
    * behind it, for the surface looking at the object in front of it. A
@@ -868,6 +995,7 @@ export interface Capabilities {
       name: string;
       spec: unknown;
       status: unknown;
+      annotations?: Record<string, string>;
     },
     t: T
   ) => ReportSection[] | null;

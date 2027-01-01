@@ -536,6 +536,11 @@ export function CronJobDetail() {
             )}
 
             <WorkloadOverview
+              scalingSubject={{
+                kind: "CronJob",
+                namespace: namespace ?? "",
+                name: name ?? "",
+              }}
               alerts={
                 <AlertsAbout
                   kind={ResourceType.CronJob}
