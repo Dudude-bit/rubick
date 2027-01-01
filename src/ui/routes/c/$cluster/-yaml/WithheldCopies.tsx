@@ -1,6 +1,6 @@
 import { lazy, Suspense } from "react";
 
-import { WITHHELD_MARKER } from "@/lib/withheld";
+import { mayHoldMarker } from "@/lib/withheld";
 
 const WithheldCopiesImpl = lazy(() => import("./WithheldCopiesImpl"));
 
@@ -20,7 +20,7 @@ export function WithheldCopies({
   yaml: string | null | undefined;
   className?: string;
 }) {
-  if (!yaml?.includes(WITHHELD_MARKER)) return null;
+  if (!yaml || !mayHoldMarker(yaml)) return null;
   return (
     <Suspense fallback={null}>
       <WithheldCopiesImpl yaml={yaml} className={className} />

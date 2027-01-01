@@ -250,7 +250,28 @@ fn extract_common_fields(obj: &DynamicObject) -> CommonResourceFields {
     // What the object says, judged once by the rule that withholds a private
     // key: a key map at the top level, and every string of `spec` and `status`.
     let mut rest = obj.data.clone();
-    crate::resources::redact_private_keys(&mut rest);
+    if let Some(fields) = rest.as_object_mut() {
+        if let Some(types) = &obj.types {
+            fields.insert(
+                "apiVersion".to_string(),
+                serde_json::Value::String(types.api_version.clone()),
+            );
+            fields.insert(
+                "kind".to_string(),
+                serde_json::Value::String(types.kind.clone()),
+            );
+        }
+    }
+    let mut inputs = if obj.labels().is_empty() && obj.annotations().is_empty() {
+        crate::resources::KedaInputs::default()
+    } else {
+        crate::resources::KedaInputs::for_resource(&rest).unwrap_or_default()
+    };
+    crate::resources::redact_with_inputs(&mut rest, &mut inputs);
+    if let Some(fields) = rest.as_object_mut() {
+        fields.remove("apiVersion");
+        fields.remove("kind");
+    }
     if obj
         .types
         .as_ref()
@@ -269,7 +290,7 @@ fn extract_common_fields(obj: &DynamicObject) -> CommonResourceFields {
     let mut take = |field: &str| rest.as_object_mut().and_then(|fields| fields.remove(field));
     let (spec, status) = (take("spec"), take("status"));
 
-    CommonResourceFields {
+    let mut fields = CommonResourceFields {
         name: obj.name_any(),
         namespace: obj.namespace(),
         uid: obj.metadata.uid.clone().unwrap_or_default(),
@@ -290,7 +311,10 @@ fn extract_common_fields(obj: &DynamicObject) -> CommonResourceFields {
         created_at: obj.creation_timestamp().map(|t| t.moment()),
         owner_references,
         rest,
-    }
+    };
+    inputs.metadata("", &mut fields.labels);
+    inputs.metadata(&fields.kind, &mut fields.annotations);
+    fields
 }
 
 #[must_use]
@@ -313,7 +337,8 @@ pub fn dynamic_object_to_custom_resource_info(obj: &DynamicObject) -> CustomReso
     }
 }
 
-pub(super) fn dynamic_object_to_detail_info(obj: &DynamicObject) -> CustomResourceDetailInfo {
+#[must_use]
+pub fn dynamic_object_to_detail_info(obj: &DynamicObject) -> CustomResourceDetailInfo {
     let f = extract_common_fields(obj);
     CustomResourceDetailInfo {
         name: f.name,
@@ -485,5 +510,206 @@ mod tests {
         assert!(!handed.contains("supersecret-fixture-value"));
         assert!(!handed.contains("provider-secret-value"));
         assert!(!handed.contains("remote-secret"));
+    }
+
+    /// The same row goes out on every watch tick. One template must not expand to a marker per argument.
+    #[test]
+    fn keda_scaled_job_templates_do_not_inflate_the_watch_payload() {
+        let obj:DynamicObject=serde_json::from_value(json!({
+            "apiVersion":"keda.sh/v1alpha1","kind":"ScaledJob","metadata":{"name":"worker","namespace":"shop"},
+            "spec":{"jobTargetRef":{"parallelism":2,"backoffLimit":0,"template":{"spec":{"containers":[{
+                "name":"worker","args":vec!["x";24000]
+            }]}}},"triggers":[{"type":"kafka","metadata":{"topic":"internal-queue-value"}}]}
+        })).unwrap();
+        let row = dynamic_object_to_custom_resource_info(&obj);
+        let bytes = crate::state::perf::wire_len(&row);
+        assert!(bytes <= crate::state::perf::IPC_TARGET_BYTES, "{bytes} B");
+        assert_eq!(
+            row.spec["jobTargetRef"]["template"],
+            crate::resources::WITHHELD_MARKER
+        );
+        assert_eq!(row.spec["jobTargetRef"]["parallelism"], 2);
+        assert_eq!(row.spec["jobTargetRef"]["backoffLimit"], 0);
+        let yaml = crate::commands::helpers::editor_yaml(&obj).unwrap();
+        assert!(yaml.contains(crate::resources::WITHHELD_MARKER));
+        assert!(!yaml.contains("internal-queue-value"));
+    }
+
+    /// Per-trigger limits are too late when a watch sends several maps as a single row.
+    #[test]
+    fn keda_masks_all_large_maps_within_one_watch_budget() {
+        let fields: serde_json::Map<String, serde_json::Value> = (0..5000)
+            .map(|i| (format!("k{i:04}"), json!("x")))
+            .collect();
+        let triggers = vec![json!({"type":"external","metadata":fields}); 4];
+        let obj:DynamicObject=serde_json::from_value(json!({
+            "apiVersion":"keda.sh/v1alpha1","kind":"ScaledObject","metadata":{"name":"worker","namespace":"shop"},
+            "spec":{"triggers":triggers}
+        })).unwrap();
+        let row = dynamic_object_to_custom_resource_info(&obj);
+        let bytes = crate::state::perf::wire_len(&row);
+        assert!(bytes <= crate::state::perf::IPC_TARGET_BYTES, "{bytes} B");
+        let triggers = row.spec["triggers"].as_array().unwrap();
+        assert_eq!(triggers.len(), 4);
+        assert!(
+            triggers
+                .iter()
+                .all(|t| t["type"] == "external"
+                    && t["metadata"] == crate::resources::WITHHELD_MARKER)
+        );
+    }
+
+    /// A template may put a second copy of the provider input in an annotation.
+    #[test]
+    fn keda_provider_copies_are_hidden_on_the_same_objects_metadata() {
+        let obj: DynamicObject = serde_json::from_value(json!({
+            "apiVersion":"keda.sh/v1alpha1","kind":"ScaledObject",
+            "metadata":{"name":"worker","annotations":{"copy":"prefix test-provider-value","keep":"ordinary"},
+                        "labels":{"instance":"test-provider-value","app":"worker"}},
+            "spec":{"triggers":[{"type":"redis","metadata":{"password":"test-provider-value"}}]}
+        })).unwrap();
+        let row = dynamic_object_to_custom_resource_info(&obj);
+        let detail = dynamic_object_to_detail_info(&obj);
+        let yaml = crate::commands::helpers::editor_yaml(&obj).unwrap();
+        for rendered in [
+            serde_json::to_string(&row).unwrap(),
+            serde_json::to_string(&detail).unwrap(),
+            yaml,
+        ] {
+            assert!(rendered.contains("ordinary"));
+            assert!(rendered.contains("worker"));
+            assert!(!rendered.contains("test-provider-value"));
+        }
+    }
+
+    /// Pause controls typed by the controller must survive a matching secret or scaler option.
+    #[test]
+    fn keda_pause_controls_do_not_turn_into_withheld_credentials() {
+        for (kind, key, value) in [
+            ("ScaledObject", "paused", "false"),
+            ("ScaledObject", "paused-scale-in", "0"),
+            ("ScaledObject", "paused-scale-out", "F"),
+            ("ScaledJob", "paused", "FALSE"),
+            ("ScaledObject", "paused-replicas", "0"),
+        ] {
+            let name = format!("autoscaling.keda.sh/{key}");
+            let obj: DynamicObject = serde_json::from_value(json!({
+                "apiVersion":"keda.sh/v1alpha1","kind":kind,
+                "metadata":{"name":"worker","annotations":{(name.clone()):value,"copy":value}},
+                "spec":{"triggers":[{"type":"redis","metadata":{"password":value}}]}
+            }))
+            .unwrap();
+            let row = dynamic_object_to_custom_resource_info(&obj);
+            let detail = dynamic_object_to_detail_info(&obj);
+            let yaml = crate::commands::helpers::editor_yaml(&obj).unwrap();
+            let shown: serde_json::Value = serde_yaml::from_str(&yaml).unwrap();
+            assert_eq!(row.annotations[&name], value);
+            assert_eq!(row.annotations["copy"], crate::resources::WITHHELD_MARKER);
+            assert_eq!(row.annotations, detail.annotations);
+            assert_eq!(shown["metadata"]["annotations"][&name], value);
+            assert_eq!(
+                shown["metadata"]["annotations"]["copy"],
+                crate::resources::WITHHELD_MARKER
+            );
+        }
+    }
+
+    /// Templates can also put a provider identifier in a label or annotation name.
+    #[test]
+    fn keda_provider_copies_as_metadata_keys_do_not_leave_the_crd() {
+        let obj: DynamicObject = serde_json::from_value(json!({
+            "apiVersion":"keda.sh/v1alpha1","kind":"ScaledObject",
+            "metadata":{"name":"worker","labels":{"redis-internal":"on","keep":"shown"},
+                        "annotations":{"shop.io/redis-internal":"on","keep":"shown"}},
+            "spec":{"triggers":[{"type":"redis","metadata":{"address":"redis-internal"}}]}
+        }))
+        .unwrap();
+        let row = dynamic_object_to_custom_resource_info(&obj);
+        let detail = dynamic_object_to_detail_info(&obj);
+        let yaml = crate::commands::helpers::editor_yaml(&obj).unwrap();
+        for shown in [
+            serde_json::to_string(&row).unwrap(),
+            serde_json::to_string(&detail).unwrap(),
+            yaml,
+        ] {
+            assert!(!shown.contains("redis-internal"));
+            assert!(shown.contains("shown"));
+        }
+    }
+
+    /// A Flux release exposes the same chart inputs as a Helm release, including a parent chart's copies.
+    #[test]
+    fn keda_inputs_in_a_nested_helm_release_protect_sibling_values_and_metadata() {
+        let nested = json!({"keda":{"triggers":[{"type":"redis","metadata":{"password":"test-provider-value"}}]}});
+        for values in [nested.clone(), json!({"worker":nested})] {
+            let mut values = values;
+            values["backend"] = json!({"password":"test-provider-value","keep":"ordinary"});
+            let obj: DynamicObject = serde_json::from_value(json!({
+                "apiVersion":"helm.toolkit.fluxcd.io/v2","kind":"HelmRelease",
+                "metadata":{"name":"worker","annotations":{"copy":"token test-provider-value"}},
+                "spec":{"values":values}
+            }))
+            .unwrap();
+            let row = dynamic_object_to_custom_resource_info(&obj);
+            let detail = dynamic_object_to_detail_info(&obj);
+            let yaml = crate::commands::helpers::editor_yaml(&obj).unwrap();
+            assert_eq!(
+                row.spec["values"]["backend"]["password"],
+                crate::resources::WITHHELD_MARKER
+            );
+            for rendered in [
+                serde_json::to_string(&row).unwrap(),
+                serde_json::to_string(&detail).unwrap(),
+                yaml,
+            ] {
+                assert!(rendered.contains("ordinary"));
+                assert!(!rendered.contains("test-provider-value"));
+            }
+        }
+    }
+
+    /// KEDA trigger metadata and authentication specs can contain credentials,
+    /// even when their values do not look like PEM keys. Generic CRD responses
+    /// must remove them before list, detail or YAML reaches the webview.
+    #[test]
+    fn a_keda_object_never_hands_trigger_or_authentication_values_to_the_screen() {
+        let obj: DynamicObject = serde_json::from_value(json!({
+            "apiVersion": "keda.sh/v1alpha1",
+            "kind": "ScaledObject",
+            "metadata": {"name": "payments-scaler", "namespace": "shop"},
+            "spec": {
+                "scaleTargetRef": {"name": "payments"},
+                "jobTargetRef": {"template": {"spec": {"containers": [{"image": "private-image"}]}}},
+                "triggers": [{
+                    "type": "kafka",
+                    "metadata": {"bootstrapServers": "kafka.shop:9092", "password": "keda-trigger-secret"},
+                    "authenticationRef": {"name": "payments-auth"}
+                }]
+            }
+        }))
+        .expect("a KEDA fixture");
+
+        let row = dynamic_object_to_custom_resource_info(&obj);
+        let detail = dynamic_object_to_detail_info(&obj);
+        let handed = format!("{row:?}{detail:?}");
+        assert!(!handed.contains("keda-trigger-secret"));
+        assert!(!handed.contains("kafka.shop:9092"));
+        assert!(!handed.contains("private-image"));
+        assert!(handed.contains("payments-auth"));
+        let yaml = crate::commands::helpers::editor_yaml(&obj).expect("redacted YAML");
+        assert!(!yaml.contains("keda-trigger-secret"));
+        assert!(!yaml.contains("kafka.shop:9092"));
+        assert!(!yaml.contains("private-image"));
+
+        let auth: DynamicObject = serde_json::from_value(json!({
+            "apiVersion": "keda.sh/v1alpha1",
+            "kind": "TriggerAuthentication",
+            "metadata": {"name": "payments-auth", "namespace": "shop"},
+            "spec": {"secretTargetRef": [{"parameter": "password", "name": "payments", "key": "token"}]}
+        }))
+        .expect("a TriggerAuthentication fixture");
+        let auth_detail = dynamic_object_to_detail_info(&auth);
+        assert!(!format!("{auth_detail:?}").contains("secretTargetRef"));
+        assert!(format!("{auth_detail:?}").contains("payments"));
     }
 }

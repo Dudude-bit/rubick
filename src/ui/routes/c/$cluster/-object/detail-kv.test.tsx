@@ -1,4 +1,5 @@
 import { render, screen } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it } from "vite-plus/test";
 
 import { WITHHELD_MARKER } from "@/lib/withheld";
@@ -40,7 +41,7 @@ describe("a folded document", () => {
    * private key blanked by the backend. Fails if the row stops saying the
    * placeholder inside is the app's, or says so of a record with none.
    */
-  it("says the app withheld a key inside the record, and which", () => {
+  it("says the app withheld a key inside the record, and which", async () => {
     const record = JSON.stringify({
       kind: "ConfigMap",
       data: {
@@ -54,7 +55,9 @@ describe("a folded document", () => {
       />
     );
     expect(
-      screen.getByText(/^JSON · \d+ chars · withheld by the app: server\.key$/)
+      await screen.findByText(
+        /^JSON · \d+ chars · withheld by the app: server\.key$/
+      )
     ).toBeInTheDocument();
     unmount();
 
@@ -64,6 +67,28 @@ describe("a folded document", () => {
       />
     );
     expect(screen.getByText(/^JSON · [\d,\s]+ chars$/)).toBeInTheDocument();
+  });
+
+  /** A provider input in a last-applied record is not a private key. */
+  it("explains a hidden value in a folded file and keeps the original marker on copy", async () => {
+    const user = userEvent.setup();
+    const record = JSON.stringify({
+      kind: "ConfigMap",
+      data: { "values.yaml": "password: '" + WITHHELD_MARKER + "'" },
+    });
+    const { container } = render(
+      <KeyValueList
+        items={[{ label: "last-applied", value: record, document: record }]}
+      />
+    );
+    expect(
+      await screen.findByText(/withheld by the app: values\.yaml/)
+    ).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Show" }));
+    expect(container.querySelector("pre")).toHaveTextContent("text hidden");
+    expect(container.textContent).not.toContain(WITHHELD_MARKER);
+    await user.click(screen.getByRole("button", { name: "Copy" }));
+    expect(await navigator.clipboard.readText()).toBe(record);
   });
 });
 

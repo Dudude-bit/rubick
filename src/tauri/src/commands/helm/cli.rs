@@ -283,11 +283,9 @@ async fn helm_install_or_upgrade(
 fn values_to_send(options: &HelmInstallOptions) -> Result<Option<&str>> {
     let values = options.values.as_deref().filter(|v| !v.trim().is_empty());
     match values {
-        Some(text) if text.contains(crate::resources::WITHHELD_MARKER) => {
-            Err(Error::WithheldValue {
-                keys: crate::resources::placeholders_in(text),
-            })
-        }
+        Some(text) if crate::resources::withheld_in_document(text) => Err(Error::WithheldValue {
+            keys: crate::resources::placeholders_in(text),
+        }),
         values => Ok(values),
     }
 }
@@ -639,6 +637,15 @@ mod tests {
 
         let copied = format!("password: hunter2\ntls:\n  privateKey: '{WITHHELD_MARKER}'\n");
         assert_eq!(refused(&copied), ["tls.privateKey"]);
+        let json = r#"{"password":"\u003cwithheld: the app never shows a private key\u003e"}"#;
+        assert_eq!(refused(json), ["password"]);
+        let folded = "password: >-\n  <withheld: the app never\n  shows a private key>\n";
+        assert_eq!(refused(folded), ["password"]);
+        let allowed = r#"{"message":"\u003cpublic\u003e"}"#;
+        assert_eq!(
+            values_to_send(&options(Some(allowed))).unwrap(),
+            Some(allowed)
+        );
         let block = format!("privateKey: |-\n  {WITHHELD_MARKER}\n");
         assert_eq!(refused(&block), ["privateKey"]);
         // Text helm's parser may take and this one does not is still refused.

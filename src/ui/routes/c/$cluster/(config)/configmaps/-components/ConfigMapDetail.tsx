@@ -85,14 +85,16 @@ export function ConfigMapDetail() {
   const writeKey = async (key: string, value: string) => {
     try {
       await commands.setConfigmapKey(name!, key, value, namespace!);
-      await queryClient.invalidateQueries({
-        queryKey: queryKeys.configMapData(namespace, name),
-      });
-      toast({ title: t("action", "keyUpdated", { key }) });
     } catch (error) {
       noteDenied("patch", guarded, error);
       toastWriteError(t("action", "keyUpdateFailed", { key }), error);
+      return false;
     }
+    await queryClient.invalidateQueries({
+      queryKey: queryKeys.configMapData(namespace, name),
+    });
+    toast({ title: t("action", "keyUpdated", { key }) });
+    return true;
   };
 
   const deliveryQuery = deliveryOfKind(ResourceType.ConfigMap, configMap);

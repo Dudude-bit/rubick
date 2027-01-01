@@ -1,3 +1,5 @@
+import { displayWithheld } from "@/lib/withheld";
+import { useWithheldReader } from "./useWithheldReader";
 import * as React from "react";
 import { ChevronDown, ChevronRight, Copy } from "lucide-react";
 
@@ -48,12 +50,17 @@ export function BreakableKey({ text }: { text: string }) {
 }
 
 export function KeyValueRow({
-  label,
+  label: rawLabel,
   mono,
   tone,
-  children,
+  children: rawValue,
   className,
 }: KeyValueRowProps) {
+  const t = useT();
+  const label =
+    typeof rawLabel === "string" ? displayWithheld(rawLabel, t) : rawLabel;
+  const children =
+    typeof rawValue === "string" ? displayWithheld(rawValue, t) : rawValue;
   return (
     <div
       className={cn(
@@ -107,12 +114,17 @@ function FoldedDocument({ label, text }: { label: string; text: string }) {
   const [open, setOpen] = React.useState(false);
   const copyToClipboard = useCopyToClipboard();
   const expanded = React.useMemo(() => expandDocument(text), [text]);
+  const { reader, notice } = useWithheldReader(text);
+  const withheld = React.useMemo(
+    () => reader?.withheldCopyIn(text) ?? [],
+    [reader, text]
+  );
 
   return (
     <div className="flex min-w-0 flex-col">
       <div className="flex items-baseline gap-2">
         <span className="text-caption text-fg-fnt">
-          {describeDocument(text, t)}
+          {notice ?? describeDocument(text, withheld, t)}
         </span>
         <div className="-my-0.5 ml-auto flex items-center gap-1">
           <DetailAction
@@ -132,7 +144,7 @@ function FoldedDocument({ label, text }: { label: string; text: string }) {
       </div>
       {open && (
         <pre className="mt-1 max-h-64 overflow-auto whitespace-pre-wrap break-all border-l border-hair pl-3 font-mono text-caption text-fg-mid">
-          {expanded}
+          {displayWithheld(expanded, t)}
         </pre>
       )}
     </div>

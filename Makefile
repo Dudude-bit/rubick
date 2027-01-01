@@ -11,7 +11,7 @@ help:
 	@echo "  make test          - Run all tests"
 	@echo "  make clean         - Clean build artifacts"
 	@echo "  make gen-icons     - Generate base icon and Tauri icon assets"
-	@echo "  make apply-test-manifests - Apply test manifests to the current kube-context"
+	@echo "  make apply-test-manifests - Apply to local kind or K8S_GUI_TEST_CONTEXT"
 
 # Generate ts types from tauri commands.
 #
@@ -97,8 +97,7 @@ clean:
 
 # Apply Kubernetes test manifests (CRDs first).
 apply-test-manifests:
-	kubectl apply -f tests/manifests/k8s-gui-crds.yaml
-	kubectl apply -f tests/manifests/k8s-gui-all.yaml
+	$(MISE_EXEC) bun scripts/apply-test-manifests.mjs
 
 # A 10 000-pod cluster to measure against; docs/perf.md says how.
 PERF_RATE ?= 100

@@ -1,3 +1,4 @@
+import { displayWithheld } from "@/lib/withheld";
 import { withoutCredentials } from "@/lib/redact";
 import { memo, useEffect, useRef, useState } from "react";
 import { Link } from "@tanstack/react-router";
@@ -325,7 +326,7 @@ const Row = memo(function Row({
           </span>
           {item.revision.description ? (
             <span className="ml-1 text-fg-fnt">
-              {item.revision.description}
+              {displayWithheld(item.revision.description, t)}
             </span>
           ) : null}
         </div>

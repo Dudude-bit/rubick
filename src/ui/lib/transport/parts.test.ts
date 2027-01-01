@@ -455,6 +455,114 @@ describe("a list that travels in parts", () => {
     }
   );
 
+  /** A large CRD can arrive in parts in the vendor list, a scoped list and the detail page. */
+  it.each(["list", "scoped", "detail"])(
+    "reassembles a large custom resource %s without losing its final fields",
+    async (mode) => {
+      const row = {
+        name: "orders",
+        kind: "ScaledObject",
+        namespace: "shop",
+        annotations: { description: "測定".repeat(50000) },
+        status: { hpaName: "orders-hpa" },
+      };
+      const value =
+        mode === "list"
+          ? [row]
+          : mode === "scoped"
+            ? {
+                rows: [row],
+                unread: [
+                  { namespace: "ops", code: "NO_ANSWER", message: "timeout" },
+                ],
+              }
+            : row;
+      const sent = pieces(value);
+      const { next } = deliver(sent);
+      const crd = "scaledobjects.keda.sh";
+      const answer =
+        mode === "list"
+          ? await commands.listCustomResources(crd, "shop", null, null)
+          : mode === "scoped"
+            ? await commands.listCustomResourcesIn(crd, ["shop", "ops"])
+            : await commands.getCustomResource(crd, "orders", "shop");
+      expect(next).toHaveBeenCalledTimes(sent.length);
+      expect(answer).toEqual(value);
+    }
+  );
+
+  /** A redacted manifest may be larger than its source. Both editor paths must return the entire text. */
+  it.each(["custom", "served"])(
+    "assembles the %s resource YAML before opening the editor",
+    async (path) => {
+      const value = "kind: ScaledJob\n" + "  note: hidden\n".repeat(22000);
+      const sent = pieces({ value });
+      const { next } = deliver(sent);
+      const yaml =
+        path === "custom"
+          ? await commands.getCustomResourceYaml(
+              "scaledjobs.keda.sh",
+              "jobs",
+              "shop"
+            )
+          : await commands.getServedObjectYaml(
+              "keda.sh",
+              "scaledjobs",
+              "jobs",
+              "shop"
+            );
+      expect(next).toHaveBeenCalledTimes(sent.length);
+      expect(yaml === value).toBe(true);
+    }
+  );
+
+  /** An ordinary object's delivery field cannot impersonate the transport's envelope. */
+  it("keeps a served resource's own delivery separate from its IPC ticket", async () => {
+    const value = {
+      delivery: { id: "user-field" },
+      spec: { config: "x".repeat(300000) },
+    };
+    const sent = pieces({ value });
+    const { next } = deliver(sent);
+    const row = await commands.getServedObject(
+      "example.org",
+      "jobs",
+      "queue",
+      "shop"
+    );
+    expect(next).toHaveBeenCalledTimes(sent.length);
+    expect(row).toEqual(value);
+  });
+
+  /** A catalogue view must not treat a ticket as its last page. */
+  it.each(["table", "siblings"])(
+    "assembles a large %s answer without dropping the continuation",
+    async (path) => {
+      const row = { name: "orders", message: "x".repeat(300000) };
+      const value =
+        path === "table"
+          ? { columns: [], rows: [row], cursor: "next", unread: [] }
+          : { items: [row], truncated: true };
+      const sent = pieces(value);
+      const { next } = deliver(sent);
+      const got =
+        path === "table"
+          ? await commands.listResourceTable(
+              "events.k8s.io",
+              "events",
+              ["shop"],
+              null
+            )
+          : await commands.listServedObjects(
+              "keda.sh",
+              "scaledobjects",
+              "shop"
+            );
+      expect(next).toHaveBeenCalledTimes(sent.length);
+      expect(got).toEqual(value);
+    }
+  );
+
   /** A successful scope and an unanswered one must arrive together, including the last part. */
   it("reassembles a large answer across messages", async () => {
     const value = {

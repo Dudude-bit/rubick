@@ -1823,7 +1823,7 @@ fn recent_warnings<'a>(
         // Keep the newest occurrence as the representative sample.
         if entry.last_seen.is_none() || last_rfc > entry.last_seen {
             entry.last_seen = last_rfc;
-            entry.sample = event.message.as_deref().map(crate::resources::shown_text);
+            entry.sample = crate::resources::EventInfo::shown_message(event);
             entry.object_kind.clone_from(&event.involved_object.kind);
             entry
                 .object_api_version
@@ -3870,6 +3870,22 @@ mod tests {
             now: Utc::now(),
         })
         .warnings
+    }
+
+    /// The Overview samples raw events separately from the Events table.
+    #[test]
+    fn keda_warning_samples_keep_the_reason_without_the_provider_error() {
+        let mut event = failed_mount("default", "jobs", "1234");
+        event.involved_object.kind = Some("ScaledJob".into());
+        event.involved_object.api_version = Some("keda.sh/v1alpha1".into());
+        event.reason = Some("KEDAScalerFailed".into());
+        event.message = Some("Url[0]: 'provider-value'".into());
+        let warnings = warnings_with(&[], &[], event);
+        assert_eq!(warnings[0].reason, "KEDAScalerFailed");
+        assert_eq!(
+            warnings[0].sample.as_deref(),
+            Some(crate::resources::WITHHELD_MARKER)
+        );
     }
 
     /// wd-demo, deleted and made again, wore its predecessor's `FailedMount` on

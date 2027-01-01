@@ -176,7 +176,7 @@ export function GenericObjectPage({
 
   const manifest = yamlTab({
     yaml: yaml.data,
-    error: yaml.data === undefined ? yaml.error : null,
+    error: yaml.error,
     onRetry: () => yaml.refetch(),
     resourceKind: registryKind ?? undefined,
     resourceName: name,

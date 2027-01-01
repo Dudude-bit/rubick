@@ -1364,7 +1364,9 @@ describe("FilesTab", () => {
     );
     await userEvent.click(screen.getByText("tls.key"));
     expect(
-      await screen.findByText(/this file holds a private key/)
+      await screen.findByText(
+        /Rubick hid the preview to protect private keys or provider settings/
+      )
     ).toBeInTheDocument();
     expect(screen.queryByText(/· text/)).toBeNull();
     expect(screen.getByRole("button", { name: "Download" })).toBeEnabled();

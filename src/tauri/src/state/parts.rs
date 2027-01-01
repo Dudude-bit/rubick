@@ -1,4 +1,5 @@
 use super::perf::IPC_TARGET_BYTES;
+use super::{AppState, Here};
 use crate::{Error, Result};
 use parking_lot::Mutex;
 use serde::Serialize;
@@ -19,6 +20,12 @@ pub struct ReplyPart {
 pub enum Reply<T> {
     Inline(T),
     Parts { delivery: Delivery },
+}
+
+/// Strings and arbitrary Kubernetes fields (including "delivery") stay inside the payload.
+#[derive(Debug, Serialize)]
+pub struct ReplyValue<T> {
+    pub value: T,
 }
 
 #[derive(Debug, Serialize)]
@@ -82,6 +89,22 @@ impl Sending {
             delivery: Delivery { id, failure },
         })
     }
+}
+
+pub(crate) async fn cluster_reply<T: Serialize>(
+    state: &AppState,
+    read: impl AsyncFnOnce(&Here<'_>) -> Result<T>,
+) -> Result<Reply<T>> {
+    let here = match state.here() {
+        Ok(here) => here,
+        Err(error) => return state.replies.deliver(String::new(), Err(error)),
+    };
+    let sending = state.replies.service(here.context.clone());
+    let result = read(&here).await;
+    if let Err(error) = here.check_client() {
+        return state.replies.deliver(here.context, Err(error));
+    }
+    sending.deliver(result)
 }
 
 impl Replies {

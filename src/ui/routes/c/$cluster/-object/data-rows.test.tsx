@@ -6,10 +6,12 @@ import {
   it,
   vi,
 } from "vite-plus/test";
-import { render, screen } from "@testing-library/react";
+import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 
 import { DataSection } from "./data-rows";
+import { TooltipProvider } from "@/components/ui/tooltip";
+import { WITHHELD_MARKER } from "@/lib/withheld";
 import { translate } from "@/i18n";
 import { useClusterIdentityStore } from "@/stores/clusterIdentityStore";
 import { useClusterStore } from "@/stores/clusterStore";
@@ -283,6 +285,26 @@ describe("the per-key controls, in the reader's language", () => {
     );
   });
 
+  /** A protected provider setting is neither a private key nor a value to reveal. */
+  it("explains withheld provider inputs without offering reveal or copy", () => {
+    render(
+      <DataSection
+        data={{}}
+        withheld={{ "values.yaml": { says: "providerInput" } }}
+        keys={["values.yaml"]}
+        sensitive
+      />
+    );
+    expect(
+      screen.getByText("provider settings are hidden")
+    ).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Reveal|Copy/ })).toBeNull();
+    expect(screen.queryByText(/private key/)).toBeNull();
+    expect(translate("ru", "readings", "withheldProviderInput")).toBe(
+      "параметры подключения к провайдеру скрыты"
+    );
+  });
+
   /** Lena read "такие приложение никогда не показывает"; fails if the reason loses the noun the "такие" points at. */
   it("names what the app never shows, in agreement, for a private key", () => {
     expect(translate("ru", "readings", "withheldPrivateKey")).toBe(
@@ -316,17 +338,196 @@ describe("the per-key controls, in the reader's language", () => {
 });
 
 describe("editing one key", () => {
+  /** An earlier response must never dismiss a newer draft, even under another key. */
+  it("keeps one draft until its own write has been confirmed", async () => {
+    const user = userEvent.setup();
+    let respond!: (ok: boolean) => void;
+    const pending = new Promise<boolean>((resolve) => {
+      respond = resolve;
+    });
+    const onEditKey = vi
+      .fn()
+      .mockReturnValueOnce(pending)
+      .mockResolvedValue(true);
+    render(
+      <TooltipProvider>
+        <DataSection data={{ a: "one", b: "two" }} onEditKey={onEditKey} />
+      </TooltipProvider>
+    );
+    const edit = (key: string) =>
+      screen.getByRole("button", { name: "Value of " + key });
+    await user.click(edit("a"));
+    const box = screen.getByRole("textbox", { name: "Value of a" });
+    await user.type(box, " draft");
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    expect(onEditKey).toHaveBeenCalledWith("a", "one draft");
+    expect(box).toHaveAttribute("readonly");
+    await user.click(edit("b"));
+    expect(box).toBeInTheDocument();
+    await act(async () => respond(false));
+    expect(box).not.toHaveAttribute("readonly");
+    expect(box).toHaveValue("one draft");
+    await user.click(edit("b"));
+    expect(box).toBeInTheDocument();
+    await user.type(box, " again");
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    expect(onEditKey).toHaveBeenLastCalledWith("a", "one draft again");
+    expect(screen.queryByRole("textbox")).toBeNull();
+    await user.click(edit("b"));
+    expect(screen.getByRole("textbox")).toHaveValue("two");
+  });
+
+  /** A failed refresh or a change of access must not erase a local draft or authorize its write. */
+  it("keeps a draft while a read or a write is unavailable", async () => {
+    const user = userEvent.setup();
+    const onEditKey = vi.fn().mockResolvedValue(true);
+    const props = { data: { settings: "old" }, kind: "ConfigMap", onEditKey };
+    const view = render(<DataSection {...props} />);
+    await user.click(screen.getByRole("button", { name: "Value of settings" }));
+    await user.type(screen.getByRole("textbox"), " draft");
+    for (const extra of [
+      { error: new Error("unavailable") },
+      { editDenied: "denied" },
+    ]) {
+      view.rerender(<DataSection {...props} {...extra} />);
+      expect(screen.getByRole("textbox")).toHaveValue("old draft");
+      const save = screen.getByRole("button", { name: "Save" });
+      expect(save).toBeDisabled();
+      await user.click(save);
+      expect(onEditKey).not.toHaveBeenCalled();
+    }
+    view.rerender(<DataSection {...props} />);
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    expect(onEditKey).toHaveBeenCalledWith("settings", "old draft");
+  });
+
+  /** A missing parser must leave the draft intact without approving unchecked text. */
+  it("blocks an unchecked file until the placeholder is replaced", async () => {
+    vi.doMock("../-yaml/manifest-reads", () => {
+      throw new Error("module unavailable");
+    });
+    try {
+      const user = userEvent.setup();
+      const write = vi.fn().mockResolvedValue(true);
+      render(<DataSection data={{ settings: "old" }} onEditKey={write} />);
+      await user.click(
+        screen.getByRole("button", { name: "Value of settings" })
+      );
+      const input = screen.getByRole("textbox");
+      await user.clear(input);
+      const pasted = "key: '" + WITHHELD_MARKER + "'";
+      await user.paste(pasted);
+      const save = screen.getByRole("button", { name: "Save" });
+      expect(save).toBeDisabled();
+      expect(
+        await screen.findByText(/Could not check for placeholders/)
+      ).toBeInTheDocument();
+      await user.click(save);
+      expect(write).not.toHaveBeenCalled();
+      expect(input).toHaveValue(pasted);
+      await user.clear(input);
+      await user.paste("key: replaced");
+      await user.click(save);
+      expect(write).toHaveBeenCalledWith("settings", "key: replaced");
+    } finally {
+      vi.doUnmock("../-yaml/manifest-reads");
+    }
+  });
+
+  /** A pasted values file must not turn a protected input into the app's display text. */
+  it("blocks a copied provider placeholder but still lets the user mention it in a readme", async () => {
+    const user = userEvent.setup();
+    const onEditKey = vi.fn().mockResolvedValue(true);
+    render(
+      <DataSection data={{ "values.yaml": "example" }} onEditKey={onEditKey} />
+    );
+    await user.click(
+      screen.getByRole("button", { name: "Value of values.yaml" })
+    );
+    const box = screen.getByRole("textbox");
+    const save = screen.getByRole("button", { name: "Save" });
+    await user.clear(box);
+    const encoded = WITHHELD_MARKER.replaceAll("<", "\\u003c").replaceAll(
+      ">",
+      "\\u003e"
+    );
+    await user.paste('{"password":"' + encoded + '"}');
+    expect(save).toBeDisabled();
+    expect(
+      await screen.findByText(/Replace the placeholder/)
+    ).toBeInTheDocument();
+    await user.clear(box);
+    await user.paste("password: '" + WITHHELD_MARKER + "'");
+    expect(save).toBeDisabled();
+    expect(await screen.findByText(/Replace the placeholder/)).toHaveAttribute(
+      "role",
+      "status"
+    );
+    await user.click(save);
+    expect(onEditKey).not.toHaveBeenCalled();
+    await user.clear(box);
+    const note = "note: the app prints " + WITHHELD_MARKER + " for a key";
+    await user.paste(note);
+    await waitFor(() => expect(save).toBeEnabled());
+    await user.click(save);
+    expect(onEditKey).toHaveBeenCalledWith("values.yaml", note);
+  });
+
+  /** A later read can make an open draft unsafe to save. */
+  it("retires an open editor when the original key becomes protected", async () => {
+    const user = userEvent.setup();
+    const onEditKey = vi.fn();
+    const view = render(
+      <DataSection data={{ "values.yaml": "example" }} onEditKey={onEditKey} />
+    );
+    await user.click(
+      screen.getByRole("button", { name: "Value of values.yaml" })
+    );
+    await user.type(screen.getByRole("textbox"), " draft");
+    view.rerender(
+      <DataSection
+        data={{}}
+        withheld={{ "values.yaml": { says: "providerInput" } }}
+        onEditKey={onEditKey}
+      />
+    );
+    expect(screen.queryByRole("button", { name: "Save" })).toBeNull();
+    expect(screen.queryByRole("textbox")).toBeNull();
+    view.rerender(
+      <DataSection data={{ "values.yaml": "fresh" }} onEditKey={onEditKey} />
+    );
+    expect(screen.queryByRole("textbox")).toBeNull();
+    expect(screen.getByText("fresh")).toBeInTheDocument();
+    expect(onEditKey).not.toHaveBeenCalled();
+  });
+
+  /** A masked filename still identifies its row by position without naming the protection mechanism. */
+  it("translates a protected key name and keeps its index", () => {
+    const key = WITHHELD_MARKER + " 2";
+    const { container } = render(
+      <DataSection
+        data={{}}
+        withheld={{ [key]: { says: "providerInput" } }}
+        keys={[key]}
+      />
+    );
+    expect(container.textContent).toContain("text hidden 2");
+    expect(container.textContent).not.toContain(WITHHELD_MARKER);
+  });
+
   /** Asked for in #107. The YAML editor could already change these, and that
    *  is exactly what the reader was doing when a JSON value inside a YAML
    *  string turned into an indentation puzzle. The value on its own has no
    *  indentation to get wrong. */
   it("writes back only the key that was edited", async () => {
-    const onEditKey = vi.fn().mockResolvedValue(undefined);
+    const onEditKey = vi.fn().mockResolvedValue(true);
     render(
-      <DataSection
-        data={{ "app.json": '{"a":1}', "log.level": "debug" }}
-        onEditKey={onEditKey}
-      />
+      <TooltipProvider>
+        <DataSection
+          data={{ "app.json": '{"a":1}', "log.level": "debug" }}
+          onEditKey={onEditKey}
+        />
+      </TooltipProvider>
     );
 
     await userEvent.click(
@@ -402,7 +603,7 @@ describe("editing a key on critical infrastructure", () => {
    * destructive dialogs use.
    */
   it("holds Save until the cluster's name is typed", async () => {
-    const onEditKey = vi.fn().mockResolvedValue(undefined);
+    const onEditKey = vi.fn().mockResolvedValue(true);
     render(
       <DataSection data={{ "log.level": "debug" }} onEditKey={onEditKey} />
     );

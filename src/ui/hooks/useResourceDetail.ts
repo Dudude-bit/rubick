@@ -244,12 +244,13 @@ export function useResourceDetail<T>(
     isResourceNotFoundError(readError)
   );
   const {
-    data: yaml,
+    data: cachedYaml,
     isLoading: isLoadingYaml,
     error: yamlError,
     refetch: refetchYaml,
   } = useResourceYaml(resourceKind, name, namespace, activeTab);
 
+  const yaml = yamlError ? undefined : cachedYaml;
   const copyYaml = useCallback(() => {
     if (yaml) {
       copyToClipboard(yaml, t("action", "yamlCopied"));

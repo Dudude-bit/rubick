@@ -1,4 +1,5 @@
 import { requiredUid } from "@/hooks/useReadUid";
+import { displayWithheld, WITHHELD_MARKER } from "@/lib/withheld";
 import { changesTab } from "../../-changes/changes-tab";
 import { useCallback, useState } from "react";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
@@ -73,6 +74,8 @@ function isContainer(value: unknown): boolean {
 
 function JsonLeaf({ value }: { value: unknown }) {
   const t = useT();
+  if (value === WITHHELD_MARKER)
+    return <span className="text-fg-fnt">{t("share", "textHidden")}</span>;
   if (value === null || value === undefined) {
     return <span className="text-fg-fnt">null</span>;
   }
@@ -102,7 +105,7 @@ function JsonEntries({ data, depth }: { data: unknown; depth: number }) {
 }
 
 function JsonRow({
-  label,
+  label: rawLabel,
   value,
   depth,
 }: {
@@ -111,6 +114,7 @@ function JsonRow({
   depth: number;
 }) {
   const t = useT();
+  const label = displayWithheld(rawLabel, t);
   if (!isContainer(value)) {
     return (
       <div className="grid grid-cols-[minmax(0,160px)_minmax(0,1fr)] items-baseline gap-3 border-b border-hair py-1 last:border-b-0">
@@ -504,7 +508,7 @@ export function CustomResourceDetail({
     yamlTab({
       title: t("action", "kindYaml", { kind: resource?.kind || "Resource" }),
       yaml,
-      error: yaml === undefined ? yamlError : null,
+      error: yamlError,
       onRetry: () => refetchYaml(),
       onCopy: () => yaml && copyToClipboard(yaml),
     }),

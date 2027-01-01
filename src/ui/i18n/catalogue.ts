@@ -920,7 +920,7 @@ export const en = {
     yamlFromAnotherCluster:
       "Read from {cluster}, and the window is on another cluster now. Copy your edits and reopen the manifest on {cluster}.",
     yamlCarriesWithheld:
-      "Withheld: {keys}. The app never shows a private key, so the manifest holds a placeholder there, and applying would write the placeholder as the value. Remove what is withheld from the manifest to apply the rest: the preview shows whether the cluster keeps it.",
+      "Withheld: {keys}. Applying this manifest would write the placeholder as the value. Remove the hidden fields or supply their real values. Check the preview to see what the cluster will keep.",
     yamlCopyWithheld:
       "Withheld inside {annotation}: {keys}. The annotation on the cluster is untouched: the app blanks its copy for the screen and leaves it out of what Apply sends.",
     applyChangesQuestion: "Apply Changes?",
@@ -938,6 +938,8 @@ export const en = {
     replicasMovedUnderEditor:
       "The replica count on the cluster has moved to {now} since this manifest was read. Applying sets it to {set}.",
     dryRunCreated: "would be created",
+    dryRunChangeHidden:
+      "The change is not visible in the preview. Check the original values before applying.",
     dryRunConfigured: "would change",
     dryRunUnchanged: "would not change",
     dryRunLiveUnread:
@@ -1168,15 +1170,15 @@ export const en = {
     manifestNote: "what the chart actually applied",
     helmDocumentNth: "document {n}",
     helmWithheldKeys:
-      "Withheld in {document}: {keys}. The release is untouched: the app never shows a private key, and the placeholder there is the app's, for the screen.",
+      "Withheld in {document}: {keys}. The release is untouched. Rubick replaced private keys or provider settings with placeholders for display.",
     helmWithheldRewritten:
-      "Withheld in {document}: {keys}. The release is untouched: the app never shows a private key, and the placeholder there is the app's, for the screen. To put it there the app wrote this document out again, so its layout is not the chart's.",
+      "Withheld in {document}: {keys}. The release is untouched. To hide sensitive values, the app wrote this document out again, so its layout is not the chart's.",
     helmWithheldUnread:
-      "Withheld whole: {document}. The release is untouched: this document does not read as YAML here, so the app cannot tell whether it holds a private key, and it never shows one.",
+      "Withheld whole: {document}. The release is untouched. This document does not read as YAML here, so the app cannot tell whether it holds a private key or provider settings.",
     helmValuesWithheld:
-      "Withheld: {keys}. The release is untouched: the app never shows a private key, and the placeholder there is the app's, for the screen.",
+      "Withheld: {keys}. The release is untouched. Rubick replaced private keys or provider settings with placeholders for display.",
     helmNotesWithheld:
-      "Withheld: these notes hold a private key, and the app never shows one. The release is untouched.",
+      "Rubick hid these notes to protect private keys or provider settings. The release is untouched.",
     helmResourcesUnread:
       "Not listed: {document}. It does not read as YAML here, so the app cannot say what it installs.",
     releaseValuesCopied: "Release values copied.",
@@ -1451,9 +1453,9 @@ export const en = {
     versionOptional: "Version (optional)",
     valuesYamlOptional: "Values (YAML, optional)",
     helmUpgradeCarriesWithheld:
-      "These values hold the placeholder the app shows in place of a private key, and an upgrade would store the placeholder as the key. Write the key itself there, or clear the values: with none given, helm keeps the ones the release has.",
+      "An upgrade would store a placeholder instead of the hidden value. Replace it with the original value. If you clear this field, helm keeps the current release values.",
     helmInstallCarriesWithheld:
-      "These values hold the placeholder the app shows in place of a private key, and an install would store the placeholder as the key. Write the key itself there.",
+      "Installing would store a placeholder instead of the hidden value. Replace it with the original value before installing.",
     createNamespace: "Create namespace",
     waitForReady: "Wait for ready",
     configureInSettings: "Configure in Settings",
@@ -1788,7 +1790,11 @@ export const en = {
     copyResolvedIp: "Resolved address {ip}",
     copyGatewayAddress: "Gateway address {address}",
     sortByColumn: "Sort by this column",
+    configValueWithheld:
+      "Replace the placeholder with the original value before saving.",
+    withheldCheckUnavailable: "Could not check for placeholders.",
     editKeyLabel: "Value of {key}",
+    finishKeyEdit: "Save or cancel your changes to {key} first.",
     keyUpdated: "{key} updated",
     keyUpdateFailed: "Could not write {key}",
     runNow: "Run now",
@@ -2225,6 +2231,7 @@ export const en = {
     wSocket: "volume {volume} mounts {path}, which holds {socket}",
     wEnvLiteral:
       "{at} sets {variable} to a value written in the template; the name suggests a secret",
+    wProviderInput: "provider settings are hidden under {key}",
     wKey: "key {key} holds a private key, {net}",
     netContent: "by its content",
     netName: "by its name",
@@ -3301,6 +3308,7 @@ export const en = {
     wlFailed: "Failed",
     wlUpToDate: "Up to date",
     notWrittenYet: "not written yet",
+    textHidden: "text hidden",
     cmNotAfter: "Expires",
     cmIssuer: "Issuer",
     cmDnsNames: "DNS names",
@@ -3546,7 +3554,7 @@ export const en = {
     previewRepaired:
       "These bytes are not valid UTF-8. What is below is a repair, with every byte we could not read replaced by \uFFFD. It is not the file; download it for the bytes.",
     previewWithheld:
-      "Not shown: this file holds a private key, and the app never shows one. Download saves the file to disk as it is.",
+      "Rubick hid the preview to protect private keys or provider settings. Download saves the original file to disk.",
     otherDownload: "Wait for the current download to finish.",
     downloaded: "Downloaded {name}",
     downloadFailed: "Could not download {name}",
@@ -4887,6 +4895,7 @@ export const en = {
     certNoPem: "tls.crt holds no PEM certificate",
     certUnparseable: "tls.crt is not a certificate the app can read: {said}",
     certCrossNamespace: "cross-namespace, needs a ReferenceGrant",
+    withheldProviderInput: "provider settings are hidden",
     withheldPrivateKey: "a private key, which the app never shows",
     withheldDeclared:
       "{type} declares this to be the private key, which the app never shows",

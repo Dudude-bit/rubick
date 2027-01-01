@@ -1,4 +1,5 @@
 import { createElement } from "react";
+import { WITHHELD_MARKER } from "@/lib/withheld";
 
 import { ProblemSummary } from "@/components/object/detail-blocks";
 import {
@@ -99,6 +100,13 @@ export function flatten(value: unknown, limit: number): KeyValue[] {
 /** A glance's worth of rows, and one more saying how many the YAML tab still holds. */
 function capped(value: unknown, t: T): KeyValue[] {
   const { rows, omitted } = walked(value, FACET_ROW_LIMIT);
+  for (const row of rows) {
+    if (typeof row.value === "string" && row.value.includes(WITHHELD_MARKER))
+      row.value = row.value.replaceAll(
+        WITHHELD_MARKER,
+        t("share", "textHidden")
+      );
+  }
   return omitted > 0
     ? [
         ...rows,

@@ -135,6 +135,13 @@ pub(super) async fn page(
     Ok(table)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Columns {
+    Server,
+    Event,
+    Metadata,
+}
+
 struct Printed {
     columns: Vec<TableColumn>,
     rows: Vec<TableRow>,
@@ -151,10 +158,22 @@ async fn read(
     let mut request = kube::core::Request::new(list_path(served, namespace))
         .list(&super::page_params(limit, token))
         .map_err(|e| Error::Internal(e.to_string()))?;
+    // A server-printed cell loses the reference or spec field that determines whether it is safe.
+    let resource = &served.resource;
+    let columns = match (resource.group.as_str(), resource.plural.as_str()) {
+        ("" | "events.k8s.io", "events") => Columns::Event,
+        ("keda.sh", _) => Columns::Metadata,
+        _ => Columns::Server,
+    };
+    let accept = if columns == Columns::Server {
+        ACCEPT
+    } else {
+        "application/json"
+    };
     request
         .headers_mut()
-        .insert(http::header::ACCEPT, http::HeaderValue::from_static(ACCEPT));
-    parse(&client.request_text(request).await?)
+        .insert(http::header::ACCEPT, http::HeaderValue::from_static(accept));
+    parse(&client.request_text(request).await?, columns)
 }
 
 fn list_path(served: &Served, namespace: Option<&str>) -> String {
@@ -184,7 +203,40 @@ fn row(metadata: &Value, cells: Vec<Value>) -> TableRow {
     }
 }
 
-fn parse(body: &str) -> Result<Printed> {
+fn event_cells(item: &Value) -> [Value; 5] {
+    let reference = item
+        .get("involvedObject")
+        .or_else(|| item.get("regarding"))
+        .unwrap_or(&Value::Null);
+    let kind = reference["kind"].as_str();
+    let message = item["message"]
+        .as_str()
+        .or_else(|| item["note"].as_str())
+        .map(|text| {
+            crate::resources::shown_event_message(
+                reference["apiVersion"].as_str(),
+                kind,
+                item["reason"].as_str(),
+                text,
+            )
+        });
+    let object = kind
+        .zip(reference["name"].as_str())
+        .map(|(kind, name)| format!("{kind}/{name}"));
+    let count = item["series"]["count"]
+        .as_i64()
+        .or_else(|| item["count"].as_i64())
+        .or_else(|| item["deprecatedCount"].as_i64());
+    [
+        item["type"].as_str().into(),
+        item["reason"].as_str().into(),
+        object.into(),
+        message.into(),
+        count.into(),
+    ]
+}
+
+fn parse(body: &str, mode: Columns) -> Result<Printed> {
     let value: Value =
         serde_json::from_str(body).map_err(|e| Error::Serialization(e.to_string()))?;
     let token = value["metadata"]["continue"]
@@ -194,6 +246,9 @@ fn parse(body: &str) -> Result<Printed> {
     let list = |key: &str| value[key].as_array().cloned().unwrap_or_default();
 
     if value["kind"] == "Table" {
+        if mode != Columns::Server {
+            return Err(Error::IncompleteReply);
+        }
         let columns = list("columnDefinitions")
             .iter()
             .map(|column| TableColumn {
@@ -209,7 +264,13 @@ fn parse(body: &str) -> Result<Printed> {
             .map(|printed| {
                 row(
                     &printed["object"]["metadata"],
-                    printed["cells"].as_array().cloned().unwrap_or_default(),
+                    printed["cells"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .cloned()
+                        .map(crate::resources::shown_value)
+                        .collect(),
                 )
             })
             .collect();
@@ -227,21 +288,32 @@ fn parse(body: &str) -> Result<Printed> {
         description: String::new(),
         priority: 0,
     };
-    let rows = list("items")
+    let mut columns = vec![column("Name", "string", "name")];
+    if mode == Columns::Event {
+        columns.extend([
+            column("Type", "string", ""),
+            column("Reason", "string", ""),
+            column("Object", "string", ""),
+            column("Message", "string", ""),
+            column("Count", "integer", ""),
+        ]);
+    }
+    columns.push(column("Age", "date", ""));
+    let items = value["items"].as_array().ok_or(Error::IncompleteReply)?;
+    let rows = items
         .iter()
         .map(|item| {
             let metadata = &item["metadata"];
-            row(
-                metadata,
-                vec![
-                    metadata["name"].clone(),
-                    metadata["creationTimestamp"].clone(),
-                ],
-            )
+            let mut cells = vec![metadata["name"].clone()];
+            if mode == Columns::Event {
+                cells.extend(event_cells(item));
+            }
+            cells.push(metadata["creationTimestamp"].clone());
+            row(metadata, cells)
         })
         .collect();
     Ok(Printed {
-        columns: vec![column("Name", "string", "name"), column("Age", "date", "")],
+        columns,
         rows,
         token,
     })
@@ -293,7 +365,7 @@ mod tests {
             "items": [{ "metadata": { "name": "x", "creationTimestamp": "2026-01-01T00:00:00Z" } }],
         })
         .to_string();
-        let page = parse(&body).expect("parsed");
+        let page = parse(&body, Columns::Server).expect("parsed");
         assert_eq!(
             page.columns
                 .iter()
@@ -307,11 +379,80 @@ mod tests {
         );
     }
 
+    /// A printed Event has no trustworthy object reference with which to judge its message.
+    #[tokio::test]
+    async fn keda_values_cannot_escape_through_an_opaque_printer_column() {
+        for (group, plural, kind) in [
+            ("", "events", "Event"),
+            ("events.k8s.io", "events", "Event"),
+            ("keda.sh", "scaledobjects", "ScaledObject"),
+            ("keda.sh", "triggerauthentications", "TriggerAuthentication"),
+        ] {
+            let mut served = configmaps();
+            served.resource.group = group.into();
+            served.resource.kind = kind.into();
+            served.resource.plural = plural.into();
+            let (client, _) = answering(|_, _| {
+                (200,json!({"kind":"Table",
+                "columnDefinitions":[{"name":"Message","type":"string"}],
+                "rows":[{"cells":["provider-event-value"],"object":{"metadata":{"name":"ev"}}}]
+            }).to_string())
+            })
+            .await;
+            let response = page(&client, &served, None, None).await;
+            assert!(
+                matches!(response, Err(Error::IncompleteReply)),
+                "{group}/{plural}: {response:?}"
+            );
+        }
+    }
+
+    /// The catalogue keeps the reason, involved object and ordinary event text on both Event APIs.
+    #[tokio::test]
+    async fn keda_events_in_the_catalogue_keep_the_reason_without_the_provider_text() {
+        for (group, api, reference, field) in [
+            ("", "v1", "involvedObject", "message"),
+            ("events.k8s.io", "events.k8s.io/v1", "regarding", "note"),
+        ] {
+            let mut served = configmaps();
+            served.resource.group = group.into();
+            served.resource.kind = "Event".into();
+            served.resource.plural = "events".into();
+            let body=json!({"kind":"EventList","apiVersion":api,"metadata":{"continue":"next"},"items":[
+                {"metadata":{"name":"warning-1","uid":"uid-1"},"reason":"KEDAScalerFailed","type":"Warning",
+                 (reference):{"kind":"ScaledObject","name":"orders"},(field):"provider-event-value"},
+                {"metadata":{"name":"normal-1","uid":"uid-2"},"reason":"Pulled","type":"Normal",
+                 (reference):{"kind":"Pod","name":"web"},(field):"image ready"}
+            ]}).to_string();
+            let (client, _) = answering(move |_, _| (200, body.clone())).await;
+            let answer = page(&client, &served, None, None).await.unwrap();
+            assert!(answer.cursor.is_some());
+            assert_eq!(answer.rows.len(), 2);
+            let col = |key: &str| {
+                answer
+                    .columns
+                    .iter()
+                    .position(|c| c.name == key)
+                    .expect("event column")
+            };
+            assert_eq!(answer.rows[0].cells[col("Reason")], "KEDAScalerFailed");
+            assert_eq!(answer.rows[0].cells[col("Object")], "ScaledObject/orders");
+            assert_eq!(
+                answer.rows[0].cells[col("Message")],
+                crate::resources::WITHHELD_MARKER
+            );
+            assert_eq!(answer.rows[1].cells[col("Message")], "image ready");
+            assert!(!serde_json::to_string(&answer)
+                .unwrap()
+                .contains("provider-event-value"));
+        }
+    }
+
     /// The printed cells are the server's, in its column order, with the row's
     /// own identity beside them so the row can link to its object.
     #[test]
     fn a_table_keeps_the_servers_columns_and_each_rows_identity() {
-        let page = parse(&printed(&["x"], Some("next"))).expect("parsed");
+        let page = parse(&printed(&["x"], Some("next")), Columns::Server).expect("parsed");
         assert_eq!(page.columns[1].column_type, "integer");
         assert_eq!(page.rows[0].uid.as_deref(), Some("uid-x"));
         assert_eq!(page.token.as_deref(), Some("next"));

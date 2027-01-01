@@ -47,6 +47,25 @@ beforeEach(() => {
 });
 
 describe("upgrading with values copied off the Values tab", () => {
+  /** Helm decodes these into the same placeholder as a copied value. */
+  it.each([
+    [
+      "JSON",
+      '{"password":"\\u003cwithheld: the app never shows a private key\\u003e"}',
+    ],
+    [
+      "folded YAML",
+      "password: >-\n  <withheld: the app never\n  shows a private key>\n",
+    ],
+  ])("blocks a placeholder encoded as %s", async (_, value) => {
+    render(dialog(value));
+    expect(upgradeButton()).toBeDisabled();
+    expect(
+      await screen.findByText(/would store a placeholder/)
+    ).toHaveAttribute("role", "status");
+    expect(upgradeButton()).toBeDisabled();
+  });
+
   /**
    * The Values tab draws a placeholder where it withheld a private key, with
    * Copy. Pasted here and sent, helm stored the placeholder as the key.
@@ -59,7 +78,7 @@ describe("upgrading with values copied off the Values tab", () => {
 
     expect(upgradeButton()).toBeDisabled();
     expect(screen.getByRole("status")).toHaveTextContent(
-      /an upgrade would store the placeholder as the key\. Write the key itself there, or clear the values: with none given, helm keeps the ones the release has\./
+      /An upgrade would store a placeholder instead of the hidden value\. Replace it with the original value\. If you clear this field, helm keeps the current release values\./
     );
     unmount();
 
@@ -77,10 +96,10 @@ describe("upgrading with values copied off the Values tab", () => {
   /** Fails if the reason is English in the Russian UI. */
   it("has the reason in Russian", () => {
     expect(translate("ru", "action", "helmUpgradeCarriesWithheld")).toMatch(
-      /^В этих значениях стоит заглушка/
+      /^При обновлении заглушка запишется вместо скрытого значения\./
     );
     expect(translate("ru", "action", "helmInstallCarriesWithheld")).toMatch(
-      /^В этих значениях стоит заглушка/
+      /^При установке заглушка запишется вместо скрытого значения\./
     );
   });
 });

@@ -611,6 +611,383 @@ mod tests {
         assert_eq!(said(with("Install complete")), (plain.clone(), plain));
     }
 
+    fn keda_release_detail(manifest: &str, config: serde_json::Value) -> HelmReleaseDetail {
+        let payload = serde_json::json!({
+            "name":"shop","namespace":"default","version":1,"chart":{"metadata":{"name":"shop","version":"1"}},
+            "info":{"status":"deployed"},"manifest":manifest,"config":config
+        });
+        let encoded = STANDARD.encode(payload.to_string());
+        detail_of(decode_helm_release(encoded.as_bytes()).unwrap())
+    }
+
+    /// The same chart value can be used by a Deployment before or after its scaler.
+    #[test]
+    fn keda_inputs_cannot_escape_through_a_second_helm_document() {
+        let provider = "---\n# Source: shop/scale.yaml\napiVersion: keda.sh/v1alpha1\nkind: ScaledObject\nmetadata: {name: orders, annotations: {copy: test-provider-value}}\nspec:\n  triggers:\n  - type: redis\n    metadata: {password: test-provider-value}\n";
+        let deployment = "---\n# Source: shop/work.yaml\napiVersion: apps/v1\nkind: Deployment\nmetadata: {name: shop}\nspec:\n  template:\n    spec:\n      containers:\n      - name: worker\n        env: [{name: DB, value: 'use test-provider-value'}]\n";
+        let clean = "---\n# Source: shop/clean.yaml\napiVersion: v1\nkind: ConfigMap\nmetadata: {name: clean}\ndata: {note: public} # keep as rendered\n";
+        for pair in [[provider, deployment], [deployment, provider]] {
+            let manifest = [pair[0], pair[1], clean].concat();
+            let detail = keda_release_detail(&manifest, serde_json::Value::Null);
+            assert!(!serde_json::to_string(&detail)
+                .unwrap()
+                .contains("test-provider-value"));
+            assert!(detail.manifest.ends_with(clean));
+            assert!(detail.manifest.contains("# Source: shop/work.yaml"));
+            assert!(detail.manifest.contains("name: worker"));
+            let documents = &detail.withheld.manifest;
+            assert_eq!(documents.len(), 2);
+            assert_eq!(documents[0].position, 1);
+            assert_eq!(documents[1].position, 2);
+            assert!(documents.iter().any(|d| d.name.as_deref() == Some("shop")));
+        }
+    }
+
+    /// An encoded values file may be the only typed copy on the entire release.
+    #[test]
+    fn keda_encoded_sources_protect_other_documents_notes_history_and_values() {
+        let file = STANDARD.encode(
+            "keda:\n  triggers:\n  - type: redis\n    metadata: {password: test-provider-value}\n",
+        );
+        let other = "---\napiVersion: apps/v1\nkind: Deployment\nmetadata: {name: shop}\nspec:\n  template:\n    spec:\n      containers: [{name: app, env: [{name: DB, value: test-provider-value}]}]\n";
+        for (kind, field) in [("ConfigMap", "binaryData"), ("Secret", "data")] {
+            let source = format!("---\napiVersion: v1\nkind: {kind}\nmetadata: {{name: settings}}\n{field}: {{values.yaml: {file}}}\n");
+            for manifest in [[&source, other].concat(), [other, &source].concat()] {
+                let payload = serde_json::json!({
+                    "name":"shop","namespace":"default","version":1,"chart":{"metadata":{"name":"shop","version":"1"}},
+                    "info":{"status":"deployed","notes":"Using test-provider-value","description":"Failed test-provider-value"},
+                    "manifest":manifest,"config":{"backend":{"password":"test-provider-value","keep":"ordinary"}}
+                });
+                let release =
+                    decode_helm_release(STANDARD.encode(payload.to_string()).as_bytes()).unwrap();
+                let description = release.description();
+                let detail = detail_of(release);
+                assert_eq!(detail.values["backend"]["keep"], "ordinary");
+                assert_eq!(detail.withheld.manifest.len(), 2, "{kind}");
+                assert_eq!(
+                    description.as_deref(),
+                    Some(crate::resources::WITHHELD_MARKER)
+                );
+                let rendered = serde_json::to_string(&detail).unwrap();
+                assert!(!rendered.contains("test-provider-value"));
+                assert!(!rendered.contains(&file));
+            }
+        }
+    }
+
+    /// Secret data is still a copy of the input when a chart uses b64enc.
+    #[test]
+    fn keda_inputs_in_an_unrendered_trigger_are_masked_in_both_secret_maps() {
+        let encoded = STANDARD.encode("test-provider-value");
+        let text=format!("---\n# Source: shop/secret.yaml\napiVersion: v1\nkind: Secret\nmetadata: {{name: db}}\ndata:\n  password: {encoded}\nstringData:\n  other: test-provider-value\n  public: allowed\n");
+        let config = serde_json::json!({"keda":{"enabled":false,"triggers":[{"type":"redis","metadata":{"password":"test-provider-value"}}]}});
+        let detail = keda_release_detail(&text, config);
+        assert!(!detail.manifest.contains(&encoded));
+        assert!(!detail.manifest.contains("test-provider-value"));
+        assert!(detail.manifest.contains("public: allowed"));
+        assert_eq!(detail.withheld.manifest.len(), 1);
+    }
+
+    /// Built-in controls must not make every image, source path or boolean in another file a secret.
+    #[test]
+    fn keda_standard_vhost_and_queue_flags_leave_the_neighbouring_deployment_intact() {
+        let scaler = "---\napiVersion: keda.sh/v1alpha1\nkind: ScaledObject\nmetadata: {name: worker, annotations: {autoscaling.keda.sh/paused: 'false'}}\nspec:\n  triggers:\n  - type: rabbitmq\n    metadata: {vhostName: '/'}\n  - type: aws-sqs-queue\n    metadata: {scaleOnInFlight: 'false', scaleOnDelayed: 'true'}\n";
+        let clean = "---\n# Source: shop/templates/deployment.yaml\napiVersion: apps/v1\nkind: Deployment\nmetadata: {name: worker}\nspec:\n  template:\n    spec:\n      automountServiceAccountToken: false\n      containers: [{name: worker, image: registry/team/shop, stdin: true}]\n";
+        let detail = keda_release_detail(&[scaler, clean].concat(), serde_json::Value::Null);
+        assert!(detail.manifest.ends_with(clean));
+        assert_eq!(detail.withheld.manifest.len(), 1);
+        assert_eq!(
+            detail.withheld.manifest[0].kind.as_deref(),
+            Some("ScaledObject")
+        );
+    }
+
+    /// Cron replicas, query targets and scaler flags are common version and workload values.
+    #[test]
+    fn keda_builtin_scaler_settings_cannot_blank_a_deployment_or_a_release_revision() {
+        let clean = "---\n# Source: shop/deployment.yaml\napiVersion: apps/v1\nkind: Deployment\nmetadata: {name: worker}\nspec: {replicas: 1, paused: false}\n";
+        for (scaler, controls) in [
+            (
+                "cron",
+                "timezone: UTC, start: '0 8 * * *', end: '0 18 * * *', desiredReplicas: '1'",
+            ),
+            ("mysql", "queryValue: '1'"),
+            ("postgresql", "targetQueryValue: '1'"),
+            ("metrics-api", "targetValue: '1'"),
+            (
+                "aws-cloudwatch",
+                "targetMetricValue: '1', minMetricValue: '1'",
+            ),
+            ("prometheus", "ignoreNullValues: 'false'"),
+            ("rabbitmq", "useRegex: 'false'"),
+        ] {
+            let manifest = format!("apiVersion: keda.sh/v1alpha1\nkind: ScaledObject\nmetadata: {{name: autoscaler}}\nspec:\n  triggers:\n  - type: {scaler}\n    metadata: {{{controls}}}\n{clean}");
+            let detail =
+                keda_release_detail(&manifest, serde_json::json!({"revision":1,"paused":false}));
+            assert!(detail.manifest.ends_with(clean), "{scaler}");
+            assert_eq!(detail.values["revision"], 1, "{scaler}");
+            assert_eq!(detail.values["paused"], false, "{scaler}");
+            let mut note = "Rollback to 1".to_string();
+            assert!(
+                !crate::resources::KedaInputs::from_manifest(&manifest).text(&mut note),
+                "{scaler}"
+            );
+        }
+    }
+
+    /// A template may encode a literal for a Deployment instead of writing to a Secret.
+    #[test]
+    fn keda_chart_inputs_encoded_as_an_env_value_are_still_private() {
+        let encoded = STANDARD.encode("test-provider-value");
+        let manifest = format!("apiVersion: apps/v1\nkind: Deployment\nmetadata: {{name: worker}}\nspec:\n  template:\n    spec:\n      containers:\n      - name: app\n        env: [{{name: DB, value: '{encoded}'}}, {{name: HEADER, value: 'Basic {encoded}'}}]\n");
+        let config = serde_json::json!({"keda":{"triggers":[{"type":"redis","metadata":{"password":"test-provider-value"}}]}});
+        let detail = keda_release_detail(&manifest, config);
+        assert!(!detail.manifest.contains(&encoded));
+        assert!(detail.manifest.contains("HEADER"));
+        assert_eq!(detail.withheld.manifest.len(), 1);
+    }
+
+    /// Basic encodes the user and password together, which changes the password's Base64 alignment.
+    #[test]
+    fn keda_credentials_in_encoded_connections_are_withheld_on_every_helm_surface() {
+        let encoded = STANDARD.encode("user:test-provider-value");
+        let url = STANDARD.encode("redis://owner:test-provider-value@cache:6379");
+        let manifest = format!("apiVersion: apps/v1\nkind: Deployment\nmetadata: {{name: worker}}\nspec:\n  template:\n    spec:\n      containers:\n      - name: app\n        env: [{{name: HEADER, value: 'Basic {encoded}'}}, {{name: DB, value: '{url}'}}]\n");
+        let payload = serde_json::json!({
+            "name":"shop","namespace":"default","version":1,"chart":{"metadata":{"name":"shop","version":"1"}},
+            "info":{"status":"deployed","notes":format!("Authorization: Basic {encoded}"),"description":format!("using {url}")},
+            "manifest":manifest,
+            "config":{"header":format!("Basic {encoded}"),"keda":{"triggers":[{"type":"redis","metadata":{"password":"test-provider-value"}}]}}
+        });
+        let release = decode_helm_release(STANDARD.encode(payload.to_string()).as_bytes()).unwrap();
+        let description = release.description();
+        let detail = detail_of(release);
+        assert!(detail.manifest.contains("HEADER"));
+        assert!(!detail.manifest.contains(&encoded));
+        assert!(!detail.manifest.contains(&url));
+        assert_eq!(
+            description.as_deref(),
+            Some(crate::resources::WITHHELD_MARKER)
+        );
+        assert_eq!(
+            detail.notes.as_deref(),
+            Some(crate::resources::WITHHELD_MARKER)
+        );
+        assert_eq!(detail.values["header"], crate::resources::WITHHELD_MARKER);
+    }
+
+    /// A Secret key is opaque even if its name is a Kubernetes field name.
+    #[test]
+    fn keda_encoded_secrets_stay_hidden_under_arbitrary_data_keys() {
+        let encoded = STANDARD.encode("user:test-provider-value");
+        for key in ["metadata", "annotations", "labels", "stringData"] {
+            let manifest = format!("apiVersion: v1\nkind: Secret\nmetadata: {{name: worker}}\ndata: {{{key}: {encoded}, keep: YWJj}}\n");
+            let config = serde_json::json!({"keda":{"triggers":[{"type":"redis","metadata":{"password":"test-provider-value"}}]}});
+            let detail = keda_release_detail(&manifest, config);
+            assert!(!detail.manifest.contains(&encoded), "{key}");
+            assert!(detail.manifest.contains("YWJj"));
+        }
+    }
+
+    /// Helm installers key configuration maps by an address and port.
+    #[test]
+    fn keda_addresses_in_values_keys_do_not_survive_with_a_port_suffix() {
+        let config = serde_json::json!({
+            "keda":{"triggers":[{"type":"redis","metadata":{"address":"redis-internal"}}]},
+            "backends":{"redis-internal:6379":"cache","public":"visible"}
+        });
+        let detail = keda_release_detail("", config);
+        assert_eq!(detail.values["backends"]["public"], "visible");
+        assert!(!serde_json::to_string(&detail)
+            .unwrap()
+            .contains("redis-internal"));
+    }
+
+    /// A template can put the address in a map key. The withheld-keys list is visible too.
+    #[test]
+    fn keda_input_copies_cannot_escape_through_configmap_keys_or_the_summary() {
+        for value in ["public", "redis-internal"] {
+            let manifest = format!("apiVersion: v1\nkind: ConfigMap\nmetadata: {{name: worker}}\ndata: {{redis-internal: {value}, keep: shown}}\n");
+            let config = serde_json::json!({"keda":{"triggers":[{"type":"redis","metadata":{"address":"redis-internal"}}]}});
+            let detail = keda_release_detail(&manifest, config);
+            assert!(!serde_json::to_string(&detail)
+                .unwrap()
+                .contains("redis-internal"));
+            assert!(detail.manifest.contains("shown"));
+            assert!(detail.manifest.contains(crate::resources::WITHHELD_MARKER));
+            assert_eq!(detail.withheld.manifest.len(), 1);
+        }
+    }
+
+    /// Quoted control values in a rendered resource are facts even if a credential has the same spelling.
+    #[test]
+    fn keda_manifest_preserves_the_typed_pause_without_exposing_other_copies() {
+        let input = "apiVersion: keda.sh/v1alpha1\nkind: ScaledObject\nmetadata: {name: worker, annotations: {autoscaling.keda.sh/paused: 'false', copy: 'false'}}\nspec:\n  triggers:\n  - type: redis\n    metadata: {password: 'false'}\n";
+        let detail = keda_release_detail(input, serde_json::Value::Null);
+        let doc: serde_json::Value = serde_yaml::from_str(&detail.manifest).unwrap();
+        assert_eq!(
+            doc["metadata"]["annotations"]["autoscaling.keda.sh/paused"],
+            "false"
+        );
+        assert_eq!(
+            doc["metadata"]["annotations"]["copy"],
+            crate::resources::WITHHELD_MARKER
+        );
+        assert_eq!(
+            doc["spec"]["triggers"][0]["metadata"]["password"],
+            crate::resources::WITHHELD_MARKER
+        );
+    }
+
+    /// A template can echo a value in the source line or in an inline comment.
+    #[test]
+    fn keda_inputs_are_absent_from_comments_and_the_withheld_summary() {
+        let text="---\n# Source: shop/test-provider-value.yaml\napiVersion: v1\nkind: ConfigMap\nmetadata: {name: example}\ndata: {public: kept} # test-provider-value\n---\n# only test-provider-value\n";
+        let config = serde_json::json!({"keda":{"triggers":[{"type":"redis","metadata":{"password":"test-provider-value"}}]}});
+        let detail = keda_release_detail(text, config);
+        assert!(!serde_json::to_string(&detail)
+            .unwrap()
+            .contains("test-provider-value"));
+        assert!(detail.manifest.contains("kept"));
+    }
+
+    /// The chart may copy a value into a KEDA field without retaining the object's type in values.
+    #[test]
+    fn keda_inputs_in_a_chart_stay_hidden_in_values_notes_and_history() {
+        use crate::resources::WITHHELD_MARKER;
+        let mut secret = stored("web", 1);
+        let manifest="apiVersion: keda.sh/v1alpha1\nkind: ScaledObject\nmetadata: {name: orders}\nspec:\n  triggers:\n  - type: rabbitmq\n    metadata:\n      host: internal-broker-value\n---\napiVersion: keda.sh/v1alpha1\nkind: TriggerAuthentication\nmetadata: {name: login}\nspec:\n  vault:\n    address: internal-vault-value\n";
+        let payload = serde_json::json!({
+            "name":"web","namespace":"shop","version":1,"chart":{"metadata":{"name":"shop","version":"1"}},
+            "info":{"status":"failed","description":"Bad URL internal-broker-value","notes":"Backend at internal-vault-value"},
+            "manifest": manifest,
+            "config":{"keda":{"triggers":[{"type":"rabbitmq","metadata":{"host":"internal-broker-value"}}]},
+                "backend":{"address":"internal-vault-value"},"ordinary":{"host":"other-service","replicas":3}}
+        });
+        secret["data"]["release"] = STANDARD.encode(STANDARD.encode(payload.to_string())).into();
+        let secret: Secret = serde_json::from_value(secret).unwrap();
+        let detail = detail_of(release_in(&secret).unwrap());
+        assert_eq!(
+            detail.values["keda"]["triggers"][0]["metadata"]["host"],
+            WITHHELD_MARKER
+        );
+        assert_eq!(detail.values["backend"]["address"], WITHHELD_MARKER);
+        assert_eq!(detail.values["ordinary"], payload["config"]["ordinary"]);
+        assert_eq!(detail.values["keda"]["triggers"][0]["type"], "rabbitmq");
+        assert!(detail
+            .withheld
+            .values
+            .contains(&"keda.triggers[0].metadata.host".into()));
+        assert!(detail.withheld.notes);
+        assert_eq!(detail.notes.as_deref(), Some(WITHHELD_MARKER));
+        assert_eq!(detail.description.as_deref(), Some(WITHHELD_MARKER));
+        assert_eq!(
+            revisions_of([secret])[0].description.as_deref(),
+            Some(WITHHELD_MARKER)
+        );
+        let shown = serde_json::to_string(&detail).unwrap();
+        assert!(!shown.contains("internal-broker-value"));
+        assert!(!shown.contains("internal-vault-value"));
+    }
+
+    /// Helm accepts files as values, and the template may trim or interpolate them.
+    #[test]
+    fn keda_provider_strings_cannot_escape_in_values_files() {
+        use crate::resources::WITHHELD_MARKER;
+        let manifest="apiVersion: keda.sh/v1alpha1\nkind: ScaledObject\nspec:\n  triggers:\n  - type: rabbitmq\n    metadata:\n      host: internal-broker-value\n";
+        let payload = serde_json::json!({
+            "name":"shop","namespace":"default","version":1,"chart":{"metadata":{"name":"shop","version":"1"}},
+            "info":{"status":"deployed"},"manifest":manifest,
+            "config":{"extraTriggers":"- type: rabbitmq\n  metadata:\n    host: internal-broker-value\n",
+                "connection":"internal-broker-value\n", "ordinary":"shop"}
+        });
+        let encoded = STANDARD.encode(payload.to_string());
+        let detail = detail_of(decode_helm_release(encoded.as_bytes()).unwrap());
+        assert_eq!(detail.values["extraTriggers"], WITHHELD_MARKER);
+        assert_eq!(detail.values["connection"], WITHHELD_MARKER);
+        assert_eq!(detail.values["ordinary"], "shop");
+        assert_eq!(detail.withheld.values.len(), 2);
+    }
+
+    /// A Job pod template and a numeric threshold do not turn every release setting into credentials.
+    #[test]
+    fn keda_template_flags_and_thresholds_leave_unrelated_settings_and_history_intact() {
+        use crate::resources::WITHHELD_MARKER;
+        let manifest="apiVersion: keda.sh/v1alpha1\nkind: ScaledJob\nspec:\n  jobTargetRef:\n    template:\n      spec:\n        automountServiceAccountToken: false\n        containers: [{name: app, image: worker}]\n  triggers:\n  - type: rabbitmq\n    metadata:\n      value: '1'\n      mode: QueueLength\n";
+        let payload = serde_json::json!({
+            "name":"shop","namespace":"default","version":1,"chart":{"metadata":{"name":"shop","version":"1"}},
+            "info":{"status":"deployed","description":"Rollback to 1","notes":"Use app version 1"},"manifest":manifest,
+            "config":{"keda":{"triggers":[{"type":"rabbitmq","metadata":{"value":"1","mode":"QueueLength"}}]},
+                "ingress":{"enabled":false},"container":"app","revision":"1"}
+        });
+        let encoded = STANDARD.encode(payload.to_string());
+        let release = decode_helm_release(encoded.as_bytes()).unwrap();
+        assert_eq!(release.description().as_deref(), Some("Rollback to 1"));
+        let detail = detail_of(release);
+        assert_eq!(detail.description.as_deref(), Some("Rollback to 1"));
+        assert_eq!(detail.notes.as_deref(), Some("Use app version 1"));
+        assert_eq!(detail.values["ingress"]["enabled"], false);
+        assert_eq!(detail.values["container"], "app");
+        assert_eq!(detail.values["revision"], "1");
+        assert_eq!(
+            detail.values["keda"]["triggers"][0]["metadata"]["value"],
+            WITHHELD_MARKER
+        );
+    }
+
+    /// A disabled chart can still echo the installer's trigger inputs in notes and history.
+    #[test]
+    fn keda_unrendered_chart_inputs_are_private_in_every_copy() {
+        use crate::resources::WITHHELD_MARKER;
+        for triggers in [
+            serde_json::json!([{"type":"redis","metadata":{"password":"private-test-string"}}]),
+            serde_json::json!("- type: redis\n  metadata:\n    password: private-test-string\n"),
+            serde_json::json!(["type: redis\nmetadata:\n  password: private-test-string\n"]),
+            serde_json::json!(["- type: redis\n  metadata:\n    password: private-test-string\n"]),
+        ] {
+            let payload = serde_json::json!({
+                "name":"shop","namespace":"default","version":1,"chart":{"metadata":{"name":"shop","version":"1"}},
+                "info":{"status":"deployed","description":"Reused private-test-string","notes":"Redis at private-test-string"},
+                "config":{"worker":{"keda":{"enabled":false,"triggers":triggers}},"backend":{"raw":"private-test-string"},"service":"localhost"}
+            });
+            let encoded = STANDARD.encode(payload.to_string());
+            let release = decode_helm_release(encoded.as_bytes()).unwrap();
+            let history = release.description();
+            let detail = detail_of(release);
+            assert_eq!(detail.values["backend"]["raw"], WITHHELD_MARKER);
+            assert_eq!(detail.values["service"], "localhost");
+            assert_eq!(detail.notes.as_deref(), Some(WITHHELD_MARKER));
+            assert_eq!(detail.description.as_deref(), Some(WITHHELD_MARKER));
+            assert_eq!(history.as_deref(), Some(WITHHELD_MARKER));
+            assert!(!serde_json::to_string(&detail)
+                .unwrap()
+                .contains("private-test-string"));
+        }
+    }
+
+    /// The rendered release can be empty even when extraDeploy embeds a complete resource.
+    #[test]
+    fn keda_embedded_documents_hide_aliases_in_values_notes_and_history() {
+        use crate::resources::WITHHELD_MARKER;
+        let bundle="apiVersion: v1\nkind: ConfigMap\n---\napiVersion: keda.sh/v1alpha1\nkind: ScaledJob\nspec:\n  triggers:\n  - type: redis\n    metadata:\n      password: private-test-string\n";
+        let payload = serde_json::json!({
+            "name":"shop","namespace":"default","version":1,"chart":{"metadata":{"name":"shop","version":"1"}},
+            "info":{"status":"deployed","description":"Reused private-test-string","notes":"Redis at private-test-string"},
+            "config":{"extraDeploy":[bundle,"ScaledObject"],"backend":{"raw":"private-test-string"},"service":"localhost"}
+        });
+        let encoded = STANDARD.encode(payload.to_string());
+        let release = decode_helm_release(encoded.as_bytes()).unwrap();
+        let history = release.description();
+        let detail = detail_of(release);
+        assert_eq!(detail.values["backend"]["raw"], WITHHELD_MARKER);
+        assert_eq!(detail.values["extraDeploy"][0], WITHHELD_MARKER);
+        assert_eq!(detail.values["extraDeploy"][1], "ScaledObject");
+        assert_eq!(detail.values["service"], "localhost");
+        assert_eq!(detail.notes.as_deref(), Some(WITHHELD_MARKER));
+        assert_eq!(detail.description.as_deref(), Some(WITHHELD_MARKER));
+        assert_eq!(history.as_deref(), Some(WITHHELD_MARKER));
+    }
+
     /// A release with no key in it is told nothing was withheld, and its
     /// notes, values and manifest are the ones Helm stored.
     #[test]
@@ -998,7 +1375,7 @@ fn detail_of(release: HelmSecretRelease) -> HelmReleaseDetail {
         name: release.name,
         namespace: release.namespace,
         revision: release.version,
-        description: release.info.description(),
+        description: shown.description,
         status: release.info.status,
         chart: release.chart.metadata.name.clone(),
         chart_version: release.chart.metadata.version,
@@ -1050,7 +1427,7 @@ fn revisions_of(secrets: impl IntoIterator<Item = Secret>) -> Vec<HelmRevision> 
         .map(|secret| match release_in(&secret) {
             Ok(release) => HelmRevision {
                 revision: release.version,
-                description: release.info.description(),
+                description: release.description(),
                 updated: release.info.last_deployed.unwrap_or_default(),
                 status: release.info.status,
                 chart: format!(

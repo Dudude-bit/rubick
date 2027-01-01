@@ -10,7 +10,7 @@ use crate::resources::{
     IngressRule, IngressTlsConfig, ListUnread, NetworkPolicyInfo, NotServing, ObjectRef,
     PolicyDoor, Selector, ServiceInfo, ServicePublished,
 };
-use crate::state::parts::Reply;
+use crate::state::parts::{cluster_reply, Reply};
 use crate::state::{AppState, Here};
 use k8s_openapi::api::apps::v1::{Deployment, ReplicaSet, StatefulSet};
 use k8s_openapi::api::core::v1::{Endpoints, Event, Pod, Service};
@@ -185,28 +185,12 @@ pub async fn list_service_endpoints(
     crate::client::clock::timed(
         &state.perf,
         "listServiceEndpoints",
-        service_reply(&state, async |here| {
+        cluster_reply(&state, async |here| {
             let ctx = ResourceContext::held(&here.client, namespace, false)?;
             Ok(published_in(&ctx, state.discovery(&here.context)).await?.1)
         }),
     )
     .await
-}
-
-async fn service_reply<T: Serialize>(
-    state: &AppState,
-    read: impl AsyncFnOnce(&Here<'_>) -> Result<T>,
-) -> Result<Reply<T>> {
-    let here = match state.here() {
-        Ok(here) => here,
-        Err(error) => return state.replies.deliver(String::new(), Err(error)),
-    };
-    let sending = state.replies.service(here.context.clone());
-    let result = read(&here).await;
-    if let Err(error) = here.check_client() {
-        return state.replies.deliver(here.context, Err(error));
-    }
-    sending.deliver(result)
 }
 
 /// Every Service in scope and what each publishes.
@@ -229,7 +213,7 @@ pub async fn list_service_backing(
     crate::client::clock::timed(
         &state.perf,
         "listServiceBacking",
-        service_reply(&state, async |here| {
+        cluster_reply(&state, async |here| {
             let ctx = ResourceContext::held(&here.client, namespace, false)?;
             let read_at = chrono::Utc::now();
             let (services, published, ..) =
@@ -311,7 +295,7 @@ pub async fn list_service_health_inputs(
     crate::client::clock::timed(
         &state.perf,
         "listServiceHealthInputs",
-        service_reply(&state, async |here| health_in(&state, here, scope).await),
+        cluster_reply(&state, async |here| health_in(&state, here, scope).await),
     )
     .await
 }
@@ -970,7 +954,7 @@ mod tests {
             assert_eq!(failure.code(), code);
             assert!(wire_len(&failure) > IPC_LIMIT_BYTES);
             let wire = serde_json::to_string(&failure).unwrap();
-            let result = service_reply(&state, async |here| {
+            let result = cluster_reply(&state, async |here| {
                 health_in(&state, here, Some(vec!["shop".into()])).await
             })
             .await
@@ -1001,7 +985,7 @@ mod tests {
         use crate::client::served::test_server::{answering, connected};
         let (state, _) = connected(ServedIndex::default(), |_, _| (404, "{}".to_string())).await;
         let (new_client, _) = answering(|_, _| (404, "{}".to_string())).await;
-        let result = service_reply(&state, async |_| {
+        let result = cluster_reply(&state, async |_| {
             state
                 .client_manager
                 .install("fake", std::sync::Arc::new(new_client), None);

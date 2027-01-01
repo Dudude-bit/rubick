@@ -10,7 +10,8 @@ use tauri::State;
 
 use crate::commands::helpers::{across, build_list_params, deletion_for, ResourceContext, Scoped};
 use crate::error::{Error, Result};
-use crate::state::AppState;
+use crate::state::parts::{cluster_reply, Reply, ReplyValue};
+use crate::state::{AppState, Here};
 
 use super::convert::{
     dynamic_object_to_custom_resource_info, dynamic_object_to_detail_info,
@@ -38,7 +39,7 @@ fn names(crd_name: &str, name: &str) -> Result<()> {
 /// every unscoped list to `default`, and the answer that came back — none
 /// of them, on a cluster full of them — looked exactly like a true one.
 async fn on_served<T, Fut>(
-    state: &AppState,
+    here: &Here<'_>,
     crd_name: &str,
     namespace: Option<String>,
     listing: bool,
@@ -53,8 +54,6 @@ where
         namespace: String::new(),
     };
     let (plural, group) = plural_and_group(crd_name);
-    // Discovery is a wait, and a delete or a patch follows it.
-    let here = state.here()?;
     let served = here.served(group, plural).await?.ok_or_else(not_served)?;
 
     let ctx = if served.namespaced {
@@ -72,6 +71,18 @@ fn plural_and_group(name: &str) -> (&str, &str) {
     name.split_once('.').unwrap_or((name, ""))
 }
 
+async fn list_reply(
+    crd_name: &str,
+    namespace: Option<String>,
+    params: &ListParams,
+    state: &AppState,
+) -> Result<Reply<Vec<CustomResourceInfo>>> {
+    cluster_reply(state, async |here| {
+        instances_in(crd_name, namespace, params, here).await
+    })
+    .await
+}
+
 /// List custom resource instances for a specific CRD
 #[tauri::command]
 pub async fn list_custom_resources(
@@ -80,13 +91,13 @@ pub async fn list_custom_resources(
     label_selector: Option<String>,
     limit: Option<i64>,
     state: State<'_, AppState>,
-) -> Result<Vec<CustomResourceInfo>> {
+) -> Result<Reply<Vec<CustomResourceInfo>>> {
     crate::validation::validate_dns_subdomain(&crd_name)?;
     let params = build_list_params(label_selector.as_deref(), None, limit);
     crate::client::clock::timed(
         &state.perf,
         "listCustomResources",
-        instances_in(&crd_name, namespace, &params, &state),
+        list_reply(&crd_name, namespace, &params, &state),
     )
     .await
 }
@@ -98,21 +109,22 @@ pub async fn list_custom_resources_in(
     crd_name: String,
     scope: Option<Vec<String>>,
     state: State<'_, AppState>,
-) -> Result<Scoped<CustomResourceInfo>> {
+) -> Result<Reply<Scoped<CustomResourceInfo>>> {
     crate::validation::validate_dns_subdomain(&crd_name)?;
-    crate::client::clock::timed(&state.perf, "listCustomResourcesIn", async {
-        let (plural, group) = plural_and_group(&crd_name);
-        let namespaced = state
-            .served(group, plural)
-            .await?
-            .is_none_or(|served| served.namespaced);
-        let scope = if namespaced { scope } else { None };
-        let params = build_list_params(None, None, None);
-        across(scope, |reach| {
-            instances_in(&crd_name, reach, &params, &state)
-        })
-        .await
-    })
+    crate::client::clock::timed(
+        &state.perf,
+        "listCustomResourcesIn",
+        cluster_reply(&state, async |here| {
+            let (plural, group) = plural_and_group(&crd_name);
+            let namespaced = here
+                .served(group, plural)
+                .await?
+                .is_none_or(|served| served.namespaced);
+            let scope = if namespaced { scope } else { None };
+            let params = build_list_params(None, None, None);
+            across(scope, |reach| instances_in(&crd_name, reach, &params, here)).await
+        }),
+    )
     .await
 }
 
@@ -120,10 +132,10 @@ async fn instances_in(
     crd_name: &str,
     namespace: Option<String>,
     params: &ListParams,
-    state: &AppState,
+    here: &Here<'_>,
 ) -> Result<Vec<CustomResourceInfo>> {
     Ok(
-        on_served(state, crd_name, namespace, true, |api| async move {
+        on_served(here, crd_name, namespace, true, |api| async move {
             api.list(params).await
         })
         .await?
@@ -141,19 +153,20 @@ pub async fn get_custom_resource(
     name: String,
     namespace: Option<String>,
     state: State<'_, AppState>,
-) -> Result<CustomResourceDetailInfo> {
+) -> Result<Reply<CustomResourceDetailInfo>> {
     names(&crd_name, &name)?;
-
-    let obj = crate::client::clock::timed(
+    crate::client::clock::timed(
         &state.perf,
         "getCustomResource",
-        on_served(&state, &crd_name, namespace, false, |api| async move {
-            api.get(&name).await
+        cluster_reply(&state, async |here| {
+            let obj = on_served(here, &crd_name, namespace, false, |api| async move {
+                api.get(&name).await
+            })
+            .await?;
+            Ok(dynamic_object_to_detail_info(&obj))
         }),
     )
-    .await?;
-
-    Ok(dynamic_object_to_detail_info(&obj))
+    .await
 }
 
 /// Get custom resource YAML
@@ -163,22 +176,36 @@ pub async fn get_custom_resource_yaml(
     name: String,
     namespace: Option<String>,
     state: State<'_, AppState>,
-) -> Result<String> {
+) -> Result<Reply<ReplyValue<String>>> {
     names(&crd_name, &name)?;
-
-    let obj = crate::client::clock::timed(
+    crate::client::clock::timed(
         &state.perf,
         "getCustomResourceYaml",
-        on_served(&state, &crd_name, namespace, false, |api| async move {
-            api.get(&name).await
+        cluster_reply(&state, async |here| {
+            let obj = on_served(here, &crd_name, namespace, false, |api| async move {
+                api.get(&name).await
+            })
+            .await?;
+            let mut value = serde_json::to_value(&obj)?;
+            redact_external_secrets_value(&mut value);
+            Ok(ReplyValue {
+                value: crate::commands::helpers::editor_yaml(&value)?,
+            })
         }),
     )
-    .await?;
+    .await
+}
 
-    let mut value =
-        serde_json::to_value(&obj).map_err(|error| Error::Serialization(error.to_string()))?;
-    redact_external_secrets_value(&mut value);
-    crate::commands::helpers::editor_yaml(&value)
+fn check_patch_values(value: &serde_json::Value) -> Result<()> {
+    if !crate::resources::withheld_in_document(&value.to_string()) {
+        return Ok(());
+    }
+    let mut keys = crate::resources::still_withheld(value);
+    if keys.is_empty() {
+        // A stringified annotation can carry a second copy of the object.
+        keys.push("patch".into());
+    }
+    Err(Error::WithheldValue { keys })
 }
 
 /// A merge patch on one custom resource: how an operator's knobs are turned
@@ -198,15 +225,22 @@ pub async fn patch_custom_resource(
     if let Some(ns) = namespace.as_deref() {
         crate::validation::validate_namespace(ns)?;
     }
+    check_patch_values(&patch)?;
     if !patch.is_object() {
         return Err(crate::error::Error::InvalidInput(
             "a patch is a JSON object".to_string(),
         ));
     }
-    on_served(&state, &crd_name, namespace, false, |api| async move {
-        api.patch(&name, &PatchParams::default(), &Patch::Merge(patch))
-            .await
-    })
+    on_served(
+        &state.here()?,
+        &crd_name,
+        namespace,
+        false,
+        |api| async move {
+            api.patch(&name, &PatchParams::default(), &Patch::Merge(patch))
+                .await
+        },
+    )
     .await?;
     Ok(())
 }
@@ -237,6 +271,7 @@ pub async fn patch_custom_resource_json(
     if let Some(ns) = namespace.as_deref() {
         crate::validation::validate_namespace(ns)?;
     }
+    check_patch_values(&operations)?;
     let patch: json_patch::Patch = serde_json::from_value(operations)
         .map_err(|e| crate::error::Error::InvalidInput(format!("not a JSON Patch: {e}")))?;
     if patch.0.is_empty() {
@@ -244,10 +279,16 @@ pub async fn patch_custom_resource_json(
             "a JSON Patch with no operations changes nothing".to_string(),
         ));
     }
-    on_served(&state, &crd_name, namespace, false, |api| async move {
-        api.patch(&name, &PatchParams::default(), &Patch::Json::<()>(patch))
-            .await
-    })
+    on_served(
+        &state.here()?,
+        &crd_name,
+        namespace,
+        false,
+        |api| async move {
+            api.patch(&name, &PatchParams::default(), &Patch::Json::<()>(patch))
+                .await
+        },
+    )
     .await?;
     Ok(())
 }
@@ -267,9 +308,13 @@ pub async fn delete_custom_resource(
     }
 
     let params = deletion_for(expected_uid, None)?;
-    on_served(&state, &crd_name, namespace, false, |api| async move {
-        api.delete(&name, &params).await
-    })
+    on_served(
+        &state.here()?,
+        &crd_name,
+        namespace,
+        false,
+        |api| async move { api.delete(&name, &params).await },
+    )
     .await?;
 
     Ok(())
@@ -277,6 +322,91 @@ pub async fn delete_custom_resource(
 
 #[cfg(test)]
 mod tests {
+    /// Large status and annotation lists still need a full answer, redacted before the first part.
+    #[tokio::test]
+    async fn keda_lists_fit_the_bridge_and_keep_the_final_trigger() {
+        use crate::client::served::test_server::{connected, failure, groups, resources};
+        use crate::client::served::ServedIndex;
+        use crate::state::parts::Reply;
+        use crate::state::perf::{wire_len, IPC_LIMIT_BYTES, IPC_TARGET_BYTES};
+        let objects: Vec<_>=(0..180).map(|i|serde_json::json!({
+            "apiVersion":"keda.sh/v1alpha1","kind":"ScaledObject",
+            "metadata":{"name":format!("queue-{i}"),"namespace":"shop","uid":format!("uid-{i}"),"annotations":{"note":"測定".repeat(1000)}},
+            "spec":{"triggers":[{"type":"kafka","metadata":{"topic":"internal-queue-value"}}]},
+            "status":{"hpaName":format!("hpa-{i}")}
+        })).collect();
+        let data=serde_json::json!({"apiVersion":"keda.sh/v1alpha1","kind":"ScaledObjectList","metadata":{},"items":objects}).to_string();
+        let (state, _) = connected(ServedIndex::default(), move |path, _| match path {
+            "/apis" => (
+                200,
+                groups("v1alpha1", &["v1alpha1"]).replace("gateway.networking.k8s.io", "keda.sh"),
+            ),
+            "/apis/keda.sh/v1alpha1" => (
+                200,
+                resources("v1alpha1", &[("scaledobjects", "ScaledObject", true)])
+                    .replace("gateway.networking.k8s.io", "keda.sh"),
+            ),
+            "/apis/keda.sh/v1alpha1/namespaces/shop/scaledobjects" => (200, data.clone()),
+            _ => failure(404, "NotFound"),
+        })
+        .await;
+        let reply = super::list_reply(
+            "scaledobjects.keda.sh",
+            Some("shop".into()),
+            &super::ListParams::default(),
+            &state,
+        )
+        .await
+        .unwrap();
+        let before = wire_len(&reply);
+        let Reply::Parts { delivery } = reply else {
+            panic!("inline CRD list: {before} B")
+        };
+        assert_eq!(delivery.failure, None);
+        let mut complete = String::new();
+        let mut largest = 0;
+        loop {
+            let piece = state.replies.next(&delivery.id).unwrap();
+            largest = largest.max(wire_len(&piece));
+            complete.push_str(&piece.text);
+            if piece.index + 1 == piece.count {
+                break;
+            }
+        }
+        assert!(state.replies.finish(&delivery.id));
+        eprintln!("{} B in total, {largest} B largest message", complete.len());
+        assert!(complete.len() > IPC_LIMIT_BYTES);
+        assert!(largest <= IPC_TARGET_BYTES);
+        assert!(!complete.contains("internal-queue-value"));
+        let rows: Vec<super::CustomResourceInfo> = serde_json::from_str(&complete).unwrap();
+        assert_eq!(rows.len(), 180);
+        assert_eq!(rows[179].status.as_ref().unwrap()["hpaName"], "hpa-179");
+        assert_eq!(
+            rows[179].spec["triggers"][0]["metadata"]["topic"],
+            crate::resources::WITHHELD_MARKER
+        );
+    }
+
+    /// A merge document or a JSON Patch built from a shown value must not overwrite it with a marker.
+    #[test]
+    fn keda_masked_fields_cannot_be_patched_back() {
+        let marker = crate::resources::WITHHELD_MARKER;
+        for value in [
+            serde_json::json!({"spec":{"triggers":[{"metadata":{"password":marker}}]}}),
+            serde_json::json!({"metadata":{"annotations":{"copy":serde_json::json!({"password":marker}).to_string()}}}),
+            serde_json::json!({"metadata":{"annotations":{"copy":r#"{"password":"\u003cwithheld: the app never shows a private key\u003e"}"#}}}),
+            serde_json::json!([{"op":"replace","path":"/spec/triggers/0/metadata/password","value":marker}]),
+        ] {
+            assert!(matches!(
+                super::check_patch_values(&value),
+                Err(crate::error::Error::WithheldValue { .. })
+            ));
+        }
+        assert!(
+            super::check_patch_values(&serde_json::json!({"spec":{"minReplicaCount":0}})).is_ok()
+        );
+    }
+
     /// Every command in this file that writes. A new one is a new place a
     /// name from the frontend reaches a request path.
     const WRITES: [&str; 3] = [
@@ -363,7 +493,7 @@ mod tests {
         name: &str,
     ) -> crate::error::Result<kube::api::DynamicObject> {
         super::on_served(
-            state,
+            &state.here()?,
             "httproutes.gateway.networking.k8s.io",
             Some("default".to_string()),
             false,
@@ -442,7 +572,7 @@ mod tests {
         window.set(state.current_context.clone()).expect("unset");
 
         let gone = super::on_served(
-            &state,
+            &state.here().unwrap(),
             "httproutes.gateway.networking.k8s.io",
             Some("default".to_string()),
             false,

@@ -2,6 +2,7 @@ import { describe, expect, it } from "vite-plus/test";
 
 import type { ReleaseWithheld, WithheldDocument } from "@/generated/types";
 import { translate } from "@/i18n";
+import { WITHHELD_MARKER } from "@/lib/withheld";
 import type { T } from "@/i18n/useT";
 import {
   manifestWithheldWords,
@@ -49,6 +50,24 @@ const withheld: ReleaseWithheld = {
 const nothing: ReleaseWithheld = { values: [], manifest: [], notes: false };
 
 describe("what a Helm release's tabs say the app withheld", () => {
+  /** A template can use a provider input as the name of a data field. */
+  it("translates hidden paths while leaving the underlying data unchanged", () => {
+    const key = "data." + WITHHELD_MARKER;
+    const protectedPaths: ReleaseWithheld = {
+      values: [key],
+      notes: false,
+      manifest: [{ ...secret, what: { says: "keys", keys: [key] } }],
+    };
+    for (const lines of [
+      manifestWithheldWords(protectedPaths, ru),
+      valuesWithheldWords(protectedPaths, ru),
+    ]) {
+      expect(lines[0]).toContain("data.текст скрыт");
+      expect(lines[0]).not.toContain(WITHHELD_MARKER);
+    }
+    expect(protectedPaths.values).toEqual([key]);
+  });
+
   /**
    * The Manifest tab drew the app's placeholder as though the chart had
    * rendered it. Fails if a document is not named by its object and its
@@ -62,7 +81,7 @@ describe("what a Helm release's tabs say the app withheld", () => {
     );
 
     expect(keys).toBe(
-      "Withheld in Secret web-key (keys/templates/secret.yaml): tls.key, id_rsa. The release is untouched: the app never shows a private key, and the placeholder there is the app's, for the screen."
+      "Withheld in Secret web-key (keys/templates/secret.yaml): tls.key, id_rsa. The release is untouched. Rubick replaced private keys or provider settings with placeholders for display."
     );
     expect(rewritten).toMatch(
       /^Withheld in ConfigMap nginx: server\.key\. .* the app wrote this document out again, so its layout is not the chart's\.$/
@@ -90,7 +109,7 @@ describe("what a Helm release's tabs say the app withheld", () => {
     );
     expect(unnamed).toMatch(/^Документ 5: скрыто signing\.material\./);
     expect(valuesWithheldWords(withheld, ru)).toEqual([
-      "Скрыто: tls.privateKey, servers[0].key. Релиз не тронут: приложение не показывает закрытые ключи, и заглушку на их месте оно поставило само, только для экрана.",
+      "Скрыто: tls.privateKey, servers[0].key. Релиз не тронут. На экране вместо закрытых ключей или параметров провайдера стоят заглушки.",
     ]);
   });
 
@@ -101,7 +120,7 @@ describe("what a Helm release's tabs say the app withheld", () => {
    */
   it("lists where in the values, and says nothing where nothing was withheld", () => {
     expect(valuesWithheldWords(withheld, en)).toEqual([
-      "Withheld: tls.privateKey, servers[0].key. The release is untouched: the app never shows a private key, and the placeholder there is the app's, for the screen.",
+      "Withheld: tls.privateKey, servers[0].key. The release is untouched. Rubick replaced private keys or provider settings with placeholders for display.",
     ]);
     expect(valuesWithheldWords(nothing, en)).toEqual([]);
   });

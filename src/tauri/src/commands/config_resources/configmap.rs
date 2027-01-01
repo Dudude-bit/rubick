@@ -46,14 +46,7 @@ pub async fn get_configmap_data(
     )
     .await?;
 
-    let mut out = ConfigData::default();
-    for (key, value) in configmap.data.unwrap_or_default() {
-        out.take("", key, value.as_bytes());
-    }
-    for (key, value) in configmap.binary_data.unwrap_or_default() {
-        out.take("", key, &value.0);
-    }
-    Ok(out)
+    Ok(ConfigData::from(&configmap))
 }
 
 /// Write one key of a `ConfigMap`, leaving the rest alone.
@@ -77,17 +70,22 @@ pub async fn set_configmap_key(
     use kube::api::{Patch, PatchParams};
 
     crate::validation::validate_dns_subdomain(&name)?;
-    crate::validation::validate_config_key(&key)?;
+    let patch = key_patch(key, value)?;
 
     let ctx = crate::commands::helpers::ResourceContext::for_command(&state, namespace)?;
     let api: kube::Api<ConfigMap> = ctx.namespaced_api();
 
-    // Named apart from the key so a reader of the patch can see which half is
-    // ours and which is theirs.
-    let patch = serde_json::json!({ "data": { key: value } });
     api.patch(&name, &PatchParams::default(), &Patch::Merge(&patch))
         .await?;
     Ok(())
+}
+
+fn key_patch(key: String, value: String) -> Result<serde_json::Value> {
+    crate::validation::validate_config_key(&key)?;
+    if crate::resources::withheld_in_file(&value) {
+        return Err(crate::error::Error::WithheldValue { keys: vec![key] });
+    }
+    Ok(serde_json::json!({ "data": { key: value } }))
 }
 
 /// Delete `ConfigMap`
@@ -99,4 +97,51 @@ pub async fn delete_configmap(
     state: State<'_, AppState>,
 ) -> Result<()> {
     delete_resource::<ConfigMap>(name, namespace, state, expected_uid, None).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{error::Error, resources::WITHHELD_MARKER};
+
+    /// Pasting a chart into the one-key editor must not store display placeholders in Flux.
+    #[test]
+    fn keda_key_edits_reject_withheld_values_and_preserve_ordinary_notes() {
+        for value in [
+            WITHHELD_MARKER.to_string(),
+            serde_json::to_string(WITHHELD_MARKER).unwrap(),
+            format!("setting: public\n---\n'{WITHHELD_MARKER}'"),
+            format!("password: '{WITHHELD_MARKER}'"),
+            format!("{{\"{WITHHELD_MARKER}\":123}}"),
+        ] {
+            assert!(
+                matches!(key_patch("values.yaml".into(),value),Err(Error::WithheldValue { keys }) if keys==["values.yaml"])
+            );
+        }
+        let readme = format!("the app prints {WITHHELD_MARKER} for a key");
+        assert_eq!(
+            key_patch("readme".into(), readme.clone()).unwrap()["data"]["readme"],
+            readme
+        );
+        let text = format!("note: the app prints {WITHHELD_MARKER} for a key");
+        assert_eq!(
+            key_patch("readme".into(), text.clone()).unwrap()["data"]["readme"],
+            text
+        );
+        let example = format!("example.{WITHHELD_MARKER}: literal");
+        assert_eq!(
+            key_patch("readme".into(), example.clone()).unwrap()["data"]["readme"],
+            example
+        );
+        for file in [
+            format!("password: {WITHHELD_MARKER}\npassword: keep"),
+            format!("password: {WITHHELD_MARKER}"),
+            format!("password: '{WITHHELD_MARKER}'\nbroken: ["),
+        ] {
+            assert!(matches!(
+                key_patch("values".into(), file),
+                Err(Error::WithheldValue { .. })
+            ));
+        }
+    }
 }

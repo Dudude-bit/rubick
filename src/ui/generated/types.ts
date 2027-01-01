@@ -2077,11 +2077,6 @@ export interface TimelineRow {
   atRelist: boolean;
 }
 
-export interface Delivery {
-  id: string;
-  failure: string | null;
-}
-
 export interface TimelineQuery {
   context: string;
   subject: TimelineSubject | null;
@@ -2692,6 +2687,10 @@ export interface CrdInfo {
   createdAt: string | null;
 }
 
+export interface ReplyValue<T> {
+  value: T;
+}
+
 export interface CustomResourceDetailInfo {
   name: string;
   namespace: string | null;
@@ -2721,6 +2720,11 @@ export interface OwnerReferenceInfo {
 export interface Scoped<T> {
   rows: T[];
   unread: UnreadNamespace[];
+}
+
+export interface Delivery {
+  id: string;
+  failure: string | null;
 }
 
 export interface CustomResourceInfo {
@@ -3990,7 +3994,8 @@ export type Withheld =
   | { says: "privateKey" }
   | { says: "declared"; by: string }
   | { says: "keyName" }
-  | { says: "helmRelease" };
+  | { says: "helmRelease" }
+  | { says: "providerInput" };
 
 export type PolicyDoor =
   | { state: "open" }
@@ -4175,8 +4180,6 @@ export type RowSays =
 export type FieldMove =
   | { says: "moved"; path: string; from: string | null; to: string | null }
   | { says: "notKept"; path: string; was: boolean; is: boolean };
-
-export type Reply<T> = T | { delivery: Delivery };
 
 export type Show = "all" | "changes" | "warnings";
 
@@ -4412,6 +4415,8 @@ export type ShellEnvReport =
   | { outcome: "noAnswer"; shell: string; exit: number | null }
   | { outcome: "notAsked" }
   | { outcome: "notRecorded" };
+
+export type Reply<T> = T | { delivery: Delivery };
 
 export type ClusterHealthStatus = "healthy" | "attention" | "unread" | "failed";
 

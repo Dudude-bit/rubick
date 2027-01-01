@@ -1,3 +1,4 @@
+import { displayWithheld } from "@/lib/withheld";
 /**
  * The editor, and the one interception the app was still missing.
  *
@@ -327,7 +328,9 @@ export function YamlEditorDialog() {
   );
   const carriesWithheld =
     !readOnly && withheld.length > 0
-      ? t("action", "yamlCarriesWithheld", { keys: withheld.join(", ") })
+      ? t("action", "yamlCarriesWithheld", {
+          keys: displayWithheld(withheld.join(", "), t),
+        })
       : undefined;
   const applyDenied = blocked ?? carriesWithheld ?? editDenied;
 
@@ -1148,9 +1151,15 @@ function DryRunSection({ doc }: { doc: DryRunDocument }) {
           would all be created" — about an object that may well exist and
           be about to be overwritten. The sentence above says which case it
           is; a diff cannot. */}
-      {doc.would !== null &&
-      outcome.says !== "unchanged" &&
-      outcome.says !== "liveUnread" ? (
+      {outcome.says === "configured" &&
+      doc.would !== null &&
+      doc.would === doc.live ? (
+        <p role="status" className="mt-1 text-xs text-warn">
+          {t("action", "dryRunChangeHidden")}
+        </p>
+      ) : doc.would !== null &&
+        outcome.says !== "unchanged" &&
+        outcome.says !== "liveUnread" ? (
         <ScrollArea className="mt-2 h-[200px] w-full overflow-hidden rounded-md border">
           <YamlDiffViewer
             original={doc.live ?? ""}

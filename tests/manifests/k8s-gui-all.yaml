@@ -1,5 +1,5 @@
 # Test resources for k8s-gui UI coverage.
-# Apply CRDs first: `kubectl apply -f tests/manifests/k8s-gui-crds.yaml`.
+# Use `make apply-test-manifests` on a disposable cluster for CRD ownership checks and ordering.
 # Minikube setup: `minikube addons enable ingress` and `minikube addons enable metrics-server`.
 # Some documents (CRD/PV/StorageClass) require cluster-admin privileges.
 apiVersion: v1
@@ -3104,6 +3104,8 @@ apiVersion: apiextensions.k8s.io/v1
 kind: CustomResourceDefinition
 metadata:
   name: externalsecrets.external-secrets.io
+  labels:
+    rubick.dudude-bit.dev/fixture: external-secrets
 spec:
   group: external-secrets.io
   scope: Namespaced
@@ -3124,6 +3126,8 @@ apiVersion: apiextensions.k8s.io/v1
 kind: CustomResourceDefinition
 metadata:
   name: secretstores.external-secrets.io
+  labels:
+    rubick.dudude-bit.dev/fixture: external-secrets
 spec:
   group: external-secrets.io
   scope: Namespaced
@@ -3144,6 +3148,8 @@ apiVersion: apiextensions.k8s.io/v1
 kind: CustomResourceDefinition
 metadata:
   name: clustersecretstores.external-secrets.io
+  labels:
+    rubick.dudude-bit.dev/fixture: external-secrets
 spec:
   group: external-secrets.io
   scope: Cluster
@@ -3164,6 +3170,8 @@ apiVersion: external-secrets.io/v1beta1
 kind: SecretStore
 metadata:
   name: vault
+  labels:
+    rubick.dudude-bit.dev/fixture: external-secrets
   namespace: k8s-gui-test
 spec:
   provider:
@@ -3184,6 +3192,8 @@ apiVersion: external-secrets.io/v1beta1
 kind: ClusterSecretStore
 metadata:
   name: global-vault
+  labels:
+    rubick.dudude-bit.dev/fixture: external-secrets
 spec:
   provider:
     vault:
@@ -3203,6 +3213,8 @@ apiVersion: external-secrets.io/v1beta1
 kind: ExternalSecret
 metadata:
   name: payments-sync
+  labels:
+    rubick.dudude-bit.dev/fixture: external-secrets
   namespace: k8s-gui-test
 spec:
   refreshInterval: 1h
@@ -3227,6 +3239,8 @@ apiVersion: external-secrets.io/v1beta1
 kind: ExternalSecret
 metadata:
   name: payments-failing
+  labels:
+    rubick.dudude-bit.dev/fixture: external-secrets
   namespace: k8s-gui-test
 spec:
   refreshInterval: 1h
@@ -3250,6 +3264,8 @@ apiVersion: external-secrets.io/v1beta1
 kind: ExternalSecret
 metadata:
   name: payments-global
+  labels:
+    rubick.dudude-bit.dev/fixture: external-secrets
   namespace: k8s-gui-test
 spec:
   secretStoreRef:
@@ -3269,6 +3285,8 @@ apiVersion: v1
 kind: Secret
 metadata:
   name: payments
+  labels:
+    rubick.dudude-bit.dev/fixture: external-secrets
   namespace: k8s-gui-test
 type: Opaque
 stringData:
@@ -3278,6 +3296,8 @@ apiVersion: v1
 kind: Pod
 metadata:
   name: external-secret-waiting
+  labels:
+    rubick.dudude-bit.dev/fixture: external-secrets
   namespace: k8s-gui-test
 spec:
   restartPolicy: Never
@@ -3288,3 +3308,273 @@ spec:
       envFrom:
         - secretRef:
             name: missing-payments
+# End External Secrets fixtures
+---
+# KEDA scaling diagnosis fixtures. This block is self-contained so the live
+# harness can create and remove only its own objects.
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: scaledobjects.keda.sh
+  labels:
+    rubick.dudude-bit.dev/fixture: keda
+spec:
+  group: keda.sh
+  scope: Namespaced
+  names:
+    plural: scaledobjects
+    singular: scaledobject
+    kind: ScaledObject
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+      schema:
+        openAPIV3Schema:
+          type: object
+          x-kubernetes-preserve-unknown-fields: true
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: scaledjobs.keda.sh
+  labels:
+    rubick.dudude-bit.dev/fixture: keda
+spec:
+  group: keda.sh
+  scope: Namespaced
+  names:
+    plural: scaledjobs
+    singular: scaledjob
+    kind: ScaledJob
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+      schema:
+        openAPIV3Schema:
+          type: object
+          x-kubernetes-preserve-unknown-fields: true
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: triggerauthentications.keda.sh
+  labels:
+    rubick.dudude-bit.dev/fixture: keda
+spec:
+  group: keda.sh
+  scope: Namespaced
+  names:
+    plural: triggerauthentications
+    singular: triggerauthentication
+    kind: TriggerAuthentication
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+      schema:
+        openAPIV3Schema:
+          type: object
+          x-kubernetes-preserve-unknown-fields: true
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: clustertriggerauthentications.keda.sh
+  labels:
+    rubick.dudude-bit.dev/fixture: keda
+spec:
+  group: keda.sh
+  scope: Cluster
+  names:
+    plural: clustertriggerauthentications
+    singular: clustertriggerauthentication
+    kind: ClusterTriggerAuthentication
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+      schema:
+        openAPIV3Schema:
+          type: object
+          x-kubernetes-preserve-unknown-fields: true
+---
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata:
+  name: keda-healthy
+  labels:
+    rubick.dudude-bit.dev/fixture: keda
+  namespace: k8s-gui-test
+spec:
+  scaleTargetRef:
+    name: keda-healthy-target
+    kind: Deployment
+  minReplicaCount: 1
+  maxReplicaCount: 5
+  triggers:
+    - type: kafka
+      name: orders
+      metadata:
+        bootstrapServers: kafka.shop:9092
+        password: keda-trigger-secret
+      authenticationRef:
+        name: keda-auth
+status:
+  hpaName: keda-hpa-healthy
+  lastActiveTime: "2026-12-31T00:00:00Z"
+  externalMetricNames: [s0-kafka-orders]
+  health:
+    s0-kafka-orders:
+      status: Happy
+      numberOfFailures: 0
+  triggersActivity:
+    s0-kafka-orders:
+      isActive: true
+  conditions:
+    - type: Ready
+      status: "True"
+      reason: ScaledObjectReady
+      message: ScaledObject is defined correctly and is ready for scaling
+    - type: Active
+      status: "True"
+      reason: ScalerActive
+      message: Scaling is performed because triggers are active
+    - type: Paused
+      status: "False"
+      reason: ScaledObjectUnpaused
+---
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata:
+  name: keda-paused
+  labels:
+    rubick.dudude-bit.dev/fixture: keda
+  namespace: k8s-gui-test
+  annotations:
+    autoscaling.keda.sh/paused: "true"
+spec:
+  scaleTargetRef:
+    name: keda-paused-target
+    kind: Deployment
+  triggers:
+    - type: cpu
+      name: cpu
+      metadata:
+        value: "80"
+status:
+  conditions:
+    - type: Ready
+      status: "True"
+      reason: ScaledObjectReady
+      message: ScaledObject is defined correctly and is ready for scaling
+    - type: Paused
+      status: "True"
+      reason: ScaledObjectPaused
+      message: ScaledObject is paused
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: keda-paused-target
+  namespace: k8s-gui-test
+  labels:
+    rubick.dudude-bit.dev/fixture: keda
+spec:
+  replicas: 0
+  selector:
+    matchLabels:
+      app: keda-paused-target
+  template:
+    metadata:
+      labels:
+        app: keda-paused-target
+    spec:
+      containers:
+        - name: idle
+          image: registry.k8s.io/pause:3.10
+---
+apiVersion: keda.sh/v1alpha1
+kind: ScaledJob
+metadata:
+  name: keda-failing
+  labels:
+    rubick.dudude-bit.dev/fixture: keda
+  namespace: k8s-gui-test
+spec:
+  jobTargetRef:
+    template:
+      spec:
+        restartPolicy: Never
+        containers:
+          - name: worker
+            image: busybox:1.36
+            command: ["sh", "-c", "echo fixture"]
+  triggers:
+    - type: aws-sqs-queue
+      name: queue
+      metadata:
+        queueURL: https://sqs.example.invalid/fixture
+        accessKey: keda-job-secret
+status:
+  conditions:
+    - type: Ready
+      status: "False"
+      reason: ScaledJobCheckFailed
+      message: ScaledJob doesn't have correct triggers specification
+    - type: Active
+      status: Unknown
+      reason: UnknownState
+      message: ScaledJob check failed
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: keda-hpa-healthy
+  namespace: k8s-gui-test
+  labels:
+    rubick.dudude-bit.dev/fixture: keda
+spec:
+  minReplicas: 1
+  maxReplicas: 5
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: keda-healthy-target
+  metrics:
+    - type: External
+      external:
+        metric:
+          name: s0-kafka-orders
+        target:
+          type: Value
+          value: "10"
+---
+apiVersion: keda.sh/v1alpha1
+kind: TriggerAuthentication
+metadata:
+  name: keda-auth
+  labels:
+    rubick.dudude-bit.dev/fixture: keda
+  namespace: k8s-gui-test
+spec:
+  secretTargetRef:
+    - parameter: password
+      name: keda-auth-secret
+      key: token
+      value: keda-auth-secret-value
+---
+apiVersion: keda.sh/v1alpha1
+kind: ClusterTriggerAuthentication
+metadata:
+  name: keda-cluster-auth
+  labels:
+    rubick.dudude-bit.dev/fixture: keda
+spec:
+  secretTargetRef:
+    - parameter: password
+      name: keda-cluster-secret
+      key: token
+      value: keda-cluster-secret-value
+# End KEDA fixtures

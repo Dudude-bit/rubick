@@ -119,6 +119,82 @@ would forbid forever — delete the budget first:
 kubectl delete pdb held-pdb -n draintest
 ```
 
+## External Secrets and KEDA live tests
+
+Use a dedicated local kind cluster **before** running `make apply-test-manifests`.
+Each test installs its own CRDs and checks their status on the API server.
+It refuses to take over an existing definition. It creates a new namespace
+per run and deletes objects only by their recorded UID. Cleanup leaves a
+definition in place if any instance remains. The External Secrets test also
+checks the kubelet event for a Pod waiting on a missing Secret.
+
+The External Secrets block includes three CRDs. `payments-sync` is ready,
+`payments-failing` carries a failing `Ready` condition, and
+`external-secret-waiting` references the missing `missing-payments` Secret so
+the kubelet writes the real missing-Secret event. Provider URLs and all Secret
+values are fixture sentinels and must never appear in the app.
+
+The installer checks the names of all seven External Secrets samples before
+its first write. It refuses to attach the Pod to an existing `missing-payments`
+Secret. It only creates `Secret/payments` and the waiting Pod if absent.
+A rerun leaves both in place.
+
+## KEDA scaling diagnosis
+
+The end of `k8s-gui-all.yaml` contains a self-contained KEDA-shaped block. It
+serves the four CRDs without an operator and includes healthy, paused and
+failing scalers, a named HPA and both namespaced and cluster authentication
+objects. The harness creates a unique namespace under the selected prefix.
+It creates each resource once and only deletes the UIDs returned by those
+creates. The paused scaler points at a zero-replica Deployment. The HPA's
+target is deliberately absent. No workload scales.
+
+Run `bun install` first. Use a disposable local kind cluster, or explicitly
+select a different disposable cluster with `K8S_GUI_TEST_CONTEXT`.
+The command `make apply-test-manifests`
+installs the External Secrets and KEDA definitions from the same file, waits
+for them to become `Established`, and then applies the objects. It refuses to
+install the HPA if its target Deployment exists or a fixture name is taken. It
+refuses an existing CRD unless it carries the matching fixture label
+`rubick.dudude-bit.dev/fixture=keda` or
+`rubick.dudude-bit.dev/fixture=external-secrets`. The live KEDA harness is
+stricter and refuses any pre-existing KEDA CRD. It marks its own objects
+`keda-live` and only removes a definition after checking that no instances
+remain in any namespace.
+
+For an older Rubick checkout that created the three External Secrets fixture
+CRDs before labels were added, the Make target compares both the live spec and
+the last applied configuration with the old fixture before adding its label.
+A missing record, a changed schema or a different owner stops the migration.
+Old sample objects can also lack labels. Check their cluster, namespace, UID
+and origin against the original test installation. Only for a verified
+fixture, label that exact object `rubick.dudude-bit.dev/fixture=external-secrets`
+with `kubectl label` and its current `--resource-version`. If ownership is
+uncertain, leave it alone and use a fresh disposable cluster.
+
+Run the following pair on a fresh, dedicated kind context. Each harness
+requires the corresponding CRDs to be absent on entry.
+From a clean checkout, install dependencies and build the frontend first so
+Tauri has `dist/` available. The `make test` target performs this build before
+Cargo tests. For the direct command, prepare the same files first.
+
+```bash
+bun install
+bun run build
+```
+
+Create a separate context first, or choose another new cluster name if this one
+already exists.
+
+```bash
+kind create cluster --name rubick-keda
+K8S_GUI_INIT_CONTEXT=kind-rubick-keda K8S_GUI_INIT_NAMESPACE=k8s-gui-test \
+  cargo test -p k8s-gui -j 2 --test live -- --ignored --nocapture --test-threads=1 keda:: external_secrets::
+```
+
+Trigger metadata and authentication fields contain credential-shaped sentinels
+on purpose. They must be absent from every converted object handed to the UI.
+
 ## What there is to check
 
 ### Lists
@@ -212,7 +288,7 @@ kubectl delete namespace helm-test
 
 ---
 
-## Custom resources (Traefik, Istio, cert-manager, External Secrets)
+## Custom resources (Traefik, Istio, cert-manager)
 
 ### Install the definitions
 
@@ -234,16 +310,9 @@ kubectl apply -f crd-resources-test.yaml
 | **traefik.io**          | IngressRoute, Middleware, TraefikService               |
 | **networking.istio.io** | VirtualService, DestinationRule, Gateway, ServiceEntry |
 | **cert-manager.io**     | Certificate, ClusterIssuer                             |
-| **external-secrets.io** | ExternalSecret, SecretStore, ClusterSecretStore        |
 
 Nothing reconciles them, so every `status` is whatever the manifest says —
 enough to check how the app renders them, not enough to judge behaviour.
-
-The External Secrets fixtures follow the same rule. `payments-sync` is ready,
-`payments-failing` carries a failing `Ready` condition, and
-`external-secret-waiting` references the missing `missing-payments` Secret so
-the kubelet writes the real missing-Secret event. Provider URLs and all Secret
-values are fixture sentinels and must never appear in the app.
 
 ### In Rubick
 

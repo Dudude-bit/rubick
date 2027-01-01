@@ -1,3 +1,5 @@
+import { WITHHELD_MARKER } from "./withheld";
+
 type Shape = [RegExp, string];
 
 // scheme://user:pass@host, and a token standing alone before the host; a
@@ -75,6 +77,7 @@ export function redact(line: string): string {
  * so the host and path stay and what unlocks them never shows.
  */
 export function withoutCredentials(text: string): string {
+  if (text === WITHHELD_MARKER) return "…";
   return /\b(?:liveness|readiness|startup) probe failed/i.test(text)
     ? redact(text)
     : without(CREDENTIAL_SHAPES, text);

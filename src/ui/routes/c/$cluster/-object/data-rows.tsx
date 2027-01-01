@@ -1,3 +1,5 @@
+import { displayWithheld } from "@/lib/withheld";
+import { useWithheldReader } from "./useWithheldReader";
 import { valuesCopiedWithBinary } from "@/lib/two-counts";
 import { useEffect, useMemo, useState } from "react";
 import { Copy, Eye, EyeOff, Pencil } from "lucide-react";
@@ -43,9 +45,7 @@ export interface DataSectionProps {
   /** Mask every value until the reader asks for it. */
   sensitive?: boolean;
   /**
-   * Keys the backend refuses to hand over, and why — a private key, and
-   * nothing else so far. Said in the row rather than left to read as "not
-   * readable with this access", which would be a different and untrue claim.
+   * A withheld value is different from a read the cluster refused.
    */
   withheld?: Record<string, Withheld>;
   /**
@@ -63,7 +63,7 @@ export interface DataSectionProps {
   kind?: string;
   emptyMessage?: string;
   /**
-   * Write one key back, where the surface allows it.
+   * Return true only when the cluster confirmed the write.
    *
    * Optional, and opt-in per page rather than per row: a `ConfigMap` passes
    * it, a `Secret` does not. Asked for in #107 — the YAML editor can already
@@ -74,7 +74,7 @@ export interface DataSectionProps {
    * Only text values are offered. A binary key is bytes and a textarea is
    * not the way to edit bytes; a withheld one is not ours to write.
    */
-  onEditKey?: (key: string, value: string) => Promise<void>;
+  onEditKey?: (key: string, value: string) => Promise<boolean>;
   /** Why the cluster will not take an edit from this user; each Edit stays, greyed, and says so. */
   editDenied?: string;
 }
@@ -128,6 +128,37 @@ export function DataSection({
         };
       });
   }, [data, keys, withheld, binary]);
+
+  const { reader, notice } = useWithheldReader(editing !== null ? draft : "");
+  const hasPlaceholder = useMemo(
+    () => reader?.withheldInFile(draft),
+    [reader, draft]
+  );
+  const draftWarning =
+    notice ?? (hasPlaceholder ? t("action", "configValueWithheld") : undefined);
+  const editable =
+    editing !== null &&
+    entries.some(
+      (entry) =>
+        entry.key === editing &&
+        entry.value !== undefined &&
+        !entry.refusal &&
+        !entry.blob
+    );
+  if (editing !== null && !editable && !error && !isLoading) {
+    setEditing(null);
+    setDraft("");
+  }
+  const editingBlocked =
+    editDenied ||
+    (error ? t("empty", "couldNotReadKindData", { kind }) : undefined);
+  const otherEditBlocked =
+    editingBlocked ||
+    (saving
+      ? t("action", "saving")
+      : editing !== null
+        ? t("action", "finishKeyEdit", { key: editing })
+        : undefined);
 
   const toggle = (key: string) =>
     setRevealed((prev) => {
@@ -236,9 +267,9 @@ export function DataSection({
               key={key}
               className="border-b border-hair py-2 last:border-b-0"
             >
-              <div className="flex items-baseline gap-2">
+              <div className="flex flex-wrap items-baseline gap-x-2 gap-y-1">
                 <span className="min-w-0 break-all font-mono text-xs font-medium text-fg">
-                  {key}
+                  {displayWithheld(key, t)}
                 </span>
                 <span
                   className={cn(
@@ -276,21 +307,25 @@ export function DataSection({
                         onClick={() => toggle(key)}
                       />
                     )}
-                    {onEditKey && value !== undefined && !blob && !refusal && (
-                      <ReasonedAction
-                        label={t("action", "edit")}
-                        // Named by its key, or a list of ten offers ten
-                        // identical "Edit" buttons and nothing but position
-                        // says which is which.
-                        aria-label={t("action", "editKeyLabel", { key })}
-                        icon={Pencil}
-                        reason={editDenied}
-                        onClick={() => {
-                          setEditing(key);
-                          setDraft(value);
-                        }}
-                      />
-                    )}
+                    {onEditKey &&
+                      editing !== key &&
+                      value !== undefined &&
+                      !blob &&
+                      !refusal && (
+                        <ReasonedAction
+                          label={t("action", "edit")}
+                          // Named by its key, or a list of ten offers ten
+                          // identical "Edit" buttons and nothing but position
+                          // says which is which.
+                          aria-label={t("action", "editKeyLabel", { key })}
+                          icon={Pencil}
+                          reason={otherEditBlocked}
+                          onClick={() => {
+                            setEditing(key);
+                            setDraft(value);
+                          }}
+                        />
+                      )}
                     {/* Named, because a Copy that silently hands over base64
                         where every other row hands over the value is a
                         surprise the reader finds out about in a shell. */}
@@ -317,7 +352,7 @@ export function DataSection({
                   </div>
                 )}
               </div>
-              {editing === key && onEditKey ? (
+              {editing === key && editable && onEditKey ? (
                 // The value on its own, without the YAML around it — which is
                 // the whole request: a JSON blob inside a YAML string is an
                 // indentation puzzle, and the puzzle is not the point.
@@ -325,27 +360,46 @@ export function DataSection({
                   {gate.notice}
                   <Textarea
                     value={draft}
+                    readOnly={saving}
                     onChange={(event) => setDraft(event.target.value)}
                     rows={Math.min(20, draft.split("\n").length + 1)}
                     className="mt-2 font-mono text-xs"
                     aria-label={t("action", "editKeyLabel", { key })}
                   />
+                  {draftWarning && (
+                    <p role="status" className="mt-1 text-xs text-warn">
+                      {draftWarning}
+                    </p>
+                  )}
+                  {editDenied && (
+                    <p role="status" className="mt-1 text-xs text-warn">
+                      {editDenied}
+                    </p>
+                  )}
                   {gate.input}
                   <div className="mt-2 flex items-center gap-2">
                     <Button
                       size="sm"
-                      disabled={saving || draft === value || gate.blocked}
+                      disabled={
+                        saving ||
+                        !!editingBlocked ||
+                        draft === value ||
+                        gate.blocked ||
+                        !!draftWarning
+                      }
                       onClick={async () => {
                         setSaving(true);
                         try {
-                          await onEditKey(key, draft);
-                          setEditing(null);
+                          if (await onEditKey(key, draft)) {
+                            setEditing(null);
+                            setDraft("");
+                          }
                         } finally {
                           setSaving(false);
                         }
                       }}
                     >
-                      {t("action", "save")}
+                      {saving ? t("action", "saving") : t("action", "save")}
                     </Button>
                     <Button
                       size="sm"

@@ -1,3 +1,4 @@
+import { displayWithheld } from "@/lib/withheld";
 import type { ReleaseWithheld, WithheldDocument } from "@/generated/types";
 import type { T } from "@/i18n/useT";
 
@@ -23,18 +24,18 @@ export function manifestWithheldWords(
   t: T
 ): string[] {
   return withheld.manifest.map((document) => {
-    const name = documentName(document, t);
+    const name = displayWithheld(documentName(document, t), t);
     const { what } = document;
     switch (what.says) {
       case "keys":
         return t("action", "helmWithheldKeys", {
           document: name,
-          keys: what.keys.join(", "),
+          keys: displayWithheld(what.keys.join(", "), t),
         });
       case "rewritten":
         return t("action", "helmWithheldRewritten", {
           document: name,
-          keys: what.keys.join(", "),
+          keys: displayWithheld(what.keys.join(", "), t),
         });
       case "unread":
         return t("action", "helmWithheldUnread", { document: name });
@@ -45,7 +46,11 @@ export function manifestWithheldWords(
 /** The same for the values, where a path stands for a key. */
 export function valuesWithheldWords(withheld: ReleaseWithheld, t: T): string[] {
   return withheld.values.length > 0
-    ? [t("action", "helmValuesWithheld", { keys: withheld.values.join(", ") })]
+    ? [
+        t("action", "helmValuesWithheld", {
+          keys: displayWithheld(withheld.values.join(", "), t),
+        }),
+      ]
     : [];
 }
 

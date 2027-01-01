@@ -76,6 +76,25 @@ describe("installing a chart on critical infrastructure", () => {
 });
 
 describe("installing with values copied off another release", () => {
+  /** Helm decodes these into the same placeholder as a copied value. */
+  it.each([
+    [
+      "JSON",
+      '{"password":"\\u003cwithheld: the app never shows a private key\\u003e"}',
+    ],
+    [
+      "folded YAML",
+      "password: >-\n  <withheld: the app never\n  shows a private key>\n",
+    ],
+  ])("blocks a placeholder encoded as %s", async (_, value) => {
+    render(dialog(value));
+    expect(installButton()).toBeDisabled();
+    expect(
+      await screen.findByText(/would store a placeholder/)
+    ).toHaveAttribute("role", "status");
+    expect(installButton()).toBeDisabled();
+  });
+
   /**
    * Values copied off a release's Values tab hold a placeholder where the
    * app withheld a private key, and the new release would get the
@@ -89,7 +108,7 @@ describe("installing with values copied off another release", () => {
 
     expect(installButton()).toBeDisabled();
     expect(screen.getByRole("status")).toHaveTextContent(
-      /an install would store the placeholder as the key\. Write the key itself there\./
+      /Installing would store a placeholder instead of the hidden value\. Replace it with the original value before installing\./
     );
     unmount();
 

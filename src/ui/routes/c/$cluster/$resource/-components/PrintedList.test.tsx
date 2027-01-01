@@ -457,6 +457,25 @@ describe("an access kind on the generic list", () => {
 
   afterEach(() => useLocaleStore.setState({ choice: null }));
 
+  /** Only the two Event APIs count repeated occurrences. A CRD chooses its own Count. */
+  it.each([
+    ["", "Повторы"],
+    ["events.k8s.io", "Повторы"],
+    ["members.example.org", "Count"],
+  ])("labels Count for the resource served by %s", async (group, heading) => {
+    const entry = { ...LEASES, group, plural: "events", kind: "Event" };
+    await inRussian(
+      entry,
+      printed(
+        [column("Name"), { ...column("Count"), columnType: "integer" }],
+        [row("delivery", "shop", ["delivery", "3"])]
+      )
+    );
+    expect(
+      await screen.findByRole("columnheader", { name: heading })
+    ).toBeVisible();
+  });
+
   /**
    * The page was headed by the raw plural, captioned each namespace "1 объект
    * serviceaccounts" under English headers, printed kubectl's "2h0m" and said

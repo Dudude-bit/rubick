@@ -140,6 +140,30 @@ describe("the YAML tab", () => {
     expect(onRetry).toHaveBeenCalled();
   });
 
+  /** A failed refresh cannot leave a previous manifest available for copying as current. */
+  it("withdraws cached YAML and offers a retry after a broken reply", async () => {
+    const retry = vi.fn();
+    const copy = vi.fn();
+    renderWithProviders(
+      <YamlTabContent
+        yaml={APPLIABLE}
+        error={new Error("incomplete reply")}
+        onRetry={retry}
+        onCopy={copy}
+      />
+    );
+    expect(
+      await screen.findByText("Could not read the manifest")
+    ).toBeInTheDocument();
+    expect(screen.queryByTestId("yaml-editor")).toBeNull();
+    expect(screen.getByRole("button", { name: "Copy" })).toBeDisabled();
+    await userEvent.click(
+      screen.getByRole("button", { name: "Try the read again" })
+    );
+    expect(retry).toHaveBeenCalledOnce();
+    expect(copy).not.toHaveBeenCalled();
+  });
+
   /**
    * The ~25 pages built on `useResourceDetail` hand the tab no error: it
    * asks the manifest read itself. Fails if a page that passes only a kind

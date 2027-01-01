@@ -435,17 +435,20 @@ async function openEventAbout(
         unread: [],
       };
     if (command === "get_served_object")
-      return asked?.plural === "events"
-        ? {
-            metadata: { name: own.name, namespace },
-            involvedObject: {
-              apiVersion: apiVersionOf(target),
-              kind: target.kind,
-              name: target.name,
-              namespace: target.namespaced ? NS : undefined,
-            },
-          }
-        : { metadata: { name: target.name } };
+      return {
+        value:
+          asked?.plural === "events"
+            ? {
+                metadata: { name: own.name, namespace },
+                involvedObject: {
+                  apiVersion: apiVersionOf(target),
+                  kind: target.kind,
+                  name: target.name,
+                  namespace: target.namespaced ? NS : undefined,
+                },
+              }
+            : { metadata: { name: target.name } },
+      };
     if (command === target.get) return target.object;
     if (command === "list_events") {
       listed.push((asked?.filters ?? {}) as Record<string, unknown>);

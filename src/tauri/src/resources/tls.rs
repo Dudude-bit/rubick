@@ -233,11 +233,14 @@ pub enum Withheld {
     /// The bytes are a private key, whatever the key is called.
     PrivateKey,
     /// The Secret's `type` names this key as its private key.
-    Declared { by: String },
+    Declared {
+        by: String,
+    },
     /// A key name that exists to hold a private key.
     KeyName,
     /// The Helm release this Secret stores has something withheld in it.
     HelmRelease,
+    ProviderInput,
 }
 
 /// Why a Secret value is withheld, or `None` where it is safe to hand over.
@@ -262,14 +265,17 @@ pub fn withhold_reason(secret_type: &str, key: &str, value: &[u8]) -> Option<Wit
     // none of that changes what the reader can do, so the row does not
     // carry it.
     // Or the base64 of one, kept as a value: one `base64 -d` from the key.
-    if says_private_key(value) || std::str::from_utf8(value).is_ok_and(packs_a_private_key) {
+    let text = std::str::from_utf8(value);
+    if says_private_key(value) || text.is_ok_and(packs_a_private_key) {
         return Some(Withheld::PrivateKey);
     }
     // Helm keeps a release whole in a Secret of this type, or in a
     // `ConfigMap`: the key its page withholds would be one `base64 -d |
     // gunzip` away on this one.
-    if super::helm::stored_release_withholds(value, secret_type == HELM_RELEASE_TYPE) {
-        return Some(Withheld::HelmRelease);
+    if let Some(reason) =
+        super::helm::stored_release_reason(value, secret_type == HELM_RELEASE_TYPE)
+    {
+        return Some(reason);
     }
     if key_declared_private(secret_type, key) {
         return Some(Withheld::Declared {
@@ -279,7 +285,101 @@ pub fn withhold_reason(secret_type: &str, key: &str, value: &[u8]) -> Option<Wit
     if PRIVATE_KEY_NAMES.contains(&key.to_ascii_lowercase().as_str()) {
         return Some(Withheld::KeyName);
     }
-    None
+    text.is_ok_and(contains_keda_record)
+        .then_some(Withheld::ProviderInput)
+}
+
+/// Collect inputs from all the files before deciding what any one of them can show.
+pub(crate) struct ConfigValues<'a> {
+    entries: Vec<(&'a str, &'a [u8])>,
+    secret_type: &'a str,
+    inputs: super::KedaInputs,
+}
+
+impl<'a> ConfigValues<'a> {
+    pub(crate) fn new(
+        secret_type: &'a str,
+        entries: impl IntoIterator<Item = (&'a str, &'a [u8])>,
+    ) -> Self {
+        let entries = entries.into_iter().collect::<Vec<_>>();
+        let mut inputs = super::KedaInputs::default();
+        for (_, bytes) in &entries {
+            inputs.include_file(bytes);
+        }
+        Self {
+            entries,
+            secret_type,
+            inputs,
+        }
+    }
+
+    pub(crate) fn config_map(map: &'a k8s_openapi::api::core::v1::ConfigMap) -> Self {
+        let text = map
+            .data
+            .iter()
+            .flatten()
+            .map(|(k, v)| (k.as_str(), v.as_bytes()));
+        let binary = map
+            .binary_data
+            .iter()
+            .flatten()
+            .map(|(k, v)| (k.as_str(), v.0.as_slice()));
+        Self::new("", text.chain(binary))
+    }
+
+    pub(crate) fn secret(secret: &'a k8s_openapi::api::core::v1::Secret) -> Self {
+        let data = secret
+            .data
+            .iter()
+            .flatten()
+            .filter(|(k, _)| {
+                !secret
+                    .string_data
+                    .as_ref()
+                    .is_some_and(|text| text.contains_key(*k))
+            })
+            .map(|(k, v)| (k.as_str(), v.0.as_slice()));
+        let text = secret
+            .string_data
+            .iter()
+            .flatten()
+            .map(|(k, v)| (k.as_str(), v.as_bytes()));
+        Self::new(
+            secret.type_.as_deref().unwrap_or_default(),
+            data.chain(text),
+        )
+    }
+
+    fn key(&self, index: usize, key: &str) -> String {
+        if self.inputs.contains_input(key) {
+            format!("{WITHHELD_MARKER} {}", index + 1)
+        } else {
+            key.to_owned()
+        }
+    }
+
+    pub(crate) fn keys(&self) -> Vec<String> {
+        self.entries
+            .iter()
+            .enumerate()
+            .map(|(i, (key, _))| self.key(i, key))
+            .collect()
+    }
+
+    pub(crate) fn metadata(&self, map: &mut BTreeMap<String, String>) {
+        self.inputs.metadata("", map);
+    }
+
+    pub(crate) fn read(&self) -> impl Iterator<Item = (String, Result<&'a [u8], Withheld>)> + '_ {
+        self.entries.iter().enumerate().map(|(i, &(key, bytes))| {
+            let name = self.key(i, key);
+            let reason = withhold_reason(self.secret_type, key, bytes).or_else(|| {
+                (name != key || self.inputs.contains_file_input(bytes))
+                    .then_some(Withheld::ProviderInput)
+            });
+            (name, reason.map_or(Ok(bytes), Err))
+        })
+    }
 }
 
 /// The type of the Secret Helm stores one revision of a release in.
@@ -297,7 +397,65 @@ fn says_private_key(value: &[u8]) -> bool {
 /// both readers of [`says_private_key`] want a PEM label, and base64 spells
 /// the dashes of one `LS0t`.
 pub(super) fn is_private_key_text(text: &str) -> bool {
+    is_key_material(text) || contains_keda_record(text)
+}
+
+pub(super) fn is_key_material(text: &str) -> bool {
     (text.contains("-----BEGIN ") && says_private_key(text.as_bytes())) || packs_a_private_key(text)
+}
+
+// A chart can serialize the only copy of a resource inside a value or annotation.
+// Mask the whole field there so Apply cannot send back a marker inside a string.
+fn might_hold_keda(text: &str) -> bool {
+    text.contains("keda.sh")
+        || (text.contains("keda") && text.contains("triggers"))
+        || text.contains("KEDA")
+        || text.contains("ScaledObject")
+        || text.contains("ScaledJob")
+        || text.contains("TriggerAuthentication")
+        || text.contains("\\u")
+}
+
+// A scalar may deserialize to the very same string. Only descend into structured documents.
+pub(super) fn structured_documents(
+    text: &str,
+    mut visit: impl FnMut(&serde_json::Value),
+) -> Result<bool, serde_yaml::Error> {
+    if text.trim_start().starts_with(['{', '[']) {
+        if let Ok(object) = serde_json::from_str::<serde_json::Value>(text) {
+            visit(&object);
+            return Ok(true);
+        }
+    }
+    let mut found = false;
+    for document in serde_yaml::Deserializer::from_str(text) {
+        let value = serde_json::Value::deserialize(document)?;
+        if value.is_object() || value.is_array() {
+            visit(&value);
+            found = true;
+        }
+    }
+    Ok(found)
+}
+
+pub(super) fn keda_documents(
+    text: &str,
+    visit: impl FnMut(&serde_json::Value),
+) -> Result<bool, serde_yaml::Error> {
+    if !might_hold_keda(text)
+        || !(text.contains("kind") || text.contains("triggers") || text.contains("\\u"))
+    {
+        return Ok(false);
+    }
+    structured_documents(text, visit)
+}
+
+pub(super) fn contains_keda_record(text: &str) -> bool {
+    let mut hidden = false;
+    let read = keda_documents(text, |value| {
+        hidden = hidden || super::helm::withholds(value);
+    });
+    hidden || (read.is_err() && (text.contains("keda.sh/") || text.contains("triggers")))
 }
 
 /// Whether text is the base64 of a private key.
@@ -377,6 +535,100 @@ pub const WITHHELD_MARKER: &str = "<withheld: the app never shows a private key>
 pub(super) const KEY_MAPS: [(&str, bool); 3] =
     [("data", true), ("binaryData", true), ("stringData", false)];
 
+static ESCAPED_ASCII: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(r"\\(?:x|u00|U000000)([0-7][0-9a-fA-F])").expect("ASCII escape")
+});
+
+// A properties file or TSV row can also parse as a single YAML string.
+fn inline_mentions_only(text: &str) -> bool {
+    let decoded = ESCAPED_ASCII.replace_all(text, |caps: &regex::Captures<'_>| {
+        char::from(u8::from_str_radix(&caps[1], 16).expect("two hex digits")).to_string()
+    });
+    decoded.match_indices(WITHHELD_MARKER).all(|(at, marker)| {
+        let mut left = &decoded[..at];
+        let mut right = &decoded[at + marker.len()..];
+        if let Some(quote @ ('\'' | '"' | '`')) = left.chars().next_back() {
+            let Some(after) = right.strip_prefix(quote) else {
+                return false;
+            };
+            left = &left[..left.len() - 1];
+            right = after;
+        }
+        let words = left.trim_end_matches(' ');
+        if !left.ends_with(' ') || !words.ends_with(char::is_alphanumeric) {
+            return false;
+        }
+        let punctuation = right
+            .strip_prefix(['.', '!', '?', '…'])
+            .is_some_and(|tail| tail.is_empty() || tail.starts_with(char::is_whitespace));
+        if right.trim().is_empty() || punctuation {
+            return words.rsplit_once(' ').is_some_and(|(start, end)| {
+                start.trim_end_matches(' ').ends_with(char::is_alphanumeric)
+                    && end.chars().all(char::is_alphanumeric)
+            });
+        }
+        right.starts_with(' ')
+            && right
+                .trim_start_matches(' ')
+                .starts_with(char::is_alphanumeric)
+    })
+}
+
+/// Whole documents and patches also refuse a literal marker anywhere in the input.
+#[must_use]
+pub fn withheld_in_document(text: &str) -> bool {
+    text.contains(WITHHELD_MARKER) || withheld_in_file(text)
+}
+
+/// A `ConfigMap` file may itself be a values document. A prose mention of the marker is harmless.
+#[must_use]
+pub fn withheld_in_file(text: &str) -> bool {
+    fn hidden(value: &serde_yaml::Value, marker: &str) -> bool {
+        use serde_yaml::Value;
+        match value {
+            Value::String(s) if s.contains(marker) => {
+                !inline_mentions_only(&s.replace(marker, WITHHELD_MARKER))
+            }
+            Value::String(s) => !inline_mentions_only(s),
+            Value::Sequence(items) => items.iter().any(|item| hidden(item, marker)),
+            Value::Mapping(map) => map.iter().any(|(key, item)| {
+                let key_hidden = match key {
+                    Value::String(name) => name.trim() == marker || name.trim() == WITHHELD_MARKER,
+                    _ => hidden(key, marker),
+                };
+                key_hidden || hidden(item, marker)
+            }),
+            Value::Tagged(node) => hidden(&node.value, marker),
+            _ => false,
+        }
+    }
+    let start = WITHHELD_MARKER
+        .split_once(' ')
+        .map_or(WITHHELD_MARKER, |(first, _)| first);
+    if !(text.contains(start) || text.contains('\\') && ESCAPED_ASCII.is_match(text)) {
+        return false;
+    }
+    if text.trim() == WITHHELD_MARKER {
+        return true;
+    }
+    // The marker's colon-space would turn a prose mention into a second YAML mapping.
+    let marker = WITHHELD_MARKER.replace(": ", ":_");
+    let prepared = text
+        .replace(&marker, "literal")
+        .replace(WITHHELD_MARKER, &marker);
+    let mut unstructured = false;
+    for doc in serde_yaml::Deserializer::from_str(&prepared) {
+        let Ok(value) = serde_yaml::Value::deserialize(doc) else {
+            return !inline_mentions_only(text);
+        };
+        if hidden(&value, &marker) {
+            return true;
+        }
+        unstructured |= value.is_string();
+    }
+    unstructured && !inline_mentions_only(text)
+}
+
 /// Where a manifest still holds [`WITHHELD_MARKER`]: applied as it is, the
 /// placeholder would be written over each. A key of a key map by its name,
 /// any other string by its path, as `spec.containers[0].env[1].value`.
@@ -390,7 +642,7 @@ pub fn still_withheld(object: &serde_json::Value) -> Vec<String> {
             continue;
         };
         map.retain(|key, value| {
-            let named = value.as_str().is_some_and(|v| v.trim() == WITHHELD_MARKER);
+            let named = key == WITHHELD_MARKER || value.as_str().is_some_and(withheld_in_file);
             if named {
                 held.push(key.clone());
             }
@@ -447,7 +699,17 @@ pub fn withheld_copy(value: &str) -> Vec<String> {
 /// missing rather than leaving the reader to notice: a key of a key map by
 /// its name, any other string by its path.
 pub fn redact_private_keys(object: &mut serde_json::Value) -> Vec<String> {
-    let mut blanked = redact_key_maps(object);
+    redact_with_inputs(object, &mut super::KedaInputs::default())
+}
+
+pub(crate) fn redact_with_inputs(
+    object: &mut serde_json::Value,
+    inputs: &mut super::KedaInputs,
+) -> Vec<String> {
+    let mut blanked: Vec<_> = redact_key_maps(object, inputs)
+        .into_iter()
+        .map(|(key, _)| key)
+        .collect();
     let annotations = object
         .pointer_mut("/metadata/annotations")
         .and_then(serde_json::Value::as_object_mut);
@@ -457,9 +719,8 @@ pub fn redact_private_keys(object: &mut serde_json::Value) -> Vec<String> {
             blanked.extend(keys);
         }
     }
-    blanked.extend(super::helm::withhold_strings(object));
-    let mut seen = std::collections::HashSet::new();
-    blanked.retain(|key| seen.insert(key.clone()));
+    blanked.extend(super::helm::withhold_strings_and_inputs(object, inputs));
+    inputs.protect_paths(&mut blanked);
     blanked
 }
 
@@ -467,14 +728,15 @@ pub fn redact_private_keys(object: &mut serde_json::Value) -> Vec<String> {
 /// own letters, or the one escape JSON can spell a letter with. A record
 /// inside a record keeps them under its added backslashes. The few kilobytes
 /// every applied Deployment carries have none, and are never parsed.
-const SPELLS_A_KEY_MAP: [&str; 3] = ["\"data", "Data", "\\u"];
+const SPELLS_A_KEY_MAP: [&str; 2] = ["\"data", "Data"];
 
 /// The object an annotation's value is, where it is one written as JSON
 /// that could hold a key map, a key in any other string, or the placeholder
 /// for one.
-fn embedded_object(text: &str) -> Option<serde_json::Value> {
+pub(super) fn embedded_object(text: &str) -> Option<serde_json::Value> {
     let worth_reading = || {
         SPELLS_A_KEY_MAP.iter().any(|sign| text.contains(sign))
+            || might_hold_keda(text)
             || text.contains("-----BEGIN ")
             || spells_dashes(text)
             || text.contains(WITHHELD_MARKER)
@@ -530,7 +792,258 @@ pub fn shown_value(mut value: serde_json::Value) -> serde_json::Value {
     value
 }
 
-fn redact_key_maps(object: &mut serde_json::Value) -> Vec<String> {
+const KEDA_SAFE_CONDITION_MESSAGES: &[&str] = &[
+    "ScaledJob is defined correctly and is ready for scaling",
+    "ScaledJob check failed",
+    "ScaledObject check failed",
+    "ScaledJob doesn't have correct triggers specification",
+    "Failed to check if ScaledJob was paused",
+    "ScaledJob is paused, skipping reconcile loop",
+    "Failed to ensure ScaledJob is correctly created",
+    "Cannot set metricType in ScaledJob triggers",
+    "Failed to start a new scale loop with scaling logic",
+    "pause annotation removed for ScaledObject",
+    "Scaling is performed because activation is being forced by annotation",
+    "Scaling is performed because triggers are active",
+    "Scaling is not performed because triggers are not active",
+    "Scaler cooling down because triggers are not active",
+    "At least one trigger is falling back on this scaled object",
+    "ScaledObject is defined correctly and is ready for scaling",
+    "ScaledJob is defined correctly and is ready to scaling",
+    "ScaledObject is paused",
+    "ScaledJob is paused",
+    "ScaledJob is unpaused",
+    "No fallbacks are active on this scaled object",
+    "Some triggers defined in ScaledObject are not working correctly",
+    "Triggers defined in ScaledObject are not working correctly",
+    "Some triggers defined in ScaledJob are not working correctly",
+    "Triggers defined in ScaledJob are not working correctly",
+    "HPA is actively scaling",
+    "HPA is not actively scaling: metrics not available",
+    "HPA is not actively scaling: unable to get metrics",
+    "HPA is not actively scaling: unable to compute replica count",
+    "no triggers defined in the ScaledObject/ScaledJob",
+];
+
+fn keda_kind(kind: Option<&str>) -> bool {
+    matches!(
+        kind,
+        Some(
+            "ScaledObject" | "ScaledJob" | "TriggerAuthentication" | "ClusterTriggerAuthentication"
+        )
+    )
+}
+
+fn keda_event(api: Option<&str>, kind: Option<&str>, reason: Option<&str>) -> bool {
+    reason.is_some_and(|code| code.starts_with("KEDA"))
+        || api
+            .filter(|s| !s.is_empty())
+            .map_or_else(|| keda_kind(kind), |api| api.starts_with("keda.sh/"))
+}
+
+pub(crate) fn shown_event_message(
+    api: Option<&str>,
+    kind: Option<&str>,
+    reason: Option<&str>,
+    message: &str,
+) -> String {
+    if keda_event(api, kind, reason) && !KEDA_SAFE_CONDITION_MESSAGES.contains(&message) {
+        WITHHELD_MARKER.into()
+    } else {
+        shown_text(message)
+    }
+}
+
+fn redact_keda_message(value: &mut serde_json::Value) {
+    if !value.is_null()
+        && !value
+            .as_str()
+            .is_some_and(|s| KEDA_SAFE_CONDITION_MESSAGES.contains(&s))
+    {
+        *value = WITHHELD_MARKER.into();
+    }
+}
+
+pub(super) fn is_keda_object(object: &serde_json::Value) -> bool {
+    let kind = object.get("kind").and_then(serde_json::Value::as_str);
+    if kind == Some("Event") {
+        let reference = object
+            .get("involvedObject")
+            .or_else(|| object.get("regarding"));
+        let field = |key: &str| {
+            reference
+                .and_then(|r| r.get(key))
+                .and_then(serde_json::Value::as_str)
+        };
+        return keda_event(
+            field("apiVersion"),
+            field("kind"),
+            object.get("reason").and_then(serde_json::Value::as_str),
+        );
+    }
+    keda_kind(kind)
+        && object
+            .get("apiVersion")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|version| version.starts_with("keda.sh/"))
+}
+
+pub(super) fn chart_triggers(value: &serde_json::Value) -> Option<&serde_json::Value> {
+    value.get("keda")?.get("triggers")
+}
+
+pub(super) fn has_keda_fields(value: &serde_json::Value) -> bool {
+    is_keda_object(value) || chart_triggers(value).is_some()
+}
+
+/// Keep a placeholder wherever writing the displayed object would erase a provider value.
+pub fn redact_keda_value(object: &mut serde_json::Value) {
+    if chart_triggers(object).is_some() {
+        redact_keda_scaler_spec(&mut object["keda"]);
+    }
+    if !is_keda_object(object) {
+        return;
+    }
+    let inputs = super::KedaInputs::for_resource(object);
+    if let Some(inputs) = &inputs {
+        inputs.resource_metadata(object);
+    }
+    let Some(fields) = object.as_object_mut() else {
+        return;
+    };
+    if fields["kind"] == "Event" {
+        for field in ["message", "note"] {
+            if let Some(message) = fields.get_mut(field) {
+                redact_keda_message(message);
+            }
+        }
+        return;
+    }
+    let scaler = matches!(fields["kind"].as_str(), Some("ScaledObject" | "ScaledJob"));
+    if let Some(spec) = fields.get_mut("spec") {
+        if scaler {
+            redact_keda_scaler_spec(spec);
+            if let (Some(inputs), Some(triggers)) = (inputs, spec.get_mut("triggers")) {
+                inputs.trigger_copies(triggers);
+            }
+        } else {
+            redact_keda_authentication_spec(spec);
+        }
+    }
+    // Status can still describe a previous spec, including a deleted trigger.
+    if scaler {
+        if let Some(conditions) = fields
+            .get_mut("status")
+            .and_then(serde_json::Value::as_object_mut)
+            .and_then(|status| status.get_mut("conditions"))
+            .and_then(serde_json::Value::as_array_mut)
+        {
+            for condition in conditions {
+                if let Some(message) = condition.get_mut("message") {
+                    redact_keda_message(message);
+                }
+            }
+        }
+    }
+}
+
+fn redact_keda_scaler_spec(spec: &mut serde_json::Value) {
+    if let Some(job) = spec.get_mut("jobTargetRef") {
+        redact_keda_job_target_ref(job);
+    }
+    let Some(raw) = spec.get_mut("triggers") else {
+        return;
+    };
+    let Some(triggers) = raw.as_array_mut() else {
+        *raw = WITHHELD_MARKER.into();
+        return;
+    };
+    // Every trigger shares a single watch row. Count the escaped keys and placeholders together.
+    let metadata_bytes: usize = triggers
+        .iter()
+        .filter_map(|t| t.get("metadata")?.as_object())
+        .flat_map(|map| map.keys())
+        .map(|key| 6 * key.len() + WITHHELD_MARKER.len() + 6)
+        .sum();
+    let compact = metadata_bytes > crate::state::perf::IPC_TARGET_BYTES;
+    for trigger in triggers {
+        redact_keda_trigger(trigger, compact);
+    }
+}
+
+pub(super) fn public_trigger_field(key: &str, value: &serde_json::Value) -> bool {
+    matches!(key, "type" | "name" | "metricType") && value.is_string()
+        || key == "useCachedMetrics" && value.is_boolean()
+}
+
+pub(super) fn public_auth_ref_field(key: &str, value: &serde_json::Value) -> bool {
+    matches!(key, "name" | "kind") && value.is_string()
+}
+
+fn redact_keda_trigger(trigger: &mut serde_json::Value, compact: bool) {
+    use serde_json::Value;
+    let Some(fields) = trigger.as_object_mut() else {
+        *trigger = WITHHELD_MARKER.into();
+        return;
+    };
+    for (key, value) in fields {
+        match (key.as_str(), value) {
+            (name, field) if public_trigger_field(name, field) => (),
+            ("metadata", Value::Object(map)) if !compact => {
+                for item in map.values_mut() {
+                    *item = WITHHELD_MARKER.into();
+                }
+            }
+            ("authenticationRef", Value::Object(reference)) => {
+                for (field, item) in reference {
+                    if !public_auth_ref_field(field, item) {
+                        *item = WITHHELD_MARKER.into();
+                    }
+                }
+            }
+            (_, other) => *other = WITHHELD_MARKER.into(),
+        }
+    }
+}
+
+fn redact_keda_job_target_ref(value: &mut serde_json::Value) {
+    let Some(fields) = value.as_object_mut() else {
+        *value = WITHHELD_MARKER.into();
+        return;
+    };
+    for (key, child) in fields {
+        if !(matches!(key.as_str(), "parallelism" | "backoffLimit") && child.is_number()) {
+            *child = WITHHELD_MARKER.into();
+        }
+    }
+}
+
+fn redact_keda_authentication_spec(spec: &mut serde_json::Value) {
+    // The editor and the transport can both apply this filter to the same value.
+    let masked = spec.get("withheld").and_then(serde_json::Value::as_str) == Some(WITHHELD_MARKER);
+    let mut names: Vec<_> = spec
+        .get(if masked { "names" } else { "secretTargetRef" })
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| {
+            if masked {
+                entry.as_str()
+            } else {
+                entry.get("name")?.as_str()
+            }
+        })
+        .filter(|name| crate::validation::validate_dns_subdomain(name).is_ok())
+        .collect();
+    names.sort_unstable();
+    names.dedup();
+    *spec = serde_json::json!({"names": names, "withheld": WITHHELD_MARKER});
+}
+
+pub(super) fn redact_key_maps(
+    object: &mut serde_json::Value,
+    inputs: &mut super::KedaInputs,
+) -> Vec<(String, Withheld)> {
     let secret_type = object
         .get("type")
         .and_then(serde_json::Value::as_str)
@@ -555,9 +1068,10 @@ fn redact_key_maps(object: &mut serde_json::Value) -> Vec<String> {
             } else {
                 text.as_bytes().to_vec()
             };
-            if withhold_reason(&secret_type, key, &bytes).is_some() {
+            inputs.include_file(&bytes);
+            if let Some(reason) = withhold_reason(&secret_type, key, &bytes) {
                 *value = serde_json::Value::String(WITHHELD_MARKER.to_string());
-                blanked.push(key.clone());
+                blanked.push((key.clone(), reason));
             }
         }
     }
@@ -592,6 +1106,169 @@ mod tests {
         assert!(facts.not_after.starts_with("2036-"));
         assert!(facts.self_signed);
         assert_eq!(facts.chain_length, 1);
+    }
+
+    /// Both API versions of an Event can be opened as YAML or dynamic objects.
+    #[test]
+    fn keda_event_records_are_masked_in_either_api_version() {
+        for (api, reference, field) in [
+            ("v1", "involvedObject", "message"),
+            ("events.k8s.io/v1", "regarding", "note"),
+        ] {
+            let event = serde_json::json!({
+                "apiVersion":api, "kind":"Event", "reason":"KEDAScalerFailed",
+                (reference):{"kind":"ScaledObject","apiVersion":"keda.sh/v1alpha1"},
+                (field):"Url[0]: 'provider-value'"
+            });
+            let shown = shown_value(event);
+            assert_eq!(shown[field], WITHHELD_MARKER);
+            assert_eq!(shown["reason"], "KEDAScalerFailed");
+        }
+    }
+
+    /// Last-applied and chart values can keep an Event whose reference omitted apiVersion.
+    #[test]
+    fn keda_event_copies_are_filtered_even_without_the_api_group() {
+        for (reason, kind) in [
+            ("KEDAScalerFailed", "Deployment"),
+            ("Retry", "ScaledObject"),
+        ] {
+            let event = serde_json::json!({
+                "apiVersion":"v1","kind":"Event","reason":reason,
+                "involvedObject":{"kind":kind,"name":"work"},"message":"provider-event-value"
+            });
+            let copy = serde_json::json!({
+                "metadata":{"annotations":{"kubectl.kubernetes.io/last-applied-configuration":event.to_string()}},
+                "values":{"extraDeploy":format!("apiVersion: v1\nkind: Event\nreason: {reason}\ninvolvedObject:\n  kind: {kind}\n  name: work\nmessage: provider-event-value\n")}
+            });
+            let shown = shown_value(copy);
+            assert!(!shown.to_string().contains("provider-event-value"));
+            assert!(shown["metadata"]["annotations"]
+                ["kubectl.kubernetes.io/last-applied-configuration"]
+                .as_str()
+                .unwrap()
+                .contains(WITHHELD_MARKER));
+            assert_eq!(shown["values"]["extraDeploy"], WITHHELD_MARKER);
+        }
+    }
+
+    /// The status may refer to a trigger which has already been removed.
+    #[test]
+    fn keda_keeps_controller_words_without_disclosing_a_deleted_trigger() {
+        for kind in ["ScaledObject", "ScaledJob"] {
+            let shown = shown_value(serde_json::json!({
+                "apiVersion": "keda.sh/v1alpha1", "kind": kind,
+                "spec": {"triggers": []},
+                "status": {"conditions": [
+                    {"message": "provider echoed an old credential"},
+                    {"message": "Scaling is not performed because triggers are not active"},
+                    {"message": "Scaler cooling down because triggers are not active"},
+                    {"message": "At least one trigger is falling back on this scaled object"}
+                ]}
+            }));
+            let conditions = &shown["status"]["conditions"];
+            assert_eq!(conditions[0]["message"], WITHHELD_MARKER);
+            assert_eq!(
+                conditions[1]["message"],
+                "Scaling is not performed because triggers are not active"
+            );
+            assert_eq!(
+                conditions[2]["message"],
+                "Scaler cooling down because triggers are not active"
+            );
+            assert_eq!(
+                conditions[3]["message"],
+                "At least one trigger is falling back on this scaled object"
+            );
+        }
+    }
+
+    /// Provider configuration also has fields called name, unrelated to Secret references.
+    #[test]
+    fn keda_only_keeps_the_names_of_kubernetes_secret_references() {
+        for kind in ["TriggerAuthentication", "ClusterTriggerAuthentication"] {
+            let shown = shown_value(serde_json::json!({
+                "apiVersion": "keda.sh/v1alpha1", "kind": kind,
+                "spec": {
+                    "secretTargetRef": [{"name": "payments", "key": "opaque"}],
+                    "awsSecretManager": {"secrets": [{"name": "provider-path"}]},
+                    "names": ["not-a-reference"]
+                }
+            }));
+            assert_eq!(
+                shown["spec"],
+                serde_json::json!({"names":["payments"], "withheld":WITHHELD_MARKER})
+            );
+            assert_eq!(shown_value(shown.clone()), shown);
+        }
+    }
+
+    /// Would break if an old controller message could retain a trigger value
+    /// after the current spec no longer contains that value.
+    #[test]
+    fn keda_status_messages_are_withheld_with_trigger_metadata() {
+        for kind in ["ScaledObject", "ScaledJob"] {
+            let old_value = "old-provider-secret";
+            let mut object = serde_json::json!({
+                "apiVersion": "keda.sh/v1alpha1",
+                "kind": kind,
+                "spec": {
+                    "triggers": [{
+                        "type": "kafka",
+                        "metadata": { "threshold": 10 }
+                    }]
+                },
+                "status": {
+                    "conditions": [
+                        {
+                            "type": "Ready",
+                            "status": "False",
+                            "message": format!("provider rejected {old_value}")
+                        },
+                        {
+                            "type": "Active",
+                            "status": "False",
+                            "message": "no trigger value here"
+                        }
+                    ]
+                }
+            });
+
+            redact_keda_value(&mut object);
+
+            assert_eq!(
+                object["status"]["conditions"][0]["message"],
+                WITHHELD_MARKER
+            );
+            assert_eq!(
+                object["status"]["conditions"][1]["message"],
+                WITHHELD_MARKER
+            );
+            assert!(!object.to_string().contains(old_value));
+
+            object["status"]["conditions"][1]["message"] = "ScaledObject is paused".into();
+            redact_keda_value(&mut object);
+            assert_eq!(
+                object["status"]["conditions"][1]["message"],
+                "ScaledObject is paused"
+            );
+
+            object["status"]["conditions"][1]["message"] =
+                "Triggers defined in ScaledObject are not working correctly".into();
+            redact_keda_value(&mut object);
+            assert_eq!(
+                object["status"]["conditions"][1]["message"],
+                "Triggers defined in ScaledObject are not working correctly"
+            );
+
+            object["status"]["conditions"][1]["message"] =
+                "dynamic provider error with secret".into();
+            redact_keda_value(&mut object);
+            assert_eq!(
+                object["status"]["conditions"][1]["message"],
+                WITHHELD_MARKER
+            );
+        }
     }
 
     /// The issuer a public CA actually writes: a cryptic intermediate CN —
@@ -662,6 +1339,110 @@ mod tests {
         let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
         gzip.write_all(value.to_string().as_bytes()).unwrap();
         gzip.finish().unwrap()
+    }
+
+    /// The original filename cannot survive in the list of paths when it contains a hidden address.
+    #[test]
+    fn keda_file_names_are_hidden_in_the_manifest_summary_too() {
+        let file = "keda:\n  triggers:\n  - type: redis\n    metadata: {address: redis-internal}\n";
+        let mut object = serde_json::json!({
+            "apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"settings"},
+            "data":{"redis-internal.yaml":file,"keep":"public"}
+        });
+        let source = object.to_string();
+        let paths = redact_private_keys(&mut object);
+        assert!(!paths.is_empty());
+        assert!(!paths.join(",").contains("redis-internal"));
+        let (manifest, summary) = crate::commands::helpers::shown_manifest(&source);
+        assert!(manifest.contains("public"));
+        assert!(!manifest.contains("redis-internal"));
+        assert_eq!(summary.len(), 1);
+        assert!(!serde_json::to_string(&summary)
+            .unwrap()
+            .contains("redis-internal"));
+    }
+
+    /// A trigger can repeat the provider value in another field the detail page renders.
+    #[test]
+    fn keda_public_trigger_strings_cannot_echo_a_provider_credential() {
+        for field in ["name", "metricType", "type"] {
+            let mut probe =
+                serde_json::json!({"type":"redis","metadata":{"password":"secret-in-a-title"}});
+            probe[field] = "label-secret-in-a-title".into();
+            let shown = shown_value(serde_json::json!({
+                "apiVersion":"keda.sh/v1alpha1","kind":"ScaledObject",
+                "spec":{"triggers":[probe]}
+            }));
+            assert_eq!(
+                shown["spec"]["triggers"][0][field], WITHHELD_MARKER,
+                "{field}"
+            );
+            assert!(!shown.to_string().contains("secret-in-a-title"));
+        }
+    }
+
+    /// External scaler setting names are arbitrary and can embed a credential from another field.
+    #[test]
+    fn keda_metadata_keys_cannot_splice_in_a_provider_value() {
+        let trigger = serde_json::json!({
+            "type":"external","metadata":{
+                "password":"secret-in-a-title","x-secret-in-a-title":"other", "safe":"example"
+            }
+        });
+        for kind in ["ScaledObject", "ScaledJob"] {
+            let shown = shown_value(serde_json::json!({
+                "apiVersion":"keda.sh/v1alpha1","kind":kind,
+                "spec":{"triggers":[trigger]}
+            }));
+            let item = &shown["spec"]["triggers"][0];
+            assert_eq!(item["type"], "external");
+            assert_eq!(item["metadata"]["safe"], WITHHELD_MARKER);
+            assert!(!shown.to_string().contains("secret-in-a-title"), "{kind}");
+        }
+    }
+
+    /// YAML must identify copies before obscuring the only file that identifies their source.
+    #[test]
+    fn keda_values_files_protect_siblings_in_plain_and_encoded_yaml() {
+        let chart =
+            "keda:\n  triggers:\n  - type: redis\n    metadata: {password: test-provider-value}\n";
+        let packed = encoded_bytes(b"user:test-provider-value");
+        let wrapped = format!("{}\n{}\n", &packed[..12], &packed[12..]);
+        for (kind, field, encoded) in [
+            ("ConfigMap", "data", false),
+            ("ConfigMap", "binaryData", true),
+            ("Secret", "data", true),
+            ("Secret", "stringData", false),
+        ] {
+            let show = |s: &str| {
+                if encoded {
+                    encoded_bytes(s.as_bytes())
+                } else {
+                    s.to_string()
+                }
+            };
+            let mut object = serde_json::json!({
+                "apiVersion":"v1","kind":kind,
+                "metadata":{"name":"app","labels":{"source":"test-provider-value"}},
+                (field):{"values.yaml":show(chart),"backend.conf":show("password=test-provider-value"),
+                    "wrapped.txt":show(&wrapped),"headers":show(&format!("Authorization: Basic {wrapped}")),"safe":show("visible")}
+            });
+            let hidden = redact_private_keys(&mut object);
+            assert_eq!(
+                object[field]["backend.conf"], WITHHELD_MARKER,
+                "{kind}.{field}"
+            );
+            assert_eq!(object[field]["values.yaml"], WITHHELD_MARKER);
+            assert_eq!(
+                object[field]["wrapped.txt"], WITHHELD_MARKER,
+                "{kind}.{field}"
+            );
+            assert_eq!(object[field]["headers"], WITHHELD_MARKER, "{kind}.{field}");
+            assert_eq!(object[field]["safe"], show("visible"));
+            assert_eq!(object["metadata"]["labels"]["source"], WITHHELD_MARKER);
+            assert!(hidden.iter().any(|key| key == "backend.conf"), "{hidden:?}");
+            assert!(!object.to_string().contains("test-provider-value"));
+        }
     }
 
     /// Helm's `ConfigMap` driver keeps the same release in a `ConfigMap`,

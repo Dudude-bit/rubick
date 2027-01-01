@@ -3716,6 +3716,27 @@ describe("what the cluster says it would do", () => {
 });
 
 describe("a confirmation opened again over the same buffer", () => {
+  /** Equal redacted documents cannot override the API server's configured verdict. */
+  it("warns when the server would change a field hidden in both versions", async () => {
+    const yaml = "data:\n  server.key: '" + WITHHELD_MARKER + "'\n";
+    dryRunManifest.mockResolvedValue({
+      documents: [
+        {
+          id: "configmap/shop key",
+          outcome: { says: "configured" },
+          live: yaml,
+          would: yaml,
+        },
+      ],
+    });
+    const user = await openWith(PLAIN);
+    await user.click(screen.getByRole("button", { name: /^Apply$/ }));
+    const doc = await screen.findByTestId("dry-run-document");
+    expect(doc).toHaveTextContent("would change");
+    expect(doc).toHaveTextContent("The change is not visible in the preview.");
+    expect(screen.queryByTestId("diff")).toBeNull();
+  });
+
   /**
    * The answer was kept under the buffer's text for as long as the editor
    * stayed open, so Apply, Cancel, an image rolled by CI, Apply again drew
@@ -4217,6 +4238,38 @@ describe("what the dry run is asked, and what it draws", () => {
 
     await waitFor(() => expect(screen.getByTestId("diff")).toBeInTheDocument());
   });
+});
+
+/** Checking an ordinary escaped letter in a recursive draft used to take down the editor. */
+it("keeps the editor usable after a recursive YAML draft", async () => {
+  await renderWithRouter(<YamlEditorDialog />, {
+    at: "/c/test",
+    route: "/c/$cluster",
+  });
+  await useYamlEditorStore.getState().openEditor({
+    title: "Edit ConfigMap: notes",
+    resourceKey: { kind: "ConfigMap", name: "notes", namespace: "shop" },
+    fetchYaml: async () =>
+      "kind: ConfigMap\nmetadata: {name: notes}\ndata: {note: public}\n",
+  });
+  const marked =
+    "kind: ConfigMap\nmetadata: {name: notes}\nspec: &s {self: *s}\ndata:\n  note: ";
+  act(() =>
+    useYamlEditorStore.getState().setEditedContent(marked + '"\\u0041"')
+  );
+  const apply = () => screen.getByRole("button", { name: /^Apply$/ });
+  expect(apply()).toBeInTheDocument();
+  act(() =>
+    useYamlEditorStore
+      .getState()
+      .setEditedContent(marked + JSON.stringify(WITHHELD_MARKER))
+  );
+  expect(await screen.findByRole("status")).toHaveTextContent(
+    /^Withheld: note\./
+  );
+  expect(apply()).toHaveAttribute("aria-disabled", "true");
+  expect(dryRunManifest).not.toHaveBeenCalled();
+  expect(applyManifest).not.toHaveBeenCalled();
 });
 
 describe("a manifest that holds a withheld private key", () => {

@@ -1,3 +1,4 @@
+import { displayWithheld } from "@/lib/withheld";
 import { Boxes, History, Info } from "lucide-react";
 
 import type { HelmReleaseDetail, HelmRevision } from "@/generated/types";
@@ -88,7 +89,11 @@ export function helmHistorySection(
                 text: rev.updated,
                 at: new Date(Date.parse(rev.updated)).toISOString(),
               },
-          { text: rev.description || t("empty", "noneLower") },
+          {
+            text: rev.description
+              ? displayWithheld(rev.description, t)
+              : t("empty", "noneLower"),
+          },
         ],
       })),
       more:

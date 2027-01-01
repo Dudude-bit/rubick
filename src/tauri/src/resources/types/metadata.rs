@@ -51,23 +51,21 @@ pub struct ConfigMapInfo {
 
 impl From<&ConfigMap> for ConfigMapInfo {
     fn from(cm: &ConfigMap) -> Self {
-        Self {
+        let data = crate::resources::ConfigValues::config_map(cm);
+        let mut info = Self {
             name: cm.name_any(),
             namespace: cm.namespace().unwrap_or_default(),
             uid: cm.uid().unwrap_or_default(),
             // Both maps: a ConfigMap holding only `binaryData` is not an
             // empty ConfigMap, and the key count on the page comes from here.
-            data_keys: cm
-                .data
-                .iter()
-                .flatten()
-                .map(|(key, _)| key.clone())
-                .chain(cm.binary_data.iter().flatten().map(|(key, _)| key.clone()))
-                .collect(),
+            data_keys: data.keys(),
             labels: cm.labels().clone(),
             annotations: crate::resources::annotations_of(&cm.metadata),
             created_at: cm.creation_timestamp().map(|t| t.moment()),
-        }
+        };
+        data.metadata(&mut info.labels);
+        data.metadata(&mut info.annotations);
+        info
     }
 }
 
@@ -87,20 +85,20 @@ pub struct SecretInfo {
 
 impl From<&Secret> for SecretInfo {
     fn from(secret: &Secret) -> Self {
-        Self {
+        let data = crate::resources::ConfigValues::secret(secret);
+        let mut info = Self {
             name: secret.name_any(),
             namespace: secret.namespace().unwrap_or_default(),
             uid: secret.uid().unwrap_or_default(),
             type_: secret.type_.clone().unwrap_or_else(|| "Opaque".to_string()),
-            data_keys: secret
-                .data
-                .as_ref()
-                .map(|d| d.keys().cloned().collect())
-                .unwrap_or_default(),
+            data_keys: data.keys(),
             labels: secret.labels().clone(),
             annotations: crate::resources::annotations_of(&secret.metadata),
             created_at: secret.creation_timestamp().map(|t| t.moment()),
-        }
+        };
+        data.metadata(&mut info.labels);
+        data.metadata(&mut info.annotations);
+        info
     }
 }
 
@@ -137,6 +135,29 @@ pub struct InvolvedObjectInfo {
 }
 
 impl EventInfo {
+    pub(crate) fn shown_message(event: &Event) -> Option<String> {
+        let reference = &event.involved_object;
+        event.message.as_deref().map(|message| {
+            crate::resources::shown_event_message(
+                reference.api_version.as_deref(),
+                reference.kind.as_deref(),
+                event.reason.as_deref(),
+                message,
+            )
+        })
+    }
+
+    pub(crate) fn redact_restored_message(&mut self) {
+        if let Some(message) = &mut self.message {
+            *message = crate::resources::shown_event_message(
+                self.involved_object.api_version.as_deref(),
+                Some(&self.involved_object.kind),
+                self.reason.as_deref(),
+                message,
+            );
+        }
+    }
+
     pub(crate) fn last_seen(event: &Event) -> Option<DateTime<Utc>> {
         event
             .last_timestamp
@@ -161,7 +182,7 @@ impl From<&Event> for EventInfo {
             uid: event.uid().unwrap_or_default(),
             type_: event.type_.clone().unwrap_or_default(),
             reason: event.reason.clone(),
-            message: event.message.as_deref().map(crate::resources::shown_text),
+            message: Self::shown_message(event),
             source: event.source.as_ref().and_then(|s| s.component.clone()),
             involved_object: InvolvedObjectInfo {
                 api_version: event.involved_object.api_version.clone(),
@@ -199,6 +220,61 @@ mod tests {
     use super::*;
     use k8s_openapi::api::core::v1::EventSeries;
     use k8s_openapi::apimachinery::pkg::apis::meta::v1::{MicroTime, Time};
+
+    /// List, watch and detail headers also include the names of data entries and object metadata.
+    #[test]
+    fn keda_source_keys_and_provider_copies_stay_out_of_config_and_secret_headers() {
+        let file = "keda:\n  triggers:\n  - type: redis\n    metadata: {address: redis-internal}\n";
+        let cm: ConfigMap = serde_json::from_value(serde_json::json!({
+            "metadata":{"name":"app","annotations":{"copy":"redis-internal"}},
+            "data":{"values.yaml":file,"redis-internal":"value","other":"visible"}
+        }))
+        .unwrap();
+        let secret = Secret {
+            metadata: cm.metadata.clone(),
+            data: Some(
+                cm.data
+                    .as_ref()
+                    .unwrap()
+                    .iter()
+                    .map(|(key, value)| {
+                        (
+                            key.clone(),
+                            k8s_openapi::ByteString(value.as_bytes().to_vec()),
+                        )
+                    })
+                    .collect(),
+            ),
+            ..Default::default()
+        };
+        for shown in [
+            serde_json::to_value(ConfigMapInfo::from(&cm)).unwrap(),
+            serde_json::to_value(SecretInfo::from(&secret)).unwrap(),
+        ] {
+            assert_eq!(shown["dataKeys"].as_array().unwrap().len(), 3);
+            assert!(!shown.to_string().contains("redis-internal"));
+            assert!(shown.to_string().contains("other"));
+        }
+    }
+
+    /// A scaler can include a URL or query in the failure it emits as a Kubernetes event.
+    #[test]
+    fn keda_event_messages_never_repeat_provider_values() {
+        let mut event = Event::default();
+        event.involved_object.kind = Some("ScaledObject".to_string());
+        event.involved_object.api_version = Some("keda.sh/v1alpha1".to_string());
+        event.reason = Some("KEDAScalerFailed".into());
+        event.message = Some("Url[0]: 'provider-value'".into());
+        let shown = EventInfo::from(&event);
+        assert_eq!(shown.reason, event.reason);
+        assert_eq!(
+            shown.message.as_deref(),
+            Some(crate::resources::WITHHELD_MARKER)
+        );
+        event.involved_object.api_version = Some("other.example/v1".to_string());
+        event.reason = Some("Retry".into());
+        assert_eq!(EventInfo::from(&event).message, event.message);
+    }
 
     /// The frontend tells a custom kind from a built-in namesake by the
     /// group in `apiVersion`. Fails if the field is dropped on the way, or

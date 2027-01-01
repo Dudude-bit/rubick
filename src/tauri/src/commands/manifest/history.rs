@@ -404,9 +404,10 @@ fn documents(
     if parts.len() != total {
         return Err(missing());
     }
+    let inputs = crate::resources::KedaInputs::from_manifest(text);
     let mut saved = Vec::new();
     for (subject, part) in applied.iter().zip(parts) {
-        let content = history_content(&part);
+        let content = shown_text(&inputs.shown_manifest(&part).0);
         saved.push((subject.key(identity)?, content));
     }
     Ok(saved)
@@ -1159,6 +1160,17 @@ mod tests {
         let saved = documents(&all, 2, &subjects, None).unwrap();
         assert_eq!(saved[0].1, first);
         assert_eq!(saved[1].1, second);
+    }
+
+    /// Saving an earlier document must account for the provider input later in the same apply.
+    #[test]
+    fn keda_copies_do_not_survive_the_split_into_individual_revisions() {
+        let source="apiVersion: v1\nkind: ConfigMap\nmetadata: {name: worker}\ndata: {host: test-provider-value, keep: public}\n---\napiVersion: keda.sh/v1alpha1\nkind: ScaledObject\nmetadata: {name: scaler}\nspec:\n  triggers:\n  - type: redis\n    metadata: {password: test-provider-value}\n";
+        let saved = documents(source, 2, &[object("worker", Some("shop"))], None).unwrap();
+        assert_eq!(saved.len(), 1);
+        assert!(saved[0].1.contains("public"));
+        assert!(saved[0].1.contains(crate::resources::WITHHELD_MARKER));
+        assert!(!saved[0].1.contains("test-provider-value"));
     }
 
     /// The caller can change the names and namespaces, repeat an object, or submit several.

@@ -1,3 +1,4 @@
+import { displayWithheld } from "@/lib/withheld";
 import { Lock } from "lucide-react";
 
 import type { SecretInfo } from "@/generated/types";
@@ -28,7 +29,9 @@ export function secretKeysSection(dataKeys: string[], t: T): PlacedSection {
     body: {
       type: "table",
       columns: [t("share", "clKeyColumn")],
-      rows: dataKeys.map((key) => ({ cells: [{ text: key, mono: true }] })),
+      rows: dataKeys.map((key) => ({
+        cells: [{ text: displayWithheld(key, t), mono: true }],
+      })),
       more: null,
     },
   };

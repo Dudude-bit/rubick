@@ -1,4 +1,5 @@
 import { withoutCredentials } from "@/lib/redact";
+import { WITHHELD_MARKER } from "./withheld";
 import {
   AlignLeft,
   BadgeCheck,
@@ -235,7 +236,8 @@ export function conditionsSection(
           status: condition.status,
           role: conditionRole(condition, conditions),
           reason,
-          message,
+          message:
+            message === WITHHELD_MARKER ? t("share", "textHidden") : message,
           since: condition.lastTransitionTime,
         };
       }),

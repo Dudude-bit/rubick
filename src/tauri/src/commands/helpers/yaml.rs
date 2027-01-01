@@ -2,9 +2,7 @@
 //! server owns, so what the editor shows is what you could re-apply.
 
 use crate::error::{Error, Result};
-use crate::resources::{
-    manifest_documents, Judged, WithheldDocument, WithheldPart, WITHHELD_MARKER,
-};
+use crate::resources::{Judged, KedaInputs, WithheldDocument, WithheldPart, WITHHELD_MARKER};
 
 /// The YAML the editor shows for an object: private keys withheld, server
 /// bookkeeping stripped. Every manifest that leaves for the screen is made
@@ -20,55 +18,72 @@ pub fn editor_yaml<T: serde::Serialize>(object: &T) -> Result<String> {
 /// to the byte, and one with a key keeps its `# Source:` line.
 #[must_use]
 pub fn shown_manifest(manifest: &str) -> (String, Vec<WithheldDocument>) {
-    let mut text = String::with_capacity(manifest.len());
-    let mut withheld = Vec::new();
-    let mut position = 0;
-    for document in manifest_documents(manifest) {
-        position += usize::from(!matches!(document.judged, Judged::Empty));
-        let (written, object, what) = match &document.judged {
-            Judged::Empty | Judged::Clean => {
-                text.extend([document.head, document.body]);
+    KedaInputs::from_manifest(manifest).shown_manifest(manifest)
+}
+
+impl KedaInputs {
+    pub(crate) fn shown_manifest(&self, manifest: &str) -> (String, Vec<WithheldDocument>) {
+        let mut text = String::with_capacity(manifest.len());
+        let mut withheld = Vec::new();
+        let mut position = 0;
+        for document in self.judge_documents(manifest) {
+            let head = if self.contains_input(document.head) {
+                if document.head.lines().any(|line| line.starts_with("---")) {
+                    "---\n"
+                } else {
+                    ""
+                }
+            } else {
+                document.head
+            };
+            position += usize::from(!matches!(document.judged, Judged::Empty));
+            let (written, object, what) = match &document.judged {
+                Judged::Empty | Judged::Clean => {
+                    text.extend([head, document.body]);
+                    continue;
+                }
+                Judged::Unread => (None, None, WithheldPart::Unread),
+                Judged::Keys {
+                    shown,
+                    keys,
+                    in_place,
+                } => {
+                    let keys = keys.clone();
+                    let what = match in_place {
+                        Some(_) => WithheldPart::Keys { keys },
+                        None => WithheldPart::Rewritten { keys },
+                    };
+                    (in_place.clone(), Some(shown), what)
+                }
+            };
+            let named = |at: &str| object?.pointer(at)?.as_str().map(str::to_string);
+            withheld.push(WithheldDocument {
+                position,
+                source: document
+                    .source()
+                    .filter(|source| !self.contains_input(source)),
+                kind: named("/kind"),
+                name: named("/metadata/name"),
+                what,
+            });
+            if let Some(written) = written {
+                text.push_str(&written);
                 continue;
             }
-            Judged::Unread => (None, None, WithheldPart::Unread),
-            Judged::Keys {
-                shown,
-                keys,
-                in_place,
-            } => {
-                let keys = keys.clone();
-                let what = match in_place {
-                    Some(_) => WithheldPart::Keys { keys },
-                    None => WithheldPart::Rewritten { keys },
-                };
-                (in_place.clone(), Some(shown), what)
+            let body = object.and_then(|shown| serde_yaml::to_string(shown).ok());
+            let body = body.unwrap_or_else(|| format!("'{WITHHELD_MARKER}'\n"));
+            let opens = if document.body.starts_with("---") {
+                "---\n"
+            } else {
+                ""
+            };
+            text.extend([head, opens, &body]);
+            if document.explicit_end() {
+                text.push_str("...\n");
             }
-        };
-        let named = |at: &str| object?.pointer(at)?.as_str().map(str::to_string);
-        withheld.push(WithheldDocument {
-            position,
-            source: document.source(),
-            kind: named("/kind"),
-            name: named("/metadata/name"),
-            what,
-        });
-        if let Some(written) = written {
-            text.push_str(&written);
-            continue;
         }
-        let body = object.and_then(|shown| serde_yaml::to_string(shown).ok());
-        let body = body.unwrap_or_else(|| format!("'{WITHHELD_MARKER}'\n"));
-        let opens = if document.body.starts_with("---") {
-            "---\n"
-        } else {
-            ""
-        };
-        text.extend([document.head, opens, &body]);
-        if document.explicit_end() {
-            text.push_str("...\n");
-        }
+        (text, withheld)
     }
-    (text, withheld)
 }
 
 /// Clean YAML for editor (remove unwanted fields, format)
@@ -136,6 +151,45 @@ mod tests {
             "---\n# Source: web/templates/key.yaml\napiVersion: v1\nkind: Secret\nmetadata:\n  \
              name: web-key\nstringData:\n  tls.key: {key}\n  password: \"hunter2\"\n"
         )
+    }
+
+    /// KEDA values are withheld on every YAML boundary, including the
+    /// kubectl last-applied record used by dry-run previews.
+    #[test]
+    fn a_keda_yaml_keeps_trigger_shape_without_provider_values() {
+        let value = serde_json::json!({
+            "apiVersion": "keda.sh/v1alpha1",
+            "kind": "ScaledObject",
+            "metadata": {
+                "name": "payments",
+                "annotations": {
+                    "kubectl.kubernetes.io/last-applied-configuration":
+                        "{\"apiVersion\":\"keda.sh/v1alpha1\",\"kind\":\"ScaledObject\",\"spec\":{\"triggers\":[{\"metadata\":{\"password\":\"old-secret\"}}]}}"
+                }
+            },
+            "spec": {
+                "triggers": [{
+                    "type": "kafka",
+                    "metadata": {"password": "live-secret", "topic": "orders"}
+                }]
+            }
+        });
+        let yaml = editor_yaml(&value).expect("yaml");
+        assert!(!yaml.contains("live-secret"));
+        assert!(!yaml.contains("old-secret"));
+        assert!(yaml.contains(WITHHELD_MARKER));
+        assert!(yaml.contains("password:"));
+
+        let mut authentication = serde_json::json!({
+            "apiVersion": "keda.sh/v1alpha1",
+            "kind": "TriggerAuthentication",
+            "metadata": {"name": "payments-auth"},
+            "spec": {"secretTargetRef": [{"name": "payments-secret", "key": "token"}]}
+        });
+        crate::resources::redact_keda_value(&mut authentication);
+        crate::resources::redact_keda_value(&mut authentication);
+        assert_eq!(authentication["spec"]["names"][0], "payments-secret");
+        assert_eq!(authentication["spec"]["withheld"], WITHHELD_MARKER);
     }
 
     /// The Manifest tab of a release drew `tls.key` in full, with Copy. Fails

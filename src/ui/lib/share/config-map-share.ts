@@ -1,3 +1,4 @@
+import { displayWithheld } from "@/lib/withheld";
 import { KeyRound } from "lucide-react";
 
 import type { BinaryValue, Withheld } from "@/generated/types";
@@ -53,7 +54,7 @@ export function configMapKeysSection(
               : value !== undefined
                 ? { text: formatBytes(byteSize(value)) }
                 : { text: t("empty", "noneLower"), quiet: true };
-        return { cells: [{ text: key, mono: true }, size] };
+        return { cells: [{ text: displayWithheld(key, t), mono: true }, size] };
       }),
       more: null,
     },
