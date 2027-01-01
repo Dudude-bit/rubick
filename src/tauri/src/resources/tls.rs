@@ -535,22 +535,77 @@ pub const WITHHELD_MARKER: &str = "<withheld: the app never shows a private key>
 pub(super) const KEY_MAPS: [(&str, bool); 3] =
     [("data", true), ("binaryData", true), ("stringData", false)];
 
+static ESCAPED_ASCII: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(r"\\(?:x|u00|U000000)([0-7][0-9a-fA-F])").expect("ASCII escape")
+});
+
+// A properties file or TSV row can also parse as a single YAML string.
+fn inline_mentions_only(text: &str) -> bool {
+    let decoded = ESCAPED_ASCII.replace_all(text, |caps: &regex::Captures<'_>| {
+        char::from(u8::from_str_radix(&caps[1], 16).expect("two hex digits")).to_string()
+    });
+    decoded.match_indices(WITHHELD_MARKER).all(|(at, marker)| {
+        let mut left = &decoded[..at];
+        let mut right = &decoded[at + marker.len()..];
+        if let Some(quote @ ('\'' | '"' | '`')) = left.chars().next_back() {
+            let Some(after) = right.strip_prefix(quote) else {
+                return false;
+            };
+            left = &left[..left.len() - 1];
+            right = after;
+        }
+        let words = left.trim_end_matches(' ');
+        if !left.ends_with(' ') || !words.ends_with(char::is_alphanumeric) {
+            return false;
+        }
+        let punctuation = right
+            .strip_prefix(['.', '!', '?', '…'])
+            .is_some_and(|tail| tail.is_empty() || tail.starts_with(char::is_whitespace));
+        if right.trim().is_empty() || punctuation {
+            return words.rsplit_once(' ').is_some_and(|(start, end)| {
+                start.trim_end_matches(' ').ends_with(char::is_alphanumeric)
+                    && end.chars().all(char::is_alphanumeric)
+            });
+        }
+        right.starts_with(' ')
+            && right
+                .trim_start_matches(' ')
+                .starts_with(char::is_alphanumeric)
+    })
+}
+
+/// Whole documents and patches also refuse a literal marker anywhere in the input.
+#[must_use]
+pub fn withheld_in_document(text: &str) -> bool {
+    text.contains(WITHHELD_MARKER) || withheld_in_file(text)
+}
+
 /// A `ConfigMap` file may itself be a values document. A prose mention of the marker is harmless.
 #[must_use]
 pub fn withheld_in_file(text: &str) -> bool {
     fn hidden(value: &serde_yaml::Value, marker: &str) -> bool {
         use serde_yaml::Value;
         match value {
-            Value::String(s) => s.trim() == WITHHELD_MARKER || s.trim() == marker,
+            Value::String(s) if s.contains(marker) => {
+                !inline_mentions_only(&s.replace(marker, WITHHELD_MARKER))
+            }
+            Value::String(s) => !inline_mentions_only(s),
             Value::Sequence(items) => items.iter().any(|item| hidden(item, marker)),
-            Value::Mapping(map) => map
-                .iter()
-                .any(|(key, item)| hidden(key, marker) || hidden(item, marker)),
-            Value::Tagged(_) => true,
+            Value::Mapping(map) => map.iter().any(|(key, item)| {
+                let key_hidden = match key {
+                    Value::String(name) => name.trim() == marker || name.trim() == WITHHELD_MARKER,
+                    _ => hidden(key, marker),
+                };
+                key_hidden || hidden(item, marker)
+            }),
+            Value::Tagged(node) => hidden(&node.value, marker),
             _ => false,
         }
     }
-    if !text.contains(WITHHELD_MARKER) {
+    let start = WITHHELD_MARKER
+        .split_once(' ')
+        .map_or(WITHHELD_MARKER, |(first, _)| first);
+    if !(text.contains(start) || text.contains('\\') && ESCAPED_ASCII.is_match(text)) {
         return false;
     }
     if text.trim() == WITHHELD_MARKER {
@@ -561,11 +616,17 @@ pub fn withheld_in_file(text: &str) -> bool {
     let prepared = text
         .replace(&marker, "literal")
         .replace(WITHHELD_MARKER, &marker);
-    let mut documents = serde_yaml::Deserializer::from_str(&prepared);
-    documents.any(|doc| match serde_yaml::Value::deserialize(doc) {
-        Ok(value) => hidden(&value, &marker),
-        Err(_) => true,
-    })
+    let mut unstructured = false;
+    for doc in serde_yaml::Deserializer::from_str(&prepared) {
+        let Ok(value) = serde_yaml::Value::deserialize(doc) else {
+            return !inline_mentions_only(text);
+        };
+        if hidden(&value, &marker) {
+            return true;
+        }
+        unstructured |= value.is_string();
+    }
+    unstructured && !inline_mentions_only(text)
 }
 
 /// Where a manifest still holds [`WITHHELD_MARKER`]: applied as it is, the

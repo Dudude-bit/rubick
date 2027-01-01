@@ -447,6 +447,16 @@ describe("editing one key", () => {
     const box = screen.getByRole("textbox");
     const save = screen.getByRole("button", { name: "Save" });
     await user.clear(box);
+    const encoded = WITHHELD_MARKER.replace("<", "\\u003c").replace(
+      ">",
+      "\\u003e"
+    );
+    await user.paste('{"password":"' + encoded + '"}');
+    expect(save).toBeDisabled();
+    expect(
+      await screen.findByText(/Replace the placeholder/)
+    ).toBeInTheDocument();
+    await user.clear(box);
     await user.paste("password: '" + WITHHELD_MARKER + "'");
     expect(save).toBeDisabled();
     expect(await screen.findByText(/Replace the placeholder/)).toHaveAttribute(

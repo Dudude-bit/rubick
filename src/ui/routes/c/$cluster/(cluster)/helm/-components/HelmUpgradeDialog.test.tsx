@@ -47,6 +47,25 @@ beforeEach(() => {
 });
 
 describe("upgrading with values copied off the Values tab", () => {
+  /** Helm decodes these into the same placeholder as a copied value. */
+  it.each([
+    [
+      "JSON",
+      '{"password":"\\u003cwithheld: the app never shows a private key\\u003e"}',
+    ],
+    [
+      "folded YAML",
+      "password: >-\n  <withheld: the app never\n  shows a private key>\n",
+    ],
+  ])("blocks a placeholder encoded as %s", async (_, value) => {
+    render(dialog(value));
+    expect(upgradeButton()).toBeDisabled();
+    expect(
+      await screen.findByText(/would store a placeholder/)
+    ).toHaveAttribute("role", "status");
+    expect(upgradeButton()).toBeDisabled();
+  });
+
   /**
    * The Values tab draws a placeholder where it withheld a private key, with
    * Copy. Pasted here and sent, helm stored the placeholder as the key.

@@ -21,7 +21,7 @@ import {
 import type { HelmChartSearchResult } from "@/generated/types";
 import { useCriticalGate } from "@/hooks/useCriticalGate";
 import { useT } from "@/i18n/useT";
-import { WITHHELD_MARKER } from "@/lib/withheld";
+import { useWithheldDocumentWarning } from "../../../-object/useWithheldReader";
 
 export interface HelmInstallDialogProps {
   /** Chart to install */
@@ -79,7 +79,10 @@ export function HelmInstallDialog({
   const gate = useCriticalGate(chart !== null);
   // Values copied off another release's Values tab: helm would store the
   // placeholder as the key. The backend refuses the same text.
-  const carriesWithheld = values.includes(WITHHELD_MARKER);
+  const withheldWarning = useWithheldDocumentWarning(
+    values,
+    t("action", "helmInstallCarriesWithheld")
+  );
   return (
     <Dialog open={chart !== null} onOpenChange={(open) => !open && onClose()}>
       <DialogContent className="max-w-lg">
@@ -141,9 +144,9 @@ export function HelmInstallDialog({
               placeholder="# Custom values&#10;replicaCount: 2"
               className="font-mono text-xs h-32"
             />
-            {carriesWithheld && (
+            {withheldWarning && (
               <p role="status" className="text-xs text-warn">
-                {t("action", "helmInstallCarriesWithheld")}
+                {withheldWarning}
               </p>
             )}
           </div>
@@ -184,7 +187,7 @@ export function HelmInstallDialog({
               !namespace ||
               isInstalling ||
               gate.blocked ||
-              carriesWithheld
+              !!withheldWarning
             }
           >
             {isInstalling ? t("action", "installing") : t("action", "install")}

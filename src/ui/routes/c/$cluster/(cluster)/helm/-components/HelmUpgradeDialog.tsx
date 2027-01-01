@@ -16,7 +16,7 @@ import { KeyValueRow } from "../../../-object/detail-kv";
 import type { HelmRelease } from "@/generated/types";
 import { useCriticalGate } from "@/hooks/useCriticalGate";
 import { useT } from "@/i18n/useT";
-import { WITHHELD_MARKER } from "@/lib/withheld";
+import { useWithheldDocumentWarning } from "../../../-object/useWithheldReader";
 
 export interface HelmUpgradeDialogProps {
   /** Release to upgrade */
@@ -63,7 +63,10 @@ export function HelmUpgradeDialog({
   const gate = useCriticalGate(release !== null);
   // Values copied off the Values tab: helm would store the placeholder as
   // the key. The backend refuses the same text.
-  const carriesWithheld = values.includes(WITHHELD_MARKER);
+  const withheldWarning = useWithheldDocumentWarning(
+    values,
+    t("action", "helmUpgradeCarriesWithheld")
+  );
 
   return (
     <Dialog open={release !== null} onOpenChange={(open) => !open && onClose()}>
@@ -125,9 +128,9 @@ export function HelmUpgradeDialog({
               placeholder={t("action", "valuesPlaceholder")}
               className="font-mono text-xs h-32"
             />
-            {carriesWithheld && (
+            {withheldWarning && (
               <p role="status" className="text-xs text-warn">
-                {t("action", "helmUpgradeCarriesWithheld")}
+                {withheldWarning}
               </p>
             )}
           </div>
@@ -154,7 +157,7 @@ export function HelmUpgradeDialog({
               gate.blocked ||
               blocked ||
               chart.trim() === "" ||
-              carriesWithheld
+              !!withheldWarning
             }
           >
             {isUpgrading ? t("action", "upgrading") : t("action", "upgrade")}

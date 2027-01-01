@@ -197,10 +197,7 @@ pub async fn get_custom_resource_yaml(
 }
 
 fn check_patch_values(value: &serde_json::Value) -> Result<()> {
-    if !value
-        .to_string()
-        .contains(crate::resources::WITHHELD_MARKER)
-    {
+    if !crate::resources::withheld_in_document(&value.to_string()) {
         return Ok(());
     }
     let mut keys = crate::resources::still_withheld(value);
@@ -397,6 +394,7 @@ mod tests {
         for value in [
             serde_json::json!({"spec":{"triggers":[{"metadata":{"password":marker}}]}}),
             serde_json::json!({"metadata":{"annotations":{"copy":serde_json::json!({"password":marker}).to_string()}}}),
+            serde_json::json!({"metadata":{"annotations":{"copy":r#"{"password":"\u003cwithheld: the app never shows a private key\u003e"}"#}}}),
             serde_json::json!([{"op":"replace","path":"/spec/triggers/0/metadata/password","value":marker}]),
         ] {
             assert!(matches!(

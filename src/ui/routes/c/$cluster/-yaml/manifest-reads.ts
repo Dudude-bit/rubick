@@ -11,7 +11,7 @@ import type { DryRunDocument } from "@/generated/types";
 import type { DeliveryQuery } from "@/integrations";
 import { deliveryOf } from "@/lib/delivery";
 import { stringRecordOf } from "@/lib/named";
-import { WITHHELD_MARKER } from "@/lib/withheld";
+import { mayHoldMarker, WITHHELD_MARKER } from "@/lib/withheld";
 
 /**
  * The same question, asked of a manifest rather than of a list row.
@@ -73,9 +73,28 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+function hasStandaloneMarker(text: string): boolean {
+  const decoded = text.replace(
+    /\\(?:x|u00|U000000)([0-7][\da-fA-F])/g,
+    (_, hex: string) => String.fromCharCode(Number.parseInt(hex, 16))
+  );
+  const parts = decoded.split(WITHHELD_MARKER);
+  return parts.some((right, i) => {
+    if (!i) return false;
+    const left = /[\p{Alphabetic}\p{Number}] +(["'`]?)$/u.exec(parts[i - 1]);
+    if (!left || !right.startsWith(left[1])) return true;
+    const after = right.slice(left[1].length);
+    if (!after.trim() || /^[.!?…](?:\s|$)/u.test(after))
+      return !/[\p{Alphabetic}\p{Number}] +[\p{Alphabetic}\p{Number}]+ +["'`]?$/u.test(
+        parts[i - 1]
+      );
+    return !/^ +[\p{Alphabetic}\p{Number}]/u.test(after);
+  });
+}
+
 /** A file under data or stringData may itself contain YAML or JSON. */
 export function withheldInFile(text: string): boolean {
-  if (!text.includes(WITHHELD_MARKER)) return false;
+  if (!mayHoldMarker(text)) return false;
   if (text.trim() === WITHHELD_MARKER) return true;
   // The marker's colon-space would turn a prose mention into a second YAML mapping.
   const marker = WITHHELD_MARKER.replace(": ", ":_");
@@ -83,19 +102,23 @@ export function withheldInFile(text: string): boolean {
   try {
     const seen = new Set<object>();
     const hidden = (value: unknown): boolean => {
-      if (typeof value === "string") return matches(value.trim());
+      if (typeof value === "string")
+        return hasStandaloneMarker(value.replaceAll(marker, WITHHELD_MARKER));
       if (!value || typeof value !== "object" || seen.has(value)) return false;
       seen.add(value);
       return Object.entries(value).some(
         ([key, item]) => matches(key.trim()) || hidden(item)
       );
     };
-    return loadAll(
+    const documents = loadAll(
       text.replaceAll(marker, "literal").replaceAll(WITHHELD_MARKER, marker)
-    ).some(hidden);
+    );
+    if (documents.some(hidden)) return true;
+    if (!documents.some((doc) => typeof doc === "string")) return false;
   } catch {
-    return true;
+    // A properties file or TSV row can also parse as a single YAML string.
   }
+  return hasStandaloneMarker(text);
 }
 
 const KEY_MAPS = ["data", "binaryData", "stringData"] as const;
@@ -143,7 +166,7 @@ function withheldKeysOf(object: Record<string, unknown>): string[] {
  * object. The placeholder there is the app's, not what the cluster holds.
  */
 export function withheldCopyIn(value: string): string[] {
-  if (!value.includes(WITHHELD_MARKER)) return [];
+  if (!mayHoldMarker(value)) return [];
   let object: unknown;
   try {
     object = JSON.parse(value);
@@ -167,7 +190,7 @@ export function withheldCopyIn(value: string): string[] {
  */
 export function withheldKeysIn(text: string): string[] {
   // Nearly every buffer has none, and is not parsed on every keystroke.
-  if (!text.includes(WITHHELD_MARKER)) return [];
+  if (!mayHoldMarker(text)) return [];
   return (documentsIn(text) ?? []).flatMap(withheldKeysOf);
 }
 
@@ -183,7 +206,7 @@ export interface WithheldCopy {
  * over the record on the cluster; the corpus holds the two to one answer.
  */
 export function withheldCopiesIn(text: string): WithheldCopy[] {
-  if (!text.includes(WITHHELD_MARKER)) return [];
+  if (!mayHoldMarker(text)) return [];
   return (documentsIn(text) ?? []).flatMap((doc) => {
     const metadata = isRecord(doc.metadata) ? doc.metadata : {};
     return Object.entries(stringRecordOf(metadata.annotations))

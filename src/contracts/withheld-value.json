@@ -241,6 +241,168 @@
       "manifest": "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: doc, namespace: shop}\ndata:\n  note: |\n    '<withheld: the app never shows a private key> ': literal\n",
       "keys": ["note"],
       "copies": {}
+    },
+    {
+      "name": "a Markdown guide containing a mention between words and a list",
+      "manifest": "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: doc, namespace: shop}\ndata:\n  README.md: |\n    # Troubleshooting\n\n    The app prints <withheld: the app never shows a private key> for a key.\n\n    ## Next\n\n    Examples:\n     - plain text\n",
+      "keys": [],
+      "copies": {}
+    },
+    {
+      "name": "quoted mentions inside Russian and English prose in a Markdown guide",
+      "manifest": "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: doc, namespace: shop}\ndata:\n  README.md: |\n    Rubick показывает `<withheld: the app never shows a private key>` вместо ключа.\n\n    # Troubleshooting\n\n    The app prints \"<withheld: the app never shows a private key>\" for a key.\n\n    ## Next\n\n    Examples:\n     - plain text\n",
+      "keys": [],
+      "copies": {}
+    },
+    {
+      "name": "a Markdown guide alongside a real placeholder in a broken file",
+      "manifest": "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: doc, namespace: shop}\ndata:\n  README.md: |\n    # Troubleshooting\n\n    The app prints <withheld: the app never shows a private key> for a key.\n\n    ## Next\n\n    Examples:\n     - plain text\n    password: '<withheld: the app never shows a private key>'\n    invalid: [\n",
+      "keys": ["README.md"],
+      "copies": {}
+    },
+    {
+      "name": "a real first value followed by a mention in an unrelated paragraph",
+      "manifest": "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: doc, namespace: shop}\ndata:\n  README.md: |\n    password: <withheld: the app never shows a private key>\n    # Troubleshooting\n\n    The app prints <withheld: the app never shows a private key> for a key.\n\n    ## Next\n\n    Examples:\n     - plain text\n",
+      "keys": ["README.md"],
+      "copies": {}
+    },
+    {
+      "name": "a tab-separated configuration stores the marker as a column",
+      "manifest": "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: doc, namespace: shop}\ndata:\n  note: |\n    \"name\"\t\"password\"\t\"enabled\"\n    \"redis\"\t\"<withheld: the app never shows a private key>\"\t\"true\"\n",
+      "keys": ["note"],
+      "copies": {}
+    },
+    {
+      "name": "a Go JSON string can encode the brackets of a copied value",
+      "manifest": "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: doc, namespace: shop}\ndata:\n  note: |\n    {\"password\":\"\\u003cwithheld: the app never shows a private key\\u003e\"}\n",
+      "keys": ["note"],
+      "copies": {}
+    },
+    {
+      "name": "an escaped scalar still counts before an invalid second document",
+      "manifest": "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: doc, namespace: shop}\ndata:\n  note: |\n    password: \"\\u003cwithheld: the app never shows a private key\\u003e\"\n    ---\n    note: the app prints <withheld: the app never shows a private key> for a key\n    invalid: [\n",
+      "keys": ["note"],
+      "copies": {}
+    },
+    {
+      "name": "an unrelated YAML tag does not turn an inline mention into a hidden field",
+      "manifest": "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: doc, namespace: shop}\ndata:\n  note: |\n    note: the app prints <withheld: the app never shows a private key> for a key\n    password: !vault ciphertext\n",
+      "keys": [],
+      "copies": {}
+    },
+    {
+      "name": "a real tagged placeholder beside an inline mention remains blocked",
+      "manifest": "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: doc, namespace: shop}\ndata:\n  note: |\n    note: the app prints <withheld: the app never shows a private key> for a key\n    password: !vault '<withheld: the app never shows a private key>'\n",
+      "keys": ["note"],
+      "copies": {}
+    },
+    {
+      "name": "a flow item does not become a mention when a surrounding document is broken",
+      "manifest": "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: doc, namespace: shop}\ndata:\n  note: |\n    broken: [\n      x, \"<withheld: the app never shows a private key>\", y\n",
+      "keys": ["note"],
+      "copies": {}
+    },
+    {
+      "name": "a scalar with an escaped letter in its marker is still a placeholder",
+      "manifest": "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: doc, namespace: shop}\ndata:\n  note: |\n    password: \"<with\\x68eld: the app never shows a private key>\"\n",
+      "keys": ["note"],
+      "copies": {}
+    },
+    {
+      "name": "unrelated escaped values in an ordinary file are allowed",
+      "manifest": "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: doc, namespace: shop}\ndata:\n  note: |\n    Instructions:\\n\\x1b[0m\n    [example\n",
+      "keys": [],
+      "copies": {}
+    },
+    {
+      "name": "a tab-separated row can look like a single plain YAML scalar",
+      "manifest": "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: doc, namespace: shop}\ndata:\n  note: |\n    redis\t<withheld: the app never shows a private key>\ttrue\n",
+      "keys": ["note"],
+      "copies": {}
+    },
+    {
+      "name": "a connection property can look like a single plain YAML scalar",
+      "manifest": "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: doc, namespace: shop}\ndata:\n  note: |\n    password=<withheld: the app never shows a private key>\n",
+      "keys": ["note"],
+      "copies": {}
+    },
+    {
+      "name": "a copied value in an unquoted comma-separated column stays blocked",
+      "manifest": "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: doc, namespace: shop}\ndata:\n  note: |\n    redis,<withheld: the app never shows a private key>,true\n",
+      "keys": ["note"],
+      "copies": {}
+    },
+    {
+      "name": "a second unstructured document retains the literal field",
+      "manifest": "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: doc, namespace: shop}\ndata:\n  note: |\n    ---\n    text: public\n    ---\n    redis\t<withheld: the app never shows a private key>\ttrue\n",
+      "keys": ["note"],
+      "copies": {}
+    },
+    {
+      "name": "a scalar with an escaped bracket is blocked before a malformed document",
+      "manifest": "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: doc, namespace: shop}\ndata:\n  note: |\n    redis\t\\u003cwithheld: the app never shows a private key\\u003e\ttrue\n    ---\n    invalid: [\n",
+      "keys": ["note"],
+      "copies": {}
+    },
+    {
+      "name": "a Helm block string is also a configuration file",
+      "manifest": "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: doc, namespace: shop}\ndata:\n  note: |\n    application.properties: |\n      password=<withheld: the app never shows a private key>\n",
+      "keys": ["note"],
+      "copies": {}
+    },
+    {
+      "name": "a table remains protected when embedded in an array",
+      "manifest": "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: doc, namespace: shop}\ndata:\n  note: |\n    settings:\n      - rows: \"redis\\t<withheld: the app never shows a private key>\\ttrue\"\n",
+      "keys": ["note"],
+      "copies": {}
+    },
+    {
+      "name": "a visible guide and a nested configuration have separate answers",
+      "manifest": "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: doc, namespace: shop}\ndata:\n  note: |\n    guide: the app quotes <withheld: the app never shows a private key>\n    settings:\n      - data: |\n          password=<withheld: the app never shows a private key>\n",
+      "keys": ["note"],
+      "copies": {}
+    },
+    {
+      "name": "a nested file can still explain what the placeholder means",
+      "manifest": "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: doc, namespace: shop}\ndata:\n  note: |\n    settings:\n      - guide: |\n          The app prints <withheld: the app never shows a private key> for a key.\n",
+      "keys": [],
+      "copies": {}
+    },
+    {
+      "name": "JSON data in a YAML block can hold an escaped marker",
+      "manifest": "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: doc, namespace: shop}\ndata:\n  note: |\n    settings: |\n      {\"password\":\"\\u003cwithheld: the app never shows a private key\\u003e\"}\n",
+      "keys": ["note"],
+      "copies": {}
+    },
+    {
+      "name": "a Markdown sentence can end with the quoted example",
+      "manifest": "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: doc, namespace: shop}\ndata:\n  note: |\n    Rubick показывает `<withheld: the app never shows a private key>`.\n",
+      "keys": [],
+      "copies": {}
+    },
+    {
+      "name": "ordinary terminal punctuation does not turn a quoted mention into a field",
+      "manifest": "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: doc, namespace: shop}\ndata:\n  note: |\n    The app prints \"<withheld: the app never shows a private key>\"!\n",
+      "keys": [],
+      "copies": {}
+    },
+    {
+      "name": "punctuation does not free an assignment",
+      "manifest": "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: doc, namespace: shop}\ndata:\n  note: |\n    password=<withheld: the app never shows a private key>.\n",
+      "keys": ["note"],
+      "copies": {}
+    },
+    {
+      "name": "a table column stays protected before a sentence ends",
+      "manifest": "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: doc, namespace: shop}\ndata:\n  note: |\n    word one\t<withheld: the app never shows a private key>\ttrue.\n",
+      "keys": ["note"],
+      "copies": {}
+    },
+    {
+      "name": "a YAML folded string can spell the marker across a line break",
+      "manifest": "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: doc, namespace: shop}\ndata:\n  note: |\n    password: >-\n      <withheld: the app never\n      shows a private key>\n",
+      "keys": ["note"],
+      "copies": {}
     }
   ]
 }
