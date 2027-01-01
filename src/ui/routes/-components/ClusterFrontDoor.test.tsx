@@ -6,9 +6,9 @@
  * shape this project keeps getting bitten by. Nothing failed when they
  * disagreed: the screen simply said "42 contexts" over three rows.
  */
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, screen, waitFor } from "@testing-library/react";
-import { RouterProvider } from "@tanstack/react-router";
+import { Profiler } from "react";
+import { QueryClient } from "@tanstack/react-query";
+import { act, fireEvent, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import {
   beforeAll,
@@ -31,7 +31,7 @@ import type {
   ConnectAttempt,
   ContextInfo,
 } from "@/generated/types";
-import { renderWithRouter, testRouter } from "@/test/render";
+import { renderWithRouter } from "@/test/render";
 
 vi.mock("@/lib/commands", () => ({
   commands: {
@@ -202,19 +202,11 @@ describe("the front door's count", () => {
  * above an empty list, with "Nothing matches" printed between them — an
  * instruction to pick one of nothing.
  *
- * Mounted outside `act` on purpose: React Testing Library flushes the
- * transition before every assertion, which is exactly what hides this. The
- * assertion is the invariant rather than a timing — at no commit may the
- * heading claim the whole kubeconfig while the list shows a narrowed one.
+ * The Profiler observes each commit, including the one a deferred update
+ * replaces before the input event finishes.
  */
 describe("the heading and the rows, mid-transition", () => {
   it("never claims the whole kubeconfig above a narrowed list", async () => {
-    const { createRoot } = await import("react-dom/client");
-    const previous = (globalThis as Record<string, unknown>)
-      .IS_REACT_ACT_ENVIRONMENT;
-    (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = false;
-    // Enough rows that the deferred render is long enough to observe; this
-    // is the big-kubeconfig case the feature exists for.
     useClusterStore.setState({
       contexts: Array.from({ length: 300 }, (_, i) => context(`ctx-${i}`)),
       isLoading: false,
@@ -224,52 +216,33 @@ describe("the heading and the rows, mid-transition", () => {
       errorContext: null,
     });
 
-    const host = document.createElement("div");
-    document.body.appendChild(host);
-    const root = createRoot(host);
-    const client = new QueryClient({
-      defaultOptions: { queries: { retry: false } },
-    });
-    root.render(
-      <QueryClientProvider client={client}>
-        <RouterProvider
-          router={testRouter(<ClusterFrontDoor />, { at: "/", route: "/" })}
-        />
-      </QueryClientProvider>
-    );
-    await new Promise((resolve) => setTimeout(resolve, 60));
-
-    const box = host.querySelector("input") as HTMLInputElement;
-    // The subheading is the element right after the heading; "N of M" is the
-    // narrowed wording and a bare "M contexts" is the whole-kubeconfig one.
-    const subheading = () =>
-      host.querySelector("h1")?.nextElementSibling?.textContent ?? "";
-    const setValue = (value: string) => {
-      const setter = Object.getOwnPropertyDescriptor(
-        HTMLInputElement.prototype,
-        "value"
-      )?.set;
-      setter?.call(box, value);
-      box.dispatchEvent(new Event("input", { bubbles: true }));
+    const commits: { rows: number; filter: string; heading: string }[] = [];
+    const capture = () => {
+      const input = document.querySelector("input");
+      if (!input) return;
+      commits.push({
+        filter: input.value,
+        rows: document.querySelectorAll("[data-cluster-row]").length,
+        heading:
+          document.querySelector("h1")?.nextElementSibling?.textContent ?? "",
+      });
     };
+    const { container } = await renderWithRouter(
+      <Profiler id="cluster-filter" onRender={capture}>
+        <ClusterFrontDoor />
+      </Profiler>,
+      { at: "/", route: "/" }
+    );
+    const input = container.querySelector("input")!;
+    expect(commits.at(-1)?.rows).toBe(300);
+    fireEvent.change(input, { target: { value: "zzz" } });
+    expect(commits.at(-1)?.rows).toBe(0);
+    fireEvent.change(input, { target: { value: "" } });
+    expect(commits.at(-1)?.rows).toBe(300);
 
-    setValue("zzz");
-    for (let i = 0; i < 12; i++) {
-      await new Promise((resolve) => setTimeout(resolve, 8));
-      const narrowed = host.querySelectorAll("[data-cluster-row]").length < 300;
-      if (narrowed) expect(subheading()).toContain(" of 300");
-    }
-
-    setValue("");
-    for (let i = 0; i < 12; i++) {
-      await new Promise((resolve) => setTimeout(resolve, 8));
-      const narrowed = host.querySelectorAll("[data-cluster-row]").length < 300;
-      if (narrowed) expect(subheading()).toContain(" of 300");
-    }
-
-    root.unmount();
-    host.remove();
-    (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = previous;
+    expect(commits.some(({ rows, filter }) => !rows && !filter)).toBe(true);
+    for (const { rows, heading } of commits)
+      if (rows < 300) expect(heading).toContain(" of 300");
   });
 });
 
