@@ -4240,6 +4240,38 @@ describe("what the dry run is asked, and what it draws", () => {
   });
 });
 
+/** Checking an ordinary escaped letter in a recursive draft used to take down the editor. */
+it("keeps the editor usable after a recursive YAML draft", async () => {
+  await renderWithRouter(<YamlEditorDialog />, {
+    at: "/c/test",
+    route: "/c/$cluster",
+  });
+  await useYamlEditorStore.getState().openEditor({
+    title: "Edit ConfigMap: notes",
+    resourceKey: { kind: "ConfigMap", name: "notes", namespace: "shop" },
+    fetchYaml: async () =>
+      "kind: ConfigMap\nmetadata: {name: notes}\ndata: {note: public}\n",
+  });
+  const marked =
+    "kind: ConfigMap\nmetadata: {name: notes}\nspec: &s {self: *s}\ndata:\n  note: ";
+  act(() =>
+    useYamlEditorStore.getState().setEditedContent(marked + '"\\u0041"')
+  );
+  const apply = () => screen.getByRole("button", { name: /^Apply$/ });
+  expect(apply()).toBeInTheDocument();
+  act(() =>
+    useYamlEditorStore
+      .getState()
+      .setEditedContent(marked + JSON.stringify(WITHHELD_MARKER))
+  );
+  expect(await screen.findByRole("status")).toHaveTextContent(
+    /^Withheld: note\./
+  );
+  expect(apply()).toHaveAttribute("aria-disabled", "true");
+  expect(dryRunManifest).not.toHaveBeenCalled();
+  expect(applyManifest).not.toHaveBeenCalled();
+});
+
 describe("a manifest that holds a withheld private key", () => {
   const CONFIG = (withKey: boolean) =>
     [

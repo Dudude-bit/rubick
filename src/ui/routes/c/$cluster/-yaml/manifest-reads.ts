@@ -129,33 +129,42 @@ const KEY_MAPS = ["data", "binaryData", "stringData"] as const;
  */
 function withheldKeysOf(object: Record<string, unknown>): string[] {
   const held: string[] = [];
-  const walk = (value: unknown, path: string) => {
+  // A shared YAML node needs each of its paths, but never a path back to itself.
+  const ancestors = new Set<object>([object]);
+  const walk = (value: unknown, path: string, keyMap = false) => {
     if (path === WITHHELD_MARKER || path.endsWith("." + WITHHELD_MARKER)) {
       held.push(path);
       return;
     }
     if (typeof value === "string") {
       if (value.trim() === WITHHELD_MARKER) held.push(path);
-    } else if (Array.isArray(value)) {
-      value.forEach((item, at) => walk(item, `${path}[${at}]`));
-    } else if (isRecord(value)) {
-      for (const [key, item] of Object.entries(value))
-        walk(item, path ? `${path}.${key}` : key);
+      return;
     }
-  };
-  for (const [field, value] of Object.entries(object)) {
-    const map = KEY_MAPS.some((name) => name === field) && isRecord(value);
-    if (!map) walk(value, field);
-    else
+    if (!value || typeof value !== "object" || ancestors.has(value)) return;
+    ancestors.add(value);
+    if (Array.isArray(value)) {
+      value.forEach((item, at) => walk(item, `${path}[${at}]`));
+    } else if (keyMap) {
       for (const [key, item] of Object.entries(value)) {
         if (
           key === WITHHELD_MARKER ||
           (typeof item === "string" && withheldInFile(item))
         )
           held.push(key);
-        else walk(item, typeof item === "string" ? key : field + "." + key);
+        else walk(item, typeof item === "string" ? key : path + "." + key);
       }
-  }
+    } else {
+      for (const [key, item] of Object.entries(value))
+        walk(item, path ? `${path}.${key}` : key);
+    }
+    ancestors.delete(value);
+  };
+  for (const [field, value] of Object.entries(object))
+    walk(
+      value,
+      field,
+      KEY_MAPS.some((name) => name === field)
+    );
   return held;
 }
 

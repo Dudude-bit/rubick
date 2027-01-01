@@ -27,6 +27,19 @@ describe("the keys a manifest still withholds", () => {
     }[];
   };
 
+  /** The editor can receive recursive aliases before Kubernetes has validated the document. */
+  it("stops a cyclic branch but still names each path that shares a hidden field", () => {
+    const encoded = String.raw`"\u003cwithheld: the app never shows a private key\u003e"`;
+    const text = [
+      "kind: Example",
+      "spec: &spec",
+      "  self: *spec",
+      "  rows: &rows [*rows, " + encoded + "]",
+      "backup: *spec",
+    ].join("\n");
+    expect(withheldKeysIn(text)).toEqual(["spec.rows[1]", "backup.rows[1]"]);
+  });
+
   /**
    * The backend refuses a manifest holding its placeholder; the editor has to
    * name the same keys before Apply is offered, or the reader learns of the
